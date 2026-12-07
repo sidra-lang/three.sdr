@@ -1,0 +1,122 @@
+// Orbit Camera, Smooth View Transitions & Screen-to-World Ray Picking (`three.camera`).
+
+use std.math.{sin, cos, exp}
+use three.math.{
+    Vec3, Mat4, Ray, vec3, dot3, cross3, normalize3, lerp3, lerpF, clampF, degToRad, tanF,
+    mat4Perspective, mat4LookAt, mat4Mul
+}
+
+pub data OrbitCamera {
+    target: Cell Vec3,
+    yaw: Cell Float,
+    pitch: Cell Float,
+    distance: Cell Float,
+    goalTarget: Cell Vec3,
+    goalYaw: Cell Float,
+    goalPitch: Cell Float,
+    goalDistance: Cell Float,
+    fovYDeg: Cell Float,
+    near: Float,
+    far: Float,
+    aspect: Cell Float,
+    minDist: Float,
+    maxDist: Float,
+}
+
+pub def orbitCameraNew(target: Vec3, yaw: Float, pitch: Float, distance: Float, aspect: Float): OrbitCamera =
+    OrbitCamera {
+        target: cell target,
+        yaw: cell yaw,
+        pitch: cell pitch,
+        distance: cell distance,
+        goalTarget: cell target,
+        goalYaw: cell yaw,
+        goalPitch: cell pitch,
+        goalDistance: cell distance,
+        fovYDeg: cell 34.0,
+        near: 0.05,
+        far: 100.0,
+        aspect: cell (if (aspect > 0.01) aspect else 1.6),
+        minDist: 0.55,
+        maxDist: 6.0,
+    }
+
+pub def orbitSetAspect(cam: OrbitCamera, w: Float, h: Float): Void = {
+    if (w > 1.0 && h > 1.0) cam.aspect <- (w / h) else ()
+}
+
+pub def orbitSetPreset(cam: OrbitCamera, target: Vec3, yaw: Float, pitch: Float, distance: Float): Void = {
+    cam.goalTarget <- target;
+    cam.goalYaw <- yaw;
+    cam.goalPitch <- clampF(pitch, -1.25, 1.25);
+    cam.goalDistance <- clampF(distance, cam.minDist, cam.maxDist)
+}
+
+pub def orbitDrag(cam: OrbitCamera, dx: Float, dy: Float): Void = {
+    cam.goalYaw <- @(cam.goalYaw) - dx * 0.0065;
+    cam.goalPitch <- clampF(@(cam.goalPitch) + dy * 0.0055, -1.25, 1.25)
+}
+
+pub def orbitZoom(cam: OrbitCamera, wheelDelta: Float): Void = {
+    let cur = @(cam.goalDistance);
+    let factor = 1.0 + clampF(wheelDelta * 0.0012, -0.25, 0.25);
+    cam.goalDistance <- clampF(cur * factor, cam.minDist, cam.maxDist)
+}
+
+pub def orbitPan(cam: OrbitCamera, dx: Float, dy: Float): Void = {
+    let yaw = @(cam.yaw);
+    let pitch = @(cam.pitch);
+    let dist = @(cam.distance);
+    let fwd = vec3(-sin(yaw) * cos(pitch), -sin(pitch), -cos(yaw) * cos(pitch));
+    let right = normalize3(cross3(fwd, vec3(0.0, 1.0, 0.0)));
+    let up = cross3(right, fwd);
+    let scale = dist * 0.0014;
+    cam.goalTarget <- @(cam.goalTarget) - (dx * scale) * right + (dy * scale) * up
+}
+
+/// Frame-rate-independent exponential smoothing toward goal orbit state.
+pub def orbitStep(cam: OrbitCamera, dt: Float): Void = {
+    let alpha = 1.0 - exp(-clampF(dt, 0.0, 0.1) * 11.0);
+    cam.target <- lerp3(@(cam.target), @(cam.goalTarget), alpha);
+    cam.yaw <- lerpF(@(cam.yaw), @(cam.goalYaw), alpha);
+    cam.pitch <- lerpF(@(cam.pitch), @(cam.goalPitch), alpha);
+    cam.distance <- lerpF(@(cam.distance), @(cam.goalDistance), alpha)
+}
+
+pub def cameraPosition(cam: OrbitCamera): Vec3 = {
+    let y = @(cam.yaw);
+    let p = @(cam.pitch);
+    let d = @(cam.distance);
+    let t = @(cam.target);
+    vec3(
+        t.x + d * sin(y) * cos(p),
+        t.y + d * sin(p),
+        t.z + d * cos(y) * cos(p)
+    )
+}
+
+pub def cameraForward(cam: OrbitCamera): Vec3 =
+    normalize3(@(cam.target) - cameraPosition(cam))
+
+pub def cameraViewMatrix(cam: OrbitCamera): Mat4 =
+    mat4LookAt(cameraPosition(cam), @(cam.target), vec3(0.0, 1.0, 0.0))
+
+pub def cameraProjMatrix(cam: OrbitCamera): Mat4 =
+    mat4Perspective(degToRad(@(cam.fovYDeg)), @(cam.aspect), cam.near, cam.far)
+
+pub def cameraViewProjMatrix(cam: OrbitCamera): Mat4 =
+    mat4Mul(cameraProjMatrix(cam), cameraViewMatrix(cam))
+
+/// Unproject screen pixel `(px, py)` in a `(viewW, viewH)` viewport into a world-space ray.
+pub def cameraScreenRay(cam: OrbitCamera, px: Float, py: Float, viewW: Float, viewH: Float): Ray = {
+    let ndcX = (px / viewW) * 2.0 - 1.0;
+    let ndcY = 1.0 - (py / viewH) * 2.0;
+    let eye = cameraPosition(cam);
+    let fwd = normalize3(@(cam.target) - eye);
+    let right = normalize3(cross3(fwd, vec3(0.0, 1.0, 0.0)));
+    let up = cross3(right, fwd);
+    let halfH = tanF(degToRad(@(cam.fovYDeg)) * 0.5);
+    let halfW = halfH * @(cam.aspect);
+    let dir = normalize3(fwd + (ndcX * halfW) * right + (ndcY * halfH) * up);
+    Ray { origin: eye, dir: dir }
+}

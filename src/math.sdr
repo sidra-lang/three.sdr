@@ -1,0 +1,288 @@
+// Pure-Sidra 3D Host Math (`three.math`).
+// Right-handed coordinate system with WebGPU [0, 1] clip-space depth.
+// Zero FFI: compiles identically on `native`, `wasm-gc`, and `js`.
+
+use std.option.{Option, Some, None}
+use std.math.{sin, cos, sqrt, abs, acos}
+
+pub def pi(): Float = 3.141592653589793
+pub def tanF(x: Float): Float = sin(x) / cos(x)
+
+pub def clampF(x: Float, lo: Float, hi: Float): Float =
+    if (x < lo) lo else if (x > hi) hi else x
+
+pub def lerpF(a: Float, b: Float, t: Float): Float =
+    a + (b - a) * t
+
+pub def smoothstep(edge0: Float, edge1: Float, x: Float): Float = {
+    let t = clampF((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub def degToRad(deg: Float): Float = deg * (pi() / 180.0)
+
+// ============================================================================
+// Vec2 / Vec3 / Vec4
+// ============================================================================
+
+pub data Vec2 {
+    x: Float,
+    y: Float,
+}
+
+pub def vec2(x: Float, y: Float): Vec2 = Vec2 { x: x, y: y }
+
+pub data Vec3 {
+    x: Float,
+    y: Float,
+    z: Float,
+}
+
+pub def vec3(x: Float, y: Float, z: Float): Vec3 = Vec3 { x: x, y: y, z: z }
+pub def vec3Zero(): Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub def vec3Splat(s: Float): Vec3 = Vec3 { x: s, y: s, z: s }
+
+instance Add Vec3 Vec3 Vec3 {
+    def (+)(a: Vec3, b: Vec3): Vec3 = Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+instance Sub Vec3 Vec3 Vec3 {
+    def (-)(a: Vec3, b: Vec3): Vec3 = Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+instance Mul Vec3 Vec3 Vec3 {
+    def (*)(a: Vec3, b: Vec3): Vec3 = Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+instance Mul Float Vec3 Vec3 {
+    def (*)(s: Float, v: Vec3): Vec3 = Vec3 { x: s * v.x, y: s * v.y, z: s * v.z }
+}
+instance Mul Vec3 Float Vec3 {
+    def (*)(v: Vec3, s: Float): Vec3 = Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+instance Neg Vec3 {
+    def neg(v: Vec3): Vec3 = Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+pub def dot3(a: Vec3, b: Vec3): Float = a.x * b.x + a.y * b.y + a.z * b.z
+
+pub def cross3(a: Vec3, b: Vec3): Vec3 = Vec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+}
+
+pub def len3Sq(v: Vec3): Float = dot3(v, v)
+pub def len3(v: Vec3): Float = sqrt(dot3(v, v))
+pub def dist3(a: Vec3, b: Vec3): Float = len3(a - b)
+
+pub def normalize3(v: Vec3): Vec3 = {
+    let l = len3(v);
+    if (l > 1.0e-12) (1.0 / l) * v else Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+}
+
+pub def lerp3(a: Vec3, b: Vec3, t: Float): Vec3 =
+    Vec3 { x: lerpF(a.x, b.x, t), y: lerpF(a.y, b.y, t), z: lerpF(a.z, b.z, t) }
+
+pub data Vec4 {
+    x: Float,
+    y: Float,
+    z: Float,
+    w: Float,
+}
+
+pub def vec4(x: Float, y: Float, z: Float, w: Float): Vec4 =
+    Vec4 { x: x, y: y, z: z, w: w }
+
+pub def vec4From3(v: Vec3, w: Float): Vec4 =
+    Vec4 { x: v.x, y: v.y, z: v.z, w: w }
+
+// ============================================================================
+// Column-Major 4x4 Matrix (1:1 with WGSL `mat4x4<f32>`)
+// ============================================================================
+
+/// Column-major 4x4 matrix (`c0..c3` are columns 0..3).
+pub data Mat4 {
+    c0x: Float, c0y: Float, c0z: Float, c0w: Float,
+    c1x: Float, c1y: Float, c1z: Float, c1w: Float,
+    c2x: Float, c2y: Float, c2z: Float, c2w: Float,
+    c3x: Float, c3y: Float, c3z: Float, c3w: Float,
+}
+
+pub def mat4Identity(): Mat4 = Mat4 {
+    c0x: 1.0, c0y: 0.0, c0z: 0.0, c0w: 0.0,
+    c1x: 0.0, c1y: 1.0, c1z: 0.0, c1w: 0.0,
+    c2x: 0.0, c2y: 0.0, c2z: 1.0, c2w: 0.0,
+    c3x: 0.0, c3y: 0.0, c3z: 0.0, c3w: 1.0,
+}
+
+pub def mat4Translate(t: Vec3): Mat4 = Mat4 {
+    c0x: 1.0, c0y: 0.0, c0z: 0.0, c0w: 0.0,
+    c1x: 0.0, c1y: 1.0, c1z: 0.0, c1w: 0.0,
+    c2x: 0.0, c2y: 0.0, c2z: 1.0, c2w: 0.0,
+    c3x: t.x, c3y: t.y, c3z: t.z, c3w: 1.0,
+}
+
+pub def mat4Scale(s: Vec3): Mat4 = Mat4 {
+    c0x: s.x, c0y: 0.0, c0z: 0.0, c0w: 0.0,
+    c1x: 0.0, c1y: s.y, c1z: 0.0, c1w: 0.0,
+    c2x: 0.0, c2y: 0.0, c2z: s.z, c2w: 0.0,
+    c3x: 0.0, c3y: 0.0, c3z: 0.0, c3w: 1.0,
+}
+
+pub def mat4RotateY(rad: Float): Mat4 = {
+    let c = cos(rad);
+    let s = sin(rad);
+    Mat4 {
+        c0x: c,   c0y: 0.0, c0z: -s,  c0w: 0.0,
+        c1x: 0.0, c1y: 1.0, c1z: 0.0, c1w: 0.0,
+        c2x: s,   c2y: 0.0, c2z: c,   c2w: 0.0,
+        c3x: 0.0, c3y: 0.0, c3z: 0.0, c3w: 1.0,
+    }
+}
+
+pub def mat4RotateX(rad: Float): Mat4 = {
+    let c = cos(rad);
+    let s = sin(rad);
+    Mat4 {
+        c0x: 1.0, c0y: 0.0, c0z: 0.0, c0w: 0.0,
+        c1x: 0.0, c1y: c,   c1z: s,   c1w: 0.0,
+        c2x: 0.0, c2y: -s,  c2z: c,   c2w: 0.0,
+        c3x: 0.0, c3y: 0.0, c3z: 0.0, c3w: 1.0,
+    }
+}
+
+pub def mat4MulVec4(m: Mat4, v: Vec4): Vec4 = Vec4 {
+    x: m.c0x * v.x + m.c1x * v.y + m.c2x * v.z + m.c3x * v.w,
+    y: m.c0y * v.x + m.c1y * v.y + m.c2y * v.z + m.c3y * v.w,
+    z: m.c0z * v.x + m.c1z * v.y + m.c2z * v.z + m.c3z * v.w,
+    w: m.c0w * v.x + m.c1w * v.y + m.c2w * v.z + m.c3w * v.w,
+}
+
+pub def mat4Mul(a: Mat4, b: Mat4): Mat4 = {
+    let r0 = mat4MulVec4(a, Vec4 { x: b.c0x, y: b.c0y, z: b.c0z, w: b.c0w });
+    let r1 = mat4MulVec4(a, Vec4 { x: b.c1x, y: b.c1y, z: b.c1z, w: b.c1w });
+    let r2 = mat4MulVec4(a, Vec4 { x: b.c2x, y: b.c2y, z: b.c2z, w: b.c2w });
+    let r3 = mat4MulVec4(a, Vec4 { x: b.c3x, y: b.c3y, z: b.c3z, w: b.c3w });
+    Mat4 {
+        c0x: r0.x, c0y: r0.y, c0z: r0.z, c0w: r0.w,
+        c1x: r1.x, c1y: r1.y, c1z: r1.z, c1w: r1.w,
+        c2x: r2.x, c2y: r2.y, c2z: r2.z, c2w: r2.w,
+        c3x: r3.x, c3y: r3.y, c3z: r3.z, c3w: r3.w,
+    }
+}
+
+instance Mul Mat4 Mat4 Mat4 {
+    def (*)(a: Mat4, b: Mat4): Mat4 = mat4Mul(a, b)
+}
+
+/// Right-handed perspective projection mapping Z into WebGPU [0, 1] NDC depth.
+pub def mat4Perspective(fovYRad: Float, aspect: Float, near: Float, far: Float): Mat4 = {
+    let f = 1.0 / tanF(fovYRad * 0.5);
+    let nf = 1.0 / (near - far);
+    Mat4 {
+        c0x: f / aspect, c0y: 0.0, c0z: 0.0,              c0w: 0.0,
+        c1x: 0.0,        c1y: f,   c1z: 0.0,              c1w: 0.0,
+        c2x: 0.0,        c2y: 0.0, c2z: far * nf,         c2w: -1.0,
+        c3x: 0.0,        c3y: 0.0, c3z: far * near * nf,  c3w: 0.0,
+    }
+}
+
+/// Right-handed look-at view matrix.
+pub def mat4LookAt(eye: Vec3, target: Vec3, up: Vec3): Mat4 = {
+    let f = normalize3(target - eye);
+    let r = normalize3(cross3(f, up));
+    let u = cross3(r, f);
+    Mat4 {
+        c0x: r.x,           c0y: u.x,           c0z: -f.x,          c0w: 0.0,
+        c1x: r.y,           c1y: u.y,           c1z: -f.y,          c1w: 0.0,
+        c2x: r.z,           c2y: u.z,           c2z: -f.z,          c2w: 0.0,
+        c3x: -dot3(r, eye), c3y: -dot3(u, eye), c3z: dot3(f, eye),  c3w: 1.0,
+    }
+}
+
+/// Write column-major `Mat4` into 16 consecutive `Float32` slots starting at `offset`.
+pub def mat4WriteF32(m: Mat4, out: MutArray Float32, offset: Int): Void = {
+    arraySet(out, offset + 0,  floatToF32(m.c0x));
+    arraySet(out, offset + 1,  floatToF32(m.c0y));
+    arraySet(out, offset + 2,  floatToF32(m.c0z));
+    arraySet(out, offset + 3,  floatToF32(m.c0w));
+    arraySet(out, offset + 4,  floatToF32(m.c1x));
+    arraySet(out, offset + 5,  floatToF32(m.c1y));
+    arraySet(out, offset + 6,  floatToF32(m.c1z));
+    arraySet(out, offset + 7,  floatToF32(m.c1w));
+    arraySet(out, offset + 8,  floatToF32(m.c2x));
+    arraySet(out, offset + 9,  floatToF32(m.c2y));
+    arraySet(out, offset + 10, floatToF32(m.c2z));
+    arraySet(out, offset + 11, floatToF32(m.c2w));
+    arraySet(out, offset + 12, floatToF32(m.c3x));
+    arraySet(out, offset + 13, floatToF32(m.c3y));
+    arraySet(out, offset + 14, floatToF32(m.c3z));
+    arraySet(out, offset + 15, floatToF32(m.c3w))
+}
+
+// ============================================================================
+// Raycasting Primitives (Möller–Trumbore Triangle, Sphere & Plane)
+// ============================================================================
+
+pub data Ray {
+    origin: Vec3,
+    dir: Vec3,
+}
+
+pub def rayAt(r: Ray, t: Float): Vec3 = r.origin + t * r.dir
+
+pub data TriHit {
+    t: Float,
+    u: Float,
+    v: Float,
+}
+
+/// Möller–Trumbore ray-triangle intersection (returns closest `t > 1e-5` and barycentric `(u, v)`).
+pub def rayTriangleIntersect(r: Ray, v0: Vec3, v1: Vec3, v2: Vec3): Option TriHit = {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let pvec = cross3(r.dir, e2);
+    let det = dot3(e1, pvec);
+    if (abs(det) < 1.0e-8) None
+    else {
+        let invDet = 1.0 / det;
+        let tvec = r.origin - v0;
+        let u = dot3(tvec, pvec) * invDet;
+        if (u < 0.0 || u > 1.0) None
+        else {
+            let qvec = cross3(tvec, e1);
+            let v = dot3(r.dir, qvec) * invDet;
+            if (v < 0.0 || (u + v) > 1.0) None
+            else {
+                let t = dot3(e2, qvec) * invDet;
+                if (t > 1.0e-5) Some(TriHit { t: t, u: u, v: v }) else None
+            }
+        }
+    }
+}
+
+/// Ray-plane intersection (plane passing through `planePt` with normal `planeN`).
+pub def rayPlaneIntersect(r: Ray, planePt: Vec3, planeN: Vec3): Option Float = {
+    let denom = dot3(r.dir, planeN);
+    if (abs(denom) < 1.0e-7) None
+    else {
+        let t = dot3(planePt - r.origin, planeN) / denom;
+        if (t > 1.0e-4) Some(t) else None
+    }
+}
+
+/// Ray-sphere intersection (nearest positive hit `t`).
+pub def raySphereIntersect(r: Ray, center: Vec3, radius: Float): Option Float = {
+    let oc = r.origin - center;
+    let b = dot3(oc, r.dir);
+    let c = dot3(oc, oc) - radius * radius;
+    let disc = b * b - c;
+    if (disc < 0.0) None
+    else {
+        let sd = sqrt(disc);
+        let t0 = -b - sd;
+        if (t0 > 1.0e-4) Some(t0)
+        else {
+            let t1 = -b + sd;
+            if (t1 > 1.0e-4) Some(t1) else None
+        }
+    }
+}

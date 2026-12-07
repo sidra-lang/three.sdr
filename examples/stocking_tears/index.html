@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sidra three.sdr + kernel.sdr · Stocking Tears WebGPU Showcase</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #1c262e;
+      color: #eef2f5;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+      user-select: none;
+    }
+    #viewport {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      cursor: grab;
+    }
+    #viewport:active { cursor: grabbing; }
+
+    /* Strictly flat UI: solid fills, crisp 1px borders, zero gradients, zero drop shadows */
+    .hud-top {
+      position: fixed;
+      top: 16px;
+      left: 18px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      pointer-events: none;
+    }
+    .badge {
+      background: #141c22;
+      border: 1px solid #354754;
+      color: #d7e2ea;
+      font-size: 12px;
+      letter-spacing: 0.02em;
+      padding: 6px 10px;
+    }
+    .badge strong { color: #ffffff; font-weight: 600; }
+
+    .hud-bl {
+      position: fixed;
+      left: 18px;
+      bottom: 18px;
+      display: flex;
+      align-items: flex-end;
+      gap: 14px;
+    }
+    .btn-col {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .hud-br {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      display: flex;
+      gap: 8px;
+    }
+    .btn {
+      min-width: 96px;
+      height: 36px;
+      padding: 0 14px;
+      background: #1b242b;
+      color: #dce5ec;
+      border: 1px solid #3d5160;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+    }
+    .btn:hover { background: #26343f; border-color: #628299; }
+    .btn.active {
+      background: #4e7d99;
+      color: #ffffff;
+      border-color: #7eb0cd;
+    }
+    .btn-black {
+      background: #0d1013;
+      color: #ffffff;
+      border-color: #46535e;
+    }
+    .btn-black.active { border-color: #8cc2df; }
+    .btn-white {
+      background: #f2f4f6;
+      color: #13181c;
+      border-color: #b7c2ca;
+    }
+    .btn-white.active { border-color: #4e7d99; outline: 2px solid #4e7d99; outline-offset: -2px; }
+
+    .legend {
+      background: #141c22;
+      border: 1px solid #2e3e49;
+      padding: 8px 12px;
+      font-size: 12px;
+      line-height: 1.65;
+      color: #c5d4df;
+    }
+    .legend kbd {
+      display: inline-block;
+      min-width: 18px;
+      text-align: center;
+      background: #23303a;
+      border: 1px solid #465c6c;
+      color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      padding: 0 4px;
+      margin-right: 4px;
+    }
+    .legend-row { display: flex; gap: 16px; }
+    .legend-actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .btn-sm {
+      height: 28px;
+      min-width: auto;
+      padding: 0 10px;
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    #err {
+      display: none;
+      position: fixed;
+      inset: 24px;
+      background: #181c20;
+      border: 1px solid #c94a4a;
+      color: #f3c6c6;
+      padding: 20px;
+      font-family: ui-monospace, monospace;
+      font-size: 13px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <div class="hud-top">
+    <div class="badge"><strong>Sidra</strong> · three.sdr + kernel.sdr (WasmGC + WebGPU)</div>
+    <div class="badge" id="status-badge">左键拖拽拉扯丝袜 · 右键/空白拖拽旋转视角 · 滚轮缩放</div>
+  </div>
+
+  <div class="hud-bl">
+    <div class="btn-col">
+      <button class="btn active" id="btn-view1">VIEW 01</button>
+      <button class="btn" id="btn-view2">VIEW 02</button>
+    </div>
+    <div class="legend">
+      <div class="legend-row">
+        <span><kbd>1</kbd>固定 / 松开拉扯点</span>
+        <span><kbd>2</kbd>还原破损</span>
+        <span><kbd>3</kbd>预设多处撕裂</span>
+      </div>
+      <div class="legend-actions">
+        <button class="btn btn-sm active" id="btn-mode-pull">拉扯扩撕</button>
+        <button class="btn btn-sm" id="btn-mode-cut">直接划破</button>
+        <button class="btn btn-sm" id="btn-pin">固定拉起 (1)</button>
+        <button class="btn btn-sm" id="btn-sample">多处破损 (3)</button>
+        <button class="btn btn-sm" id="btn-repair">还原 (2)</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="hud-br">
+    <button class="btn btn-black active" id="btn-black">Black</button>
+    <button class="btn btn-white" id="btn-white">White</button>
+  </div>
+
+  <div id="err"></div>
+
+  <script type="module">
+    import { mountThreeWebGpu } from "./three.js";
+
+    const canvas = document.getElementById("viewport");
+    const errBox = document.getElementById("err");
+    const btnV1 = document.getElementById("btn-view1");
+    const btnV2 = document.getElementById("btn-view2");
+    const btnBlack = document.getElementById("btn-black");
+    const btnWhite = document.getElementById("btn-white");
+    const btnPull = document.getElementById("btn-mode-pull");
+    const btnCut = document.getElementById("btn-mode-cut");
+    const btnPin = document.getElementById("btn-pin");
+    const btnSample = document.getElementById("btn-sample");
+    const btnRepair = document.getElementById("btn-repair");
+
+    function updateHud(rawJson) {
+      try {
+        const s = JSON.parse(rawJson);
+        btnV1.classList.toggle("active", s.view === 1);
+        btnV2.classList.toggle("active", s.view === 2);
+        btnBlack.classList.toggle("active", s.color === "black");
+        btnWhite.classList.toggle("active", s.color === "white");
+        btnPull.classList.toggle("active", s.mode === "pull");
+        btnCut.classList.toggle("active", s.mode === "cut");
+        btnPin.classList.toggle("active", Boolean(s.pinned));
+      } catch (_) {}
+    }
+
+    try {
+      const app = await mountThreeWebGpu({
+        canvas,
+        wasmModuleUrl: "./stocking_tears.mjs",
+        onUiState: updateHud,
+      });
+      window.__threeApp = app;
+
+      btnV1.onclick = () => app.action("view1");
+      btnV2.onclick = () => app.action("view2");
+      btnBlack.onclick = () => app.action("black");
+      btnWhite.onclick = () => app.action("white");
+      btnPull.onclick = () => app.action("mode_pull");
+      btnCut.onclick = () => app.action("mode_cut");
+      btnPin.onclick = () => app.action("pin");
+      btnSample.onclick = () => app.action("sample");
+      btnRepair.onclick = () => app.action("repair");
+    } catch (e) {
+      errBox.style.display = "block";
+      errBox.textContent = String(e?.stack || e);
+      console.error(e);
+    }
+  </script>
+</body>
+</html>

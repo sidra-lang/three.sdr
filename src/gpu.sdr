@@ -1,0 +1,344 @@
+// L0 + L1 Pure-Sidra WebGPU 3D Rendering & Multi-Pass Orchestration (`three.gpu`).
+//
+// Zero FFI: runs headlessly via `headlessGpuHost()` in `sidra test`, and binds to
+// `three.host.webGpuHost()` on `wasm-gc` WebGPU.
+// Shares `GPUBuffer` handles zero-copy with `kernel.webgpu` compute kernels!
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use kernel.webgpu.{WgBuf, WgComputeHost, WgCompiledKernel, wgBufFromExternal, wgDispatch}
+use three.geometry.{MeshData}
+
+// ============================================================================
+// Strongly-Typed Opaque GPU Resource Handles
+// ============================================================================
+
+pub data BufferId(Int32)
+pub data TextureId(Int32)
+pub data SamplerId(Int32)
+pub data RenderPipelineId(Int32)
+pub data ComputePipelineId(Int32)
+pub data BindGroupId(Int32)
+
+pub def bufferRawId(BufferId(id): BufferId): Int32 = id
+pub def textureRawId(TextureId(id): TextureId): Int32 = id
+pub def samplerRawId(SamplerId(id): SamplerId): Int32 = id
+pub def renderPipelineRawId(RenderPipelineId(id): RenderPipelineId): Int32 = id
+pub def computePipelineRawId(ComputePipelineId(id): ComputePipelineId): Int32 = id
+pub def bindGroupRawId(BindGroupId(id): BindGroupId): Int32 = id
+
+/// Zero-copy view of a `three.gpu.BufferId` as a `kernel.webgpu.WgBuf` for GPU compute kernels.
+pub def gpuBufferAsWgBuf(BufferId(id): BufferId, elemCount: Int): WgBuf =
+    wgBufFromExternal(id, elemCount)
+
+// ============================================================================
+// Declarative GPU Usage, Format & Pipeline Descriptors
+// ============================================================================
+
+// Buffer usage bitflags (matches WebGPU GPUBufferUsage subsets)
+pub def bufVertex(): Int32  = 1i32
+pub def bufIndex(): Int32   = 2i32
+pub def bufUniform(): Int32 = 4i32
+pub def bufStorage(): Int32 = 8i32
+pub def bufCopyDst(): Int32 = 16i32
+pub def bufCopySrc(): Int32 = 32i32
+
+pub data TexFormat : Eq {
+    TexRgba8Unorm,
+    TexRgba16Float,
+    TexR32Float,
+    TexRgba32Float,
+}
+
+pub def texFormatCode(fmt: TexFormat): Int32 = match fmt {
+    TexRgba8Unorm  -> 0i32,
+    TexRgba16Float -> 1i32,
+    TexR32Float    -> 2i32,
+    TexRgba32Float -> 3i32,
+}
+
+pub data BlendMode : Eq {
+    BlendOpaque,
+    BlendAlpha,
+    BlendPremultiplied,
+    BlendAdditive,
+}
+
+pub def blendModeCode(m: BlendMode): Int32 = match m {
+    BlendOpaque        -> 0i32,
+    BlendAlpha         -> 1i32,
+    BlendPremultiplied -> 2i32,
+    BlendAdditive      -> 3i32,
+}
+
+pub data CullMode : Eq {
+    CullNone,
+    CullBack,
+    CullFront,
+}
+
+pub def cullModeCode(c: CullMode): Int32 = match c {
+    CullNone  -> 0i32,
+    CullBack  -> 1i32,
+    CullFront -> 2i32,
+}
+
+pub data Topology : Eq {
+    TriangleList,
+    LineList,
+}
+
+pub def topologyCode(t: Topology): Int32 = match t {
+    TriangleList -> 0i32,
+    LineList     -> 1i32,
+}
+
+pub data RenderPipelineDesc {
+    label: String,
+    wgsl: String,
+    vsEntry: String,
+    fsEntry: String,
+    blend: BlendMode,
+    cull: CullMode,
+    depthTest: Bool,
+    depthWrite: Bool,
+    topology: Topology,
+    // Vertex layout preset: 0 = standard 48B MeshData (pos3, nrm3, uv2, tan4), 1 = fullscreen (no VBO)
+    vertexLayoutKind: Int,
+}
+
+/// Bind group entry encoded into flat `(binding, kind, handleId)` triplets for WasmGC ABI.
+/// kind: 0 = Buffer, 1 = TextureView, 2 = Sampler
+pub data BindEntry {
+    BindBuffer(Int, BufferId),
+    BindTexture(Int, TextureId),
+    BindSampler(Int, SamplerId),
+}
+
+// ============================================================================
+// Pluggable GpuHost Bridge (WebGPU in Browser / Headless Mock in `sidra test`)
+// ============================================================================
+
+pub data GpuHost {
+    createBuffer: (Int32, Int32) -> Int32,
+    writeBufferF32: (Int32, Int32, MutArray Float32, Int32) -> Void,
+    writeBufferI32: (Int32, Int32, MutArray Int32, Int32) -> Void,
+    createTexture2D: (Int32, Int32, Int32, Int32) -> Int32,
+    createSampler: (Int32, Int32) -> Int32,
+    createRenderPipeline: (String, String, String, String, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
+    createComputePipeline: (String, String, String) -> Int32,
+    createBindGroup: (Int32, Int32, Int32, MutArray Int32, Int32) -> Int32,
+    // Frame command encoding
+    beginFrame: () -> Void,
+    computeDispatch: (Int32, Int32, Int32, Int32, Int32) -> Void,
+    kernelCompile: (String, String, String) -> Int32,
+    kernelDispatch: (Int32, MutArray Int32, MutArray Int32, Int32, Int32, Int32, Int32) -> Void,
+    beginRenderPass: (Int32, Float32, Float32, Float32, Float32, Int32) -> Void,
+    setPipeline: (Int32) -> Void,
+    setBindGroup: (Int32, Int32) -> Void,
+    setVertexBuffer: (Int32, Int32) -> Void,
+    setIndexBuffer: (Int32) -> Void,
+    drawIndexed: (Int32, Int32) -> Void,
+    draw: (Int32, Int32) -> Void,
+    endRenderPass: () -> Void,
+    submitFrame: () -> Void,
+    setUiState: (String) -> Void,
+}
+
+// ============================================================================
+// High-Level Strongly-Typed GPU Wrapper Functions
+// ============================================================================
+
+pub def gpuCreateBuffer(host: GpuHost, byteSize: Int, usage: Int32): BufferId =
+    BufferId(host.createBuffer(intToI32(byteSize), usage))
+
+pub def gpuCreateBufferF32(host: GpuHost, vals: MutArray Float32, usage: Int32): BufferId = {
+    let n = arrayLen(vals);
+    let id = host.createBuffer(intToI32(n * 4), usage | bufCopyDst());
+    host.writeBufferF32(id, 0i32, vals, intToI32(n));
+    BufferId(id)
+}
+
+pub def gpuCreateBufferI32(host: GpuHost, vals: MutArray Int32, usage: Int32): BufferId = {
+    let n = arrayLen(vals);
+    let id = host.createBuffer(intToI32(n * 4), usage | bufCopyDst());
+    host.writeBufferI32(id, 0i32, vals, intToI32(n));
+    BufferId(id)
+}
+
+pub def gpuWriteBufferF32(host: GpuHost, BufferId(id): BufferId, byteOffset: Int, vals: MutArray Float32, count: Int): Void =
+    host.writeBufferF32(id, intToI32(byteOffset), vals, intToI32(count))
+
+pub def gpuWriteBufferI32(host: GpuHost, BufferId(id): BufferId, byteOffset: Int, vals: MutArray Int32, count: Int): Void =
+    host.writeBufferI32(id, intToI32(byteOffset), vals, intToI32(count))
+
+pub def gpuCreateTexture2D(host: GpuHost, width: Int, height: Int, fmt: TexFormat, storage: Bool): TextureId =
+    TextureId(host.createTexture2D(intToI32(width), intToI32(height), texFormatCode(fmt), if (storage) 1i32 else 0i32))
+
+pub def gpuCreateSampler(host: GpuHost, linear: Bool, repeat: Bool): SamplerId =
+    SamplerId(host.createSampler(if (linear) 1i32 else 0i32, if (repeat) 1i32 else 0i32))
+
+pub def gpuCreateRenderPipeline(host: GpuHost, d: RenderPipelineDesc): RenderPipelineId =
+    RenderPipelineId(host.createRenderPipeline(
+        d.label,
+        d.wgsl,
+        d.vsEntry,
+        d.fsEntry,
+        blendModeCode(d.blend),
+        cullModeCode(d.cull),
+        if (d.depthTest) 1i32 else 0i32,
+        if (d.depthWrite) 1i32 else 0i32,
+        topologyCode(d.topology),
+        intToI32(d.vertexLayoutKind)
+    ))
+
+pub def gpuCreateComputePipeline(host: GpuHost, label: String, wgsl: String, entry: String): ComputePipelineId =
+    ComputePipelineId(host.createComputePipeline(label, wgsl, entry))
+
+def packBindEntries(entries: Vec BindEntry): (MutArray Int32, Int32) = {
+    let n = vecLen(entries);
+    let arr: MutArray Int32 = arrayNewZeroed(if (n > 0) n * 3 else 3);
+    let i = cell 0;
+    while (@i < n) {
+        let base = @i * 3;
+        match vecGet(entries, @i) {
+            Some(BindBuffer(slot, BufferId(bid))) -> {
+                arraySet(arr, base + 0, intToI32(slot));
+                arraySet(arr, base + 1, 0i32);
+                arraySet(arr, base + 2, bid)
+            },
+            Some(BindTexture(slot, TextureId(tid))) -> {
+                arraySet(arr, base + 0, intToI32(slot));
+                arraySet(arr, base + 1, 1i32);
+                arraySet(arr, base + 2, tid)
+            },
+            Some(BindSampler(slot, SamplerId(sid))) -> {
+                arraySet(arr, base + 0, intToI32(slot));
+                arraySet(arr, base + 1, 2i32);
+                arraySet(arr, base + 2, sid)
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    (arr, intToI32(n))
+}
+
+pub def gpuCreateRenderBindGroup(host: GpuHost, RenderPipelineId(pid): RenderPipelineId, groupIdx: Int, entries: Vec BindEntry): BindGroupId = {
+    let (packed, n) = packBindEntries(entries);
+    BindGroupId(host.createBindGroup(0i32, pid, intToI32(groupIdx), packed, n))
+}
+
+pub def gpuCreateComputeBindGroup(host: GpuHost, ComputePipelineId(pid): ComputePipelineId, groupIdx: Int, entries: Vec BindEntry): BindGroupId = {
+    let (packed, n) = packBindEntries(entries);
+    BindGroupId(host.createBindGroup(1i32, pid, intToI32(groupIdx), packed, n))
+}
+
+/// Uploaded GPU mesh (`vertexBuf` also carries `STORAGE` so `kernel.sdr` compute passes can deform vertices in-place!).
+pub data GpuMesh {
+    vertexBuf: BufferId,
+    indexBuf: BufferId,
+    vertexCount: Int,
+    indexCount: Int,
+}
+
+pub def gpuUploadMesh(host: GpuHost, mesh: MeshData, computeWritable: Bool): GpuMesh = {
+    let vUsage = if (computeWritable) bufVertex() | bufStorage() | bufCopyDst() else bufVertex() | bufCopyDst();
+    let vb = gpuCreateBufferF32(host, mesh.verts, vUsage);
+    let ib = gpuCreateBufferI32(host, mesh.indices, bufIndex() | bufCopyDst());
+    GpuMesh {
+        vertexBuf: vb,
+        indexBuf: ib,
+        vertexCount: mesh.vertexCount,
+        indexCount: mesh.indexCount,
+    }
+}
+
+/// Bridge `three.gpu.GpuHost` into a `kernel.webgpu.WgComputeHost` sharing the exact same WebGPU device & buffer table!
+pub def gpuAsKernelHost(host: GpuHost): WgComputeHost = WgComputeHost {
+    compilePipeline: (sig, entry, wgsl) -> host.kernelCompile(sig, entry, wgsl),
+    dispatchKernel: (pid, bufs, sc, gx, gy, bs, wgX) -> host.kernelDispatch(pid, bufs, sc, gx, gy, bs, wgX),
+}
+
+/// Dispatch a `kernel.sdr` WGSL compute kernel directly inside the active `three.sdr` frame command encoder!
+pub def gpuDispatchKernel(host: GpuHost, k: WgCompiledKernel): Void =
+    wgDispatch(gpuAsKernelHost(host), k)
+
+// Render Pass helpers
+pub def gpuBeginRenderPassClear(host: GpuHost, r: Float, g: Float, b: Float, a: Float): Void =
+    host.beginRenderPass(1i32, floatToF32(r), floatToF32(g), floatToF32(b), floatToF32(a), 1i32)
+
+pub def gpuBeginRenderPassLoad(host: GpuHost): Void =
+    host.beginRenderPass(0i32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0i32)
+
+pub def gpuSetPipeline(host: GpuHost, RenderPipelineId(pid): RenderPipelineId): Void =
+    host.setPipeline(pid)
+
+pub def gpuSetBindGroup(host: GpuHost, groupIdx: Int, BindGroupId(bg): BindGroupId): Void =
+    host.setBindGroup(intToI32(groupIdx), bg)
+
+pub def gpuDrawMesh(host: GpuHost, mesh: GpuMesh): Void = {
+    host.setVertexBuffer(0i32, bufferRawId(mesh.vertexBuf));
+    host.setIndexBuffer(bufferRawId(mesh.indexBuf));
+    host.drawIndexed(intToI32(mesh.indexCount), 1i32)
+}
+
+pub def gpuDispatchCompute(host: GpuHost, ComputePipelineId(pid): ComputePipelineId, BindGroupId(bg): BindGroupId, wgX: Int, wgY: Int, wgZ: Int): Void =
+    host.computeDispatch(pid, bg, intToI32(wgX), intToI32(wgY), intToI32(wgZ))
+
+// ============================================================================
+// Headless Telemetry Host (for 100% pure-Sidra `sidra test` without a browser)
+// ============================================================================
+
+pub data HeadlessStats {
+    buffers: Cell Int,
+    textures: Cell Int,
+    pipelines: Cell Int,
+    computeDispatches: Cell Int,
+    kernelDispatches: Cell Int,
+    drawCalls: Cell Int,
+    framesSubmitted: Cell Int,
+}
+
+pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
+    let nextId = cell 1;
+    let stats = HeadlessStats {
+        buffers: cell 0,
+        textures: cell 0,
+        pipelines: cell 0,
+        computeDispatches: cell 0,
+        kernelDispatches: cell 0,
+        drawCalls: cell 0,
+        framesSubmitted: cell 0,
+    };
+    let alloc = () -> {
+        let id = @nextId;
+        nextId <- id + 1;
+        intToI32(id)
+    };
+    let host = GpuHost {
+        createBuffer: (_sz, _u) -> { stats.buffers <- @(stats.buffers) + 1; alloc() },
+        writeBufferF32: (_id, _off, _d, _n) -> (),
+        writeBufferI32: (_id, _off, _d, _n) -> (),
+        createTexture2D: (_w, _h, _fmt, _st) -> { stats.textures <- @(stats.textures) + 1; alloc() },
+        createSampler: (_lin, _rep) -> alloc(),
+        createRenderPipeline: (_l, _w, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
+        createComputePipeline: (_l, _w, _e) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
+        createBindGroup: (_isC, _pid, _gi, _ent, _n) -> alloc(),
+        beginFrame: () -> (),
+        computeDispatch: (_pid, _bg, _x, _y, _z) -> { stats.computeDispatches <- @(stats.computeDispatches) + 1 },
+        kernelCompile: (_sig, _e, _w) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
+        kernelDispatch: (_pid, _b, _sc, _gx, _gy, _bs, _wgX) -> { stats.kernelDispatches <- @(stats.kernelDispatches) + 1 },
+        beginRenderPass: (_clr, _r, _g, _b, _a, _cd) -> (),
+        setPipeline: (_pid) -> (),
+        setBindGroup: (_gi, _bg) -> (),
+        setVertexBuffer: (_slot, _bid) -> (),
+        setIndexBuffer: (_bid) -> (),
+        drawIndexed: (_n, _inst) -> { stats.drawCalls <- @(stats.drawCalls) + 1 },
+        draw: (_n, _inst) -> { stats.drawCalls <- @(stats.drawCalls) + 1 },
+        endRenderPass: () -> (),
+        submitFrame: () -> { stats.framesSubmitted <- @(stats.framesSubmitted) + 1 },
+        setUiState: (_s) -> (),
+    };
+    (host, stats)
+}

@@ -1,0 +1,128 @@
+// Pure-Sidra Verification Suite for `three.sdr` (math, camera, geometry, OBJ, raycast, GPU & kernel.webgpu interop).
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush}
+use std.math.abs
+use std.str.{intToStr, strContains}
+use kernel.edsl.{threadId, f32, (@), kWrite}
+use kernel.webgpu.{useWgBufF, compileWgslElements}
+use three.math.{
+    Vec3, Vec4, Ray, vec3, vec4, dot3, cross3, len3, normalize3,
+    mat4Identity, mat4Translate, mat4Perspective, mat4LookAt, mat4Mul, mat4MulVec4,
+    rayTriangleIntersect, degToRad
+}
+use three.camera.{orbitCameraNew, orbitStep, orbitSetPreset, cameraPosition, cameraScreenRay}
+use three.geometry.{meshSphere, meshPlane, meshParseObj, meshRaycast, meshVertNormal}
+use three.gpu.{
+    RenderPipelineDesc, BindEntry, BindBuffer, BlendAlpha, CullBack, TriangleList,
+    bufUniform, bufStorage, headlessGpuHost, gpuCreateBuffer, gpuUploadMesh,
+    gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBufferAsWgBuf, gpuDispatchKernel,
+    gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh
+}
+
+def gFailed: Cell Int = cell 0
+
+def approx(a: Float, b: Float, eps: Float): Bool = abs(a - b) <= eps
+
+def check(name: String, cond: Bool): Void =
+    if (cond) printLn("  [PASS] " + name)
+    else {
+        printLn("  [FAIL] " + name);
+        gFailed <- @gFailed + 1
+    }
+
+def main(): Void = {
+    printLn("=== three.sdr Pure-Sidra Test Suite ===");
+
+    // 1. Math & WebGPU [0, 1] Perspective Matrix
+    let c = cross3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+    check("Vec3 cross3 right-handed basis", approx(c.z, 1.0, 1.0e-6));
+
+    let proj = mat4Perspective(degToRad(60.0), 1.5, 0.1, 100.0);
+    let view = mat4LookAt(vec3(0.0, 0.0, 2.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+    let vp = mat4Mul(proj, view);
+    let clipOrigin = mat4MulVec4(vp, vec4(0.0, 0.0, 0.0, 1.0));
+    let ndcZ = clipOrigin.z / clipOrigin.w;
+    check("WebGPU perspective [0, 1] depth clip space", ndcZ > 0.0 && ndcZ < 1.0 && approx(clipOrigin.x, 0.0, 1.0e-5));
+
+    // 2. OrbitCamera & Unprojection Ray
+    let cam = orbitCameraNew(vec3(0.0, 0.5, 0.0), 0.0, 0.0, 2.0, 1.6);
+    let rayCenter = cameraScreenRay(cam, 400.0, 250.0, 800.0, 500.0);
+    check("Camera center ray points directly along -Z", approx(rayCenter.dir.z, -1.0, 1.0e-5));
+
+    orbitSetPreset(cam, vec3(0.0, 1.0, 0.0), 0.5, 0.2, 1.5);
+    orbitStep(cam, 0.05);
+    let posAfter = cameraPosition(cam);
+    check("OrbitCamera smooth preset interpolation advances toward goal", posAfter.x > 0.05 && posAfter.y > 0.55);
+
+    // 3. Procedural Mesh & Möller–Trumbore Raycasting
+    let sp = meshSphere(0.5, 24, 16);
+    let hitOpt = meshRaycast(sp, Ray { origin: vec3(0.0, 0.0, 2.0), dir: vec3(0.0, 0.0, -1.0) });
+    let rayOk = match hitOpt {
+        Some(h) -> approx(h.t, 1.5, 0.03) && h.normal.z > 0.9,
+        None -> false,
+    };
+    check("MeshSphere generation + Möller–Trumbore raycast hit", rayOk);
+
+    // 4. Pure-Sidra Wavefront OBJ Parser
+    let objSrc = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+    let objMesh = meshParseObj(objSrc);
+    let objHit = meshRaycast(objMesh, Ray { origin: vec3(0.4, 0.4, 1.0), dir: vec3(0.0, 0.0, -1.0) });
+    let objOk = objMesh.vertexCount == 4 && objMesh.indexCount == 6 && match objHit {
+        Some(h) -> approx(h.point.z, 0.0, 1.0e-5) && approx(h.uv.x, 0.4, 1.0e-4),
+        None -> false,
+    };
+    check("Wavefront OBJ quad fan triangulation + UV barycentric raycast", objOk);
+
+    // 5. L0+L1 GpuHost + Zero-Copy `kernel.webgpu` Compute Integration
+    let (host, stats) = headlessGpuHost();
+    let gpuMesh = gpuUploadMesh(host, sp, true);
+    let uniBuf = gpuCreateBuffer(host, 256, bufUniform());
+    let pipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        label: "stocking_test",
+        wgsl: "// wgsl",
+        vsEntry: "vs_main",
+        fsEntry: "fs_main",
+        blend: BlendAlpha,
+        cull: CullBack,
+        depthTest: true,
+        depthWrite: false,
+        topology: TriangleList,
+        vertexLayoutKind: 0,
+    });
+    let entries: Vec BindEntry = vecNew();
+    vecPush(entries, BindBuffer(0, uniBuf));
+    let bg = gpuCreateRenderBindGroup(host, pipe, 0, entries);
+
+    // Zero-copy view of three.sdr's vertex GPU buffer as a kernel.webgpu WgBuf!
+    let wgVerts = gpuBufferAsWgBuf(gpuMesh.vertexBuf, gpuMesh.vertexCount * 12);
+    let kCloth = compileWgslElements("cloth_pull", gpuMesh.vertexCount, () -> {
+        let hv = useWgBufF(wgVerts);
+        let tid = threadId();
+        let base = tid * 12;
+        kWrite(hv, base + 2, (hv @ (base + 2)) + f32(0.01))
+    });
+
+    host.beginFrame();
+    gpuDispatchKernel(host, kCloth);
+    gpuBeginRenderPassClear(host, 0.08, 0.11, 0.14, 1.0);
+    gpuSetPipeline(host, pipe);
+    gpuSetBindGroup(host, 0, bg);
+    gpuDrawMesh(host, gpuMesh);
+    host.endRenderPass();
+    host.submitFrame();
+
+    let interopOk = @(stats.buffers) == 3
+        && @(stats.kernelDispatches) == 1
+        && @(stats.drawCalls) == 1
+        && @(stats.framesSubmitted) == 1
+        && strContains(kCloth.wgsl, "@compute @workgroup_size(64, 1, 1)");
+    check("L0+L1 GpuHost + zero-copy kernel.webgpu Compute-to-Render pipeline", interopOk);
+
+    if (@gFailed > 0) {
+        printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
+        sys.proc.exit(1)
+    } else {
+        printLn("ALL PASSED!")
+    }
+}
