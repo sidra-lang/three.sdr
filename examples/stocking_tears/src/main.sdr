@@ -54,7 +54,7 @@ use shaders.{skinWgsl, stockingWgsl, studioWgsl, gizmoWgsl}
 
 // ============================================================================
 // High-Resolution Constants & Minimal Anchor Gizmo
-// (Sculpted female lower-body + legs + feet + 10 toes mesh is loaded from CC0 MakeHuman `legs_pack.bin`)
+// The sculpted lower-body mesh and pose targets are loaded from `legs_pack.bin`.
 // ============================================================================
 
 def tearW(): Int = 256
@@ -345,8 +345,8 @@ def buildClothPullKernel(
     })
 
 /// Kernel 2: Live GPU Surface Normal & Geometric Stretch Jacobian Recomputation (`kernel.webgpu`).
-/// Uses the precomputed 4-neighbor quad-topology table (`nbrsBuf: [iL, iR, iU, iD]` per vertex)
-/// so arbitrary sculpted character meshes get exact live deformed 3D normals & real stretch strain!
+/// Applies the change in the four-neighbor normal to the baked smooth normal.
+/// The neutral shape keeps its smooth shading across irregular mesh loops.
 def buildRecomputeNormalsKernel(
     vertCount: Int,
     restBuf: WgBuf,
@@ -374,32 +374,31 @@ def buildRecomputeNormalsKernel(
 
         let duVec = pR - pL;
         let dvVec = pD - pU;
-        let rawN = kCross3(dvVec, duVec);
-        let rawLen = kNorm3(rawN);
-
-        let vBase = tid * 12;
-        let rnx = hRest @ (vBase + 3);
-        let rny = hRest @ (vBase + 4);
-        let rnz = hRest @ (vBase + 5);
-
-        let valid = rawLen >~ 1.0e-7;
-        let invL = f32(1.0) / kMaxF(rawLen, f32(1.0e-7));
-        let nx = selectF(valid, rawN.x * invL, rnx);
-        let ny = selectF(valid, rawN.y * invL, rny);
-        let nz = selectF(valid, rawN.z * invL, rnz);
-
-        kWrite(hLive, vBase + 3, nx);
-        kWrite(hLive, vBase + 4, ny);
-        kWrite(hLive, vBase + 5, nz);
-
-        // True geometric surface stretch ratio relative to rest mesh edge lengths!
         let rL = kVec3(hRest @ (iL + 0), hRest @ (iL + 1), hRest @ (iL + 2));
         let rR = kVec3(hRest @ (iR + 0), hRest @ (iR + 1), hRest @ (iR + 2));
-        let rU0 = kVec3(hRest @ (iU + 0), hRest @ (iU + 1), hRest @ (iU + 2));
-        let rD0 = kVec3(hRest @ (iD + 0), hRest @ (iD + 1), hRest @ (iD + 2));
+        let rU = kVec3(hRest @ (iU + 0), hRest @ (iU + 1), hRest @ (iU + 2));
+        let rD = kVec3(hRest @ (iD + 0), hRest @ (iD + 1), hRest @ (iD + 2));
+        let restU = rR - rL;
+        let restV = rD - rU;
 
-        let restDu = kNorm3(rR - rL) + 1.0e-5;
-        let restDv = kNorm3(rD0 - rU0) + 1.0e-5;
+        let liveCross = kCross3(dvVec, duVec);
+        let restCross = kCross3(restV, restU);
+        let liveLength = kNorm3(liveCross);
+        let restLength = kNorm3(restCross);
+        let epsilon = f32(1.0e-7);
+        let liveNormal = liveCross * (f32(1.0) / kMaxF(liveLength, epsilon));
+        let restNormal = restCross * (f32(1.0) / kMaxF(restLength, epsilon));
+        let weight = selectF(kMinF(liveLength, restLength) >~ epsilon, f32(1.0), f32(0.0));
+        let vBase = tid * 12;
+        let bakedNormal = kVec3(hRest @ (vBase + 3), hRest @ (vBase + 4), hRest @ (vBase + 5));
+        let corrected = bakedNormal + (liveNormal - restNormal) * weight;
+        let n = kNormVec3(corrected);
+        kWrite(hLive, vBase + 3, n.x);
+        kWrite(hLive, vBase + 4, n.y);
+        kWrite(hLive, vBase + 5, n.z);
+
+        let restDu = kNorm3(restU) + 1.0e-5;
+        let restDv = kNorm3(restV) + 1.0e-5;
         let curDu = kNorm3(duVec);
         let curDv = kNorm3(dvVec);
 
