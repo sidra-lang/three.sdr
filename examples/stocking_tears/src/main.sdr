@@ -22,7 +22,7 @@ use kernel.edsl.{
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{
-    WgBuf, WgCompiledKernel, useWgBufF, compileWgslElements, wgSetScalarF32
+    WgBuf, WgCompiledKernel, useWgBufF, useWgBufI, compileWgslElements, wgSetScalarF32
 }
 use three.math.{
     Vec2, Vec3, Ray, vec2, vec3, vec3Zero, dot3, len3, normalize3, clampF, smoothstep, pi,
@@ -32,7 +32,7 @@ use three.camera.{
     OrbitCamera, orbitCameraNew, orbitSetAspect, orbitSetPreset, orbitDrag, orbitZoom,
     orbitStep, cameraPosition, cameraForward, cameraViewProjMatrix, cameraScreenRay
 }
-use three.geometry.{MeshData, MeshHit, meshParametric, meshPlane, meshMerge, meshRaycast}
+use three.geometry.{MeshData, MeshHit, meshParametric, meshRaycast}
 use three.gpu.{
     BufferId, RenderPipelineId, BindGroupId, GpuHost, GpuMesh,
     RenderPipelineDesc, BindEntry, BindBuffer,
@@ -40,6 +40,7 @@ use three.gpu.{
     bufUniform, bufStorage, bufCopyDst,
     gpuCreateBuffer, gpuCreateBufferF32, gpuWriteBufferF32, gpuUploadMesh,
     gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBufferAsWgBuf,
+    gpuAssetMesh, gpuAssetBuffer, gpuAssetCount, gpuAssetMeta, gpuAssetProxyMesh,
     gpuDispatchKernel, gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh
 }
 use three.host.webGpuHost
@@ -52,123 +53,20 @@ use three.app.{
 use shaders.{skinWgsl, stockingWgsl, studioWgsl, gizmoWgsl}
 
 // ============================================================================
-// High-Resolution Constants & Slender Anatomical Leg Sculpting
+// High-Resolution Constants & Minimal Anchor Gizmo
+// (Sculpted female lower-body + legs + feet + 10 toes mesh is loaded from CC0 MakeHuman `legs_pack.bin`)
 // ============================================================================
 
 def tearW(): Int = 256
 def tearH(): Int = 512
-def legSegU(): Int = 96
-def legSegV(): Int = 160
-def proxySegU(): Int = 24
-def proxySegV(): Int = 40
-
-def gauss(x: Float, center: Float, width: Float): Float = {
-    let d = (x - center) / width;
-    exp(-(d * d))
-}
-
-/// Sculpted slender anatomical leg (`side`: -1 left, +1 right; `v = 0` upper thigh -> `v = 1` toes on floor).
-/// Proportions: graceful thigh (~0.080) -> refined knee (~0.047) -> high sleek posterior calf (~0.048x0.056)
-/// -> long slender ankle (~0.0255x0.0315, ~3.1:1 ratio) -> sculpted arched foot resting cleanly at y = 0.
-def legEvalPoint(side: Float, u: Float, v: Float, radialOffset: Float): Vec3 = {
-    let theta = u * 2.0 * pi();
-    let st = sin(theta);
-    let ct = cos(theta);
-    let frontPos = clampF(ct, 0.0, 1.0);
-    let backPos  = clampF(-ct, 0.0, 1.0);
-    let outerPos = clampF(side * st, 0.0, 1.0);
-    let innerPos = clampF(-side * st, 0.0, 1.0);
-
-    // Foot transition factor (v in [0.89, 1.0])
-    let footT = smoothstep(0.895, 0.995, v);
-    let toeCap = smoothstep(0.955, 1.0, v);
-
-    // Vertical height: smooth stand down to ankle, then curved instep arching smoothly to floor y=0
-    let yLeg = 1.06 - v * 1.055;
-    let yFoot = (1.0 - footT) * 0.115 + (1.0 - toeCap * 0.85) * 0.024 * (1.0 - footT * 0.65);
-    let yBase = if (v < 0.895) yLeg else (yLeg * (1.0 - footT) + (0.018 * (1.0 - toeCap) + 0.008 * frontPos * (1.0 - toeCap)) * footT);
-    let y = if (yBase < 0.002) 0.002 else yBase;
-
-    // Smooth slender base radius along leg (monotonic graceful taper from thigh to narrow ankle!)
-    // v=0.00: 0.081 -> v=0.25: 0.064 -> v=0.46 (knee): 0.047 -> v=0.62 (calf): 0.045 -> v=0.88 (ankle): 0.026
-    let taper = 0.081 * exp(-v * 1.18) + 0.005 * (1.0 - v);
-    let thighFullness = 0.0075 * gauss(v, 0.08, 0.17);
-    let kneeSlender   = -0.0045 * gauss(v, 0.455, 0.075);
-    let calfSubtle    = 0.0068 * gauss(v, 0.605, 0.105);
-    let anklePinch    = -0.0045 * gauss(v, 0.885, 0.065);
-    let rCore = taper + thighFullness + kneeSlender + calfSubtle + anklePinch;
-
-    // Anatomical directional sculpting (posterior calf curve, anterior patella, inner thigh contour)
-    let outerThighCurve = 0.0070 * gauss(v, 0.12, 0.16) * outerPos;
-    let innerThighGap   = -0.0045 * gauss(v, 0.24, 0.16) * innerPos;
-    let patellaFront    = 0.0055 * gauss(v, 0.455, 0.045) * frontPos * frontPos;
-    let kneeBackHollow  = -0.0050 * gauss(v, 0.47, 0.05) * backPos;
-    let gastrocBack     = 0.0115 * gauss(v, 0.60, 0.095) * (backPos * 0.82 + outerPos * 0.24);
-    let shinFrontEdge   = 0.0025 * gauss(v, 0.72, 0.11) * frontPos;
-    let achillesRidge   = 0.0032 * gauss(v, 0.87, 0.055) * backPos * backPos;
-
-    // Narrow lateral ankle & tidy rounded forefoot (zero bell-bottom flare!)
-    let ankleOvalX = 1.0 - 0.14 * smoothstep(0.68, 0.90, v);
-    let toeTaper = 1.0 - 0.72 * (toeCap * toeCap);
-
-    let rx = ((rCore + outerThighCurve + innerThighGap) * ankleOvalX + 0.006 * footT) * toeTaper + radialOffset;
-    let rz = ((rCore * 1.04 + patellaFront + kneeBackHollow + gastrocBack + shinFrontEdge + achillesRidge) + 0.012 * footT * (1.0 - toeCap)) * toeTaper + radialOffset;
-
-    // Elegant natural stance centerline: thighs close -> knees gently close -> sleek vertical shins -> dainty feet forward
-    let cx = side * (
-        0.084
-        - 0.013 * gauss(v, 0.45, 0.18)
-        - 0.003 * gauss(v, 0.64, 0.16)
-        + 0.004 * smoothstep(0.75, 1.0, v)
-    );
-    let cz = 0.008 * gauss(v, 0.44, 0.14)
-        - 0.011 * gauss(v, 0.63, 0.12)
-        + 0.068 * footT * (1.0 - 0.15 * toeCap);
-
-    vec3(cx + rx * st, y + (if (v > 0.94) 0.0 else radialOffset * 0.15), cz + rz * ct)
-}
-
-def buildDualLegsMesh(segU: Int, segV: Int, radialOffset: Float): MeshData = {
-    let leftLeg = meshParametric(segU, segV, true, (u, v) -> legEvalPoint(-1.0, u, v, radialOffset));
-    let rightLeg = meshParametric(segU, segV, true, (u, v) -> legEvalPoint(1.0, u, v, radialOffset));
-    let parts: Vec MeshData = vecNew();
-    vecPush(parts, leftLeg);
-    vecPush(parts, rightLeg);
-    meshMerge(parts)
-}
-
-/// Crisp knife-pleated JK skirt (22 asymmetric sawtooth-like folds, natural waist-to-hem flare).
-def buildPleatedSkirtMesh(): MeshData =
-    meshParametric(176, 22, true, (u, v) -> {
-        let theta = u * 2.0 * pi();
-        let p = u * 22.0;
-        let frac = p - floor(p);
-        // Asymmetric knife pleat: sharp crease drop then crisp flat face
-        let knife = if (frac < 0.22) (frac / 0.22) * 2.0 - 1.0 else 1.0 - ((frac - 0.22) / 0.78) * 2.0;
-        let y = 1.24 - v * 0.295; // hem at y = 0.945 framing upper thighs
-        let flare = 1.0 + v * 0.34;
-        let foldDepth = (0.005 + v * 0.015) * knife;
-        let rx = 0.168 * flare + foldDepth;
-        let rz = 0.118 * flare + foldDepth * 0.85;
-        vec3(rx * sin(theta), y, rz * cos(theta))
-    })
-
-def buildStudioMesh(): MeshData = {
-    let skirt = buildPleatedSkirtMesh();
-    let floorMesh = meshPlane(6.0, 6.0, 4, 4);
-    let parts: Vec MeshData = vecNew();
-    vecPush(parts, skirt);
-    vecPush(parts, floorMesh);
-    meshMerge(parts)
-}
 
 /// Subtle thin 3D torus ring anchor gizmo (shows exact pinch point cleanly without obscuring fabric!).
 def buildRingGizmoMesh(): MeshData =
     meshParametric(28, 12, true, (u, v) -> {
         let a = u * 2.0 * pi();
         let b = v * 2.0 * pi();
-        let major = 0.013;
-        let minor = 0.0024;
+        let major = 0.012;
+        let minor = 0.0022;
         let r = major + minor * cos(b);
         vec3(r * cos(a), r * sin(a), minor * sin(b))
     })
@@ -224,17 +122,18 @@ def stampSeedTear(buf: MutArray Float32, legId: Int, uCenter: Float, vCenter: Fl
 def makeStarterTearData(richSample: Bool): MutArray Float32 = {
     let total = 2 * tearW() * tearH() * 2;
     let buf: MutArray Float32 = arrayNewZeroed(total);
-    // Signature starter knee tear + crisp vertical ladder on right outer-front knee
-    stampSeedTear(buf, 1, 0.115, 0.435, 0.036, 0.048, 0.11, 0.16);
+    // Note: u = 0.50 is front (+Z), u = 0.75 is outer right (+X), u = 0.25 is outer left (-X).
+    // Signature starter knee tear + crisp vertical ladder on right front-outer knee!
+    stampSeedTear(buf, 1, 0.585, 0.455, 0.038, 0.048, 0.11, 0.16);
     if (richSample) {
         // Cascading right thigh-to-knee-to-calf tears linked by vertical ladders
-        stampSeedTear(buf, 1, 0.125, 0.215, 0.048, 0.044, 0.10, 0.18);
-        stampSeedTear(buf, 1, 0.118, 0.355, 0.032, 0.036, 0.10, 0.12);
-        stampSeedTear(buf, 1, 0.132, 0.655, 0.034, 0.048, 0.14, 0.16);
-        // Left thigh & shin organic cascading tears
-        stampSeedTear(buf, 0, 0.885, 0.315, 0.042, 0.050, 0.12, 0.16);
-        stampSeedTear(buf, 0, 0.882, 0.430, 0.030, 0.035, 0.10, 0.14);
-        stampSeedTear(buf, 0, 0.875, 0.680, 0.035, 0.048, 0.14, 0.16)
+        stampSeedTear(buf, 1, 0.595, 0.295, 0.046, 0.044, 0.09, 0.17);
+        stampSeedTear(buf, 1, 0.578, 0.390, 0.032, 0.036, 0.09, 0.12);
+        stampSeedTear(buf, 1, 0.590, 0.615, 0.035, 0.048, 0.14, 0.16);
+        // Left thigh, knee & shin organic cascading tears
+        stampSeedTear(buf, 0, 0.415, 0.325, 0.044, 0.048, 0.12, 0.16);
+        stampSeedTear(buf, 0, 0.420, 0.448, 0.032, 0.036, 0.10, 0.14);
+        stampSeedTear(buf, 0, 0.412, 0.650, 0.034, 0.046, 0.14, 0.16)
     } else ();
     buf
 }
@@ -367,42 +266,27 @@ def buildClothPullKernel(
     })
 
 /// Kernel 2: Live GPU Surface Normal & Geometric Stretch Jacobian Recomputation (`kernel.webgpu`).
-/// Reads the 4 grid neighbors of every deformed stocking vertex zero-copy and writes:
-///   - exact live deformed 3D normal into `liveBuf` (`+3, +4, +5`) -> realistic 3D lighting on pulled folds!
-///   - exact geometric stretch ratio into `liftBuf` (`+1`) -> micro-knit pores open up proportionally to real strain!
+/// Uses the precomputed 4-neighbor quad-topology table (`nbrsBuf: [iL, iR, iU, iD]` per vertex)
+/// so arbitrary sculpted character meshes get exact live deformed 3D normals & real stretch strain!
 def buildRecomputeNormalsKernel(
     vertCount: Int,
     restBuf: WgBuf,
     liveBuf: WgBuf,
+    nbrsBuf: WgBuf,
     liftBuf: WgBuf
-): WgCompiledKernel = {
-    let segU = legSegU();
-    let segV = legSegV();
-    let cols = segU + 1;
-    let rows = segV + 1;
-    let perLeg = cols * rows;
-    compileWgslElements("stocking_recompute_normals", vertCount, () -> {
+): WgCompiledKernel =
+    compileWgslElements("stocking_recompute_normals_mesh", vertCount, () -> {
         let hRest = useWgBufF(restBuf);
         let hLive = useWgBufF(liveBuf);
+        let hNbrs = useWgBufI(nbrsBuf);
         let hLift = useWgBufF(liftBuf);
 
         let tid = threadId();
-        let leg = tid / i32(perLeg);
-        let rem = tid - leg * i32(perLeg);
-        let r = rem / i32(cols);
-        let c = rem - r * i32(cols);
-        let legBase = leg * i32(perLeg);
-
-        // Wrap horizontally across UV seam (c=0 and c=segU share identical 3D position!)
-        let cL = selectI(c >~ i32(0), c - i32(1), i32(segU - 1));
-        let cR = selectI(c <~ i32(segU), c + i32(1), i32(1));
-        let rU = selectI(r >~ i32(0), r - i32(1), i32(0));
-        let rD = selectI(r <~ i32(segV), r + i32(1), i32(segV));
-
-        let iL = (legBase + r * i32(cols) + cL) * 12;
-        let iR = (legBase + r * i32(cols) + cR) * 12;
-        let iU = (legBase + rU * i32(cols) + c) * 12;
-        let iD = (legBase + rD * i32(cols) + c) * 12;
+        let nBase = tid * 4;
+        let iL = (hNbrs @ (nBase + 0)) * 12;
+        let iR = (hNbrs @ (nBase + 1)) * 12;
+        let iU = (hNbrs @ (nBase + 2)) * 12;
+        let iD = (hNbrs @ (nBase + 3)) * 12;
 
         let pL = kVec3(hLive @ (iL + 0), hLive @ (iL + 1), hLive @ (iL + 2));
         let pR = kVec3(hLive @ (iR + 0), hLive @ (iR + 1), hLive @ (iR + 2));
@@ -411,13 +295,23 @@ def buildRecomputeNormalsKernel(
 
         let duVec = pR - pL;
         let dvVec = pD - pU;
-        // Outward normal for CCW grid: cross(dv, du)
-        let liveN = kNormVec3(kCross3(dvVec, duVec));
+        let rawN = kCross3(dvVec, duVec);
+        let rawLen = kNorm3(rawN);
 
         let vBase = tid * 12;
-        kWrite(hLive, vBase + 3, liveN.x);
-        kWrite(hLive, vBase + 4, liveN.y);
-        kWrite(hLive, vBase + 5, liveN.z);
+        let rnx = hRest @ (vBase + 3);
+        let rny = hRest @ (vBase + 4);
+        let rnz = hRest @ (vBase + 5);
+
+        let valid = rawLen >~ 1.0e-7;
+        let invL = f32(1.0) / kMaxF(rawLen, f32(1.0e-7));
+        let nx = selectF(valid, rawN.x * invL, rnx);
+        let ny = selectF(valid, rawN.y * invL, rny);
+        let nz = selectF(valid, rawN.z * invL, rnz);
+
+        kWrite(hLive, vBase + 3, nx);
+        kWrite(hLive, vBase + 4, ny);
+        kWrite(hLive, vBase + 5, nz);
 
         // True geometric surface stretch ratio relative to rest mesh edge lengths!
         let rL = kVec3(hRest @ (iL + 0), hRest @ (iL + 1), hRest @ (iL + 2));
@@ -435,7 +329,6 @@ def buildRecomputeNormalsKernel(
         let strain = kClampF((stretchU + stretchV) * 1.65, f32(0.0), f32(1.8));
         kWrite(hLift, tid * 2 + 1, strain)
     })
-}
 
 /// Kernel 3: High-Res 256x512 UV Tear Spreading & Vertical Ladder Propagation (`kernel.webgpu`).
 def buildTearEvolveKernel(tearBuf: WgBuf): WgCompiledKernel = {
@@ -545,8 +438,9 @@ data DemoState {
     grabUv: Cell Vec2,
     pullTarget: Cell Vec3,
 
-    // Fast lightweight 24x40 proxy mesh for <1ms touch & mouse Möller–Trumbore raycasting!
+    // Fast lightweight proxy mesh loaded from `legs_pack.bin` for <1ms pure-Sidra raycasting!
     rayProxyMesh: MeshData,
+    rightKnee: Vec3,
 
     uniformBuf: BufferId,
     uniformArr: MutArray Float32,
@@ -592,11 +486,11 @@ def applyViewPreset(st: DemoState, idx: Int): Void = {
     st.viewPreset <- idx;
     let sc = viewDistScale(@(st.viewW), @(st.viewH));
     if (idx == 0) {
-        // VIEW 01: Thighs, knife-pleated skirt hem, slender knees
-        orbitSetPreset(st.cam, vec3(0.0, 0.72, 0.0), 0.14, 0.04, 1.32 * sc)
+        // VIEW 01: Thighs, knife-pleated skirt hem, sculpted knees
+        orbitSetPreset(st.cam, vec3(0.0, 0.62, 0.025), 0.14, 0.05, 1.18 * sc)
     } else {
-        // VIEW 02: Sleek calves, narrow ankles, sculpted feet on studio cyclorama
-        orbitSetPreset(st.cam, vec3(0.0, 0.34, 0.015), -0.09, 0.07, 1.28 * sc)
+        // VIEW 02: Sleek calves, narrow ankles, sculpted feet & all 10 toes on studio cyclorama
+        orbitSetPreset(st.cam, vec3(0.0, 0.22, 0.055), -0.22, 0.23, 0.96 * sc)
     }
 }
 
@@ -607,41 +501,40 @@ def uploadTearData(host: GpuHost, st: DemoState, rich: Bool): Void = {
 
 def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let sc = viewDistScale(w, h);
-    let cam = orbitCameraNew(vec3(0.0, 0.72, 0.0), 0.14, 0.04, 1.32 * sc, w / h);
+    let cam = orbitCameraNew(vec3(0.0, 0.62, 0.025), 0.14, 0.05, 1.18 * sc, w / h);
 
-    // 1. High-density sculpted 3D meshes (`96x160` per leg = 31,234 verts) + fast `24x40` raycast proxy!
-    let skinMeshData = buildDualLegsMesh(legSegU(), legSegV(), 0.0);
-    let stockingMeshData = buildDualLegsMesh(legSegU(), legSegV(), 0.0018);
-    let rayProxyMesh = buildDualLegsMesh(proxySegU(), proxySegV(), 0.0022);
-    let studioMeshData = buildStudioMesh();
-    let gizmoMeshData = buildRingGizmoMesh();
+    // 1. Bind zero-copy GPU buffers preloaded from CC0 MakeHuman sculpted `legs_pack.bin` (S3M1)
+    let skinMesh     = gpuAssetMesh(host, 0, 1, 0, 1);
+    let stockingMesh = gpuAssetMesh(host, 2, 3, 2, 3);
+    let restBuf      = gpuAssetBuffer(host, 4);
+    let nbrsBuf      = gpuAssetBuffer(host, 5);
+    let studioMesh   = gpuAssetMesh(host, 6, 7, 4, 5);
+    let rayProxyMesh = gpuAssetProxyMesh(host, gpuAssetCount(host, 6), gpuAssetCount(host, 7));
+    let rightKnee    = vec3(gpuAssetMeta(host, 4), gpuAssetMeta(host, 5), gpuAssetMeta(host, 6));
+    let gizmoMesh    = gpuUploadMesh(host, buildRingGizmoMesh(), false);
 
-    // 2. Upload GPU buffers (zero-copy shared storage/vertex buffers!)
-    let skinMesh = gpuUploadMesh(host, skinMeshData, false);
-    let stockingMesh = gpuUploadMesh(host, stockingMeshData, true);
-    let restBuf = gpuCreateBufferF32(host, stockingMeshData.verts, bufStorage());
-    let velInit: MutArray Float32 = arrayNewZeroed(stockingMeshData.vertexCount * 3);
+    // 2. Allocate dynamic GPU compute state buffers
+    let stockVerts = stockingMesh.vertexCount;
+    let velInit: MutArray Float32 = arrayNewZeroed(stockVerts * 3);
     let velBuf = gpuCreateBufferF32(host, velInit, bufStorage());
-    let liftInit: MutArray Float32 = arrayNewZeroed(stockingMeshData.vertexCount * 2);
+    let liftInit: MutArray Float32 = arrayNewZeroed(stockVerts * 2);
     let liftBuf = gpuCreateBufferF32(host, liftInit, bufStorage());
 
     let tearInit = makeStarterTearData(false);
     let tearBuf = gpuCreateBufferF32(host, tearInit, bufStorage() | bufCopyDst());
 
-    let studioMesh = gpuUploadMesh(host, studioMeshData, false);
-    let gizmoMesh = gpuUploadMesh(host, gizmoMeshData, false);
-
     let uniformArr: MutArray Float32 = arrayNewZeroed(32);
     let uniformBuf = gpuCreateBuffer(host, 128, bufUniform() | bufCopyDst());
 
     // 3. Compile all 3 `kernel.sdr` WebGPU Compute Kernels sharing GPU buffers zero-copy!
-    let wgRest = gpuBufferAsWgBuf(restBuf, stockingMeshData.vertexCount * 12);
-    let wgLive = gpuBufferAsWgBuf(stockingMesh.vertexBuf, stockingMeshData.vertexCount * 12);
-    let wgVel  = gpuBufferAsWgBuf(velBuf, stockingMeshData.vertexCount * 3);
-    let wgLift = gpuBufferAsWgBuf(liftBuf, stockingMeshData.vertexCount * 2);
+    let wgRest = gpuBufferAsWgBuf(restBuf, stockVerts * 12);
+    let wgLive = gpuBufferAsWgBuf(stockingMesh.vertexBuf, stockVerts * 12);
+    let wgNbrs = gpuBufferAsWgBuf(nbrsBuf, stockVerts * 4);
+    let wgVel  = gpuBufferAsWgBuf(velBuf, stockVerts * 3);
+    let wgLift = gpuBufferAsWgBuf(liftBuf, stockVerts * 2);
 
-    let clothKernel  = buildClothPullKernel(stockingMeshData.vertexCount, wgRest, wgLive, wgVel, wgLift);
-    let normalKernel = buildRecomputeNormalsKernel(stockingMeshData.vertexCount, wgRest, wgLive, wgLift);
+    let clothKernel  = buildClothPullKernel(stockVerts, wgRest, wgLive, wgVel, wgLift);
+    let normalKernel = buildRecomputeNormalsKernel(stockVerts, wgRest, wgLive, wgNbrs, wgLift);
     let tearKernel   = buildTearEvolveKernel(gpuBufferAsWgBuf(tearBuf, arrayLen(tearInit)));
 
     // 4. Create Fine WGSL Render Pipelines
@@ -746,10 +639,11 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         lastPy: cell 0.0,
         grabActive: cell false,
         grabLeg: cell 1,
-        grabWorld: cell vec3(0.11, 0.59, 0.045),
-        grabUv: cell vec2(0.115, 0.435),
-        pullTarget: cell vec3(0.11, 0.59, 0.045),
+        grabWorld: cell rightKnee,
+        grabUv: cell vec2(0.64, 0.455),
+        pullTarget: cell rightKnee,
         rayProxyMesh: rayProxyMesh,
+        rightKnee: rightKnee,
         uniformBuf: uniformBuf,
         uniformArr: uniformArr,
         skinMesh: skinMesh,
@@ -951,11 +845,11 @@ def handleAction(host: GpuHost, action: String): Void = match @gState {
                 }
             } else {
                 // Quick-pin on right outer-knee tear rim to showcase taut tent folds + skin bulge fade!
-                let pGrab = legEvalPoint(1.0, 0.145, 0.445, 0.002);
+                let pGrab = st.rightKnee;
                 st.grabLeg <- 1;
                 st.grabWorld <- pGrab;
-                st.grabUv <- vec2(0.145, 0.445);
-                st.pullTarget <- pGrab + vec3(0.145, -0.018, 0.032);
+                st.grabUv <- vec2(0.64, 0.455);
+                st.pullTarget <- pGrab + vec3(0.145, -0.015, 0.032);
                 st.grabActive <- true;
                 st.pinned <- true
             }

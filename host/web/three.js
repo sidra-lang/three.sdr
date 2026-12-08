@@ -87,7 +87,76 @@ export class ThreeWebGpuHost {
 
     this.encoder = null;
     this.pass = null;
+    this.assetInts = null;
+    this.assetMeta = null;
+    this.assetProxyVerts = null;
+    this.assetProxyIdx = null;
     this.ensureTargets();
+  }
+
+  uploadBufferRaw(typedArray, usage) {
+    const byteLen = Math.max(16, Math.ceil(typedArray.byteLength / 4) * 4);
+    const buf = this.device.createBuffer({
+      size: byteLen,
+      usage: usage | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(buf, 0, typedArray);
+    const id = this.allocId();
+    this.buffers.set(id, buf);
+    return id;
+  }
+
+  async loadAssetPack(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Failed to fetch asset pack ${url}: HTTP ${res.status}`);
+    const ab = await res.arrayBuffer();
+    const dv = new DataView(ab);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== "S3M1") throw new Error(`Invalid asset pack magic: ${magic}`);
+
+    const skinV   = dv.getUint32(4, true);
+    const skinI   = dv.getUint32(8, true);
+    const stockV  = dv.getUint32(12, true);
+    const stockI  = dv.getUint32(16, true);
+    const studioV = dv.getUint32(20, true);
+    const studioI = dv.getUint32(24, true);
+    const proxyV  = dv.getUint32(28, true);
+    const proxyI  = dv.getUint32(32, true);
+
+    const meta = new Float32Array(7);
+    for (let i = 0; i < 7; i++) meta[i] = dv.getFloat32(36 + i * 4, true);
+
+    let off = 64;
+    const takeF32 = (n) => { const a = new Float32Array(ab, off, n); off += n * 4; return a; };
+    const takeU32 = (n) => { const a = new Uint32Array(ab, off, n); off += n * 4; return a; };
+    const takeI32 = (n) => { const a = new Int32Array(ab, off, n); off += n * 4; return a; };
+
+    const skinVerts   = takeF32(skinV * 12);
+    const skinIdx     = takeU32(skinI);
+    const stockVerts  = takeF32(stockV * 12);
+    const stockIdx    = takeU32(stockI);
+    const stockNbrs   = takeI32(stockV * 4);
+    const studioVerts = takeF32(studioV * 12);
+    const studioIdx   = takeU32(studioI);
+    const proxyVerts  = takeF32(proxyV * 6);
+    const proxyIdx    = takeU32(proxyI);
+
+    const skinVB   = this.uploadBufferRaw(skinVerts, GPUBufferUsage.VERTEX);
+    const skinIB   = this.uploadBufferRaw(skinIdx, GPUBufferUsage.INDEX);
+    const stockVB  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
+    const stockIB  = this.uploadBufferRaw(stockIdx, GPUBufferUsage.INDEX);
+    const restBuf  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.STORAGE);
+    const nbrsBuf  = this.uploadBufferRaw(stockNbrs, GPUBufferUsage.STORAGE);
+    const studioVB = this.uploadBufferRaw(studioVerts, GPUBufferUsage.VERTEX);
+    const studioIB = this.uploadBufferRaw(studioIdx, GPUBufferUsage.INDEX);
+
+    this.assetInts = new Int32Array([
+      skinVB, skinIB, stockVB, stockIB, restBuf, nbrsBuf, studioVB, studioIB,
+      skinV, skinI, stockV, stockI, studioV, studioI, proxyV, proxyI,
+    ]);
+    this.assetMeta = meta;
+    this.assetProxyVerts = proxyVerts;
+    this.assetProxyIdx = proxyIdx;
   }
 
   ensureTargets() {
@@ -413,6 +482,27 @@ export class ThreeWebGpuHost {
       three_host_set_ui_state(json) {
         if (self.onUiState) self.onUiState(json);
       },
+
+      three_host_asset_int(slot) {
+        if (!self.assetInts) return -1;
+        const idx = slot | 0;
+        return idx >= 0 && idx < self.assetInts.length ? self.assetInts[idx] : -1;
+      },
+
+      three_host_asset_f32(section, index) {
+        const s = section | 0;
+        const i = index | 0;
+        if (s === 0 && self.assetMeta && i >= 0 && i < self.assetMeta.length) return self.assetMeta[i];
+        if (s === 1 && self.assetProxyVerts && i >= 0 && i < self.assetProxyVerts.length) return self.assetProxyVerts[i];
+        return 0.0;
+      },
+
+      three_host_asset_i32(section, index) {
+        const s = section | 0;
+        const i = index | 0;
+        if (s === 0 && self.assetProxyIdx && i >= 0 && i < self.assetProxyIdx.length) return self.assetProxyIdx[i] | 0;
+        return 0;
+      },
     };
   }
 }
@@ -421,7 +511,7 @@ export class ThreeWebGpuHost {
  * Mount a compiled Sidra `three.sdr` WasmGC module onto a `<canvas>` using WebGPU.
  * @param {{ canvas: HTMLCanvasElement, wasmModuleUrl: string, onUiState?: (s: string) => void }} opts
  */
-export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null }) {
+export async function mountThreeWebGpu({ canvas, wasmModuleUrl, assetPackUrl = null, onUiState = null }) {
   if (!navigator.gpu) {
     throw new Error("WebGPU is not available in this browser. Please use Chrome/Edge/Safari/Firefox with WebGPU enabled.");
   }
@@ -433,6 +523,9 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   context.configure({ device, format, alphaMode: "premultiplied" });
 
   const host = new ThreeWebGpuHost(device, context, format, canvas, onUiState);
+  if (assetPackUrl) {
+    await host.loadAssetPack(assetPackUrl);
+  }
   const glue = await import(wasmModuleUrl);
   const inst = await glue.instantiate(undefined, { env: host.makeEnvImports() });
   // Prefer companion `.mjs` wrappers (they marshal JS Strings & TypedArrays for WasmGC!)

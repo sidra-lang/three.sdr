@@ -7,7 +7,7 @@
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use kernel.webgpu.{WgBuf, WgComputeHost, WgCompiledKernel, wgBufFromExternal, wgDispatch}
-use three.geometry.{MeshData}
+use three.geometry.{MeshData, meshRecomputeNormalsAndTangents}
 
 // ============================================================================
 // Strongly-Typed Opaque GPU Resource Handles
@@ -143,6 +143,9 @@ pub data GpuHost {
     endRenderPass: () -> Void,
     submitFrame: () -> Void,
     setUiState: (String) -> Void,
+    assetInt: (Int32) -> Int32,
+    assetF32: (Int32, Int32) -> Float32,
+    assetI32: (Int32, Int32) -> Int32,
 }
 
 // ============================================================================
@@ -287,6 +290,60 @@ pub def gpuDispatchCompute(host: GpuHost, ComputePipelineId(pid): ComputePipelin
     host.computeDispatch(pid, bg, intToI32(wgX), intToI32(wgY), intToI32(wgZ))
 
 // ============================================================================
+// Preloaded Binary Mesh Asset (`S3M1`) Accessors (Zero-Copy GPU + Pure-Sidra Proxy)
+// ============================================================================
+
+pub def gpuHasAssetPack(host: GpuHost): Bool = host.assetInt(0i32) > 0i32
+
+pub def gpuAssetBuffer(host: GpuHost, slot: Int): BufferId =
+    BufferId(host.assetInt(intToI32(slot)))
+
+pub def gpuAssetCount(host: GpuHost, slot: Int): Int =
+    i32ToInt(host.assetInt(intToI32(8 + slot)))
+
+pub def gpuAssetMeta(host: GpuHost, idx: Int): Float =
+    f32ToFloat(host.assetF32(0i32, intToI32(idx)))
+
+pub def gpuAssetMesh(host: GpuHost, vbSlot: Int, ibSlot: Int, vcSlot: Int, icSlot: Int): GpuMesh = GpuMesh {
+    vertexBuf: gpuAssetBuffer(host, vbSlot),
+    indexBuf: gpuAssetBuffer(host, ibSlot),
+    vertexCount: gpuAssetCount(host, vcSlot),
+    indexCount: gpuAssetCount(host, icSlot),
+}
+
+/// Read the lightweight raycast proxy mesh (`pos3, uv2, legId` packed) from the preloaded asset pack
+/// into a pure-Sidra `MeshData` so `three.geometry.meshRaycast` runs 100% in Sidra!
+pub def gpuAssetProxyMesh(host: GpuHost, vertCount: Int, idxCount: Int): MeshData = {
+    let verts: MutArray Float32 = arrayNewZeroed(vertCount * 12);
+    let indices: MutArray Int32 = arrayNewZeroed(idxCount);
+    let vi = cell 0;
+    while (@vi < vertCount) {
+        let src = @vi * 6;
+        let dst = @vi * 12;
+        arraySet(verts, dst + 0, host.assetF32(1i32, intToI32(src + 0)));
+        arraySet(verts, dst + 1, host.assetF32(1i32, intToI32(src + 1)));
+        arraySet(verts, dst + 2, host.assetF32(1i32, intToI32(src + 2)));
+        arraySet(verts, dst + 6, host.assetF32(1i32, intToI32(src + 3)));
+        arraySet(verts, dst + 7, host.assetF32(1i32, intToI32(src + 4)));
+        arraySet(verts, dst + 11, 1.0f32);
+        vi <- @vi + 1
+    };
+    let ii = cell 0;
+    while (@ii < idxCount) {
+        arraySet(indices, @ii, host.assetI32(0i32, intToI32(@ii)));
+        ii <- @ii + 1
+    };
+    let m = MeshData {
+        verts: verts,
+        indices: indices,
+        vertexCount: vertCount,
+        indexCount: idxCount,
+    };
+    meshRecomputeNormalsAndTangents(m);
+    m
+}
+
+// ============================================================================
 // Headless Telemetry Host (for 100% pure-Sidra `sidra test` without a browser)
 // ============================================================================
 
@@ -339,6 +396,9 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
         endRenderPass: () -> (),
         submitFrame: () -> { stats.framesSubmitted <- @(stats.framesSubmitted) + 1 },
         setUiState: (_s) -> (),
+        assetInt: (_s) -> -1i32,
+        assetF32: (_sec, _i) -> 0.0f32,
+        assetI32: (_sec, _i) -> 0i32,
     };
     (host, stats)
 }
