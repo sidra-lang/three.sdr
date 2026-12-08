@@ -2,7 +2,7 @@
 
 `assets/legs_pack.bin` (binary `S3M2` multi-pose mesh pack) combines:
 
-1. **Blender Studio Human Base Meshes Bundle (v1.4.1)** (`GEO-body_female_realistic`) — **CC0 1.0 Universal (Public Domain Dedication)**:
+1. **Blender Studio Human Base Meshes Bundle (v1.4.1)** (`GEO-body_female_stylized`) — **CC0 1.0 Universal (Public Domain Dedication)**:
    - Source: <https://www.blender.org/download/demo-files/#assets> (`human-base-meshes-bundle-v1.4.1.zip`)
    - License: CC0-1.0 (<https://creativecommons.org/publicdomain/zero/1.0/>)
    - Used for the watertight quad topology and sculpted 5-toe foot geometry (1-level exact Catmull-Clark quad subdivision, gentle toe alignment, and seamless ankle blend).
