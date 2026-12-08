@@ -469,25 +469,103 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   api.three_init(initW, initH);
 
   window.addEventListener("resize", resize);
+  canvas.style.touchAction = "none";
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  // Prevent Safari iOS pinch-zoom / page bounce on the 3D viewport
+  canvas.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
+  canvas.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
 
   const localPos = (e) => {
     const r = canvas.getBoundingClientRect();
     return [e.clientX - r.left, e.clientY - r.top];
   };
+
+  // Multi-touch aware thin pointer router:
+  // - 1 finger / mouse: direct down/move/up (pull stocking or orbit background)
+  // - 2 fingers: smoothly release any single-finger pull, then pinch-to-zoom + 2-finger orbit
+  const activePointers = new Map();
+  let primaryPointerId = null;
+  let twoFingerMode = false;
+  let lastPinchDist = 0;
+  let lastMidX = 0;
+  let lastMidY = 0;
+
+  const twoFingerMetrics = () => {
+    const pts = Array.from(activePointers.values());
+    const a = pts[0], b = pts[1];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    return {
+      dist: Math.hypot(dx, dy),
+      mx: (a.x + b.x) * 0.5,
+      my: (a.y + b.y) * 0.5,
+    };
+  };
+
   canvas.addEventListener("pointerdown", (e) => {
-    canvas.setPointerCapture(e.pointerId);
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     const [x, y] = localPos(e);
-    api.three_pointer_down?.(x, y, e.button | 0);
+    activePointers.set(e.pointerId, { x, y, button: e.button | 0 });
+
+    if (activePointers.size === 1) {
+      primaryPointerId = e.pointerId;
+      twoFingerMode = false;
+      api.three_pointer_down?.(x, y, e.button | 0);
+    } else if (activePointers.size === 2) {
+      // Cancel single-finger pull before entering 2-finger pinch/orbit gesture
+      if (primaryPointerId !== null) {
+        api.three_pointer_up?.(x, y, 0);
+        primaryPointerId = null;
+      }
+      twoFingerMode = true;
+      const m = twoFingerMetrics();
+      lastPinchDist = m.dist;
+      lastMidX = m.mx;
+      lastMidY = m.my;
+      // Start right-button orbit anchor at midpoint
+      api.three_pointer_down?.(m.mx, m.my, 2);
+    }
   });
+
   canvas.addEventListener("pointermove", (e) => {
     const [x, y] = localPos(e);
-    api.three_pointer_move?.(x, y, e.buttons | 0);
+    if (activePointers.has(e.pointerId)) {
+      activePointers.get(e.pointerId).x = x;
+      activePointers.get(e.pointerId).y = y;
+    }
+    if (twoFingerMode && activePointers.size >= 2) {
+      const m = twoFingerMetrics();
+      const dd = m.dist - lastPinchDist;
+      lastPinchDist = m.dist;
+      if (Math.abs(dd) > 0.3) {
+        // Pinch out -> zoom in (negative wheel delta)
+        api.three_wheel?.(-dd * 3.2);
+      }
+      api.three_pointer_move?.(m.mx, m.my, 2);
+      lastMidX = m.mx;
+      lastMidY = m.my;
+    } else if (!twoFingerMode && (e.pointerId === primaryPointerId || activePointers.size === 0)) {
+      api.three_pointer_move?.(x, y, e.buttons | 0);
+    }
   });
-  canvas.addEventListener("pointerup", (e) => {
+
+  const endPointer = (e) => {
     const [x, y] = localPos(e);
-    api.three_pointer_up?.(x, y, e.button | 0);
-  });
+    const wasTracked = activePointers.delete(e.pointerId);
+    if (!wasTracked) return;
+    if (twoFingerMode) {
+      if (activePointers.size < 2) {
+        api.three_pointer_up?.(lastMidX, lastMidY, 2);
+        twoFingerMode = false;
+        primaryPointerId = null;
+      }
+    } else if (e.pointerId === primaryPointerId) {
+      api.three_pointer_up?.(x, y, e.button | 0);
+      primaryPointerId = null;
+    }
+  };
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", endPointer);
+
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     api.three_wheel?.(e.deltaY);
