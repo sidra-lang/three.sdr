@@ -16,13 +16,13 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush}
 use std.math.{sin, cos, exp, sqrt, abs, floor}
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kSin, kCos, kAtan2,
+    ExprF, ExprI, f32, i32, paramI32, threadId, kSqrt, kExp, kSin, kCos, kAtan2,
     kMaxF, kMinF, kClampF, kAbs, i2f,
     selectF, selectI, (<~), (>~), (<=~), (>=~), (==~), (@), kWrite, ifThen
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{
-    WgBuf, WgCompiledKernel, useWgBufF, useWgBufI, compileWgslElements, wgSetScalarF32
+    WgBuf, WgCompiledKernel, useWgBufF, useWgBufI, compileWgslElements, wgSetScalarF32, wgSetScalarI32
 }
 use three.math.{
     Vec2, Vec3, Ray, vec2, vec3, vec3Zero, dot3, len3, normalize3, clampF, smoothstep, pi,
@@ -32,7 +32,7 @@ use three.camera.{
     OrbitCamera, orbitCameraNew, orbitSetAspect, orbitSetPreset, orbitDrag, orbitZoom,
     orbitStep, cameraPosition, cameraForward, cameraViewProjMatrix, cameraScreenRay
 }
-use three.geometry.{MeshData, MeshHit, meshParametric, meshRaycast}
+use three.geometry.{MeshData, MeshHit, meshParametric, meshRaycast, meshRecomputeNormalsAndTangents}
 use three.gpu.{
     BufferId, RenderPipelineId, BindGroupId, GpuHost, GpuMesh,
     RenderPipelineDesc, BindEntry, BindBuffer,
@@ -40,7 +40,7 @@ use three.gpu.{
     bufUniform, bufStorage, bufCopyDst,
     gpuCreateBuffer, gpuCreateBufferF32, gpuWriteBufferF32, gpuUploadMesh,
     gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBufferAsWgBuf,
-    gpuAssetMesh, gpuAssetBuffer, gpuAssetCount, gpuAssetMeta, gpuAssetProxyMesh,
+    gpuAssetMesh, gpuAssetBuffer, gpuAssetCount, gpuAssetRawInt, gpuAssetSectionF32, gpuAssetProxyMesh,
     gpuDispatchKernel, gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh
 }
 use three.host.webGpuHost
@@ -141,6 +141,85 @@ def makeStarterTearData(richSample: Bool): MutArray Float32 = {
 // ============================================================================
 // Pure-Sidra `kernel.webgpu` GPU Compute Kernels (Zero-Copy Shared Buffers!)
 // ============================================================================
+
+/// Kernel 0: Smooth GPU Pose Morph (`kernel.webgpu`).
+/// Blends `skinBuf`, `restBuf`, AND `liveBuf` smoothly in 1:1 lockstep between `poseA` and `poseB`
+/// (zeroing cloth velocity & lift) so switching `并拢 / 前后 / 内八 / 踮脚` animates at 60fps
+/// with ZERO baggy lag or skin-clipping!
+/// Uniform scalar slots: [0] poseA (i32), [1] poseB (i32), [2] alpha (f32 in [0, 1])
+def buildPoseMorphKernel(
+    vertCount: Int,
+    skinBuf: WgBuf,
+    restBuf: WgBuf,
+    liveBuf: WgBuf,
+    velBuf: WgBuf,
+    liftBuf: WgBuf,
+    poseSkinBuf: WgBuf,
+    poseStockBuf: WgBuf
+): WgCompiledKernel =
+    compileWgslElements("pose_morph_blend", vertCount, () -> {
+        let hSkin      = useWgBufF(skinBuf);
+        let hRest      = useWgBufF(restBuf);
+        let hLive      = useWgBufF(liveBuf);
+        let hVel       = useWgBufF(velBuf);
+        let hLift      = useWgBufF(liftBuf);
+        let hPoseSkin  = useWgBufF(poseSkinBuf);
+        let hPoseStock = useWgBufF(poseStockBuf);
+
+        let poseA = paramI32(0);
+        let poseB = paramI32(0);
+        let alpha = f32(1.0);
+        let oneM  = 1.0 - alpha;
+
+        let tid = threadId();
+        let stridePose = i32(vertCount * 6);
+        let aBase = poseA * stridePose + tid * 6;
+        let bBase = poseB * stridePose + tid * 6;
+        let vBase = tid * 12;
+
+        // 1. Blend skin vertex position & re-normalized smooth normal
+        let spx = (hPoseSkin @ (aBase + 0)) * oneM + (hPoseSkin @ (bBase + 0)) * alpha;
+        let spy = (hPoseSkin @ (aBase + 1)) * oneM + (hPoseSkin @ (bBase + 1)) * alpha;
+        let spz = (hPoseSkin @ (aBase + 2)) * oneM + (hPoseSkin @ (bBase + 2)) * alpha;
+        let snx = (hPoseSkin @ (aBase + 3)) * oneM + (hPoseSkin @ (bBase + 3)) * alpha;
+        let sny = (hPoseSkin @ (aBase + 4)) * oneM + (hPoseSkin @ (bBase + 4)) * alpha;
+        let snz = (hPoseSkin @ (aBase + 5)) * oneM + (hPoseSkin @ (bBase + 5)) * alpha;
+        let sn  = kNormVec3(kVec3(snx, sny, snz));
+        kWrite(hSkin, vBase + 0, spx);
+        kWrite(hSkin, vBase + 1, spy);
+        kWrite(hSkin, vBase + 2, spz);
+        kWrite(hSkin, vBase + 3, sn.x);
+        kWrite(hSkin, vBase + 4, sn.y);
+        kWrite(hSkin, vBase + 5, sn.z);
+
+        // 2. Blend stocking rest & live vertices in 1:1 lockstep so stocking stays skin-tight during pose morph!
+        let tpx = (hPoseStock @ (aBase + 0)) * oneM + (hPoseStock @ (bBase + 0)) * alpha;
+        let tpy = (hPoseStock @ (aBase + 1)) * oneM + (hPoseStock @ (bBase + 1)) * alpha;
+        let tpz = (hPoseStock @ (aBase + 2)) * oneM + (hPoseStock @ (bBase + 2)) * alpha;
+        let tnx = (hPoseStock @ (aBase + 3)) * oneM + (hPoseStock @ (bBase + 3)) * alpha;
+        let tny = (hPoseStock @ (aBase + 4)) * oneM + (hPoseStock @ (bBase + 4)) * alpha;
+        let tnz = (hPoseStock @ (aBase + 5)) * oneM + (hPoseStock @ (bBase + 5)) * alpha;
+        let tn  = kNormVec3(kVec3(tnx, tny, tnz));
+        kWrite(hRest, vBase + 0, tpx);
+        kWrite(hRest, vBase + 1, tpy);
+        kWrite(hRest, vBase + 2, tpz);
+        kWrite(hRest, vBase + 3, tn.x);
+        kWrite(hRest, vBase + 4, tn.y);
+        kWrite(hRest, vBase + 5, tn.z);
+        kWrite(hLive, vBase + 0, tpx);
+        kWrite(hLive, vBase + 1, tpy);
+        kWrite(hLive, vBase + 2, tpz);
+        kWrite(hLive, vBase + 3, tn.x);
+        kWrite(hLive, vBase + 4, tn.y);
+        kWrite(hLive, vBase + 5, tn.z);
+
+        let v3 = tid * 3;
+        kWrite(hVel, v3 + 0, f32(0.0));
+        kWrite(hVel, v3 + 1, f32(0.0));
+        kWrite(hVel, v3 + 2, f32(0.0));
+        kWrite(hLift, tid * 2 + 0, f32(0.0));
+        kWrite(hLift, tid * 2 + 1, f32(0.0))
+    })
 
 /// Kernel 1: Fine Elastic Cloth Pull with Tangential Gathering, Radial Tension Fold Ridges,
 /// Strict Skin Non-Penetration & Unconditionally Stable Damped Elastic Snap-Back.
@@ -424,6 +503,12 @@ data DemoState {
     viewH: Cell Float,
     time: Cell Float,
     viewPreset: Cell Int,
+    poseFrom: Cell Int,
+    poseTo: Cell Int,
+    poseBlend: Cell Float,
+    poseCount: Int,
+    poseMeta: MutArray Float32,
+    poseProxyPos: MutArray Float32,
     isWhite: Cell Bool,
     cutMode: Cell Bool,
     pinned: Cell Bool,
@@ -440,7 +525,7 @@ data DemoState {
 
     // Fast lightweight proxy mesh loaded from `legs_pack.bin` for <1ms pure-Sidra raycasting!
     rayProxyMesh: MeshData,
-    rightKnee: Vec3,
+    rightKnee: Cell Vec3,
 
     uniformBuf: BufferId,
     uniformArr: MutArray Float32,
@@ -451,6 +536,7 @@ data DemoState {
     tearBuf: BufferId,
     liftBuf: BufferId,
 
+    poseKernel: WgCompiledKernel,
     clothKernel: WgCompiledKernel,
     normalKernel: WgCompiledKernel,
     tearKernel: WgCompiledKernel,
@@ -471,10 +557,49 @@ def gState: Cell (Option DemoState) = cell None
 
 def pushUiState(host: GpuHost, st: DemoState): Void = {
     let v = if (@(st.viewPreset) == 0) "1" else "2";
+    let pIdx = @(st.poseTo);
+    let ps = if (pIdx == 0) "0" else if (pIdx == 1) "1" else if (pIdx == 2) "2" else "3";
     let c = if (@(st.isWhite)) "white" else "black";
     let p = if (@(st.pinned)) "true" else "false";
     let m = if (@(st.cutMode)) "cut" else "pull";
-    host.setUiState("{\"view\":" + v + ",\"color\":\"" + c + "\",\"pinned\":" + p + ",\"mode\":\"" + m + "\"}")
+    host.setUiState("{\"view\":" + v + ",\"pose\":" + ps + ",\"color\":\"" + c + "\",\"pinned\":" + p + ",\"mode\":\"" + m + "\"}")
+}
+
+def poseMetaVal(st: DemoState, poseIdx: Int, field: Int): Float =
+    f32ToFloat(arrayGet(st.poseMeta, poseIdx * 8 + field))
+
+def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
+    let nv = st.rayProxyMesh.vertexCount;
+    let baseOff = poseIdx * nv * 3;
+    let vi = cell 0;
+    while (@vi < nv) {
+        let s = baseOff + @vi * 3;
+        let d = @vi * 12;
+        arraySet(st.rayProxyMesh.verts, d + 0, arrayGet(st.poseProxyPos, s + 0));
+        arraySet(st.rayProxyMesh.verts, d + 1, arrayGet(st.poseProxyPos, s + 1));
+        arraySet(st.rayProxyMesh.verts, d + 2, arrayGet(st.poseProxyPos, s + 2));
+        vi <- @vi + 1
+    };
+    meshRecomputeNormalsAndTangents(st.rayProxyMesh)
+}
+
+def setPose(st: DemoState, targetPose: Int): Void = {
+    let clamped = if (targetPose < 0) 0 else if (targetPose >= st.poseCount) st.poseCount - 1 else targetPose;
+    if (clamped != @(st.poseTo)) {
+        // Release any active pull pin cleanly so stocking smoothly glides with the posed legs
+        st.pinned <- false;
+        st.grabActive <- false;
+        st.draggingPull <- false;
+        st.poseFrom <- @(st.poseTo);
+        st.poseTo <- clamped;
+        st.poseBlend <- 0.0;
+        st.rightKnee <- vec3(
+            poseMetaVal(st, clamped, 4),
+            poseMetaVal(st, clamped, 5),
+            poseMetaVal(st, clamped, 6)
+        );
+        syncProxyToPose(st, clamped)
+    } else ()
 }
 
 def viewDistScale(w: Float, h: Float): Float = {
@@ -490,7 +615,7 @@ def applyViewPreset(st: DemoState, idx: Int): Void = {
         orbitSetPreset(st.cam, vec3(0.0, 0.62, 0.02), 0.14, 0.05, 1.20 * sc)
     } else {
         // VIEW 02: Sleek straight calves, slender ankles, high-arch 3D sculpted feet on studio floor
-        orbitSetPreset(st.cam, vec3(0.0, 0.24, 0.03), -0.18, 0.11, 0.96 * sc)
+        orbitSetPreset(st.cam, vec3(0.0, 0.21, 0.045), -0.18, 0.11, 1.06 * sc)
     }
 }
 
@@ -503,15 +628,36 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let sc = viewDistScale(w, h);
     let cam = orbitCameraNew(vec3(0.0, 0.62, 0.02), 0.14, 0.05, 1.20 * sc, w / h);
 
-    // 1. Bind zero-copy GPU buffers preloaded from CC0 MakeHuman sculpted `legs_pack.bin` (S3M1)
+    // 1. Bind zero-copy GPU buffers preloaded from CC0 Blender Studio `legs_pack.bin` (S3M2, 4 poses)
     let skinMesh     = gpuAssetMesh(host, 0, 1, 0, 1);
     let stockingMesh = gpuAssetMesh(host, 2, 3, 2, 3);
     let restBuf      = gpuAssetBuffer(host, 4);
     let nbrsBuf      = gpuAssetBuffer(host, 5);
     let studioMesh   = gpuAssetMesh(host, 6, 7, 4, 5);
-    let rayProxyMesh = gpuAssetProxyMesh(host, gpuAssetCount(host, 6), gpuAssetCount(host, 7));
-    let rightKnee    = vec3(gpuAssetMeta(host, 4), gpuAssetMeta(host, 5), gpuAssetMeta(host, 6));
-    let gizmoMesh    = gpuUploadMesh(host, buildRingGizmoMesh(), false);
+    let proxyVerts   = gpuAssetCount(host, 6);
+    let rayProxyMesh = gpuAssetProxyMesh(host, proxyVerts, gpuAssetCount(host, 7));
+    let poseCount    = gpuAssetRawInt(host, 16);
+    let poseSkinBuf  = gpuAssetBuffer(host, 17);
+    let poseStockBuf = gpuAssetBuffer(host, 18);
+
+    let poseMetaArr: MutArray Float32 = arrayNewZeroed(poseCount * 8);
+    let pmI = cell 0;
+    while (@pmI < poseCount * 8) {
+        arraySet(poseMetaArr, @pmI, floatToF32(gpuAssetSectionF32(host, 2, @pmI)));
+        pmI <- @pmI + 1
+    };
+    let poseProxyArr: MutArray Float32 = arrayNewZeroed(poseCount * proxyVerts * 3);
+    let ppI = cell 0;
+    while (@ppI < poseCount * proxyVerts * 3) {
+        arraySet(poseProxyArr, @ppI, floatToF32(gpuAssetSectionF32(host, 3, @ppI)));
+        ppI <- @ppI + 1
+    };
+    let rightKnee0 = vec3(
+        f32ToFloat(arrayGet(poseMetaArr, 4)),
+        f32ToFloat(arrayGet(poseMetaArr, 5)),
+        f32ToFloat(arrayGet(poseMetaArr, 6))
+    );
+    let gizmoMesh = gpuUploadMesh(host, buildRingGizmoMesh(), false);
 
     // 2. Allocate dynamic GPU compute state buffers
     let stockVerts = stockingMesh.vertexCount;
@@ -523,16 +669,20 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let tearInit = makeStarterTearData(false);
     let tearBuf = gpuCreateBufferF32(host, tearInit, bufStorage() | bufCopyDst());
 
-    let uniformArr: MutArray Float32 = arrayNewZeroed(32);
-    let uniformBuf = gpuCreateBuffer(host, 128, bufUniform() | bufCopyDst());
+    let uniformArr: MutArray Float32 = arrayNewZeroed(36);
+    let uniformBuf = gpuCreateBuffer(host, 144, bufUniform() | bufCopyDst());
 
-    // 3. Compile all 3 `kernel.sdr` WebGPU Compute Kernels sharing GPU buffers zero-copy!
-    let wgRest = gpuBufferAsWgBuf(restBuf, stockVerts * 12);
-    let wgLive = gpuBufferAsWgBuf(stockingMesh.vertexBuf, stockVerts * 12);
-    let wgNbrs = gpuBufferAsWgBuf(nbrsBuf, stockVerts * 4);
-    let wgVel  = gpuBufferAsWgBuf(velBuf, stockVerts * 3);
-    let wgLift = gpuBufferAsWgBuf(liftBuf, stockVerts * 2);
+    // 3. Compile all 4 `kernel.sdr` WebGPU Compute Kernels sharing GPU buffers zero-copy!
+    let wgSkin      = gpuBufferAsWgBuf(skinMesh.vertexBuf, stockVerts * 12);
+    let wgRest      = gpuBufferAsWgBuf(restBuf, stockVerts * 12);
+    let wgLive      = gpuBufferAsWgBuf(stockingMesh.vertexBuf, stockVerts * 12);
+    let wgNbrs      = gpuBufferAsWgBuf(nbrsBuf, stockVerts * 4);
+    let wgVel       = gpuBufferAsWgBuf(velBuf, stockVerts * 3);
+    let wgLift      = gpuBufferAsWgBuf(liftBuf, stockVerts * 2);
+    let wgPoseSkin  = gpuBufferAsWgBuf(poseSkinBuf, poseCount * stockVerts * 6);
+    let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, poseCount * stockVerts * 6);
 
+    let poseKernel   = buildPoseMorphKernel(stockVerts, wgSkin, wgRest, wgLive, wgVel, wgLift, wgPoseSkin, wgPoseStock);
     let clothKernel  = buildClothPullKernel(stockVerts, wgRest, wgLive, wgVel, wgLift);
     let normalKernel = buildRecomputeNormalsKernel(stockVerts, wgRest, wgLive, wgNbrs, wgLift);
     let tearKernel   = buildTearEvolveKernel(gpuBufferAsWgBuf(tearBuf, arrayLen(tearInit)));
@@ -630,6 +780,12 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         viewH: cell h,
         time: cell 0.0,
         viewPreset: cell 0,
+        poseFrom: cell 0,
+        poseTo: cell 0,
+        poseBlend: cell 1.0,
+        poseCount: poseCount,
+        poseMeta: poseMetaArr,
+        poseProxyPos: poseProxyArr,
         isWhite: cell false,
         cutMode: cell false,
         pinned: cell false,
@@ -639,11 +795,11 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         lastPy: cell 0.0,
         grabActive: cell false,
         grabLeg: cell 1,
-        grabWorld: cell rightKnee,
+        grabWorld: cell rightKnee0,
         grabUv: cell vec2(0.64, 0.455),
-        pullTarget: cell rightKnee,
+        pullTarget: cell rightKnee0,
         rayProxyMesh: rayProxyMesh,
-        rightKnee: rightKnee,
+        rightKnee: cell rightKnee0,
         uniformBuf: uniformBuf,
         uniformArr: uniformArr,
         skinMesh: skinMesh,
@@ -652,6 +808,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         gizmoMesh: gizmoMesh,
         tearBuf: tearBuf,
         liftBuf: liftBuf,
+        poseKernel: poseKernel,
         clothKernel: clothKernel,
         normalKernel: normalKernel,
         tearKernel: tearKernel,
@@ -677,6 +834,19 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         st.time <- @(st.time) + clampedDt;
         orbitStep(st.cam, clampedDt);
 
+        // Smooth GPU pose morph transition (~0.32s cubic ease!)
+        let morphing = @(st.poseBlend) < 1.0;
+        let nextB = if (morphing) clampF(@(st.poseBlend) + clampedDt * 3.2, 0.0, 1.0) else 1.0;
+        st.poseBlend <- nextB;
+        let easeT = nextB * nextB * (3.0 - 2.0 * nextB);
+
+        let pFrom = @(st.poseFrom);
+        let pTo = @(st.poseTo);
+        let fLx = poseMetaVal(st, pFrom, 0) * (1.0 - easeT) + poseMetaVal(st, pTo, 0) * easeT;
+        let fLz = poseMetaVal(st, pFrom, 1) * (1.0 - easeT) + poseMetaVal(st, pTo, 1) * easeT;
+        let fRx = poseMetaVal(st, pFrom, 2) * (1.0 - easeT) + poseMetaVal(st, pTo, 2) * easeT;
+        let fRz = poseMetaVal(st, pFrom, 3) * (1.0 - easeT) + poseMetaVal(st, pTo, 3) * easeT;
+
         let eye = cameraPosition(st.cam);
         let vp = cameraViewProjMatrix(st.cam);
 
@@ -690,7 +860,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let pullMag = if (active) len3(delta) else 0.0;
         let clampedTarget = grabP + delta;
 
-        // Pack 128-byte FrameUniforms
+        // Pack 144-byte FrameUniforms
         mat4WriteF32(vp, st.uniformArr, 0);
         arraySet(st.uniformArr, 16, floatToF32(eye.x));
         arraySet(st.uniformArr, 17, floatToF32(eye.y));
@@ -708,9 +878,19 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         arraySet(st.uniformArr, 29, floatToF32(intToFloat(tearH())));
         arraySet(st.uniformArr, 30, floatToF32(0.0038));
         arraySet(st.uniformArr, 31, floatToF32(intToFloat(@(st.grabLeg))));
-        gpuWriteBufferF32(host, st.uniformBuf, 0, st.uniformArr, 32);
+        arraySet(st.uniformArr, 32, floatToF32(fLx));
+        arraySet(st.uniformArr, 33, floatToF32(fLz));
+        arraySet(st.uniformArr, 34, floatToF32(fRx));
+        arraySet(st.uniformArr, 35, floatToF32(fRz));
+        gpuWriteBufferF32(host, st.uniformBuf, 0, st.uniformArr, 36);
 
         // Zero-recompile scalar uniform updates for `kernel.webgpu`
+        if (morphing) {
+            wgSetScalarI32(st.poseKernel, 0, pFrom);
+            wgSetScalarI32(st.poseKernel, 1, pTo);
+            wgSetScalarF32(st.poseKernel, 2, easeT)
+        } else ();
+
         wgSetScalarF32(st.clothKernel, 0, grabP.x);
         wgSetScalarF32(st.clothKernel, 1, grabP.y);
         wgSetScalarF32(st.clothKernel, 2, grabP.z);
@@ -731,14 +911,18 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         wgSetScalarF32(st.tearKernel, 5, clampedDt);
 
         // Multi-Pass Frame Execution:
-        //   Compute(ClothPull -> LiveNormals&Strain -> TearEvolve) -> Render(Studio -> Skin -> StockingBack -> StockingFront -> RingGizmo)
+        //   Compute(PoseMorph -> ClothPull -> LiveNormals&Strain -> TearEvolve) -> Render(...)
         host.beginFrame();
 
-        gpuDispatchKernel(host, st.clothKernel);
-        gpuDispatchKernel(host, st.normalKernel);
-        if (pullMag > 0.012) {
-            gpuDispatchKernel(host, st.tearKernel)
-        } else ();
+        if (morphing) {
+            gpuDispatchKernel(host, st.poseKernel)
+        } else {
+            gpuDispatchKernel(host, st.clothKernel);
+            gpuDispatchKernel(host, st.normalKernel);
+            if (pullMag > 0.012) {
+                gpuDispatchKernel(host, st.tearKernel)
+            } else ()
+        };
 
         // Clear to exact studio cyclorama backdrop color (matches seamless floor fade!)
         gpuBeginRenderPassClear(host, 0.088, 0.118, 0.142, 1.0);
@@ -833,6 +1017,10 @@ def handleAction(host: GpuHost, action: String): Void = match @gState {
     Some(st) -> {
         if (action == "view1") applyViewPreset(st, 0)
         else if (action == "view2") applyViewPreset(st, 1)
+        else if (action == "pose0") setPose(st, 0)
+        else if (action == "pose1") setPose(st, 1)
+        else if (action == "pose2") setPose(st, 2)
+        else if (action == "pose3") setPose(st, 3)
         else if (action == "black") st.isWhite <- false
         else if (action == "white") st.isWhite <- true
         else if (action == "pin") {
@@ -845,7 +1033,7 @@ def handleAction(host: GpuHost, action: String): Void = match @gState {
                 }
             } else {
                 // Quick-pin on right outer-knee tear rim to showcase taut tent folds + skin bulge fade!
-                let pGrab = st.rightKnee;
+                let pGrab = @(st.rightKnee);
                 st.grabLeg <- 1;
                 st.grabWorld <- pGrab;
                 st.grabUv <- vec2(0.64, 0.455);

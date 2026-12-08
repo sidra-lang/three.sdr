@@ -91,6 +91,8 @@ export class ThreeWebGpuHost {
     this.assetMeta = null;
     this.assetProxyVerts = null;
     this.assetProxyIdx = null;
+    this.assetPoseMeta = null;
+    this.assetPoseProxyPos = null;
     this.ensureTargets();
   }
 
@@ -112,7 +114,7 @@ export class ThreeWebGpuHost {
     const ab = await res.arrayBuffer();
     const dv = new DataView(ab);
     const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-    if (magic !== "S3M1") throw new Error(`Invalid asset pack magic: ${magic}`);
+    if (magic !== "S3M1" && magic !== "S3M2") throw new Error(`Invalid asset pack magic: ${magic}`);
 
     const skinV   = dv.getUint32(4, true);
     const skinI   = dv.getUint32(8, true);
@@ -123,8 +125,14 @@ export class ThreeWebGpuHost {
     const proxyV  = dv.getUint32(28, true);
     const proxyI  = dv.getUint32(32, true);
 
+    const isV2 = magic === "S3M2";
+    const poseCount = isV2 ? dv.getUint32(36, true) : 0;
     const meta = new Float32Array(7);
-    for (let i = 0; i < 7; i++) meta[i] = dv.getFloat32(36 + i * 4, true);
+    if (isV2) {
+      for (let i = 0; i < 3; i++) meta[i] = dv.getFloat32(52 + i * 4, true);
+    } else {
+      for (let i = 0; i < 7; i++) meta[i] = dv.getFloat32(36 + i * 4, true);
+    }
 
     let off = 64;
     const takeF32 = (n) => { const a = new Float32Array(ab, off, n); off += n * 4; return a; };
@@ -141,7 +149,7 @@ export class ThreeWebGpuHost {
     const proxyVerts  = takeF32(proxyV * 6);
     const proxyIdx    = takeU32(proxyI);
 
-    const skinVB   = this.uploadBufferRaw(skinVerts, GPUBufferUsage.VERTEX);
+    const skinVB   = this.uploadBufferRaw(skinVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
     const skinIB   = this.uploadBufferRaw(skinIdx, GPUBufferUsage.INDEX);
     const stockVB  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
     const stockIB  = this.uploadBufferRaw(stockIdx, GPUBufferUsage.INDEX);
@@ -150,9 +158,21 @@ export class ThreeWebGpuHost {
     const studioVB = this.uploadBufferRaw(studioVerts, GPUBufferUsage.VERTEX);
     const studioIB = this.uploadBufferRaw(studioIdx, GPUBufferUsage.INDEX);
 
+    let poseSkinBuf = -1;
+    let poseStockBuf = -1;
+    if (isV2 && poseCount > 0) {
+      this.assetPoseMeta = takeF32(poseCount * 8);
+      const poseSkinPN   = takeF32(poseCount * skinV * 6);
+      const poseStockPN  = takeF32(poseCount * stockV * 6);
+      this.assetPoseProxyPos = takeF32(poseCount * proxyV * 3);
+      poseSkinBuf  = this.uploadBufferRaw(poseSkinPN, GPUBufferUsage.STORAGE);
+      poseStockBuf = this.uploadBufferRaw(poseStockPN, GPUBufferUsage.STORAGE);
+    }
+
     this.assetInts = new Int32Array([
       skinVB, skinIB, stockVB, stockIB, restBuf, nbrsBuf, studioVB, studioIB,
       skinV, skinI, stockV, stockI, studioV, studioI, proxyV, proxyI,
+      poseCount, poseSkinBuf, poseStockBuf,
     ]);
     this.assetMeta = meta;
     this.assetProxyVerts = proxyVerts;
@@ -494,6 +514,8 @@ export class ThreeWebGpuHost {
         const i = index | 0;
         if (s === 0 && self.assetMeta && i >= 0 && i < self.assetMeta.length) return self.assetMeta[i];
         if (s === 1 && self.assetProxyVerts && i >= 0 && i < self.assetProxyVerts.length) return self.assetProxyVerts[i];
+        if (s === 2 && self.assetPoseMeta && i >= 0 && i < self.assetPoseMeta.length) return self.assetPoseMeta[i];
+        if (s === 3 && self.assetPoseProxyPos && i >= 0 && i < self.assetPoseProxyPos.length) return self.assetPoseProxyPos[i];
         return 0.0;
       },
 
