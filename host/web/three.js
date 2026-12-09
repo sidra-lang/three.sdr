@@ -93,6 +93,8 @@ export class ThreeWebGpuHost {
     this.assetProxyIdx = null;
     this.assetPoseMeta = null;
     this.assetPoseProxyPos = null;
+    this.assetStudioVerts = null;
+    this.assetStudioIdx = null;
     this.ensureTargets();
   }
 
@@ -155,8 +157,9 @@ export class ThreeWebGpuHost {
     const stockIB  = this.uploadBufferRaw(stockIdx, GPUBufferUsage.INDEX);
     const restBuf  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.STORAGE);
     const nbrsBuf  = this.uploadBufferRaw(stockNbrs, GPUBufferUsage.STORAGE);
-    const studioVB = this.uploadBufferRaw(studioVerts, GPUBufferUsage.VERTEX);
+    const studioVB = this.uploadBufferRaw(studioVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
     const studioIB = this.uploadBufferRaw(studioIdx, GPUBufferUsage.INDEX);
+    const studioRestBuf = this.uploadBufferRaw(studioVerts, GPUBufferUsage.STORAGE);
 
     let poseSkinBuf = -1;
     let poseStockBuf = -1;
@@ -172,11 +175,13 @@ export class ThreeWebGpuHost {
     this.assetInts = new Int32Array([
       skinVB, skinIB, stockVB, stockIB, restBuf, nbrsBuf, studioVB, studioIB,
       skinV, skinI, stockV, stockI, studioV, studioI, proxyV, proxyI,
-      poseCount, poseSkinBuf, poseStockBuf,
+      poseCount, poseSkinBuf, poseStockBuf, studioRestBuf,
     ]);
     this.assetMeta = meta;
     this.assetProxyVerts = proxyVerts;
     this.assetProxyIdx = proxyIdx;
+    this.assetStudioVerts = studioVerts;
+    this.assetStudioIdx = studioIdx;
   }
 
   ensureTargets() {
@@ -232,29 +237,82 @@ export class ThreeWebGpuHost {
         self.device.queue.writeBuffer(buf, byteOffset | 0, view);
       },
 
-      three_host_create_texture_2d(width, height, fmtCode, isStorage) {
+      three_host_create_texture_2d(width, height, fmtCode, flags) {
+        const w = Math.max(1, width | 0);
+        const h = Math.max(1, height | 0);
         const fmt = TEX_FORMATS[fmtCode | 0] || "rgba8unorm";
+        const f = flags | 0;
+        const isStorage = (f & 1) !== 0;
+        const mipmapped = (f & 2) !== 0;
+        const mipLevelCount = mipmapped ? (Math.floor(Math.log2(Math.max(w, h))) + 1) : 1;
         let usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
         if (isStorage) usage |= GPUTextureUsage.STORAGE_BINDING;
         const tex = self.device.createTexture({
-          size: [Math.max(1, width | 0), Math.max(1, height | 0)],
+          size: [w, h],
+          mipLevelCount,
           format: fmt,
           usage,
         });
         const id = self.allocId();
-        self.textures.set(id, { tex, view: tex.createView() });
+        self.textures.set(id, { tex, view: tex.createView(), width: w, height: h, mipLevelCount });
         return id;
       },
 
-      three_host_create_sampler(linear, repeat) {
+      three_host_write_texture_rgba8(id, width, height, pixelsI32) {
+        const entry = self.textures.get(id | 0);
+        if (!entry) return;
+        const w0 = Math.max(1, width | 0);
+        const h0 = Math.max(1, height | 0);
+        const srcI32 = pixelsI32 instanceof Int32Array ? pixelsI32 : new Int32Array(pixelsI32);
+        let curW = w0;
+        let curH = h0;
+        let cur = new Uint8Array(srcI32.buffer, srcI32.byteOffset, w0 * h0 * 4);
+        for (let level = 0; level < entry.mipLevelCount; level++) {
+          self.device.queue.writeTexture(
+            { texture: entry.tex, mipLevel: level },
+            cur,
+            { bytesPerRow: curW * 4, rowsPerImage: curH },
+            [curW, curH]
+          );
+          if (level + 1 >= entry.mipLevelCount) break;
+          const nw = Math.max(1, curW >> 1);
+          const nh = Math.max(1, curH >> 1);
+          const next = new Uint8Array(nw * nh * 4);
+          for (let y = 0; y < nh; y++) {
+            const sy0 = (y * 2) % curH;
+            const sy1 = (sy0 + 1) % curH;
+            for (let x = 0; x < nw; x++) {
+              const sx0 = (x * 2) % curW;
+              const sx1 = (sx0 + 1) % curW;
+              const i00 = (sy0 * curW + sx0) * 4;
+              const i10 = (sy0 * curW + sx1) * 4;
+              const i01 = (sy1 * curW + sx0) * 4;
+              const i11 = (sy1 * curW + sx1) * 4;
+              const d = (y * nw + x) * 4;
+              next[d + 0] = (cur[i00 + 0] + cur[i10 + 0] + cur[i01 + 0] + cur[i11 + 0] + 2) >> 2;
+              next[d + 1] = (cur[i00 + 1] + cur[i10 + 1] + cur[i01 + 1] + cur[i11 + 1] + 2) >> 2;
+              next[d + 2] = (cur[i00 + 2] + cur[i10 + 2] + cur[i01 + 2] + cur[i11 + 2] + 2) >> 2;
+              next[d + 3] = (cur[i00 + 3] + cur[i10 + 3] + cur[i01 + 3] + cur[i11 + 3] + 2) >> 2;
+            }
+          }
+          cur = next;
+          curW = nw;
+          curH = nh;
+        }
+      },
+
+      three_host_create_sampler(linearOrAniso, repeat) {
         const mode = repeat ? "repeat" : "clamp-to-edge";
-        const filter = linear ? "linear" : "nearest";
+        const lv = linearOrAniso | 0;
+        const filter = lv > 0 ? "linear" : "nearest";
+        const maxAnisotropy = lv > 1 ? Math.min(16, lv) : 1;
         const smp = self.device.createSampler({
           magFilter: filter,
           minFilter: filter,
           mipmapFilter: filter,
           addressModeU: mode,
           addressModeV: mode,
+          maxAnisotropy,
         });
         const id = self.allocId();
         self.samplers.set(id, smp);
@@ -516,6 +574,7 @@ export class ThreeWebGpuHost {
         if (s === 1 && self.assetProxyVerts && i >= 0 && i < self.assetProxyVerts.length) return self.assetProxyVerts[i];
         if (s === 2 && self.assetPoseMeta && i >= 0 && i < self.assetPoseMeta.length) return self.assetPoseMeta[i];
         if (s === 3 && self.assetPoseProxyPos && i >= 0 && i < self.assetPoseProxyPos.length) return self.assetPoseProxyPos[i];
+        if (s === 4 && self.assetStudioVerts && i >= 0 && i < self.assetStudioVerts.length) return self.assetStudioVerts[i];
         return 0.0;
       },
 
@@ -523,6 +582,7 @@ export class ThreeWebGpuHost {
         const s = section | 0;
         const i = index | 0;
         if (s === 0 && self.assetProxyIdx && i >= 0 && i < self.assetProxyIdx.length) return self.assetProxyIdx[i] | 0;
+        if (s === 1 && self.assetStudioIdx && i >= 0 && i < self.assetStudioIdx.length) return self.assetStudioIdx[i] | 0;
         return 0;
       },
     };

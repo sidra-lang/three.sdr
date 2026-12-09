@@ -119,11 +119,28 @@ pub data BindEntry {
 // Pluggable GpuHost Bridge (WebGPU in Browser / Headless Mock in `sidra test`)
 // ============================================================================
 
+pub data FilterMode : Eq {
+    FilterNearest,
+    FilterLinear,
+}
+
+pub data WrapMode : Eq {
+    WrapClamp,
+    WrapRepeat,
+}
+
+pub data SamplerDesc {
+    filter: FilterMode,
+    wrap: WrapMode,
+    anisotropy: Int,
+}
+
 pub data GpuHost {
     createBuffer: (Int32, Int32) -> Int32,
     writeBufferF32: (Int32, Int32, MutArray Float32, Int32) -> Void,
     writeBufferI32: (Int32, Int32, MutArray Int32, Int32) -> Void,
     createTexture2D: (Int32, Int32, Int32, Int32) -> Int32,
+    writeTextureRgba8: (Int32, Int32, Int32, MutArray Int32) -> Void,
     createSampler: (Int32, Int32) -> Int32,
     createRenderPipeline: (String, String, String, String, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
     createComputePipeline: (String, String, String) -> Int32,
@@ -178,8 +195,34 @@ pub def gpuWriteBufferI32(host: GpuHost, BufferId(id): BufferId, byteOffset: Int
 pub def gpuCreateTexture2D(host: GpuHost, width: Int, height: Int, fmt: TexFormat, storage: Bool): TextureId =
     TextureId(host.createTexture2D(intToI32(width), intToI32(height), texFormatCode(fmt), if (storage) 1i32 else 0i32))
 
+/// Create an RGBA8 2D texture (optionally hardware-mipmapped) and upload packed `0xAABBGGRR` pixels.
+pub def gpuCreateTextureRgba8(host: GpuHost, width: Int, height: Int, pixels: MutArray Int32, mipmapped: Bool): TextureId = {
+    let flags = if (mipmapped) 2i32 else 0i32;
+    let id = host.createTexture2D(intToI32(width), intToI32(height), texFormatCode(TexRgba8Unorm), flags);
+    host.writeTextureRgba8(id, intToI32(width), intToI32(height), pixels);
+    TextureId(id)
+}
+
+pub def gpuWriteTextureRgba8(host: GpuHost, TextureId(id): TextureId, width: Int, height: Int, pixels: MutArray Int32): Void =
+    host.writeTextureRgba8(id, intToI32(width), intToI32(height), pixels)
+
 pub def gpuCreateSampler(host: GpuHost, linear: Bool, repeat: Bool): SamplerId =
     SamplerId(host.createSampler(if (linear) 1i32 else 0i32, if (repeat) 1i32 else 0i32))
+
+pub def gpuCreateSamplerDesc(host: GpuHost, d: SamplerDesc): SamplerId = {
+    let mode = match d.filter {
+        FilterNearest -> 0i32,
+        FilterLinear -> {
+            let a = if (d.anisotropy < 1) 1 else if (d.anisotropy > 16) 16 else d.anisotropy;
+            intToI32(a)
+        },
+    };
+    let rep = match d.wrap {
+        WrapClamp -> 0i32,
+        WrapRepeat -> 1i32,
+    };
+    SamplerId(host.createSampler(mode, rep))
+}
 
 pub def gpuCreateRenderPipeline(host: GpuHost, d: RenderPipelineDesc): RenderPipelineId =
     RenderPipelineId(host.createRenderPipeline(
@@ -349,6 +392,76 @@ pub def gpuAssetProxyMesh(host: GpuHost, vertCount: Int, idxCount: Int): MeshDat
     m
 }
 
+/// Extract a decimated raycast proxy mesh from a structured `(cols+1) x (rows+1)` grid slice
+/// inside the preloaded studio asset (`section 4`), 100% in pure Sidra for `meshRaycast`.
+pub def gpuAssetGridProxy(
+    host: GpuHost,
+    vertOffset: Int,
+    cols: Int,
+    rows: Int,
+    stepU: Int,
+    stepV: Int
+): MeshData = {
+    let su = if (stepU < 1) 1 else stepU;
+    let sv = if (stepV < 1) 1 else stepV;
+    let nu = cols / su;
+    let nv = rows / sv;
+    let vCount = (nu + 1) * (nv + 1);
+    let iCount = nu * nv * 6;
+    let verts: MutArray Float32 = arrayNewZeroed(vCount * 12);
+    let indices: MutArray Int32 = arrayNewZeroed(iCount);
+    let stride = cols + 1;
+    let j = cell 0;
+    while (@j <= nv) {
+        let srcRow = if (@j == nv) rows else @j * sv;
+        let i = cell 0;
+        while (@i <= nu) {
+            let srcCol = if (@i == nu) cols else @i * su;
+            let srcVid = vertOffset + srcRow * stride + srcCol;
+            let srcBase = srcVid * 12;
+            let dstBase = (@j * (nu + 1) + @i) * 12;
+            arraySet(verts, dstBase + 0, host.assetF32(4i32, intToI32(srcBase + 0)));
+            arraySet(verts, dstBase + 1, host.assetF32(4i32, intToI32(srcBase + 1)));
+            arraySet(verts, dstBase + 2, host.assetF32(4i32, intToI32(srcBase + 2)));
+            arraySet(verts, dstBase + 3, host.assetF32(4i32, intToI32(srcBase + 3)));
+            arraySet(verts, dstBase + 4, host.assetF32(4i32, intToI32(srcBase + 4)));
+            arraySet(verts, dstBase + 5, host.assetF32(4i32, intToI32(srcBase + 5)));
+            arraySet(verts, dstBase + 6, host.assetF32(4i32, intToI32(srcBase + 6)));
+            arraySet(verts, dstBase + 7, host.assetF32(4i32, intToI32(srcBase + 7)));
+            arraySet(verts, dstBase + 11, 1.0f32);
+            i <- @i + 1
+        };
+        j <- @j + 1
+    };
+    let outIdx = cell 0;
+    let r = cell 0;
+    while (@r < nv) {
+        let c = cell 0;
+        while (@c < nu) {
+            let a = @r * (nu + 1) + @c;
+            let b = a + 1;
+            let d = a + (nu + 1);
+            let e = d + 1;
+            let k = @outIdx;
+            arraySet(indices, k + 0, intToI32(a));
+            arraySet(indices, k + 1, intToI32(b));
+            arraySet(indices, k + 2, intToI32(e));
+            arraySet(indices, k + 3, intToI32(a));
+            arraySet(indices, k + 4, intToI32(e));
+            arraySet(indices, k + 5, intToI32(d));
+            outIdx <- k + 6;
+            c <- @c + 1
+        };
+        r <- @r + 1
+    };
+    MeshData {
+        verts: verts,
+        indices: indices,
+        vertexCount: vCount,
+        indexCount: iCount,
+    }
+}
+
 // ============================================================================
 // Headless Telemetry Host (for 100% pure-Sidra `sidra test` without a browser)
 // ============================================================================
@@ -384,6 +497,7 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
         writeBufferF32: (_id, _off, _d, _n) -> (),
         writeBufferI32: (_id, _off, _d, _n) -> (),
         createTexture2D: (_w, _h, _fmt, _st) -> { stats.textures <- @(stats.textures) + 1; alloc() },
+        writeTextureRgba8: (_id, _w, _h, _px) -> (),
         createSampler: (_lin, _rep) -> alloc(),
         createRenderPipeline: (_l, _w, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
         createComputePipeline: (_l, _w, _e) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
