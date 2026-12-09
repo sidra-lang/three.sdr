@@ -79,6 +79,7 @@ pub data GridClothStepParams {
     poseTo: Int,
     poseAlpha: Float,
     calmFactor: Float,
+    settleCrease: Float,
 }
 
 pub data GridClothSim {
@@ -388,11 +389,12 @@ def buildStepKernel(
         let pAy = (goalY - cy) * pStiff;
         let pAz = (goalZ - cz) * pStiff;
 
-        // 4. Heavy damped semi-implicit prediction + anisotropic aerodynamic air drag along cloth normal
-        //    (gives lifted pleated wool a smooth, weighty gliding pendulum fall instead of dropping like a rock!)
+        // 4. Heavy overdamped semi-implicit prediction + strong aerodynamic normal air drag
+        //    (traps an air cushion under lifted pleated wool so released cloth glides smoothly down over ~0.5s
+        //    under pure gravity with ZERO rubber-band snap or bounce!)
         let sdt = kClampF(dt, f32(0.001), f32(0.010));
         let vDotN = vx * cnx + vy * cny + vz * cnz;
-        let airDrag = f32(4.5) * freeW * (f32(1.0) - pAct * f32(0.65));
+        let airDrag = f32(16.0) * freeW * (f32(1.0) - pAct * f32(0.80));
         let dragAx = -cnx * vDotN * airDrag;
         let dragAy = -cny * vDotN * airDrag;
         let dragAz = -cnz * vDotN * airDrag;
@@ -620,6 +622,7 @@ def buildBendApplyKernel(
         let poseB  = paramI32(0);
         let pAlpha = f32(1.0);
         let pAct   = f32(0.0);
+        let settleC = f32(0.0);
 
         let tid = threadId();
         let row = tid / i32(stride);
@@ -684,25 +687,26 @@ def buildBendApplyKernel(
         let flatLeft  = selectF(k >=~ i32(9), f32(1.0), f32(0.0));
         let flatRight = selectF(k >=~ i32(7), selectF(k <=~ i32(9), f32(1.0), f32(0.0)), f32(0.0));
 
-        // Heavy 420gsm pressed wool board rigidity (broad smooth heavy-cloth bending, zero thin crinkles!)
-        let wShear = f32(0.75) + selectF(k >=~ i32(7), f32(0.60), f32(0.0));
+        // Natural supple wool bending (NO fiberglass whip-back spring at the hip bend!)
+        let wShear = f32(0.55) + selectF(k >=~ i32(7), f32(0.45), f32(0.0));
         let wUL = wShear * hasU;
         let wUR = wShear * hasU;
         let wDL = wShear * hasD;
         let wDR = wShear * hasD;
-        let wU2 = f32(2.40) * hasU2;
-        let wD2 = f32(2.00) * hasD2;
-        let wU3 = f32(1.45) * hasU3;
-        let wD3 = f32(1.25) * hasD3;
+        let wU2 = f32(0.65) * hasU2;
+        let wD2 = f32(0.55) * hasD2;
+        let wU3 = f32(0.28) * hasU3;
+        let wD3 = f32(0.24) * hasD3;
 
         let restL2 = kNorm3(rL2 - r);
         let restR2 = kNorm3(rR2 - r);
         let curL2  = kNorm3(pL2 - p) + f32(1.0e-6);
         let curR2  = kNorm3(pR2 - p) + f32(1.0e-6);
-        // On release (`pAct == 0`), keep pleats gently relaxed so they breathe naturally under gravity instead of vacuum-gluing shut!
-        let creaseCloseW = selectF(pAct >~ f32(0.5), f32(0.75), f32(0.26));
-        let wL2 = selectF(curL2 >~ restL2, f32(0.24) + flatLeft * f32(1.35),  creaseCloseW + flatLeft * f32(0.65));
-        let wR2 = selectF(curR2 >~ restR2, f32(0.24) + flatRight * f32(1.35), creaseCloseW + flatRight * f32(0.65));
+        // Constant soft crease hinges (ZERO sudden stiffness jump on release -> ZERO rubber-band snap!)
+        let creaseOpenW  = f32(0.08) + f32(0.08) * settleC;
+        let creaseCloseW = f32(0.16);
+        let wL2 = selectF(curL2 >~ restL2, creaseOpenW + flatLeft * f32(1.05),  creaseCloseW + flatLeft * f32(0.55));
+        let wR2 = selectF(curR2 >~ restR2, creaseOpenW + flatRight * f32(1.05), creaseCloseW + flatRight * f32(0.55));
 
         let colP12Early = kWrapCol(col - i32(12), cols);
         let colN12Early = kWrapCol(col + i32(12), cols);
@@ -711,10 +715,10 @@ def buildBendApplyKernel(
         let rP12Early   = readRest(row, colP12Early);
         let rN12Early   = readRest(row, colN12Early);
 
-        // Gentle intrinsic pleat-to-pleat pitch guidance (loose enough for natural gravity fan-out,
-        // prevents V-gaps & dark inner-fold slits without sucking pleats tight or fighting body curves!)
-        let isCrest = selectF(k ==~ i32(0), f32(1.0), f32(0.26));
-        let wPleatPitch = selectF(pAct >~ f32(0.5), f32(0.04), f32(0.32)) * isCrest;
+        // ZERO horizontal rubber-band yank during drag or free fall (`0.025`), gently tidying settled pleats
+        // ONLY after the skirt has already fallen naturally under gravity (`settleC`: 0.55s -> 1.55s)!
+        let isCrest = selectF(k ==~ i32(0), f32(1.0), f32(0.22));
+        let wPleatPitch = (f32(0.025) + f32(0.16) * settleC) * isCrest;
 
         let wSum = wUL + wUR + wDL + wDR + wU2 + wD2 + wU3 + wD3 + wL2 + wR2 + wPleatPitch * f32(2.0) + f32(1.0e-5);
 
@@ -731,18 +735,16 @@ def buildBendApplyKernel(
         let cP12 = kDistProj(p, pP12Early, kNorm3(rP12Early - r), wPleatPitch);
         let cN12 = kDistProj(p, pN12Early, kNorm3(rN12Early - r), wPleatPitch);
 
-        let corrShear = kClampStep((cUL + cUR + cDL + cDR + cU2 + cD2 + cU3 + cD3 + cL2 + cR2 + cP12 + cN12) * (f32(0.46) / wSum), f32(0.015));
+        let corrShear = kClampStep((cUL + cUR + cDL + cDR + cU2 + cD2 + cU3 + cD3 + cL2 + cR2 + cP12 + cN12) * (f32(0.38) / wSum), f32(0.012));
 
-        // Strictly dissipative interior vertical Laplacian smoothing:
-        //   - Tangential/vertical component stays active across the entire skirt so vertical knife pleats
-        //     straighten cleanly left-right after ANY drag (zero lingering mid-skirt S-bends!).
-        //   - Radial (in-out) component fades out over the curved belly/glute zone so cloth wraps roundly
-        //     around lower abdomen & glutes without ever flattening or fighting the body collider!
+        // Gentle constant interior vertical Laplacian smoothing (NO sudden release jump -> NO whip-back!):
+        //   - Tangential/vertical component keeps vertical knife pleats clean across the full skirt.
+        //   - Radial component fades out over the curved belly/glute zone.
         let hasMid1 = hasU * hasD;
         let hasMid2 = hasU2 * hasD2;
         let mid1Delta = ((pU + pD) * f32(0.5) - p) * hasMid1;
         let mid2Delta = ((pU2 + pD2) * f32(0.5) - p) * hasMid2;
-        let lapRaw = mid1Delta * f32(0.32) + mid2Delta * f32(0.18);
+        let lapRaw = mid1Delta * f32(0.09) + mid2Delta * f32(0.05);
         let czCant = f32(envCenterZ());
         let rCant = kSqrt(p.x * p.x + (p.z - czCant) * (p.z - czCant) + f32(1.0e-8));
         let rxC = p.x / rCant;
@@ -751,8 +753,8 @@ def buildBendApplyKernel(
         let lowerFree = f32(1.0) - kSmoothstep(f32(0.38), f32(0.74), vFrac);
         let radDrop = (f32(1.0) - lowerFree) * lapRad;
         let lapKeep = kVec3(lapRaw.x - rxC * radDrop, lapRaw.y, lapRaw.z - rzC * radDrop);
-        let dragSoft = selectF(pAct >~ f32(0.5), f32(0.45), f32(1.0));
-        let cantCorr = kClampStep(lapKeep * dragSoft, f32(0.006));
+        // Ultra-soft during free fall (`settleC == 0`), gently tidying residual lateral pleat curve once landed
+        let cantCorr = kClampStep(lapKeep * (f32(1.0) + f32(1.4) * settleC), f32(0.004));
         let pBend = kVec3(
             p.x + (corrShear.x + cantCorr.x) * freeW,
             p.y + (corrShear.y + cantCorr.y) * freeW,
@@ -996,11 +998,11 @@ def buildVelSyncKernel(spec: GridClothSpec, liveBuf: WgBuf, prevPosBuf: WgBuf, v
         let sdt = kClampF(dt, f32(0.001), f32(0.010));
         let invDt = f32(1.0) / sdt;
         let isActive = selectF(pAct >~ f32(0.5), f32(1.0), selectF(wStr >~ f32(0.001), f32(1.0), f32(0.0)));
-        let idleRetain = f32(0.89) * (f32(1.0) - calm * f32(0.55));
-        let retain = idleRetain + (f32(0.965) - idleRetain) * isActive;
-        let vx0 = kClampF((p.x - (hPrev @ (v3 + i32(0)))) * invDt, f32(-2.0), f32(2.0)) * freeW * retain;
-        let vy0 = kClampF((p.y - (hPrev @ (v3 + i32(1)))) * invDt, f32(-2.0), f32(2.0)) * freeW * retain;
-        let vz0 = kClampF((p.z - (hPrev @ (v3 + i32(2)))) * invDt, f32(-2.0), f32(2.0)) * freeW * retain;
+        let idleRetain = f32(0.84) * (f32(1.0) - calm * f32(0.50));
+        let retain = idleRetain + (f32(0.955) - idleRetain) * isActive;
+        let vx0 = kClampF((p.x - (hPrev @ (v3 + i32(0)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
+        let vy0 = kClampF((p.y - (hPrev @ (v3 + i32(1)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
+        let vz0 = kClampF((p.z - (hPrev @ (v3 + i32(2)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
         let spd = kSqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0 + f32(1.0e-10));
         let sleepLo = f32(0.016) + calm * f32(0.060);
         let sleepHi = f32(0.055) + calm * f32(0.110);
@@ -1411,6 +1413,7 @@ pub def gridClothStep(host: GpuHost, sim: GridClothSim, p: GridClothStepParams):
     wgSetScalarI32(sim.bendApplyKernel, 1, p.poseTo);
     wgSetScalarF32(sim.bendApplyKernel, 2, p.poseAlpha);
     wgSetScalarF32(sim.bendApplyKernel, 3, if (p.pinch.active) 1.0 else 0.0);
+    wgSetScalarF32(sim.bendApplyKernel, 4, p.settleCrease);
     wgSetScalarF32(sim.velSyncKernel, 0, subDt);
     wgSetScalarF32(sim.velSyncKernel, 1, if (p.pinch.active) 1.0 else 0.0);
     wgSetScalarF32(sim.velSyncKernel, 2, p.wind.strength);
