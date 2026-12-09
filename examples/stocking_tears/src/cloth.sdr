@@ -733,19 +733,26 @@ def buildBendApplyKernel(
 
         let corrShear = kClampStep((cUL + cUR + cDL + cDR + cU2 + cD2 + cU3 + cD3 + cL2 + cR2 + cP12 + cN12) * (f32(0.46) / wSum), f32(0.015));
 
-        // Strictly dissipative interior vertical Laplacian smoothing ONLY on the lower free hanging skirt:
-        // Faded out over the curved belly/glute zone so cloth wraps roundly around belly & glutes instead of
-        // flattening into a plane or fighting the body collider!
+        // Strictly dissipative interior vertical Laplacian smoothing:
+        //   - Tangential/vertical component stays active across the entire skirt so vertical knife pleats
+        //     straighten cleanly left-right after ANY drag (zero lingering mid-skirt S-bends!).
+        //   - Radial (in-out) component fades out over the curved belly/glute zone so cloth wraps roundly
+        //     around lower abdomen & glutes without ever flattening or fighting the body collider!
         let hasMid1 = hasU * hasD;
         let hasMid2 = hasU2 * hasD2;
         let mid1Delta = ((pU + pD) * f32(0.5) - p) * hasMid1;
         let mid2Delta = ((pU2 + pD2) * f32(0.5) - p) * hasMid2;
+        let lapRaw = mid1Delta * f32(0.32) + mid2Delta * f32(0.18);
+        let czCant = f32(envCenterZ());
+        let rCant = kSqrt(p.x * p.x + (p.z - czCant) * (p.z - czCant) + f32(1.0e-8));
+        let rxC = p.x / rCant;
+        let rzC = (p.z - czCant) / rCant;
+        let lapRad = lapRaw.x * rxC + lapRaw.z * rzC;
         let lowerFree = f32(1.0) - kSmoothstep(f32(0.38), f32(0.74), vFrac);
-        let dragSoft = selectF(pAct >~ f32(0.5), f32(0.45), f32(1.0)) * lowerFree;
-        let cantCorr = kClampStep(
-            (mid1Delta * f32(0.24) + mid2Delta * f32(0.14)) * dragSoft,
-            f32(0.005)
-        );
+        let radDrop = (f32(1.0) - lowerFree) * lapRad;
+        let lapKeep = kVec3(lapRaw.x - rxC * radDrop, lapRaw.y, lapRaw.z - rzC * radDrop);
+        let dragSoft = selectF(pAct >~ f32(0.5), f32(0.45), f32(1.0));
+        let cantCorr = kClampStep(lapKeep * dragSoft, f32(0.006));
         let pBend = kVec3(
             p.x + (corrShear.x + cantCorr.x) * freeW,
             p.y + (corrShear.y + cantCorr.y) * freeW,
@@ -939,9 +946,9 @@ def buildBendApplyKernel(
         let openRatio = lChordLen / rChordLen;
         let unfoldFade = f32(1.0) - f32(0.76) * kSmoothstep(f32(1.06), f32(1.85), openRatio);
         let curH = kDot3(pSelf - pMid, eN);
-        let innerOver  = kMaxF(curH - (hLocal + f32(0.0002)), f32(0.0)) * isInnerLayer;
-        let outerUnder = kMaxF((hLocal - f32(0.0003)) - curH, f32(0.0)) * (f32(1.0) - isInnerLayer) * isInterior;
-        let hTotal = kClampF((outerUnder - innerOver) * f32(0.88) * unfoldFade * freeW, f32(-0.012), f32(0.012));
+        let innerOver  = kMaxF(curH - (hLocal + f32(0.0005)), f32(0.0)) * isInnerLayer;
+        let outerUnder = kMaxF((hLocal - f32(0.0006)) - curH, f32(0.0)) * (f32(1.0) - isInnerLayer) * isInterior;
+        let hTotal = kClampF((outerUnder - innerOver) * f32(0.85) * unfoldFade * freeW, f32(-0.012), f32(0.012));
         let pMoved = kVec3(pSelf.x + eN.x * hTotal, pSelf.y + eN.y * hTotal, pSelf.z + eN.z * hTotal);
 
         // Enforce strict zero-stretch warp LRA (`1.001`) & exact body collision (keep `hPrev` 100% immutable!)
