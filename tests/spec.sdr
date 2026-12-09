@@ -22,12 +22,7 @@ use three.gpu.{
     gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBufferAsWgBuf, gpuDispatchKernel,
     gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh
 }
-use three.texture.{packRgba8, texWoolFlannel, texNylonKnit, texSkinMicroGrain, gpuUploadTexImage}
-use three.cloth.{
-    ClothDrape, clothDrapeIdentity,
-    GridClothSpec, ClothPinch, ClothWind, ClothCapsule, GridClothStepParams,
-    clothHemBins, clothPinchNone, clothWindCalm, gridClothCreate, gridClothStep, gridClothReset
-}
+use three.texture.{packRgba8, texGenerate, tileValueNoise, tileFbm, gpuUploadTexImage}
 
 def gFailed: Cell Int = cell 0
 
@@ -128,66 +123,28 @@ def main(): Void = {
         && strContains(kCloth.wgsl, "@compute @workgroup_size(64, 1, 1)");
     check("L0+L1 GpuHost + zero-copy kernel.webgpu Compute-to-Render pipeline", interopOk);
 
-    // 6. Pure-Sidra Procedural Textile Synthesis (`three.texture`) + SamplerDesc Upload
-    let wool = texWoolFlannel(32);
-    let knit = texNylonKnit(32);
-    let skin = texSkinMicroGrain(32);
+    // 6. Generic Pure-Sidra Procedural Texture Combinators (`three.texture`) + SamplerDesc Upload
+    let procImg = texGenerate(32, 32, (u, v) -> {
+        let f = tileFbm(u, v, 4, 4, 17);
+        let n = tileValueNoise(u, v, 8, 8, 53);
+        vec4(f, n, 0.5, 1.0)
+    });
     let packed = packRgba8(1.0, 0.5, 0.0, 1.0);
-    let texOk = wool.width == 32 && wool.height == 32 && arrayLen(wool.pixels) == 1024
-        && knit.width == 32 && arrayLen(knit.pixels) == 1024
-        && skin.width == 32 && arrayLen(skin.pixels) == 1024
-        && packed != 0i32;
-    check("three.texture synthesizes seamless wool, nylon knit & skin micro-grain tiles", texOk);
+    // Verify exact integer-periodic continuity across tile boundary u=0 vs u=1 and v=0 vs v=1
+    let seamU = approx(tileFbm(0.0, 0.37, 4, 4, 17), tileFbm(1.0, 0.37, 4, 4, 17), 1.0e-6);
+    let seamV = approx(tileFbm(0.61, 0.0, 4, 4, 17), tileFbm(0.61, 1.0, 4, 4, 17), 1.0e-6);
+    let texOk = procImg.width == 32 && procImg.height == 32 && arrayLen(procImg.pixels) == 1024
+        && packed != 0i32 && seamU && seamV;
+    check("three.texture generic texGenerate & integer-periodic tileFbm seam continuity", texOk);
 
-    let woolTid = gpuUploadTexImage(host, wool, true);
+    let tid = gpuUploadTexImage(host, procImg, true);
     let sampId = gpuCreateSamplerDesc(host, SamplerDesc {
         filter: FilterLinear,
         wrap: WrapRepeat,
         anisotropy: 8,
     });
-    let texBindOk = textureRawId(woolTid) > 0i32 && samplerRawId(sampId) > 0i32 && @(stats.textures) == 1;
+    let texBindOk = textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32 && @(stats.textures) == 1;
     check("gpuUploadTexImage & SamplerDesc register mipmapped texture and aniso sampler", texBindOk);
-
-    // 7. Reusable Structured-Grid GPU Cloth Solver (`three.cloth`)
-    let clothSpec = GridClothSpec {
-        cols: 12,
-        rows: 4,
-        vertOffset: 0,
-        liningOffset: -1,
-        liningThickness: 0.0025,
-        periodicU: true,
-        pinTopFrac: 0.2,
-        restStiffness: 16.0,
-        gravity: -1.4,
-        damping: 5.5,
-        hemCenterZ: 0.0,
-        hemAzimuthOffset: 0.0,
-        drape: clothDrapeIdentity(),
-    };
-    let gridVerts = (clothSpec.cols + 1) * (clothSpec.rows + 1);
-    let liveClothBuf = gpuCreateBuffer(host, gridVerts * 48, bufStorage());
-    let restClothBuf = gpuCreateBuffer(host, gridVerts * 48, bufStorage());
-    let clothSim = gridClothCreate(host, clothSpec, liveClothBuf, restClothBuf, gridVerts);
-    let prevDispatches = @(stats.kernelDispatches);
-    let capL = ClothCapsule { a: vec3(-0.06, 0.76, 0.0), b: vec3(-0.05, 0.44, 0.0), rx: 0.06, rz: 0.08 };
-    let capR = ClothCapsule { a: vec3( 0.06, 0.76, 0.0), b: vec3( 0.05, 0.44, 0.0), rx: 0.06, rz: 0.08 };
-    gridClothStep(host, clothSim, GridClothStepParams {
-        dt: 0.016,
-        pinch: clothPinchNone(),
-        wind: clothWindCalm(0.5),
-        leftLeg: capL,
-        rightLeg: capR,
-    });
-    let stepDispatches = @(stats.kernelDispatches) - prevDispatches;
-    gridClothReset(host, clothSim);
-    let resetDispatches = @(stats.kernelDispatches) - prevDispatches - stepDispatches;
-    let clothOk = clothSim.vertCount == gridVerts
-        && clothHemBins() == 192
-        && stepDispatches == 6
-        && resetDispatches == 3
-        && strContains(clothSim.stepKernel.wgsl, "@compute @workgroup_size(64, 1, 1)")
-        && strContains(clothSim.hemKernel.wgsl, "@compute @workgroup_size(64, 1, 1)");
-    check("three.cloth compiles & dispatches Verlet + 3x XPBD + normals + hem-shadow kernels", clothOk);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

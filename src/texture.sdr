@@ -1,14 +1,14 @@
-// Pure-Sidra Procedural Seamless Texture Synthesis (`three.texture`).
+// Pure-Sidra Generic Seamless Procedural Texture Synthesis (`three.texture`).
 //
-// Zero FFI: generates tileable RGBA8 micro-detail textures (brushed wool flannel,
-// 20D nylon interlock knit, dermal micro-grain) in pure Sidra and uploads them
-// through `three.gpu.gpuCreateTextureRgba8` with hardware mipmaps + anisotropic filtering.
+// Zero FFI: provides composable procedural RGBA8 texture synthesis primitives
+// (`TexImage`, `packRgba8`, higher-order `texGenerate`, seamless integer-periodic
+// `tileValueNoise` / `tileFbm`, and `gpuUploadTexImage`) for any `three.sdr` app.
 
-use std.math.{sin, cos, exp, floor, abs, sqrt}
-use three.math.{Vec4, vec4, clampF, pi}
+use std.math.{sin, floor}
+use three.math.{Vec4, clampF}
 use three.gpu.{GpuHost, TextureId, gpuCreateTextureRgba8}
 
-/// Immutable-style CPU RGBA8 image buffer (`0xAABBGGRR` packed little-endian per pixel).
+/// CPU RGBA8 image buffer (`0xAABBGGRR` packed little-endian per pixel).
 pub data TexImage {
     width: Int,
     height: Int,
@@ -101,84 +101,4 @@ pub def tileFbm(u: Float, v: Float, basePx: Int, basePy: Int, seed: Int): Float 
     let n2 = tileValueNoise(u, v, basePx * 4, basePy * 4, seed + 53);
     let n3 = tileValueNoise(u, v, basePx * 8, basePy * 8, seed + 109);
     n0 * 0.50 + n1 * 0.26 + n2 * 0.15 + n3 * 0.09
-}
-
-// ============================================================================
-// Physically-Motivated Seamless Textile & Surface Synthesizers
-// ============================================================================
-
-/// Brushed charcoal wool flannel tile (`R`: yarn marl & loft, `G`: fiber elevation for
-/// tangent normal slope, `B`: raised pale grazing nap tips, `A`: diagonal 2/2 serge twill).
-pub def texWoolFlannel(size: Int): TexImage = {
-    let tau = 2.0 * pi();
-    texGenerate(size, size, (u, v) -> {
-        let marlBroad = tileFbm(u, v, 6, 6, 11);
-        // Slightly stretched brushed wool fibers running along warp & subtle diagonal twill
-        let fiberA = tileFbm(u, v, 16, 32, 37);
-        let fiberB = tileFbm(u, v, 32, 16, 73);
-        let micro = tileValueNoise(u, v, 64, 64, 131);
-
-        // Authentic 2/2 diagonal school-skirt wool serge twill
-        let diag = (u * 16.0 + v * 16.0);
-        let twillWave = 0.5 + 0.5 * sin(diag * tau + (fiberA - 0.5) * 1.4);
-        let warp = 0.5 + 0.5 * sin(u * 32.0 * tau);
-        let weft = 0.5 + 0.5 * sin(v * 32.0 * tau);
-        let twill = twillWave * 0.62 + (warp * 0.5 + weft * 0.5) * 0.38;
-
-        let marl = clampF(marlBroad * 0.45 + fiberA * 0.32 + fiberB * 0.23, 0.0, 1.0);
-        let height = clampF(twill * 0.46 + fiberA * 0.28 + micro * 0.26, 0.0, 1.0);
-        // Raised pale wool fuzz / nap tips (high-passed tuft sparkle on grazing angles)
-        let rawNap = (micro * 0.60 + fiberB * 0.40) - 0.52;
-        let nap = clampF(rawNap * 2.6, 0.0, 1.0);
-
-        vec4(marl, height, nap, twill)
-    })
-}
-
-/// 20D sheer nylon interlock knit tile (`R`: yarn loop coverage with open micro-pores,
-/// `G`: vertical wale rib phase, `B`: course loop height, `A`: fine organic yarn slub).
-pub def texNylonKnit(size: Int): TexImage = {
-    let tau = 2.0 * pi();
-    texGenerate(size, size, (u, v) -> {
-        // 8 wales x 12 courses per seamless tile
-        let wales = 8.0;
-        let courses = 12.0;
-        let fx = u * wales;
-        let fy = v * courses;
-        let cx = fx - floor(fx);
-        let cy = fy - floor(fy);
-
-        // Classic V-shaped knit loop arms converging toward stitch crown
-        let needle = abs(cx - 0.5);
-        let yarnPath = 0.11 + 0.26 * sin(cy * pi());
-        let dStrand = abs(needle - yarnPath);
-        let loopStrand = exp(-((dStrand / 0.105) * (dStrand / 0.105)));
-
-        // Interlocking sinker bridge across course boundary
-        let sinkerY = if (cy < 0.5) cy else 1.0 - cy;
-        let sinker = exp(-((sinkerY / 0.14) * (sinkerY / 0.14))) * exp(-(((needle - 0.42) / 0.14) * ((needle - 0.42) / 0.14)));
-
-        let coverage = clampF(loopStrand * 0.92 + sinker * 0.58, 0.0, 1.0);
-        let waleRib = 0.5 + 0.5 * cos(fx * tau + 0.22 * sin(fy * tau));
-        let courseH = clampF(loopStrand * (0.45 + 0.55 * sin(cy * pi())), 0.0, 1.0);
-        let slub = tileFbm(u, v, 4, 24, 97);
-
-        vec4(coverage, waleRib, courseH, slub)
-    })
-}
-
-/// Seamless dermal micro-grain tile (`R/G`: tangent normal slope centered at 0.5,
-/// `B`: subtle organic perfusion warmth, `A`: micro-roughness).
-pub def texSkinMicroGrain(size: Int): TexImage = {
-    let eps = 1.0 / intToFloat(if (size < 4) 4 else size);
-    texGenerate(size, size, (u, v) -> {
-        let hC = tileFbm(u, v, 12, 12, 211) * 0.60 + tileValueNoise(u, v, 48, 48, 241) * 0.40;
-        let hR = tileFbm(u + eps, v, 12, 12, 211) * 0.60 + tileValueNoise(u + eps, v, 48, 48, 241) * 0.40;
-        let hU = tileFbm(u, v + eps, 12, 12, 211) * 0.60 + tileValueNoise(u, v + eps, 48, 48, 241) * 0.40;
-        let sx = clampF(0.5 + (hR - hC) * 2.4, 0.0, 1.0);
-        let sy = clampF(0.5 + (hU - hC) * 2.4, 0.0, 1.0);
-        let perfusion = tileFbm(u, v, 6, 6, 277);
-        let rough = clampF(0.35 + hC * 0.35, 0.0, 1.0);
-        vec4(sx, sy, perfusion, rough)
-    })
 }

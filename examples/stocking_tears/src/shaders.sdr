@@ -583,13 +583,16 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let d = inp.uv.y * 1.36;
   let w = max(fwidth(d) * 0.85, 0.0018);
   let uvYGrad = fwidth(inp.uv.y);
-  let woolUv = inp.uv * vec2<f32>(38.0, 9.5);
+  let ribFw = fwidth(d);
+  // Multi-scale woven wool twill + yarn slub (readable at normal view distance, crisp up close!)
+  let woolUv = inp.uv * vec2<f32>(20.0, 5.2);
   let woolStep = vec2<f32>(1.0 / 128.0, 0.0);
   let woolStepV = vec2<f32>(0.0, 1.0 / 128.0);
   let woolC = textureSample(woolTex, texSampler, woolUv);
   let woolR = textureSample(woolTex, texSampler, woolUv + woolStep);
   let woolU = textureSample(woolTex, texSampler, woolUv + woolStepV);
-  let woolLoft = textureSample(woolTex, texSampler, woolUv * 0.35 + vec2<f32>(0.37, 0.21));
+  let woolMacro = textureSample(woolTex, texSampler, woolUv * 0.36 + vec2<f32>(0.17, 0.41));
+  let woolFine = textureSample(woolTex, texSampler, woolUv * 2.15 + vec2<f32>(0.63, 0.29));
   let skinMicro = textureSample(skinTex, texSampler, inp.uv * vec2<f32>(12.0, 5.0));
 
   var N = normalize(inp.worldNrm);
@@ -665,64 +668,86 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     isLining || isWaistband
   );
 
-  // Dynamic pleat-fold AO: darkens deep knife-pleat valleys, brightens as GPU cloth unfolds!
+  // Dynamic pleat-fold AO: broad soft textile shadow in deep knife-pleat valleys, relaxes as pleats unfold
   let unfold = clamp(inp.unfold, 0.0, 1.0);
   let pleatPhase = fract(inp.uv.x * 18.0);
-  let groove = exp(-sq((pleatPhase - 0.27) / 0.128)) + 0.24 * exp(-sq((pleatPhase - 0.43) / 0.14));
+  let groove = exp(-sq((pleatPhase - 0.27) / 0.165)) + 0.26 * exp(-sq((pleatPhase - 0.44) / 0.18));
   let pleatFade = 1.0 - smoothstep(0.76, 0.98, inp.uv.y);
-  let grooveAO = select(1.0 - 0.42 * groove * pleatFade * (1.0 - 0.58 * unfold), 0.78, isLining);
+  let grooveAO = select(1.0 - 0.36 * groove * pleatFade * (1.0 - 0.55 * unfold), 0.74, isLining);
 
-  // Tangent-space fine worsted wool twill micro-normal perturbation from mipmapped woolTex.g!
+  // Tangent-space woven worsted wool micro-normal perturbation (tactile yarn & brushed fiber relief!)
   let across = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), N) + vec3<f32>(0.0001, 0.0, 0.0));
   let along = normalize(cross(N, across));
-  let slopeU = woolR.g - woolC.g;
-  let slopeV = woolU.g - woolC.g;
-  let pile = select((1.0 - 0.52 * ribbon) * (1.0 - 0.20 * groove), 0.52, isLining);
-  let Nwool = normalize(N - pile * 0.56 * (slopeU * across + slopeV * along));
+  let slopeU = (woolR.g - woolC.g) + (woolFine.g - 0.5) * 0.18;
+  let slopeV = (woolU.g - woolC.g) + (woolMacro.g - 0.5) * 0.12;
+  let pile = select((1.0 - 0.45 * ribbon) * (1.0 - 0.16 * groove), 0.58, isLining);
+  let Nwool = normalize(N - pile * 0.92 * (slopeU * across + slopeV * along));
 
-  // Fine suiting worsted wool serge: crisp 2/2 diagonal twill + subtle heather marl (zero blotchy camo!)
-  let marl = (woolC.r - 0.50) * 0.42 + (woolLoft.r - 0.50) * 0.14;
-  let nap = woolC.b;
-  let twill = woolC.a;
+  // Readable heavy worsted wool serge weave: diagonal 2/2 twill + multi-ply yarn slub + brushed fuzz
+  let twill = woolC.a * 0.68 + woolFine.a * 0.32;
+  let yarnSlub = (woolC.r - 0.50) * 0.52 + (woolMacro.r - 0.50) * 0.28 + (woolFine.r - 0.50) * 0.22;
+  let nap = clamp(woolC.b * 0.65 + woolFine.b * 0.50, 0.0, 1.0);
 
-  let baseWool = select(vec3<f32>(0.105, 0.114, 0.132), vec3<f32>(0.088, 0.096, 0.114), isWaistband || isLining);
-  // Warm woven grosgrain ivory ribbons (fine woven rib texture, never flat white)
-  let baseRibbon = vec3<f32>(0.79, 0.772, 0.738) * (0.93 + 0.10 * twill);
+  // Deep navy-charcoal tailored wool dye (rich textile hue, never dead grey plastic!)
+  let baseWool = select(vec3<f32>(0.092, 0.102, 0.124), vec3<f32>(0.072, 0.080, 0.100), isWaistband || isLining);
+  // Real woven grosgrain ribbon: anti-aliased horizontal woven ribs + matte warm ivory cotton-poly
+  let ribAA = 1.0 - smoothstep(0.0012, 0.0055, ribFw);
+  let grosgrainRib = mix(0.5, 0.5 + 0.5 * sin(d * 1350.0), ribAA);
+  let baseRibbon = vec3<f32>(0.765, 0.742, 0.702) * (0.91 + 0.13 * grosgrainRib + 0.05 * (twill - 0.5));
   var dye = mix(baseWool, baseRibbon, ribbon);
 
   let pale = smoothstep(0.20, 0.75, dot(dye, vec3<f32>(0.24, 0.63, 0.13)));
-  var woolCol = dye * (1.0 + pile * (marl * mix(0.24, 0.07, pale) + (twill - 0.50) * mix(0.22, 0.08, pale)));
-  woolCol += vec3<f32>(0.022, 0.022, 0.024) * pile * (nap * 0.68 + max(twill - 0.55, 0.0) * 0.45) * (1.0 - 0.72 * pale);
+  var woolCol = dye * (1.0 + pile * (yarnSlub * mix(0.42, 0.10, pale) + (twill - 0.50) * mix(0.36, 0.11, pale)));
+  // Scattered pale wool fuzz fibers embedded in the brushed dark surface
+  woolCol += vec3<f32>(0.032, 0.033, 0.038) * pile * (nap * 0.75 + max(twill - 0.52, 0.0) * 0.55) * (1.0 - 0.75 * pale);
 
-  // Soft studio wool lighting + Charlie/velvet grazing wool fuzz halo along pleat ridges
-  let lambert = dot(Nwool, L);
-  let ndl = max((lambert + 0.24) / 1.24, 0.0);
-  let fillLit = max(dot(Nwool, Lfill) + 0.22, 0.0) * 0.24;
+  // Physically-based Oren-Nayar rough cloth diffuse (roughness sigma = 0.78 -> powdery matte wool, ZERO plastic!)
+  let ndlRaw = max(dot(Nwool, L), 0.0);
+  let ndvRaw = max(dot(Nwool, V), 0.0);
+  let lProj = L - Nwool * dot(Nwool, L);
+  let vProj = V - Nwool * dot(Nwool, V);
+  let cosPhi = dot(lProj, vProj) / max(length(lProj) * length(vProj), 0.0001);
+  let sinAlpha = sqrt(max(1.0 - min(ndlRaw, ndvRaw) * min(ndlRaw, ndvRaw), 0.0));
+  let tanBeta = sqrt(max(1.0 - max(ndlRaw, ndvRaw) * max(ndlRaw, ndvRaw), 0.0)) / max(max(ndlRaw, ndvRaw), 0.12);
+  let onA = 0.675; // 1 - 0.5 * sigma^2 / (sigma^2 + 0.33), sigma = 0.78
+  let onB = 0.392; // 0.45 * sigma^2 / (sigma^2 + 0.09)
+  let orenNayar = ndlRaw * (onA + onB * max(cosPhi, 0.0) * sinAlpha * tanBeta);
+  let wrapLit = max((dot(Nwool, L) + 0.28) / 1.28, 0.0);
+  let clothDiff = mix(wrapLit, orenNayar, 0.72);
+  let fillLit = max((dot(Nwool, Lfill) + 0.32) / 1.32, 0.0) * 0.26;
+
+  // Charlie / Ashikhmin-Velvet microfiber grazing fuzz halo (the #1 optical signature of real woven wool!)
   let facing = clamp(abs(dot(Nwool, V)), 0.0, 1.0);
-  let grazing = pow(1.0 - facing, 2.3) * (0.28 + 0.72 * max(lambert, 0.0));
-  // Subtle crisp knife-pleat crest highlight where fabric folds catch studio key light
-  let pleatCrest = exp(-sq((pleatPhase - 0.04) / 0.08)) * pleatFade * (1.0 - 0.55 * unfold);
+  let sinTheta = sqrt(max(1.0 - facing * facing, 0.0));
+  let charlieSheen = pow(sinTheta, 2.6) * (0.28 + 0.72 * wrapLit);
+  let fuzzColor = mix(vec3<f32>(0.24, 0.26, 0.30), vec3<f32>(0.78, 0.76, 0.72), pale);
 
-  var col = (woolCol * (0.40 + 0.66 * ndl + fillLit)
-          + pile * grazing * (0.52 + dye * 0.48) * (0.062 + 0.12 * nap)
-          + vec3<f32>(0.020, 0.022, 0.026) * pleatCrest * (0.4 + 0.6 * ndl) * (1.0 - 0.65 * ribbon)) * grooveAO;
+  // Subtle rich fabric self-bounce inside deep folds so shadows stay lush wool rather than dead black plastic
+  let foldBounce = vec3<f32>(0.022, 0.025, 0.032) * (1.0 - grooveAO) * (1.0 - 0.7 * pale);
+  let pleatCrest = exp(-sq((pleatPhase - 0.04) / 0.10)) * pleatFade * (1.0 - 0.55 * unfold);
 
-  // Tailored grosgrain ribbon top-edge highlight + subtle recessed stitch crease + hem selvage
+  var col = (woolCol * (0.38 + 0.76 * clothDiff + fillLit)
+          + fuzzColor * pile * charlieSheen * (0.14 + 0.20 * nap)
+          + vec3<f32>(0.018, 0.020, 0.024) * pleatCrest * (0.35 + 0.65 * wrapLit) * (1.0 - 0.65 * ribbon)) * grooveAO
+          + foldBounce;
+
+  // Tailored sewn grosgrain ribbon top-edge catchlight + subtle stitch seam recess + hem selvage
   if (!isLining && !isWaistband) {
-    let ribbonEdge = exp(-sq((d - 0.034) / 0.0032)) + exp(-sq((d - 0.079) / 0.0032));
+    let stitchDash = 0.55 + 0.45 * sin(inp.uv.x * 620.0);
+    let ribbonEdge = exp(-sq((d - 0.034) / 0.0030)) + exp(-sq((d - 0.079) / 0.0030));
     let ribbonShadow = exp(-sq((d - 0.060) / 0.0038)) + exp(-sq((d - 0.114) / 0.0038));
-    let hemStitch = exp(-sq((d - 0.015) / 0.0036)) * (0.65 + 0.35 * sin(inp.uv.x * 480.0));
-    col += vec3<f32>(0.022, 0.021, 0.020) * ribbonEdge + vec3<f32>(0.016, 0.016, 0.016) * hemStitch;
-    col *= (1.0 - 0.14 * ribbonShadow);
+    let hemStitch = exp(-sq((d - 0.015) / 0.0032)) * stitchDash;
+    col += vec3<f32>(0.020, 0.019, 0.018) * ribbonEdge + vec3<f32>(0.014, 0.014, 0.015) * hemStitch;
+    col *= (1.0 - 0.16 * ribbonShadow);
   }
   if (isWaistband) {
-    let wbStitch = exp(-sq((inp.uv.y - 0.862) / 0.0035)) + exp(-sq((inp.uv.y - 0.976) / 0.0035));
-    col += vec3<f32>(0.018, 0.018, 0.018) * wbStitch;
+    let wbStitch = (exp(-sq((inp.uv.y - 0.862) / 0.0034)) + exp(-sq((inp.uv.y - 0.976) / 0.0034))) * (0.65 + 0.35 * sin(inp.uv.x * 520.0));
+    col += vec3<f32>(0.016, 0.016, 0.018) * wbStitch;
   }
 
-  // Subtle neutral-cool studio rim along outer pleats
-  let rim = pow(1.0 - facing, 3.2) * pow(max(dot(Nwool, Lrim), 0.0), 2.2);
-  col += vec3<f32>(0.55, 0.66, 0.74) * rim * 0.16 * grooveAO;
+  // Soft grazing wool rim scatter along outer silhouette
+  let rim = pow(1.0 - facing, 2.8) * pow(max(dot(Nwool, Lrim), 0.0), 1.8);
+  col += vec3<f32>(0.42, 0.48, 0.56) * rim * (0.14 + 0.10 * nap) * grooveAO;
 
   return vec4<f32>(acesToneMap(col), 1.0);
 }

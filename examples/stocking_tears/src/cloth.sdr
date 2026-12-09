@@ -1,8 +1,6 @@
-// Pure-Sidra Reusable GPU Structured-Grid Cloth Physics (`three.cloth`).
+// Pure-Sidra GPU Structured-Grid Skirt Cloth Physics (`cloth`, showcase-local).
 //
-// Zero FFI: compiles composable `kernel.webgpu` WGSL compute kernels operating
-// zero-copy on any `three.gpu.GpuMesh` whose vertices follow the standard 48B
-// layout `(pos3, nrm3, uv2, tan4)` and contain a `(cols + 1) x (rows + 1)` grid.
+// Built cleanly on `three.gpu` + `kernel.webgpu` (zero FFI, zero coupling in `three.sdr` core).
 //
 // Features:
 //   - Semi-implicit Verlet integration with gravity, traveling aerodynamic wind/gusts,
@@ -35,12 +33,16 @@ use three.gpu.{
 pub data ClothDrape {
     taperX: Float,   // radial X drape scale at free hem (1.0 = keep asset flare, <1.0 = hang vertically)
     taperZ: Float,   // radial Z drape scale at free hem
+    hipSmoothX: Float, // smooths mid-hip X ballooning into a continuous waist-to-hem fall
+    hipSmoothZ: Float, // smooths mid-hip Z ballooning cleanly over glutes
     dropY: Float,    // vertical gravity drop at free hem as flare relaxes downward (meters)
 }
 
 pub def clothDrapeIdentity(): ClothDrape = ClothDrape {
     taperX: 1.0,
     taperZ: 1.0,
+    hipSmoothX: 0.0,
+    hipSmoothZ: 0.0,
     dropY: 0.0,
 }
 
@@ -131,12 +133,16 @@ def kSmoothstep(e0: ExprF, e1: ExprF, x: ExprF): ExprF = {
 /// Smooth natural gravity-hung drape transform from a flared asset mesh to vertical equilibrium.
 def kApplyDrape(p: KVec3, vFrac: ExprF, centerZ: Float, drape: ClothDrape): KVec3 = {
     let s = f32(1.0) - vFrac;
-    let w = s * s * (f32(1.30) - f32(0.30) * s);
-    let sx = f32(1.0) - f32(1.0 - drape.taperX) * w;
-    let sz = f32(1.0) - f32(1.0 - drape.taperZ) * w;
+    let dHipX = (s - f32(0.50)) / f32(0.20);
+    let dHipZ = (s - f32(0.48)) / f32(0.20);
+    let bulgeX = f32(drape.hipSmoothX) * kExp(-(dHipX * dHipX));
+    let bulgeZ = f32(drape.hipSmoothZ) * kExp(-(dHipZ * dHipZ));
+    let w = s * s;
+    let sx = f32(1.0) - f32(1.0 - drape.taperX) * w - bulgeX;
+    let sz = f32(1.0) - f32(1.0 - drape.taperZ) * w - bulgeZ;
     kVec3(
         p.x * sx,
-        p.y - f32(drape.dropY) * s * s,
+        p.y - f32(drape.dropY) * w,
         f32(centerZ) + (p.z - f32(centerZ)) * sz
     )
 }
