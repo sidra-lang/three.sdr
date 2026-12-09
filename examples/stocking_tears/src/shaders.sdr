@@ -21,8 +21,13 @@ struct FrameUniforms {
 fn sq(x: f32) -> f32 { return x * x; }
 
 const PELVIS_DROP: f32 = 0.079;
-const CLAY_WAIST_Y: f32 = 0.912 - PELVIS_DROP;
-const GARMENT_WAIST_Y: f32 = 0.896 - PELVIS_DROP;
+const BODY_CROP_Y: f32 = 0.943 - PELVIS_DROP;
+const STOCKING_TOP_Y: f32 = 0.808;
+
+fn navelOcclusion(p: vec3<f32>, normal: vec3<f32>) -> f32 {
+  let dy = p.y - (0.922 - PELVIS_DROP);
+  return exp(-sq(p.x / 0.0058) - sq(dy / 0.0069)) * smoothstep(0.18, 0.82, normal.z);
+}
 
 fn clayColor(N: vec3<f32>, camera: vec3<f32>, waist: f32) -> vec4<f32> {
   let view = normalize(vec3<f32>(camera.x, 0.0, camera.z));
@@ -163,7 +168,8 @@ fn vs_main(inp: VsIn) -> VsOut {
   let restFactor = 1.0 - smoothstep(0.003, 0.036, lift);
   let hole = tr.x;
   let dome = smoothstep(0.18, 0.65, hole) * (1.0 - 0.18 * smoothstep(0.75, 1.0, hole));
-  let bulge = select(dome * restFactor * u.extra.z, 0.0, u.lightKey.w > 1.5);
+  let clothContact = select(1.0 - smoothstep(STOCKING_TOP_Y - 0.025, STOCKING_TOP_Y, inp.pos.y), 0.0, u.lightKey.w > 1.5);
+  let bulge = clothContact * dome * restFactor * u.extra.z;
   let displaced = inp.pos + inp.nrm * bulge;
 
   var out: VsOut;
@@ -171,7 +177,7 @@ fn vs_main(inp: VsIn) -> VsOut {
   out.worldPos = displaced;
   out.worldNrm = inp.nrm;
   out.uv = inp.uv;
-  out.liftAndLeg = vec2<f32>(lift, legId);
+  out.liftAndLeg = vec2<f32>(clothContact * lift, legId);
   out.worldTan = inp.tan.xyz;
   return out;
 }
@@ -183,8 +189,8 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let skinMicro = textureSample(skinTex, texSampler, grainUv);
   let skinBroad = textureSample(skinTex, texSampler, inp.uv * vec2<f32>(4.5, 9.0));
 
+  if (inp.worldPos.y > BODY_CROP_Y) { discard; }
   if (u.lightKey.w > 1.5) {
-    if (inp.worldPos.y > CLAY_WAIST_Y) { discard; }
     let p = inp.worldPos + vec3<f32>(0.0, PELVIS_DROP, 0.0);
     let waist = smoothstep(0.677, 0.829, p.y) * 0.42;
     let normal = normalize(inp.worldNrm);
@@ -201,12 +207,9 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     let bandY = mix(0.845, 0.836, anterior) + 0.012 * smoothstep(0.009, 0.087, abs(p.x));
     let bandDist = p.y - bandY;
     let waistband = 0.032 * exp(-sq(bandDist / 0.0012)) + 0.023 * exp(-sq((bandDist + 0.022) / 0.0011));
-    let navel = 0.063 * exp(-sq(p.x / 0.0041) - sq((p.y - 0.857) / 0.0046)) * smoothstep(0.32, 0.82, normal.z);
+    let navel = 0.062 * navelOcclusion(inp.worldPos, normal);
     return vec4<f32>(color.rgb + vec3<f32>(bevel - cuff - innerRelief - navel - waistband), 1.0);
   }
-  // The fitted abdomen panel supplies the surface above the waistband.
-  if (inp.worldPos.y > GARMENT_WAIST_Y) { discard; }
-
   let legId = inp.liftAndLeg.y;
   let lift = inp.liftAndLeg.x;
   let restFactor = 1.0 - smoothstep(0.003, 0.036, lift);
@@ -214,7 +217,8 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let th = u.extra.y;
 
   let tr = sampleTearField(inp.uv, legId, tw, th);
-  let hole = tr.x;
+  let clothContact = 1.0 - smoothstep(STOCKING_TOP_Y - 0.025, STOCKING_TOP_Y, inp.worldPos.y);
+  let hole = tr.x * clothContact;
 
   // Smooth finite-difference bulge dome slope
   let du = vec2<f32>(2.0 / tw, 0.0);
@@ -263,7 +267,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let backKneeAO = exp(-sq(dyK / 0.046)) * smoothstep(0.10, 0.85, -cos(angle)) * 0.16;
 
   // Subtle compression shadow ring right under tight tear rim (fades when pulled away!)
-  let indentRing = exp(-pow((hole - 0.25) * 12.0, 2.0)) * restFactor;
+  let indentRing = exp(-pow((hole - 0.25) * 12.0, 2.0)) * restFactor * clothContact;
   let raisedCrown = smoothstep(0.32, 0.78, hole) * restFactor;
   albedo *= (1.0 - indentRing * 0.18);
   albedo += vec3<f32>(0.032, 0.018, 0.014) * raisedCrown;
@@ -286,8 +290,9 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 
   // Live GPU-tracked skirt hem penumbra shadow + inner thigh AO + knee hollow AO + lifted tent shadow!
   let skirtAO = sampleSkirtHemLight(inp.worldPos);
-  let innerAO = mix(0.74, 1.0, smoothstep(0.008, 0.085, abs(inp.worldPos.x)));
-  let ao = skirtAO * innerAO * tentShadow * (1.0 - 0.145 * kneeHollow - backKneeAO) * (1.0 - indentRing * 0.16);
+  let innerAO = 1.0 - 0.26 * (1.0 - smoothstep(0.008, 0.085, abs(inp.worldPos.x))) * (1.0 - smoothstep(0.62, 0.715, inp.worldPos.y));
+  let navelAO = 1.0 - 0.32 * navelOcclusion(inp.worldPos, N0);
+  let ao = skirtAO * innerAO * navelAO * tentShadow * (1.0 - 0.145 * kneeHollow - backKneeAO) * (1.0 - indentRing * 0.16);
 
   let ambient = vec3<f32>(0.13, 0.14, 0.17) * albedo;
   let keyCol = vec3<f32>(1.06, 0.98, 0.93);
@@ -356,7 +361,7 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let knitUv = inp.uv * vec2<f32>(36.0, 62.0);
   let knitSample = textureSample(knitTex, texSampler, knitUv);
   let knitFine = textureSample(knitTex, texSampler, knitUv * 1.85 + vec2<f32>(0.13, 0.27));
-  if (inp.worldPos.y > GARMENT_WAIST_Y) { discard; }
+  if (inp.worldPos.y > STOCKING_TOP_Y) { discard; }
 
   let tw = u.extra.x;
   let th = u.extra.y;
@@ -548,12 +553,11 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 }
 "
 
-/// Pass 3: Brushed Wool Flannel 18-Pleat Skirt (Live GPU Physics!), Cropped Waist/Navel & Studio Floor.
+/// Pass 3: Wool skirt, studio floor and the cut plane of the shared body mesh.
 pub def studioWgsl(): String = commonWgsl() + "
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 @group(0) @binding(1) var woolTex: texture_2d<f32>;
-@group(0) @binding(2) var skinTex: texture_2d<f32>;
-@group(0) @binding(3) var texSampler: sampler;
+@group(0) @binding(2) var texSampler: sampler;
 
 struct VsIn {
   @location(0) pos: vec3<f32>,
@@ -597,7 +601,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let woolU = textureSample(woolTex, texSampler, woolUv + woolStepV);
   let woolMacro = textureSample(woolTex, texSampler, woolUv * 0.36 + vec2<f32>(0.17, 0.41));
   let woolFine = textureSample(woolTex, texSampler, woolUv * 2.15 + vec2<f32>(0.63, 0.29));
-  let skinMicro = textureSample(skinTex, texSampler, inp.uv * vec2<f32>(12.0, 5.0));
 
   var N = normalize(inp.worldNrm);
   if (!isFront) { N = -N; }
@@ -608,8 +611,9 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   let isFloor = inp.worldPos.y < 0.04;
   if (inp.uv.y > 3.5) {
-    if (u.lightKey.w < 1.5 || abs(inp.worldPos.y - CLAY_WAIST_Y) > 0.001) { discard; }
-    return clayColor(N, u.camPos.xyz, 0.62);
+    if (u.lightKey.w > 1.5) { return clayColor(N, u.camPos.xyz, 0.62); }
+    let diffuse = 0.49 + 0.35 * max(dot(N, L), 0.0);
+    return vec4<f32>(acesToneMap(vec3<f32>(0.975, 0.705, 0.642) * diffuse), 1.0);
   }
   if (u.lightKey.w > 1.5) {
     if (!isFloor) { discard; }
@@ -629,28 +633,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     let floorLit = vec3<f32>(0.54, 0.56, 0.59) * grain * footShadow;
     let col = mix(bgCol, floorLit, spotPool * 0.90);
     return vec4<f32>(col, 1.0);
-  }
-
-  // Cropped lower abdomen & sculpted navel (encoded with uv.y >= 1.5)
-  if (inp.uv.y > 1.5) {
-    let navelY = 0.940;
-    let waistY = inp.worldPos.y + PELVIS_DROP;
-    let nr = length(vec2<f32>(inp.worldPos.x / 0.0064, (waistY - navelY) / 0.014));
-    let navelAO = 1.0 - 0.36 * exp(-nr * nr * 1.5) * smoothstep(0.2, 0.8, N.z);
-    let waistAO = mix(0.76, 1.0, smoothstep(0.902, 0.927, waistY));
-    let perf = (skinMicro.b - 0.5) * 0.03;
-    let albedo = vec3<f32>(0.975, 0.705, 0.642) + vec3<f32>(perf, -perf * 0.6, -perf * 0.4);
-    let ndl = dot(N, L);
-    let diffWrap = clamp((ndl + 0.42) / 1.42, 0.0, 1.0);
-    let fillDiff = clamp((dot(N, Lfill) + 0.45) / 1.45, 0.0, 1.0) * 0.34;
-    let sss = vec3<f32>(0.98, 0.42, 0.30) * exp(-pow((ndl + 0.04) * 2.6, 2.0)) * 0.26;
-    let H = normalize(L + V);
-    let spec = pow(max(dot(N, H), 0.0), 40.0) * 0.09;
-    let rim = pow(1.0 - max(dot(N, V), 0.0), 3.4) * pow(max(dot(N, Lrim), 0.0), 2.2) * vec3<f32>(0.76, 0.78, 0.82) * 0.14;
-    let ao = navelAO * waistAO;
-    var col = (vec3<f32>(0.15, 0.16, 0.19) * albedo + albedo * (vec3<f32>(1.06, 0.99, 0.94) * diffWrap * 0.96 + vec3<f32>(0.76, 0.84, 0.92) * fillDiff) + sss) * ao;
-    col += vec3<f32>(1.0, 0.94, 0.91) * spec * ao + rim * ao;
-    return vec4<f32>(acesToneMap(col), 1.0);
   }
 
   // Photorealistic Brushed Charcoal Wool Flannel 18-Pleat Mini-Skirt!
