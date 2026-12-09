@@ -17,7 +17,8 @@ struct FrameUniforms {
 
 fn sq(x: f32) -> f32 { return x * x; }
 
-const CLAY_WAIST_Y: f32 = 0.877;
+const PELVIS_DROP: f32 = 0.034;
+const CLAY_WAIST_Y: f32 = 0.912 - PELVIS_DROP;
 
 fn clayColor(N: vec3<f32>, camera: vec3<f32>, waist: f32) -> vec4<f32> {
   let view = normalize(vec3<f32>(camera.x, 0.0, camera.z));
@@ -150,20 +151,24 @@ fn vs_main(inp: VsIn) -> VsOut {
 fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   if (u.lightKey.w > 1.5) {
     if (inp.worldPos.y > CLAY_WAIST_Y) { discard; }
-    let p = inp.worldPos;
-    let waist = smoothstep(0.677, 0.801, p.y) * 0.46;
+    let p = inp.worldPos + vec3<f32>(0.0, PELVIS_DROP, 0.0);
+    let waist = smoothstep(0.677, 0.829, p.y) * 0.42;
     let normal = normalize(inp.worldNrm);
     let color = clayColor(normal, u.camPos.xyz, waist);
 
-    // The matte reference has a shallow cuff edge around the top of each thigh.
+    // Accent the seams on the clay reference shorts and the shallow navel.
     let outer = smoothstep(0.004, 0.125, abs(p.x));
     let anterior = smoothstep(-0.065, 0.081, p.z);
-    let cuffY = mix(0.704 + 0.016 * outer, 0.714 + 0.022 * outer, anterior);
+    let cuffY = mix(0.682 + 0.010 * outer, 0.691 + 0.016 * outer, anterior);
     let cuffDist = p.y - cuffY;
     let cuff = 0.046 * exp(-sq(cuffDist / 0.00105));
     let bevel = 0.012 * exp(-sq((cuffDist - 0.0013) / 0.0015));
     let innerRelief = 0.032 * exp(-sq(abs(p.x) / 0.018) - sq((p.y - 0.721) / 0.033));
-    return vec4<f32>(color.rgb + vec3<f32>(bevel - cuff - innerRelief), 1.0);
+    let bandY = mix(0.845, 0.836, anterior) + 0.012 * smoothstep(0.009, 0.087, abs(p.x));
+    let bandDist = p.y - bandY;
+    let waistband = 0.032 * exp(-sq(bandDist / 0.0012)) + 0.023 * exp(-sq((bandDist + 0.022) / 0.0011));
+    let navel = 0.063 * exp(-sq(p.x / 0.0041) - sq((p.y - 0.857) / 0.0046)) * smoothstep(0.32, 0.82, normal.z);
+    return vec4<f32>(color.rgb + vec3<f32>(bevel - cuff - innerRelief - navel - waistband), 1.0);
   }
   let legId = inp.liftAndLeg.y;
   let lift = inp.liftAndLeg.x;
@@ -238,7 +243,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let rimLight = fresnel * pow(max(dot(N, Lrim), 0.0), 2.0) * vec3<f32>(0.42, 0.85, 0.95) * 0.55;
 
   // Soft skirt hem penumbra shadow + inner thigh AO + natural patellar-flank hollow AO
-  let skirtAO = mix(0.40, 1.0, 1.0 - smoothstep(0.57, 0.70, inp.worldPos.y));
+  let skirtAO = mix(0.40, 1.0, 1.0 - smoothstep(0.57, 0.70, inp.worldPos.y + PELVIS_DROP));
   let innerAO = mix(0.74, 1.0, smoothstep(0.008, 0.085, abs(inp.worldPos.x)));
   let ao = skirtAO * innerAO * (1.0 - 0.145 * kneeHollow - backKneeAO) * (1.0 - indentRing * 0.16);
 
@@ -443,7 +448,7 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   }
 
   let ndl = clamp((dot(N, L) + 0.28) / 1.28, 0.0, 1.0);
-  let skirtAO = mix(0.42, 1.0, 1.0 - smoothstep(0.58, 0.70, inp.worldPos.y));
+  let skirtAO = mix(0.42, 1.0, 1.0 - smoothstep(0.58, 0.70, inp.worldPos.y + PELVIS_DROP));
   let liftedSheerGlow = smoothstep(0.005, 0.055, lift) * (0.24 + 0.38 * rim);
 
   var col: vec3<f32>;
@@ -553,9 +558,10 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   if (inp.uv.y > 1.5) {
     let Lfill = normalize(vec3<f32>(-0.72, 0.30, 0.62));
     let navelY = 0.9626;
-    let nr = length(vec2<f32>(inp.worldPos.x / 0.0064, (inp.worldPos.y - navelY) / 0.014));
+    let waistY = inp.worldPos.y + PELVIS_DROP;
+    let nr = length(vec2<f32>(inp.worldPos.x / 0.0064, (waistY - navelY) / 0.014));
     let navelAO = 1.0 - 0.36 * exp(-nr * nr * 1.5) * smoothstep(0.2, 0.8, N.z);
-    let waistAO = mix(0.76, 1.0, smoothstep(0.921, 0.948, inp.worldPos.y));
+    let waistAO = mix(0.76, 1.0, smoothstep(0.921, 0.948, waistY));
     let albedo = vec3<f32>(0.975, 0.745, 0.635);
     let ndl = dot(N, L);
     let diffWrap = clamp((ndl + 0.42) / 1.42, 0.0, 1.0);
