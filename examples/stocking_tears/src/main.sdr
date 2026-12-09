@@ -8,7 +8,7 @@
 
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
-use std.math.{sin, cos, tanh}
+use std.math.{sin, cos, tanh, sqrt}
 use three.math.{Vec2, Vec3, vec2, vec3, len3, normalize3, clampF, lerp, pi, rayPlaneIntersect, rayAt}
 use three.camera.{
     OrbitCamera, orbitCameraNew, orbitSetAspect, orbitSetPreset, orbitDrag, orbitZoom,
@@ -36,7 +36,7 @@ use three.app.{
 }
 use generated_model.generateModel
 use surface_model.modelPoseCount
-use studio_model.{skirtColumns, skirtRows}
+use studio_model.{skirtColumns, skirtRows, skirtLiningOffset, skirtRimOffset}
 use materials.{texWoolFlannel, texNylonKnit, texSkinMicroGrain}
 use collider.{BodyCollider, bodyColliderCreate, bodyColliderBakeAll}
 use cloth.{
@@ -144,6 +144,7 @@ data DemoState {
 
     // Deferred GPU init flags (keeps `three_init` instantaneous!)
     skirtInited: Cell Bool,
+    skirtIdleTime: Cell Float,
     collidersReady: Cell Bool,
     pendingTearSeed: Cell TearSeed,
 
@@ -205,6 +206,54 @@ def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
     meshRecomputeNormalsAndTangents(st.rayProxyMesh)
 }
 
+def frontViewDistance(w: Float, h: Float): Float = {
+    let asp = if (h > 1.0) w / h else 1.5;
+    if (asp < 0.85) {
+        // Portrait / narrow viewport: fit full skirt width (~42cm) while ceiling targetY keeps waist out of frame
+        clampF(0.065 + (0.215 / asp) / 0.28675, 0.90, 1.78)
+    } else {
+        0.86
+    }
+}
+
+def feetViewDistance(w: Float, h: Float): Float = {
+    let asp = if (h > 1.0) w / h else 1.5;
+    if (asp < 0.85) clampF(0.84 / (asp + 0.30), 0.84, 1.12) else 0.90
+}
+
+def frontTargetY(dist: Float, pitch: Float): Float = {
+    // Strictly keep the top of the viewport at or below the waistband top (y <= 0.762) so nothing above
+    // the waistband ever enters the frame on desktop or mobile portrait!
+    let halfH = (dist - 0.065) * 0.28675;
+    let pitchPad = if (pitch > 0.0) pitch * 0.14 else 0.0;
+    clampF(0.760 - halfH - pitchPad, 0.26, 0.545)
+}
+
+def feetTargetY(w: Float, h: Float): Float = {
+    let asp = if (h > 1.0) w / h else 1.5;
+    if (asp < 0.85) 0.145 else 0.190
+}
+
+def clampDemoCamera(st: DemoState): Void = {
+    if (@(st.appearance) != Clay) {
+        let w = @(st.viewW);
+        let h = @(st.viewH);
+        let isFront = match @(st.viewPreset) { ViewFront -> true, ViewFeet -> false };
+        let baseD = if (isFront) frontViewDistance(w, h) else feetViewDistance(w, h);
+        let minD = baseD * 0.72;
+        let maxD = if (isFront) baseD * 1.02 else baseD * 1.08;
+        let dClamped = clampF(@(st.cam.goalDistance), minD, maxD);
+        let pClamped = clampF(@(st.cam.goalPitch), -0.10, 0.08);
+        let yClamped = clampF(@(st.cam.goalYaw), -1.75, 1.75);
+        st.cam.goalDistance <- dClamped;
+        st.cam.goalPitch <- pClamped;
+        st.cam.goalYaw <- yClamped;
+        let curT = @(st.cam.goalTarget);
+        let ty = if (isFront) frontTargetY(dClamped, pClamped) else feetTargetY(w, h);
+        st.cam.goalTarget <- vec3(curT.x, ty, curT.z)
+    } else ()
+}
+
 def viewDistScale(w: Float, h: Float): Float = {
     let asp = if (h > 1.0) w / h else 1.5;
     if (asp < 0.75) 1.38 else if (asp < 1.0) 1.18 else 1.0
@@ -212,19 +261,28 @@ def viewDistScale(w: Float, h: Float): Float = {
 
 def applyViewPreset(st: DemoState, preset: ViewPreset): Void = {
     st.viewPreset <- preset;
-    let sc = viewDistScale(@(st.viewW), @(st.viewH));
+    let w = @(st.viewW);
+    let h = @(st.viewH);
+    let sc = viewDistScale(w, h);
     let clay = @(st.appearance) == Clay;
     st.cam.fovYDeg <- match (clay, preset) {
         (true, ViewFront)  -> 17.5,
         (true, ViewFeet)   -> 22.0,
-        (false, _)         -> 34.0,
+        (false, _)         -> 32.0,
     };
     match (clay, preset) {
         (true, ViewFront)  -> orbitSetPreset(st.cam, vec3(0.0, 0.449, 0.019), 0.0, 0.008, 3.70 * sc),
         (true, ViewFeet)   -> orbitSetPreset(st.cam, vec3(0.0, 0.156, 0.039), 0.0, -0.036, 1.21 * sc),
-        (false, ViewFront) -> orbitSetPreset(st.cam, vec3(0.0, 0.535, 0.02),  0.0, 0.035, 1.24 * sc),
-        (false, ViewFeet)  -> orbitSetPreset(st.cam, vec3(0.0, 0.181, 0.025), 0.0, -0.082, 0.855 * sc),
-    }
+        (false, ViewFront) -> {
+            let d = frontViewDistance(w, h);
+            orbitSetPreset(st.cam, vec3(0.0, frontTargetY(d, 0.0), 0.02), 0.0, 0.0, d)
+        },
+        (false, ViewFeet)  -> {
+            let d = feetViewDistance(w, h);
+            orbitSetPreset(st.cam, vec3(0.0, feetTargetY(w, h), 0.03), 0.0, 0.0, d)
+        },
+    };
+    clampDemoCamera(st)
 }
 
 def setPose(st: DemoState, targetPose: Int): Void = {
@@ -248,6 +306,7 @@ def setAppearance(st: DemoState, next: Appearance): Void = {
     st.appearance <- next;
     if (switchingClay) {
         st.grab <- GrabIdle;
+        if (next != Clay) { st.skirtInited <- false } else ();
         applyViewPreset(st, @(st.viewPreset))
     } else ()
 }
@@ -257,8 +316,9 @@ def setAppearance(st: DemoState, next: Appearance): Void = {
 // ============================================================================
 
 def initDemo(host: GpuHost, w: Float, h: Float): Void = {
-    let sc = viewDistScale(w, h);
-    let cam = orbitCameraNew(vec3(0.0, 0.535, 0.02), 0.0, 0.035, 1.24 * sc, w / h);
+    let d0 = frontViewDistance(w, h);
+    let cam = orbitCameraNew(vec3(0.0, frontTargetY(d0, 0.0), 0.02), 0.0, 0.0, d0, w / h);
+    cam.fovYDeg <- 32.0;
 
     // The posed surfaces and picking proxies share the same Sidra controls.
     let model = generateModel();
@@ -297,20 +357,21 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         cols: skirtColumns(),
         rows: skirtRows(),
         vertOffset: 0,
-        liningOffset: -1,
-        liningThickness: 0.0009,
+        liningOffset: skirtLiningOffset(),
+        rimOffset: skirtRimOffset(),
+        liningThickness: 0.0011,
         periodicU: true,
-        pinTopFrac: 0.08,
-        restStiffness: 14.0,
-        gravity: -14.0,
-        damping: 16.0,
+        pinTopFrac: 0.11,
+        restStiffness: 0.0,
+        gravity: -9.8,
+        damping: 4.0,
         hemAzimuthOffset: 0.1426,
         drape: ClothDrape {
-            taperX: 1.03,
-            taperZ: 1.02,
-            hipSmoothX: 0.008,
-            hipSmoothZ: 0.008,
-            dropY: 0.004,
+            taperX: 1.0,
+            taperZ: 1.0,
+            hipSmoothX: 0.0,
+            hipSmoothZ: 0.0,
+            dropY: 0.0,
         },
     }, studioMesh.vertexBuf, studioRestBuf, studioMesh.vertexCount, bodyCollider);
 
@@ -378,6 +439,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         lastPointer: cell vec2(0.0, 0.0),
         rightKnee: cell rightKnee0,
         skirtInited: cell false,
+        skirtIdleTime: cell 3.0,
         collidersReady: cell false,
         pendingTearSeed: cell SeedStarter,
         rayProxyMesh: model.nylonProxy,
@@ -441,16 +503,40 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 
         let skirtPinch = match @(st.grab) {
             GrabSkirt { world, target, pinned: _ } if (!clay) -> {
+                let cz = 0.005;
                 let raw = target - world;
                 let rd = len3(raw);
-                let maxLift = 0.135;
+                let maxLift = 0.165;
                 let d = if (rd > maxLift) (maxLift / rd) * raw else raw;
-                let goal = world + d;
+                let goal0 = world + d;
+                // Hinged-arc outward target guidance locked to exact inextensible warp length (0% stretch!)
+                let wDx = world.x;
+                let wDz = world.z - cz;
+                let rWorld = sqrt(wDx * wDx + wDz * wDz + 1.0e-8);
+                let hinge = vec3(wDx * 0.72, 0.742, cz + wDz * 0.72);
+                let restLen = len3(world - hinge);
+                let gy = clampF(goal0.y, 0.495, 0.742);
+                let liftY = if (gy > world.y) gy - world.y else 0.0;
+                let latDx = goal0.x - world.x;
+                let latDz = goal0.z - world.z;
+                let latDist = sqrt(latDx * latDx + latDz * latDz + 1.0e-8);
+                let gDx = goal0.x;
+                let gDz = goal0.z - cz;
+                let rGoal = sqrt(gDx * gDx + gDz * gDz + 1.0e-8);
+                let rMinOut = rWorld + 0.006 + liftY * 0.72 + latDist * 0.20;
+                let rFinal = if (rGoal < rMinOut) rMinOut else rGoal;
+                let ux = if (rGoal > 1.0e-4) gDx / rGoal else wDx / rWorld;
+                let uz = if (rGoal > 1.0e-4) gDz / rGoal else wDz / rWorld;
+                let guided0 = vec3(ux * rFinal, gy, cz + uz * rFinal);
+                let fromHinge = guided0 - hinge;
+                let hDist = len3(fromHinge);
+                let maxArc = restLen * 1.001;
+                let guided = if (hDist > maxArc && hDist > 1.0e-6) hinge + (maxArc / hDist) * fromHinge else guided0;
                 ClothPinch {
                     active: true,
                     grab: world,
-                    target: vec3(goal.x, clampF(goal.y, 0.56, 0.80), goal.z),
-                    radius: 0.042,
+                    target: guided,
+                    radius: 0.048,
                 }
             },
             _ -> clothPinchNone(),
@@ -473,6 +559,12 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             |> flushUniforms(host);
 
         let windOn = @(st.windOn);
+        let skirtActive = skirtPinch.active || windOn || morphing || stockActive;
+        let nextIdle = if (skirtActive) 0.0 else clampF(@(st.skirtIdleTime) + clampedDt, 0.0, 4.0);
+        st.skirtIdleTime <- nextIdle;
+        let calmFactor = clampF((nextIdle - 1.2) / 1.1, 0.0, 1.0);
+        let skirtSleeping = !skirtActive && nextIdle >= 2.35;
+
         let windDir = normalize3(vec3(
             0.84 + 0.16 * sin(tNow * 0.7),
             if (windOn) 0.16 else 0.04,
@@ -490,6 +582,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             poseFrom: pFrom,
             poseTo: pTo,
             poseAlpha: easeT,
+            calmFactor: calmFactor,
         };
 
         let pullParams = StockingPullParams {
@@ -503,6 +596,35 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             dt: clampedDt,
         };
 
+        // On very first frame, silently bake colliders & pre-settle 80 gravity steps in separate
+        // compute frames (reuses the same 23 kernel slots with zero buffer bloat) so frame 1 opens
+        // ALREADY in dead-still natural gravity equilibrium (zero startup sway / phantom breeze!).
+        if (!@(st.skirtInited)) {
+            gpuFrame(host, () -> {
+                if (!@(st.collidersReady)) {
+                    bodyColliderBakeAll(host, st.bodyCollider);
+                    st.collidersReady <- true
+                } else ();
+                gridClothReset(host, st.skirtCloth)
+            });
+            let settleParams = GridClothStepParams {
+                dt: 0.016,
+                pinch: clothPinchNone(),
+                wind: ClothWind { dir: vec3(1.0, 0.0, 0.0), strength: 0.0, turbulence: 0.0, time: 0.0 },
+                poseFrom: pFrom,
+                poseTo: pTo,
+                poseAlpha: easeT,
+                calmFactor: 0.65,
+            };
+            let si = cell 0;
+            while (@si < 90) {
+                gpuFrame(host, () -> gridClothStep(host, st.skirtCloth, settleParams));
+                si <- @si + 1
+            };
+            st.skirtIdleTime <- 3.0;
+            st.skirtInited <- true
+        } else ();
+
         gpuFrame(host, () -> {
             if (!@(st.collidersReady)) {
                 bodyColliderBakeAll(host, st.bodyCollider);
@@ -515,14 +637,12 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             };
 
             // 1. Inextensible wool skirt compute pass (also refreshes `hemProfileBuf` & `skirtBoundBuf`!)
-            if (!@(st.skirtInited)) {
-                gridClothReset(host, st.skirtCloth);
-                st.skirtInited <- true
-            } else if (clay) {
+            //    Enters true physics island sleep once settled idle >= 2.35s (zero residual phantom wind!).
+            if (clay) {
                 gridClothReset(host, st.skirtCloth)
-            } else {
+            } else if (!skirtSleeping) {
                 gridClothStep(host, st.skirtCloth, skirtParams)
-            };
+            } else ();
 
             // 2. Stocking pose morph or hyperelastic pull + live normals + tear propagation
             if (morphing) {
@@ -598,7 +718,7 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
         let ray = cameraScreenRay(st.cam, px, py, @(st.viewW), @(st.viewH));
         let planeN = -cameraForward(st.cam);
         match @(st.grab) {
-            GrabOrbit -> orbitDrag(st.cam, dx, dy),
+            GrabOrbit -> { orbitDrag(st.cam, dx, dy); clampDemoCamera(st) },
             GrabSkirt { world, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, world, planeN) {
                 Some(t) -> st.grab <- GrabSkirt { world: world, target: rayAt(ray, t), pinned: false },
                 None    -> (),
@@ -663,8 +783,8 @@ def handleAction(host: GpuHost, action: String): Void = match @gState {
             st.grab <- match @(st.grab) {
                 GrabSkirt { world: _, target: _, pinned: true } -> GrabIdle,
                 _ -> GrabSkirt {
-                    world: vec3(0.116, 0.602, 0.090),
-                    target: vec3(0.205, 0.646, 0.116),
+                    world: vec3(0.105, 0.530, 0.080),
+                    target: vec3(0.175, 0.585, 0.125),
                     pinned: true,
                 },
             }
@@ -705,7 +825,7 @@ pub def three_init(w: Float32, h: Float32): Void = {
         onPointerDown: (x, y, btn) -> onPointerDown(x, y, btn),
         onPointerMove: (x, y, btns) -> onPointerMove(x, y, btns),
         onPointerUp: (x, y, btn) -> onPointerUp(x, y, btn),
-        onWheel: (dy) -> match @gState { Some(st) -> orbitZoom(st.cam, dy), None -> () },
+        onWheel: (dy) -> match @gState { Some(st) -> { orbitZoom(st.cam, dy); clampDemoCamera(st) }, None -> () },
         onKeyDown: (k) -> onKeyDown(host, k),
         onAction: (act) -> handleAction(host, act),
     });
