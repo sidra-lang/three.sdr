@@ -14,7 +14,7 @@ struct FrameUniforms {
   camPos: vec4<f32>,      // xyz = eye, w = time
   lightKey: vec4<f32>,    // xyz = key dir, w = appearance (0=black, 1=white, 2=clay)
   pullInfo: vec4<f32>,    // xyz = grab target pos, w = pull active (0/1)
-  extra: vec4<f32>,       // x = tearW, y = tearH, z = bulgeStrength, w = legId
+  extra: vec4<f32>,       // x = tearW, y = tearH, w = legId
   footPos: vec4<f32>,     // xy = left foot (x, z), zw = right foot (x, z)
 };
 
@@ -161,20 +161,12 @@ struct VsOut {
 @vertex
 fn vs_main(inp: VsIn) -> VsOut {
   let legId = select(0.0, 1.0, inp.pos.x > 0.0);
-  let tr = sampleTearField(inp.uv, legId, u.extra.x, u.extra.y);
   let lift = liftBuf[inp.vid * 2u];
-
-  // Skin bulge only exists while fabric presses against thigh; fades cleanly as fabric lifts!
-  let restFactor = 1.0 - smoothstep(0.003, 0.036, lift);
-  let hole = tr.x;
-  let dome = smoothstep(0.18, 0.65, hole) * (1.0 - 0.18 * smoothstep(0.75, 1.0, hole));
   let clothContact = select(1.0 - smoothstep(STOCKING_TOP_Y - 0.025, STOCKING_TOP_Y, inp.pos.y), 0.0, u.lightKey.w > 1.5);
-  let bulge = clothContact * dome * restFactor * u.extra.z;
-  let displaced = inp.pos + inp.nrm * bulge;
 
   var out: VsOut;
-  out.clipPos = u.viewProj * vec4<f32>(displaced, 1.0);
-  out.worldPos = displaced;
+  out.clipPos = u.viewProj * vec4<f32>(inp.pos, 1.0);
+  out.worldPos = inp.pos;
   out.worldNrm = inp.nrm;
   out.uv = inp.uv;
   out.liftAndLeg = vec2<f32>(clothContact * lift, legId);
@@ -220,22 +212,11 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let clothContact = 1.0 - smoothstep(STOCKING_TOP_Y - 0.025, STOCKING_TOP_Y, inp.worldPos.y);
   let hole = tr.x * clothContact;
 
-  // Smooth finite-difference bulge dome slope
-  let du = vec2<f32>(2.0 / tw, 0.0);
-  let dv = vec2<f32>(0.0, 2.0 / th);
-  let hL = sampleTearField(inp.uv - du, legId, tw, th).x;
-  let hR = sampleTearField(inp.uv + du, legId, tw, th).x;
-  let hD = sampleTearField(inp.uv - dv, legId, tw, th).x;
-  let hU = sampleTearField(inp.uv + dv, legId, tw, th).x;
-
   let N0 = normalize(inp.worldNrm);
   let T = normalize(inp.worldTan - dot(inp.worldTan, N0) * N0);
   let B = normalize(cross(N0, T));
-
-  let rimSlope = smoothstep(0.10, 0.45, hole) * (1.0 - smoothstep(0.52, 0.90, hole));
-  let slopeGain = 2.9 * restFactor * rimSlope;
   let dermalSlope = (skinMicro.rg - vec2<f32>(0.5)) * 0.07;
-  let N = normalize(N0 - T * ((hR - hL) * slopeGain + dermalSlope.x) - B * ((hU - hD) * slopeGain + dermalSlope.y));
+  let N = normalize(N0 - T * dermalSlope.x - B * dermalSlope.y);
 
   let V = normalize(u.camPos.xyz - inp.worldPos);
   let L = normalize(u.lightKey.xyz);
@@ -266,11 +247,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   ) * frontF;
   let backKneeAO = exp(-sq(dyK / 0.046)) * smoothstep(0.10, 0.85, -cos(angle)) * 0.16;
 
-  // Subtle compression shadow ring right under tight tear rim (fades when pulled away!)
-  let indentRing = exp(-pow((hole - 0.25) * 12.0, 2.0)) * restFactor * clothContact;
-  let raisedCrown = smoothstep(0.32, 0.78, hole) * restFactor;
-  albedo *= (1.0 - indentRing * 0.18);
-  albedo += vec3<f32>(0.032, 0.018, 0.014) * raisedCrown;
+  let edgeShadow = exp(-sq((hole - 0.34) * 12.0)) * restFactor * clothContact;
 
   // Soft distance-feathered shadow cast onto bare skin when the stocking tent is lifted away!
   let tentShadow = 1.0 - 0.26 * smoothstep(0.004, 0.026, lift) * (1.0 - smoothstep(0.075, 0.19, lift)) * (1.0 - smoothstep(0.28, 0.58, hole));
@@ -284,7 +261,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let fillDiff = clamp((dot(N, Lfill) + 0.42) / 1.42, 0.0, 1.0) * 0.30;
   let H = normalize(L + V);
   let specPow = mix(54.0, 34.0, skinMicro.a);
-  let spec = pow(max(dot(N, H), 0.0), specPow) * (0.072 + 0.08 * raisedCrown);
+  let spec = pow(max(dot(N, H), 0.0), specPow) * 0.072;
   let fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.4);
   let rimLight = fresnel * pow(max(dot(N, Lrim), 0.0), 2.2) * vec3<f32>(0.76, 0.78, 0.82) * 0.14;
 
@@ -292,7 +269,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let skirtAO = sampleSkirtHemLight(inp.worldPos);
   let innerAO = 1.0 - 0.26 * (1.0 - smoothstep(0.008, 0.085, abs(inp.worldPos.x))) * (1.0 - smoothstep(0.62, 0.715, inp.worldPos.y));
   let navelAO = 1.0 - 0.32 * navelOcclusion(inp.worldPos, N0);
-  let ao = skirtAO * innerAO * navelAO * tentShadow * (1.0 - 0.145 * kneeHollow - backKneeAO) * (1.0 - indentRing * 0.16);
+  let ao = skirtAO * innerAO * navelAO * tentShadow * (1.0 - 0.145 * kneeHollow - backKneeAO) * (1.0 - edgeShadow * 0.055);
 
   let ambient = vec3<f32>(0.13, 0.14, 0.17) * albedo;
   let keyCol = vec3<f32>(1.06, 0.98, 0.93);
@@ -472,9 +449,9 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let toePad = smoothstep(0.885, 0.989, inp.uv.y);
   let vamp = smoothstep(0.82, 0.95, inp.uv.y);
   let baseDenier = select(0.30, 0.38, isWhite);
-  let pathCos = max(mix(0.18, 0.62, vamp), pow(ndv, 0.76));
+  let pathCos = max(mix(0.26, 0.68, vamp), pow(ndv, 0.76));
   let sheerDensity = 1.0 - pow(1.0 - baseDenier, 1.0 / pathCos);
-  let beerDensity = mix(sheerDensity, select(0.66, 0.64, isWhite), toePad * 0.88);
+  let beerDensity = mix(sheerDensity, select(0.58, 0.64, isWhite), toePad * 0.70);
   let edgeSoft = pow(1.0 - ndv, 1.65);
 
   // Subtle anisotropic vertical nylon sheen (matte-satin powdery silk, zero plastic glare!)
@@ -497,12 +474,12 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   // Subtle micro-slub & loop variation on resting leg; dramatic open knit pores when stretched!
   let stretchedKnit = mix(loopCover, waleRib, 0.45 * smoothstep(0.35, 1.4, pullLoad));
   density += 0.055 * (loopCover - 0.5) + 0.045 * slub + 0.095 * stretchedKnit * (1.0 - retained) * sqrt(retained);
-  density = mix(density, 0.92, rolledRim * 0.56);
+  density = mix(density, 0.86, rolledRim * 0.33);
   let poreContrast = mix(0.11, 0.50, stretchVis);
   var alpha = density * runAlphaScale * (1.0 - poreContrast + poreContrast * stretchedKnit);
 
   let faceWeight = select(0.54, 1.0, isFront);
-  alpha = clamp((alpha * fabricMask + rolledRim * 0.48 + wrinkleHighlight * 0.10) * faceWeight, 0.0, 0.96);
+  alpha = clamp((alpha * fabricMask + rolledRim * 0.25 + wrinkleHighlight * 0.10) * faceWeight, 0.0, 0.96);
   if (alpha < 0.02) {
     discard;
   }
@@ -541,7 +518,7 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     // Toe pad tension sheen
     col += vec3<f32>(0.065, 0.070, 0.076) * stripSoft * toePad;
     // 3D lit rolled tear border (key-facing highlight + subtle curled shadow)
-    col *= (1.0 - rolledRim * 0.58);
+    col *= (1.0 - rolledRim * 0.38);
     col += vec3<f32>(0.13, 0.12, 0.12) * rolledRim * clamp(litLip, -0.35, 1.0);
   }
 
