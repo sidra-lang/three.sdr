@@ -9,13 +9,26 @@ pub def commonWgsl(): String = "
 struct FrameUniforms {
   viewProj: mat4x4<f32>,
   camPos: vec4<f32>,      // xyz = eye, w = time
-  lightKey: vec4<f32>,    // xyz = key dir, w = mode (0=black, 1=white)
+  lightKey: vec4<f32>,    // xyz = key dir, w = appearance (0=black, 1=white, 2=clay)
   pullInfo: vec4<f32>,    // xyz = grab target pos, w = pull active (0/1)
   extra: vec4<f32>,       // x = tearW, y = tearH, z = bulgeStrength, w = legId
   footPos: vec4<f32>,     // xy = left foot (x, z), zw = right foot (x, z)
 };
 
 fn sq(x: f32) -> f32 { return x * x; }
+
+const CLAY_WAIST_Y: f32 = 0.941;
+
+fn clayColor(N: vec3<f32>, camera: vec3<f32>, waist: f32) -> vec4<f32> {
+  let view = normalize(vec3<f32>(camera.x, 0.0, camera.z));
+  let side = vec3<f32>(view.z, 0.0, -view.x);
+  let key = normalize(0.72 * view - 0.40 * side + vec3<f32>(0.0, 0.55, 0.0));
+  let fill = normalize(0.52 * view + 0.56 * side + vec3<f32>(0.0, 0.21, 0.0));
+  let diffuse = clamp((dot(N, key) + 0.23) / 1.23, 0.0, 1.0);
+  let directional = 0.635 + diffuse * 0.253 + max(dot(N, fill), 0.0) * 0.065;
+  let light = mix(directional, 0.82 + (directional - 0.82) * 0.55, waist);
+  return vec4<f32>(vec3<f32>(light, light, light * 0.995), 1.0);
+}
 
 fn acesToneMap(x: vec3<f32>) -> vec3<f32> {
   let a = 2.51;
@@ -120,7 +133,7 @@ fn vs_main(inp: VsIn) -> VsOut {
   let restFactor = 1.0 - smoothstep(0.003, 0.036, lift);
   let hole = tr.x;
   let dome = smoothstep(0.18, 0.65, hole) * (1.0 - 0.18 * smoothstep(0.75, 1.0, hole));
-  let bulge = dome * restFactor * u.extra.z;
+  let bulge = select(dome * restFactor * u.extra.z, 0.0, u.lightKey.w > 1.5);
   let displaced = inp.pos + inp.nrm * bulge;
 
   var out: VsOut;
@@ -135,6 +148,11 @@ fn vs_main(inp: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
+  if (u.lightKey.w > 1.5) {
+    if (inp.worldPos.y > CLAY_WAIST_Y) { discard; }
+    let waist = smoothstep(0.738, 0.836, inp.worldPos.y) * 0.62;
+    return clayColor(normalize(inp.worldNrm), u.camPos.xyz, waist);
+  }
   let legId = inp.liftAndLeg.y;
   let lift = inp.liftAndLeg.x;
   let restFactor = 1.0 - smoothstep(0.003, 0.036, lift);
@@ -494,6 +512,17 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let w = max(fwidth(d) * 0.8, 0.002);
 
   let isFloor = inp.worldPos.y < 0.04;
+  if (inp.uv.y > 3.5) {
+    if (u.lightKey.w < 1.5) { discard; }
+    return clayColor(N, u.camPos.xyz, 0.62);
+  }
+  if (u.lightKey.w > 1.5) {
+    if (!isFloor) { discard; }
+    let footL = (inp.worldPos.xz - u.footPos.xy + vec2<f32>(0.0, 0.059)) / vec2<f32>(0.044, 0.100);
+    let footR = (inp.worldPos.xz - u.footPos.zw + vec2<f32>(0.0, 0.059)) / vec2<f32>(0.044, 0.100);
+    let contact = max(exp(-dot(footL, footL) * 1.7), exp(-dot(footR, footR) * 1.7));
+    return vec4<f32>(vec3<f32>(0.565 - 0.193 * contact), 1.0);
+  }
   if (isFloor) {
     // Soft luminous misty studio floor matching IMG_3336.PNG so sheer dark nylon & toes pop cleanly!
     let bgCol = vec3<f32>(0.088, 0.132, 0.160);
