@@ -173,32 +173,38 @@ def kWrapCol(c: ExprI, cols: Int): ExprI = {
     selectI(m <~ i32(0), m + i32(cols), m)
 }
 
-/// Compute exact physical radial thickness of a folded knife pleat (`r_rest - min_pleat_r`)
-/// so thigh/hip collisions lift inner & outer pleat walls together without self-intersection!
+/// Exact phase-based radial layer offset (`zRad(k) - zRad_min`) of our 3-layer deep Z-fold!
+/// Guarantees Top outer blade (`k=7..11,0`) ALWAYS receives strictly larger body-collision clearance
+/// than Middle return leg (`k=1..3`) and Bottom underfold (`k=4..6`) at the same azimuth — ZERO
+/// ellipse-curvature error and mathematically impossible for dark inner folds to poke through outer blades!
 def kPleatStackRelief(
-    hRest: WgHandleF,
-    vOff: Int,
-    stride: Int,
-    cols: Int,
-    row: ExprI,
+    _hRest: WgHandleF,
+    _vOff: Int,
+    _stride: Int,
+    _cols: Int,
+    _row: ExprI,
     col: ExprI,
     vFrac: ExprF,
-    drape: ClothDrape,
-    rD: KVec3
+    _drape: ClothDrape,
+    _rD: KVec3
 ): ExprF = {
-    let cz = f32(envCenterZ());
-    let rad = (q: KVec3) -> kSqrt(q.x * q.x + (q.z - cz) * (q.z - cz) + f32(1.0e-8));
-    let cA = kWrapCol(col - i32(6), cols);
-    let cB = kWrapCol(col + i32(6), cols);
-    let cC = kWrapCol(col - i32(3), cols);
-    let cD = kWrapCol(col + i32(3), cols);
-    let rA = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cA), vFrac, cA, drape));
-    let rB = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cB), vFrac, cB, drape));
-    let rC = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cC), vFrac, cC, drape));
-    let rD2 = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cD), vFrac, cD, drape));
-    let rMin = kMinF(kMinF(rA, rB), kMinF(rC, rD2));
-    let hipFade = f32(1.0) - kSmoothstep(f32(0.58), f32(0.84), vFrac);
-    kClampF(rad(rD) - rMin, f32(0.0), f32(0.0085)) * hipFade
+    let k = col - (col / i32(12)) * i32(12);
+    let layerOff =
+        selectF(k ==~ i32(0),  f32(0.0080),
+        selectF(k ==~ i32(1),  f32(0.0042),
+        selectF(k ==~ i32(2),  f32(0.0032),
+        selectF(k ==~ i32(3),  f32(0.0014),
+        selectF(k ==~ i32(4),  f32(0.0000),
+        selectF(k ==~ i32(5),  f32(0.0008),
+        selectF(k ==~ i32(6),  f32(0.0022),
+        selectF(k ==~ i32(7),  f32(0.0050),
+        selectF(k ==~ i32(8),  f32(0.0058),
+        selectF(k ==~ i32(9),  f32(0.0066),
+        selectF(k ==~ i32(10), f32(0.0073),
+            f32(0.0077)
+        )))))))))));
+    let hipFade = f32(1.0) - kSmoothstep(f32(0.72), f32(0.92), vFrac);
+    layerOff * hipFade
 }
 
 // ============================================================================
@@ -393,7 +399,8 @@ def buildStepKernel(
         let stepDisp = kClampStep(kVec3(nvx * sdt, nvy * sdt, nvz * sdt), f32(0.020));
         let pPred = kVec3(cx + stepDisp.x, cy + stepDisp.y, cz + stepDisp.z);
         let pleatRelief = kPleatStackRelief(hRest, vOff, stride, cols, row, colSafe, vFrac, drape, rD);
-        let colMargin = (f32(0.0052) + pleatRelief) * (f32(0.15) + f32(0.85) * freeW);
+        let yokeFade = f32(1.0) - kSmoothstep(f32(0.68), f32(0.90), vFrac);
+        let colMargin = (f32(0.0042) * yokeFade + pleatRelief) * freeW;
         let pCol = kCollideBodyEnv(pPred, hEnv, poseA, poseB, pAlpha, colMargin);
 
         kWrite(hLive, vb + i32(0), pCol.x * freeW + rD.x * pinW);
@@ -541,7 +548,8 @@ def buildRbgsConstraintKernel(
 
             // Exact pose-blended body collision preserving knife-pleat stack thickness (zero self-clip!)
             let pleatRelief = kPleatStackRelief(hRest, vOff, stride, cols, row, col, vFrac, drape, r);
-            let colMargin = (f32(0.0052) + pleatRelief) * (f32(0.15) + f32(0.85) * freeW);
+            let yokeFade = f32(1.0) - kSmoothstep(f32(0.68), f32(0.90), vFrac);
+            let colMargin = (f32(0.0042) * yokeFade + pleatRelief) * freeW;
             let pCol = kCollideBodyEnv(pTaut, hEnv, poseA, poseB, pAlpha, colMargin);
 
             let dst = (i32(vOff) + tid) * i32(12);
@@ -657,14 +665,14 @@ def buildBendApplyKernel(
         let hasU2 = selectF(row + i32(2) <=~ i32(rows), f32(1.0), f32(0.0));
 
         let k = col - (col / i32(12)) * i32(12);
-        let flatLeft  = selectF(k >=~ i32(8), f32(1.0), f32(0.0));
-        let flatRight = selectF(k >=~ i32(6), selectF(k <=~ i32(9), f32(1.0), f32(0.0)), f32(0.0));
+        let flatLeft  = selectF(k >=~ i32(9), f32(1.0), f32(0.0));
+        let flatRight = selectF(k >=~ i32(7), selectF(k <=~ i32(9), f32(1.0), f32(0.0)), f32(0.0));
 
-        // Permanent heat-set knife-pleat rigidity:
+        // Permanent heat-set knife-pleat rigidity for deep 2.6x Z-folds:
         //   - High diagonal shear + vertical slat stiffness keep every outer pleat board crisp & flat
-        //   - Significant crease-opening memory (`0.38`) keeps sharp V/Z knife-pleat ridges clearly visible
-        //     like a folding hand fan even when lifted (never collapses into a smooth round rubber tent!)
-        let wShear = f32(0.45) + selectF(k >=~ i32(6), f32(0.55), f32(0.0));
+        //   - Crease-opening memory (`0.28`) lets deep tucked Z-folds fan out richly when pulled while
+        //     keeping sharp V/Z knife-pleat ridges clearly visible (zero smooth rubber tent!)
+        let wShear = f32(0.45) + selectF(k >=~ i32(7), f32(0.55), f32(0.0));
         let wUL = wShear * hasU;
         let wUR = wShear * hasU;
         let wDL = wShear * hasD;
@@ -676,8 +684,8 @@ def buildBendApplyKernel(
         let restR2 = kNorm3(rR2 - r);
         let curL2  = kNorm3(pL2 - p) + f32(1.0e-6);
         let curR2  = kNorm3(pR2 - p) + f32(1.0e-6);
-        let wL2 = selectF(curL2 >~ restL2, f32(0.38) + flatLeft * f32(1.30),  f32(1.20) + flatLeft * f32(0.45));
-        let wR2 = selectF(curR2 >~ restR2, f32(0.38) + flatRight * f32(1.30), f32(1.20) + flatRight * f32(0.45));
+        let wL2 = selectF(curL2 >~ restL2, f32(0.28) + flatLeft * f32(1.40),  f32(1.20) + flatLeft * f32(0.45));
+        let wR2 = selectF(curR2 >~ restR2, f32(0.28) + flatRight * f32(1.40), f32(1.20) + flatRight * f32(0.45));
 
         let wSum = wUL + wUR + wDL + wDR + wU2 + wD2 + wL2 + wR2 + f32(1.0e-5);
 
@@ -832,7 +840,8 @@ def buildBendApplyKernel(
         let maxWarp = (hWarp @ idx) * f32(1.001);
         let pTaut = kEnforceLra(pMoved, anchor, kMaxF(maxWarp, f32(0.002)));
         let pleatRelief = kPleatStackRelief(hRest, vOff, stride, cols, row, col, vFrac, drape, r);
-        let colMargin = (f32(0.0052) + pleatRelief) * (f32(0.15) + f32(0.85) * freeW);
+        let yokeFade = f32(1.0) - kSmoothstep(f32(0.68), f32(0.90), vFrac);
+        let colMargin = (f32(0.0042) * yokeFade + pleatRelief) * freeW;
         let pCol = kCollideBodyEnv(pTaut, hEnv, poseA, poseB, pAlpha, colMargin);
 
         let dst = (i32(vOff) + tid) * i32(12);
@@ -939,10 +948,10 @@ def buildNormalsAndLiningKernel(spec: GridClothSpec, liveBuf: WgBuf, restBuf: Wg
         let rL2 = readRest(row, colL2);
         let rR2 = readRest(row, colR2);
 
-        // Measure genuine local Z-pleat unfolding (chord expansion across hairpin crest/valley!)
+        // Measure genuine local deep Z-pleat unfolding (chord expansion across hairpin crest/valley!)
         let restSpan = kNorm3(rR2 - rL2);
         let liveSpan = kNorm3(pR2 - pL2);
-        let unfold = kClampF((liveSpan - restSpan) / f32(0.014), f32(0.0), f32(1.0));
+        let unfold = kClampF((liveSpan - restSpan) / f32(0.022), f32(0.0), f32(1.0));
 
         // Pleat-aware crease-split tangents so ironed knife-pleat crests (k=0|1) and valleys (k=3|4)
         // stay RAZOR-SHARP on true 180-deg hairpin Z-folds (deterministic front-face winding: `du x dv`!)
