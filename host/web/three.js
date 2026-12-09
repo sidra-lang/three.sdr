@@ -95,6 +95,12 @@ export class ThreeWebGpuHost {
     this.assetPoseProxyPos = null;
     this.assetStudioVerts = null;
     this.assetStudioIdx = null;
+    this.poseSkinBufId = -1;
+    this.poseStockBufId = -1;
+    this.pose0SkinPN = null;
+    this.pose0StockPN = null;
+    this.pose0ProxyPos = null;
+    this.assetDims = null;
     this.ensureTargets();
   }
 
@@ -110,67 +116,204 @@ export class ThreeWebGpuHost {
     return id;
   }
 
-  async loadAssetPack(url) {
+  static async fetchArrayBuffer(url, onProgress = null) {
     const res = await fetch(url);
-    if (!res.ok) throw new Error(`Failed to fetch asset pack ${url}: HTTP ${res.status}`);
-    const ab = await res.arrayBuffer();
-    const dv = new DataView(ab);
-    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-    if (magic !== "S3M1" && magic !== "S3M2") throw new Error(`Invalid asset pack magic: ${magic}`);
-
-    const skinV   = dv.getUint32(4, true);
-    const skinI   = dv.getUint32(8, true);
-    const stockV  = dv.getUint32(12, true);
-    const stockI  = dv.getUint32(16, true);
-    const studioV = dv.getUint32(20, true);
-    const studioI = dv.getUint32(24, true);
-    const proxyV  = dv.getUint32(28, true);
-    const proxyI  = dv.getUint32(32, true);
-
-    const isV2 = magic === "S3M2";
-    const poseCount = isV2 ? dv.getUint32(36, true) : 0;
-    const meta = new Float32Array(7);
-    if (isV2) {
-      for (let i = 0; i < 3; i++) meta[i] = dv.getFloat32(52 + i * 4, true);
-    } else {
-      for (let i = 0; i < 7; i++) meta[i] = dv.getFloat32(36 + i * 4, true);
+    if (!res.ok) throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
+    const total = Number(res.headers.get("content-length") || 0);
+    let stream = res.body;
+    if (onProgress && stream && total > 0) {
+      let loaded = 0;
+      const reader = stream.getReader();
+      stream = new ReadableStream({
+        async pull(ctrl) {
+          const { done, value } = await reader.read();
+          if (done) { ctrl.close(); return; }
+          loaded += value.byteLength;
+          onProgress(Math.min(1, loaded / total));
+          ctrl.enqueue(value);
+        },
+      });
     }
+    const isGz = url.endsWith(".s3z") || url.endsWith(".gz");
+    if (isGz && stream && typeof DecompressionStream !== "undefined") {
+      const ds = new DecompressionStream("gzip");
+      return new Response(stream.pipeThrough(ds)).arrayBuffer();
+    }
+    return new Response(stream || await res.arrayBuffer()).arrayBuffer();
+  }
+
+  static decodeS3Z1(ab) {
+    const dv = new DataView(ab);
+    const skinV = dv.getUint32(4, true), skinI = dv.getUint32(8, true);
+    const stockV = dv.getUint32(12, true), stockI = dv.getUint32(16, true);
+    const studioV = dv.getUint32(20, true), studioI = dv.getUint32(24, true);
+    const proxyV = dv.getUint32(28, true), proxyI = dv.getUint32(32, true);
+    const poseCount = dv.getUint32(36, true);
+    const meta = new Float32Array([dv.getFloat32(52, true), dv.getFloat32(56, true), dv.getFloat32(60, true), 0, 0, 0, 0]);
 
     let off = 64;
-    const takeF32 = (n) => { const a = new Float32Array(ab, off, n); off += n * 4; return a; };
-    const takeU32 = (n) => { const a = new Uint32Array(ab, off, n); off += n * 4; return a; };
-    const takeI32 = (n) => { const a = new Int32Array(ab, off, n); off += n * 4; return a; };
+    const decodeQ16 = (n, channels, scale, dst, dstStride, dstOff, addFrom = null, addStride = 0, addOff = 0) => {
+      const inv = 1.0 / scale;
+      for (let c = 0; c < channels; c++) {
+        const src = new Int16Array(ab, off, n);
+        off += n * 2;
+        let acc = 0;
+        if (addFrom) {
+          for (let i = 0; i < n; i++) {
+            acc = (acc + src[i]) << 16 >> 16;
+            dst[i * dstStride + dstOff + c] = addFrom[i * addStride + addOff + c] + acc * inv;
+          }
+        } else {
+          for (let i = 0; i < n; i++) {
+            acc = (acc + src[i]) << 16 >> 16;
+            dst[i * dstStride + dstOff + c] = acc * inv;
+          }
+        }
+      }
+    };
+    const decodeU16Idx = (n, signed = false) => {
+      const src = new Int16Array(ab, off, n);
+      off += n * 2;
+      const out = signed ? new Int32Array(n) : new Uint32Array(n);
+      let acc = 0;
+      for (let i = 0; i < n; i++) {
+        acc = (acc + src[i]) & 0xffff;
+        out[i] = acc;
+      }
+      return out;
+    };
 
-    const skinVerts   = takeF32(skinV * 12);
-    const skinIdx     = takeU32(skinI);
-    const stockVerts  = takeF32(stockV * 12);
-    const stockIdx    = takeU32(stockI);
-    const stockNbrs   = takeI32(stockV * 4);
-    const studioVerts = takeF32(studioV * 12);
-    const studioIdx   = takeU32(studioI);
-    const proxyVerts  = takeF32(proxyV * 6);
-    const proxyIdx    = takeU32(proxyI);
+    const skinVerts = new Float32Array(skinV * 12);
+    decodeQ16(skinV, 3, 20000, skinVerts, 12, 0);
+    decodeQ16(skinV, 3, 10000, skinVerts, 12, 3);
+    decodeQ16(skinV, 2, 16000, skinVerts, 12, 6);
+    decodeQ16(skinV, 4, 10000, skinVerts, 12, 8);
+    const skinIdx = decodeU16Idx(skinI, false);
 
-    const skinVB   = this.uploadBufferRaw(skinVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
-    const skinIB   = this.uploadBufferRaw(skinIdx, GPUBufferUsage.INDEX);
-    const stockVB  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
-    const stockIB  = this.uploadBufferRaw(stockIdx, GPUBufferUsage.INDEX);
-    const restBuf  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.STORAGE);
-    const nbrsBuf  = this.uploadBufferRaw(stockNbrs, GPUBufferUsage.STORAGE);
+    const stockVerts = new Float32Array(stockV * 12);
+    decodeQ16(stockV, 3, 20000, stockVerts, 12, 0, skinVerts, 12, 0);
+    decodeQ16(stockV, 3, 10000, stockVerts, 12, 3, skinVerts, 12, 3);
+    decodeQ16(stockV, 2, 16000, stockVerts, 12, 6);
+    decodeQ16(stockV, 4, 10000, stockVerts, 12, 8);
+    const stockIdx = decodeU16Idx(stockI, false);
+    const stockNbrs = decodeU16Idx(stockV * 4, true);
+
+    const studioVerts = new Float32Array(studioV * 12);
+    decodeQ16(studioV, 3, 8000, studioVerts, 12, 0);
+    decodeQ16(studioV, 3, 10000, studioVerts, 12, 3);
+    decodeQ16(studioV, 2, 6000, studioVerts, 12, 6);
+    decodeQ16(studioV, 4, 10000, studioVerts, 12, 8);
+    const studioIdx = decodeU16Idx(studioI, false);
+
+    const proxyVerts = new Float32Array(proxyV * 6);
+    decodeQ16(proxyV, 3, 20000, proxyVerts, 6, 0);
+    decodeQ16(proxyV, 3, 16000, proxyVerts, 6, 3);
+    const proxyIdx = decodeU16Idx(proxyI, false);
+
+    const poseMeta = new Float32Array(ab, off, poseCount * 8).slice();
+    return {
+      skinV, skinI, stockV, stockI, studioV, studioI, proxyV, proxyI, poseCount, meta,
+      skinVerts, skinIdx, stockVerts, stockIdx, stockNbrs, studioVerts, studioIdx,
+      proxyVerts, proxyIdx, poseMeta,
+    };
+  }
+
+  installAssetPackFromBuffer(ab) {
+    const dv = new DataView(ab);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    let skinV, skinI, stockV, stockI, studioV, studioI, proxyV, proxyI, poseCount, meta;
+    let skinVerts, skinIdx, stockVerts, stockIdx, stockNbrs, studioVerts, studioIdx, proxyVerts, proxyIdx;
+    let poseSkinPN = null, poseStockPN = null;
+
+    if (magic === "S3Z1") {
+      const dec = ThreeWebGpuHost.decodeS3Z1(ab);
+      ({ skinV, skinI, stockV, stockI, studioV, studioI, proxyV, proxyI, poseCount, meta,
+         skinVerts, skinIdx, stockVerts, stockIdx, stockNbrs, studioVerts, studioIdx,
+         proxyVerts, proxyIdx } = dec);
+      this.assetPoseMeta = dec.poseMeta;
+      // Extract pose 0 directly from base vertices; poses 1..N-1 stream in right after frame 1!
+      const p0Skin = new Float32Array(skinV * 6);
+      const p0Stock = new Float32Array(stockV * 6);
+      for (let i = 0; i < skinV; i++) {
+        const s = i * 12, d = i * 6;
+        p0Skin[d] = skinVerts[s]; p0Skin[d + 1] = skinVerts[s + 1]; p0Skin[d + 2] = skinVerts[s + 2];
+        p0Skin[d + 3] = skinVerts[s + 3]; p0Skin[d + 4] = skinVerts[s + 4]; p0Skin[d + 5] = skinVerts[s + 5];
+      }
+      for (let i = 0; i < stockV; i++) {
+        const s = i * 12, d = i * 6;
+        p0Stock[d] = stockVerts[s]; p0Stock[d + 1] = stockVerts[s + 1]; p0Stock[d + 2] = stockVerts[s + 2];
+        p0Stock[d + 3] = stockVerts[s + 3]; p0Stock[d + 4] = stockVerts[s + 4]; p0Stock[d + 5] = stockVerts[s + 5];
+      }
+      const p0Proxy = new Float32Array(proxyV * 3);
+      for (let i = 0; i < proxyV; i++) {
+        p0Proxy[i * 3] = proxyVerts[i * 6];
+        p0Proxy[i * 3 + 1] = proxyVerts[i * 6 + 1];
+        p0Proxy[i * 3 + 2] = proxyVerts[i * 6 + 2];
+      }
+      this.pose0SkinPN = p0Skin;
+      this.pose0StockPN = p0Stock;
+      this.pose0ProxyPos = p0Proxy;
+      this.assetPoseProxyPos = new Float32Array(poseCount * proxyV * 3);
+      for (let pi = 0; pi < poseCount; pi++) this.assetPoseProxyPos.set(p0Proxy, pi * proxyV * 3);
+
+      // Pre-size pose GPU buffers for all `poseCount` poses, filled with Pose 0 until lazy pack arrives
+      poseSkinPN = new Float32Array(poseCount * skinV * 6);
+      poseStockPN = new Float32Array(poseCount * stockV * 6);
+      for (let pi = 0; pi < poseCount; pi++) {
+        poseSkinPN.set(p0Skin, pi * skinV * 6);
+        poseStockPN.set(p0Stock, pi * stockV * 6);
+      }
+    } else if (magic === "S3M1" || magic === "S3M2") {
+      skinV = dv.getUint32(4, true); skinI = dv.getUint32(8, true);
+      stockV = dv.getUint32(12, true); stockI = dv.getUint32(16, true);
+      studioV = dv.getUint32(20, true); studioI = dv.getUint32(24, true);
+      proxyV = dv.getUint32(28, true); proxyI = dv.getUint32(32, true);
+      const isV2 = magic === "S3M2";
+      poseCount = isV2 ? dv.getUint32(36, true) : 0;
+      meta = new Float32Array(7);
+      if (isV2) {
+        for (let i = 0; i < 3; i++) meta[i] = dv.getFloat32(52 + i * 4, true);
+      } else {
+        for (let i = 0; i < 7; i++) meta[i] = dv.getFloat32(36 + i * 4, true);
+      }
+      let off = 64;
+      const takeF32 = (n) => { const a = new Float32Array(ab, off, n); off += n * 4; return a; };
+      const takeU32 = (n) => { const a = new Uint32Array(ab, off, n); off += n * 4; return a; };
+      const takeI32 = (n) => { const a = new Int32Array(ab, off, n); off += n * 4; return a; };
+      skinVerts = takeF32(skinV * 12); skinIdx = takeU32(skinI);
+      stockVerts = takeF32(stockV * 12); stockIdx = takeU32(stockI);
+      stockNbrs = takeI32(stockV * 4);
+      studioVerts = takeF32(studioV * 12); studioIdx = takeU32(studioI);
+      proxyVerts = takeF32(proxyV * 6); proxyIdx = takeU32(proxyI);
+      if (isV2 && poseCount > 0) {
+        this.assetPoseMeta = takeF32(poseCount * 8);
+        poseSkinPN = takeF32(poseCount * skinV * 6);
+        poseStockPN = takeF32(poseCount * stockV * 6);
+        this.assetPoseProxyPos = takeF32(poseCount * proxyV * 3);
+      }
+    } else {
+      throw new Error(`Invalid asset pack magic: ${magic}`);
+    }
+
+    const skinVB = this.uploadBufferRaw(skinVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
+    const skinIB = this.uploadBufferRaw(skinIdx, GPUBufferUsage.INDEX);
+    const stockVB = this.uploadBufferRaw(stockVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
+    const stockIB = this.uploadBufferRaw(stockIdx, GPUBufferUsage.INDEX);
+    const restBuf = this.uploadBufferRaw(stockVerts, GPUBufferUsage.STORAGE);
+    const nbrsBuf = this.uploadBufferRaw(stockNbrs, GPUBufferUsage.STORAGE);
     const studioVB = this.uploadBufferRaw(studioVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
     const studioIB = this.uploadBufferRaw(studioIdx, GPUBufferUsage.INDEX);
     const studioRestBuf = this.uploadBufferRaw(studioVerts, GPUBufferUsage.STORAGE);
 
     let poseSkinBuf = -1;
     let poseStockBuf = -1;
-    if (isV2 && poseCount > 0) {
-      this.assetPoseMeta = takeF32(poseCount * 8);
-      const poseSkinPN   = takeF32(poseCount * skinV * 6);
-      const poseStockPN  = takeF32(poseCount * stockV * 6);
-      this.assetPoseProxyPos = takeF32(poseCount * proxyV * 3);
-      poseSkinBuf  = this.uploadBufferRaw(poseSkinPN, GPUBufferUsage.STORAGE);
+    if (poseSkinPN && poseStockPN) {
+      poseSkinBuf = this.uploadBufferRaw(poseSkinPN, GPUBufferUsage.STORAGE);
       poseStockBuf = this.uploadBufferRaw(poseStockPN, GPUBufferUsage.STORAGE);
     }
+    this.poseSkinBufId = poseSkinBuf;
+    this.poseStockBufId = poseStockBuf;
+    this.assetDims = { skinV, stockV, proxyV, poseCount };
 
     this.assetInts = new Int32Array([
       skinVB, skinIB, stockVB, stockIB, restBuf, nbrsBuf, studioVB, studioIB,
@@ -182,6 +325,85 @@ export class ThreeWebGpuHost {
     this.assetProxyIdx = proxyIdx;
     this.assetStudioVerts = studioVerts;
     this.assetStudioIdx = studioIdx;
+  }
+
+  async loadAssetPack(url, onProgress = null) {
+    const ab = await ThreeWebGpuHost.fetchArrayBuffer(url, onProgress);
+    this.installAssetPackFromBuffer(ab);
+  }
+
+  async loadExtraPoses(url) {
+    if (!this.pose0SkinPN || !this.assetDims) return;
+    const ab = await ThreeWebGpuHost.fetchArrayBuffer(url);
+    const dv = new DataView(ab);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== "S3P1") throw new Error(`Invalid pose pack magic: ${magic}`);
+    const extra = dv.getUint32(4, true);
+    const skinV = dv.getUint32(8, true);
+    const stockV = dv.getUint32(12, true);
+    const proxyV = dv.getUint32(16, true);
+    if (extra <= 0) return;
+
+    let off = 32;
+    const decodeDelta = (n, channels, scale) => {
+      const inv = 1.0 / scale;
+      const out = new Float32Array(n * channels);
+      for (let c = 0; c < channels; c++) {
+        const src = new Int16Array(ab, off, n);
+        off += n * 2;
+        let acc = 0;
+        for (let i = 0; i < n; i++) {
+          acc = (acc + src[i]) << 16 >> 16;
+          out[i * channels + c] = acc * inv;
+        }
+      }
+      return out;
+    };
+
+    const dSkinPos = decodeDelta(extra * skinV, 3, 20000);
+    const dSkinNrm = decodeDelta(extra * skinV, 3, 10000);
+    const dStockPosExtra = decodeDelta(extra * stockV, 3, 20000);
+    const dStockNrmExtra = decodeDelta(extra * stockV, 3, 10000);
+    const dProxyPos = decodeDelta(extra * proxyV, 3, 20000);
+
+    const p0Skin = this.pose0SkinPN;
+    const p0Stock = this.pose0StockPN;
+    const p0Proxy = this.pose0ProxyPos;
+    const skinChunk = new Float32Array(extra * skinV * 6);
+    const stockChunk = new Float32Array(extra * stockV * 6);
+
+    for (let ep = 0; ep < extra; ep++) {
+      for (let i = 0; i < skinV; i++) {
+        const idx3 = (ep * skinV + i) * 3;
+        const d6 = (ep * skinV + i) * 6;
+        const b6 = i * 6;
+        skinChunk[d6 + 0] = p0Skin[b6 + 0] + dSkinPos[idx3 + 0];
+        skinChunk[d6 + 1] = p0Skin[b6 + 1] + dSkinPos[idx3 + 1];
+        skinChunk[d6 + 2] = p0Skin[b6 + 2] + dSkinPos[idx3 + 2];
+        skinChunk[d6 + 3] = p0Skin[b6 + 3] + dSkinNrm[idx3 + 0];
+        skinChunk[d6 + 4] = p0Skin[b6 + 4] + dSkinNrm[idx3 + 1];
+        skinChunk[d6 + 5] = p0Skin[b6 + 5] + dSkinNrm[idx3 + 2];
+
+        stockChunk[d6 + 0] = p0Stock[b6 + 0] + dSkinPos[idx3 + 0] + dStockPosExtra[idx3 + 0];
+        stockChunk[d6 + 1] = p0Stock[b6 + 1] + dSkinPos[idx3 + 1] + dStockPosExtra[idx3 + 1];
+        stockChunk[d6 + 2] = p0Stock[b6 + 2] + dSkinPos[idx3 + 2] + dStockPosExtra[idx3 + 2];
+        stockChunk[d6 + 3] = p0Stock[b6 + 3] + dSkinNrm[idx3 + 0] + dStockNrmExtra[idx3 + 0];
+        stockChunk[d6 + 4] = p0Stock[b6 + 4] + dSkinNrm[idx3 + 1] + dStockNrmExtra[idx3 + 1];
+        stockChunk[d6 + 5] = p0Stock[b6 + 5] + dSkinNrm[idx3 + 2] + dStockNrmExtra[idx3 + 2];
+      }
+      for (let i = 0; i < proxyV; i++) {
+        const s3 = (ep * proxyV + i) * 3;
+        const d3 = ((ep + 1) * proxyV + i) * 3;
+        this.assetPoseProxyPos[d3 + 0] = p0Proxy[i * 3 + 0] + dProxyPos[s3 + 0];
+        this.assetPoseProxyPos[d3 + 1] = p0Proxy[i * 3 + 1] + dProxyPos[s3 + 1];
+        this.assetPoseProxyPos[d3 + 2] = p0Proxy[i * 3 + 2] + dProxyPos[s3 + 2];
+      }
+    }
+
+    const skinBuf = this.buffers.get(this.poseSkinBufId);
+    const stockBuf = this.buffers.get(this.poseStockBufId);
+    if (skinBuf) this.device.queue.writeBuffer(skinBuf, skinV * 6 * 4, skinChunk);
+    if (stockBuf) this.device.queue.writeBuffer(stockBuf, stockV * 6 * 4, stockChunk);
   }
 
   ensureTargets() {
@@ -460,6 +682,7 @@ export class ThreeWebGpuHost {
               usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
             }),
             scCap: cap,
+            bgCache: new Map(),
           };
           self.kernelSlots[slotIdx] = slot;
         } else if (scBytes > slot.scCap) {
@@ -469,23 +692,30 @@ export class ThreeWebGpuHost {
             size: slot.scCap,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
           });
+          slot.bgCache.clear();
         }
         const dimsData = new Uint32Array([gridX >>> 0, blockSize >>> 0, gridY >>> 0, 0]);
         self.device.queue.writeBuffer(slot.dimsBuf, 0, dimsData);
         const scArr = scalarBits instanceof Int32Array ? scalarBits : new Int32Array(scalarBits);
         self.device.queue.writeBuffer(slot.scBuf, 0, scArr);
 
-        const entries = [
-          { binding: 0, resource: { buffer: slot.dimsBuf } },
-          { binding: 1, resource: { buffer: slot.scBuf } },
-        ];
-        for (let i = 0; i < bufIds.length; i++) {
-          const bid = bufIds[i] | 0;
-          if (bid < 0) continue;
-          const gb = self.buffers.get(bid);
-          if (gb) entries.push({ binding: i + 2, resource: { buffer: gb } });
+        let bgKey = `${pipeId | 0}:`;
+        for (let i = 0; i < bufIds.length; i++) bgKey += `${bufIds[i] | 0},`;
+        let bg = slot.bgCache.get(bgKey);
+        if (!bg) {
+          const entries = [
+            { binding: 0, resource: { buffer: slot.dimsBuf } },
+            { binding: 1, resource: { buffer: slot.scBuf } },
+          ];
+          for (let i = 0; i < bufIds.length; i++) {
+            const bid = bufIds[i] | 0;
+            if (bid < 0) continue;
+            const gb = self.buffers.get(bid);
+            if (gb) entries.push({ binding: i + 2, resource: { buffer: gb } });
+          }
+          bg = self.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
+          slot.bgCache.set(bgKey, bg);
         }
-        const bg = self.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
         const cp = self.encoder.beginComputePass();
         cp.setPipeline(pipe);
         cp.setBindGroup(0, bg);
@@ -593,23 +823,43 @@ export class ThreeWebGpuHost {
  * Mount a compiled Sidra `three.sdr` WasmGC module onto a `<canvas>` using WebGPU.
  * @param {{ canvas: HTMLCanvasElement, wasmModuleUrl: string, onUiState?: (s: string) => void }} opts
  */
-export async function mountThreeWebGpu({ canvas, wasmModuleUrl, assetPackUrl = null, onUiState = null }) {
+export async function mountThreeWebGpu({
+  canvas,
+  wasmModuleUrl,
+  assetPackUrl = null,
+  extraPosesUrl = null,
+  onUiState = null,
+  onProgress = null,
+}) {
   if (!navigator.gpu) {
     throw new Error("WebGPU is not available in this browser. Please use Chrome/Edge/Safari/Firefox with WebGPU enabled.");
   }
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-  if (!adapter) throw new Error("Failed to acquire a WebGPU adapter.");
-  const device = await adapter.requestDevice();
+  onProgress?.(0.05);
+
+  // Parallel startup: acquire WebGPU device, fetch+decompress base asset pack, and load WasmGC glue simultaneously!
+  const gpuPromise = (async () => {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) throw new Error("Failed to acquire a WebGPU adapter.");
+    return adapter.requestDevice();
+  })();
+  const assetPromise = assetPackUrl
+    ? ThreeWebGpuHost.fetchArrayBuffer(assetPackUrl, (p) => onProgress?.(0.08 + p * 0.78))
+    : Promise.resolve(null);
+  const gluePromise = import(wasmModuleUrl);
+
+  const [device, assetAb, glue] = await Promise.all([gpuPromise, assetPromise, gluePromise]);
+  onProgress?.(0.90);
+
   const context = canvas.getContext("webgpu");
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format, alphaMode: "premultiplied" });
 
   const host = new ThreeWebGpuHost(device, context, format, canvas, onUiState);
-  if (assetPackUrl) {
-    await host.loadAssetPack(assetPackUrl);
+  if (assetAb) {
+    host.installAssetPackFromBuffer(assetAb);
   }
-  const glue = await import(wasmModuleUrl);
   const inst = await glue.instantiate(undefined, { env: host.makeEnvImports() });
+  onProgress?.(0.98);
   // Prefer companion `.mjs` wrappers (they marshal JS Strings & TypedArrays for WasmGC!)
   const api = {
     three_init: glue.three_init || inst.exports.three_init,
@@ -751,18 +1001,46 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, assetPackUrl = n
 
   let lastTs = performance.now();
   let rafId = 0;
+  let firstFrameDone = false;
   const tick = (ts) => {
     const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
     lastTs = ts;
     api.three_step?.(dt);
+    if (!firstFrameDone) {
+      firstFrameDone = true;
+      onProgress?.(1.0);
+    }
     rafId = requestAnimationFrame(tick);
   };
+  // Render frame 0 synchronously so first pixels appear immediately without waiting for next rAF
+  api.three_step?.(0.016);
+  firstFrameDone = true;
+  onProgress?.(1.0);
   rafId = requestAnimationFrame(tick);
+
+  // Lazy-load poses 1..N-1 right after first frame renders (zero blocking on first paint!)
+  let posesLoaded = !extraPosesUrl;
+  let pendingPoseAction = null;
+  if (extraPosesUrl) {
+    host.loadExtraPoses(extraPosesUrl).then(() => {
+      posesLoaded = true;
+      api.three_action?.("poses_ready");
+      if (pendingPoseAction) {
+        const act = pendingPoseAction;
+        pendingPoseAction = null;
+        api.three_action?.(act);
+      }
+    }).catch((err) => console.error("[three.js] lazy pose pack failed:", err));
+  }
 
   return {
     host,
     exports: api,
     action(name) {
+      if (!posesLoaded && (name === "pose1" || name === "pose2" || name === "pose3")) {
+        pendingPoseAction = name;
+        return;
+      }
       api.three_action?.(name);
     },
     destroy() {
