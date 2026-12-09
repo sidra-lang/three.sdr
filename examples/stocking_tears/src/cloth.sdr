@@ -312,8 +312,8 @@ def buildStepKernel(
         let wDirX   = f32(0.85);
         let wDirY   = f32(0.12);
         let wDirZ   = f32(0.50);
-        let wStr    = f32(0.05);
-        let wTurb   = f32(0.30);
+        let wStr    = f32(0.0);
+        let wTurb   = f32(0.0);
         let time    = f32(0.0);
         let poseA   = paramI32(0);
         let poseB   = paramI32(0);
@@ -322,7 +322,7 @@ def buildStepKernel(
         let tid = threadId();
         let row = tid / i32(stride);
         let vFrac = i2f(row) / f32(rowsF);
-        let pinW = kSmoothstep(f32(0.68), f32(pinStart), vFrac);
+        let pinW = kSmoothstep(f32(0.81), f32(pinStart), vFrac);
         let freeW = f32(1.0) - pinW;
         let swingW = (f32(1.0) - vFrac) * (f32(1.0) - vFrac);
 
@@ -479,7 +479,7 @@ def buildRbgsConstraintKernel(
             let col = colRaw;
             let idx = row * i32(stride) + col;
             let vFrac = i2f(row) / f32(rowsF);
-            let pinW = kSmoothstep(f32(0.68), f32(pinStart), vFrac);
+            let pinW = kSmoothstep(f32(0.81), f32(pinStart), vFrac);
             let freeW = f32(1.0) - pinW;
 
             let colL = if (periodic) selectI(col ==~ i32(0), i32(cols - 1), col - i32(1))
@@ -595,7 +595,8 @@ def buildBendApplyKernel(
     restBuf: WgBuf,
     warpLenBuf: WgBuf,
     weftCumBuf: WgBuf,
-    bodyEnvBuf: WgBuf
+    bodyEnvBuf: WgBuf,
+    prevPosBuf: WgBuf
 ): WgCompiledKernel = {
     let cols = spec.cols;
     let rows = spec.rows;
@@ -614,6 +615,7 @@ def buildBendApplyKernel(
         let hWarp = useWgBufF(warpLenBuf);
         let hWeft = useWgBufF(weftCumBuf);
         let hEnv  = useWgBufF(bodyEnvBuf);
+        let hPrev = useWgBufF(prevPosBuf);
 
         let poseA  = paramI32(0);
         let poseB  = paramI32(0);
@@ -626,7 +628,7 @@ def buildBendApplyKernel(
         let col = if (periodic) selectI(colRaw ==~ i32(cols), i32(0), colRaw) else colRaw;
         let idx = row * i32(stride) + col;
         let vFrac = i2f(row) / f32(rowsF);
-        let pinW = kSmoothstep(f32(0.68), f32(pinStart), vFrac);
+        let pinW = kSmoothstep(f32(0.81), f32(pinStart), vFrac);
         let freeW = f32(1.0) - pinW;
 
         let colL  = if (periodic) selectI(col ==~ i32(0), i32(cols - 1), col - i32(1))
@@ -733,19 +735,17 @@ def buildBendApplyKernel(
 
         let corrShear = kClampStep((cUL + cUR + cDL + cDR + cU2 + cD2 + cU3 + cD3 + cL2 + cR2 + cP12 + cN12) * (f32(0.46) / wSum), f32(0.015));
 
-        // 100% Rotation/Translation-Invariant Isometric Vertical Cantilever Bending (O(theta) linear stiffness!):
-        // Ironed 3-layer corrugated knife pleats act like straight vertical V-beams from the hip yoke to hem,
-        // holding a crisp ruler-straight A-line silhouette under pure real gravity without any world-space magnet!
+        // Strictly dissipative interior vertical Laplacian smoothing (ZERO free-edge extrapolation!):
+        // Convex averaging `(pU + pD) * 0.5` has spectral radius <= 1.0 and obeys the exact free-hem
+        // Euler-Bernoulli boundary condition (M = 0 at row 0), so it can NEVER inject phantom flutter energy!
         let hasMid1 = hasU * hasD;
         let hasMid2 = hasU2 * hasD2;
         let mid1Delta = ((pU + pD) * f32(0.5) - p) * hasMid1;
         let mid2Delta = ((pU2 + pD2) * f32(0.5) - p) * hasMid2;
-        let isHem = selectF(row ==~ i32(0), f32(1.0), f32(0.0));
-        let hemStraight = ((pU * f32(2.0) - pU2) - p) * isHem;
-        let dragSoft = selectF(pAct >~ f32(0.5), f32(0.55), f32(1.0));
+        let dragSoft = selectF(pAct >~ f32(0.5), f32(0.50), f32(1.0));
         let cantCorr = kClampStep(
-            (mid1Delta * f32(0.46) + mid2Delta * f32(0.32) + hemStraight * f32(0.24)) * dragSoft,
-            f32(0.008)
+            (mid1Delta * f32(0.28) + mid2Delta * f32(0.18)) * dragSoft,
+            f32(0.006)
         );
         let pBend = kVec3(
             p.x + (corrShear.x + cantCorr.x) * freeW,
@@ -910,45 +910,52 @@ def buildBendApplyKernel(
         let pF1  = kReadVec3(hSnap, rowOff + frameCol1);
         let pF0U = kReadVec3(hSnap, rowU * i32(stride) + frameCol0);
         let pF0D = kReadVec3(hSnap, rowD * i32(stride) + frameCol0);
+        let pF1U = kReadVec3(hSnap, rowU * i32(stride) + frameCol1);
+        let pF1D = kReadVec3(hSnap, rowD * i32(stride) + frameCol1);
 
         let rF0  = readRest(row, frameCol0);
         let rF1  = readRest(row, frameCol1);
         let rF0U = readRest(rowU, frameCol0);
         let rF0D = readRest(rowD, frameCol0);
+        let rF1U = readRest(rowU, frameCol1);
+        let rF1D = readRest(rowD, frameCol1);
 
+        let rMid = (rF0 + rF1) * f32(0.5);
         let rChord = rF1 - rF0;
         let rChordLen = kNorm3(rChord) + f32(1.0e-6);
         let rET = rChord * (f32(1.0) / rChordLen);
-        let rUp = kNormVec3(rF0U - rF0D);
+        let rUp = kNormVec3((rF0U - rF0D) + (rF1U - rF1D));
         let rEN = kNormVec3(kCross3(rET, rUp));
-        let rEV = kCross3(rEN, rET);
-        let rRel = r - rF0;
-        let uLocal = kDot3(rRel, rET);
-        let vLocal = kDot3(rRel, rEV);
-        let hLocal = kDot3(rRel, rEN);
+        let hLocal = kDot3(r - rMid, rEN);
 
+        let pMid = (pF0 + pF1) * f32(0.5);
         let lChord = pF1 - pF0;
         let lChordLen = kNorm3(lChord) + f32(1.0e-6);
         let eT = lChord * (f32(1.0) / lChordLen);
-        let lUp = kNormVec3(pF0U - pF0D);
+        let lUp = kNormVec3((pF0U - pF0D) + (pF1U - pF1D));
         let eN = kNormVec3(kCross3(eT, lUp));
-        let eV = kCross3(eN, eT);
 
+        // Pure normal-only (`eN`) signed 3-layer Z-depth memory + hard layer-order barrier:
+        // Strictly perpendicular to skirt surface (`r x eN == 0`), so ZERO non-conservative azimuthal
+        // torque / chiral drift while mathematically blocking inner dark folds from poking out!
         let openRatio = lChordLen / rChordLen;
-        let uScale = kClampF(openRatio, f32(0.75), f32(1.05));
-        let pIntrinsic = pF0 + eT * (uLocal * uScale) + eV * vLocal + eN * hLocal;
-
         let unfoldFade = f32(1.0) - f32(0.76) * kSmoothstep(f32(1.06), f32(1.85), openRatio);
-        let frameW = (f32(0.065) + f32(0.055) * isInnerLayer) * unfoldFade * isInterior * freeW;
-        let frameDelta = kClampStep((pIntrinsic - pSelf) * frameW, f32(0.010));
-        let pFramed = kVec3(pSelf.x + frameDelta.x, pSelf.y + frameDelta.y, pSelf.z + frameDelta.z);
-
-        // Co-rotational hard normal-order barrier: inner layers NEVER exceed hLocal, outer blade NEVER drops below hLocal!
-        let curH = kDot3(pFramed - pF0, eN);
-        let innerOver = kMaxF(curH - (hLocal + f32(0.0002)), f32(0.0)) * isInnerLayer;
-        let outerUnder = kMaxF((hLocal - f32(0.0003)) - curH, f32(0.0)) * (f32(1.0) - isInnerLayer) * isInterior;
-        let hFix = kClampF(outerUnder - innerOver, f32(-0.012), f32(0.012)) * unfoldFade * freeW;
-        let pMoved = kVec3(pFramed.x + eN.x * hFix, pFramed.y + eN.y * hFix, pFramed.z + eN.z * hFix);
+        let frameW = (f32(0.08) + f32(0.06) * isInnerLayer) * unfoldFade * isInterior * freeW;
+        let curH = kDot3(pSelf - pMid, eN);
+        let hDiff = hLocal - curH;
+        let hDead = kSmoothstep(f32(0.0006), f32(0.0018), kAbs(hDiff));
+        let hSoft = hDiff * hDead * frameW;
+        let hAfter = curH + hSoft;
+        let innerOver  = kMaxF(hAfter - (hLocal + f32(0.0004)), f32(0.0)) * isInnerLayer;
+        let outerUnder = kMaxF((hLocal - f32(0.0005)) - hAfter, f32(0.0)) * (f32(1.0) - isInnerLayer) * isInterior;
+        let hTotal = kClampF(hSoft + (outerUnder - innerOver) * unfoldFade * freeW, f32(-0.012), f32(0.012));
+        let pMoved = kVec3(pSelf.x + eN.x * hTotal, pSelf.y + eN.y * hTotal, pSelf.z + eN.z * hTotal);
+        // Zero-energy-injection XPBD geometric projection: shift `hPrev` by the same non-conservative
+        // layer-order offset `eN * hTotal` so `velSync` NEVER converts internal pleat layering into phantom wind!
+        let p3 = tid * i32(3);
+        kWrite(hPrev, p3 + i32(0), (hPrev @ (p3 + i32(0))) + eN.x * hTotal);
+        kWrite(hPrev, p3 + i32(1), (hPrev @ (p3 + i32(1))) + eN.y * hTotal);
+        kWrite(hPrev, p3 + i32(2), (hPrev @ (p3 + i32(2))) + eN.z * hTotal);
 
         // Enforce strict zero-stretch warp LRA (`1.001`) & exact body collision
         let maxWarp = (hWarp @ idx) * f32(1.001);
@@ -985,16 +992,16 @@ def buildVelSyncKernel(spec: GridClothSpec, liveBuf: WgBuf, prevPosBuf: WgBuf, v
         let tid = threadId();
         let row = tid / i32(stride);
         let vFrac = i2f(row) / f32(rowsF);
-        let freeW = f32(1.0) - kSmoothstep(f32(0.68), f32(pinStart), vFrac);
+        let freeW = f32(1.0) - kSmoothstep(f32(0.81), f32(pinStart), vFrac);
         let p = kReadVert(hLive, vOff, tid);
         let v3 = tid * i32(3);
         let invDt = f32(1.0) / kMaxF(dt, f32(0.001));
-        let vx0 = kClampF((p.x - (hPrev @ (v3 + i32(0)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.976);
-        let vy0 = kClampF((p.y - (hPrev @ (v3 + i32(1)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.976);
-        let vz0 = kClampF((p.z - (hPrev @ (v3 + i32(2)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.976);
-        // Gentle sub-millimeter stillness damping only; zero world-space rest stiction!
+        let vx0 = kClampF((p.x - (hPrev @ (v3 + i32(0)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.968);
+        let vy0 = kClampF((p.y - (hPrev @ (v3 + i32(1)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.968);
+        let vz0 = kClampF((p.z - (hPrev @ (v3 + i32(2)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.968);
+        // Clean still-air static friction sleep so resting cloth stays 100% motionless (zero phantom breeze!)
         let spd = kSqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0 + f32(1.0e-10));
-        let fric = kSmoothstep(f32(0.0020), f32(0.010), spd);
+        let fric = kSmoothstep(f32(0.008), f32(0.032), spd);
         kWrite(hVel, v3 + i32(0), vx0 * fric);
         kWrite(hVel, v3 + i32(1), vy0 * fric);
         kWrite(hVel, v3 + i32(2), vz0 * fric)
@@ -1351,7 +1358,7 @@ pub def gridClothCreate(
         stepKernel: buildStepKernel(spec, wgLive, wgRest, wgVel, wgPrev, wgEnv),
         rbgsKernel: buildRbgsConstraintKernel(spec, wgLive, wgRest, wgWarp, wgEnv),
         bendSnapKernel: buildBendSnapKernel(spec, wgLive, wgSnap),
-        bendApplyKernel: buildBendApplyKernel(spec, wgLive, wgSnap, wgRest, wgWarp, wgWeft, wgEnv),
+        bendApplyKernel: buildBendApplyKernel(spec, wgLive, wgSnap, wgRest, wgWarp, wgWeft, wgEnv, wgPrev),
         velSyncKernel: buildVelSyncKernel(spec, wgLive, wgPrev, wgVel),
         normalsKernel: buildNormalsAndLiningKernel(spec, wgLive, wgRest),
         hemKernel: buildHemProfileKernel(spec, wgLive, wgHem),

@@ -301,10 +301,10 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         rimOffset: skirtRimOffset(),
         liningThickness: 0.0011,
         periodicU: true,
-        pinTopFrac: 0.20,
+        pinTopFrac: 0.11,
         restStiffness: 0.0,
         gravity: -8.6,
-        damping: 2.2,
+        damping: 3.2,
         hemAzimuthOffset: 0.1426,
         drape: ClothDrape {
             taperX: 1.0,
@@ -528,6 +528,33 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             dt: clampedDt,
         };
 
+        // On very first frame, silently bake colliders & pre-settle 80 gravity steps in separate
+        // compute frames (reuses the same 23 kernel slots with zero buffer bloat) so frame 1 opens
+        // ALREADY in dead-still natural gravity equilibrium (zero startup sway / phantom breeze!).
+        if (!@(st.skirtInited)) {
+            gpuFrame(host, () -> {
+                if (!@(st.collidersReady)) {
+                    bodyColliderBakeAll(host, st.bodyCollider);
+                    st.collidersReady <- true
+                } else ();
+                gridClothReset(host, st.skirtCloth)
+            });
+            let settleParams = GridClothStepParams {
+                dt: 0.016,
+                pinch: clothPinchNone(),
+                wind: ClothWind { dir: vec3(1.0, 0.0, 0.0), strength: 0.0, turbulence: 0.0, time: 0.0 },
+                poseFrom: pFrom,
+                poseTo: pTo,
+                poseAlpha: easeT,
+            };
+            let si = cell 0;
+            while (@si < 80) {
+                gpuFrame(host, () -> gridClothStep(host, st.skirtCloth, settleParams));
+                si <- @si + 1
+            };
+            st.skirtInited <- true
+        } else ();
+
         gpuFrame(host, () -> {
             if (!@(st.collidersReady)) {
                 bodyColliderBakeAll(host, st.bodyCollider);
@@ -540,10 +567,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             };
 
             // 1. Inextensible wool skirt compute pass (also refreshes `hemProfileBuf` & `skirtBoundBuf`!)
-            if (!@(st.skirtInited)) {
-                gridClothReset(host, st.skirtCloth);
-                st.skirtInited <- true
-            } else if (clay) {
+            if (clay) {
                 gridClothReset(host, st.skirtCloth)
             } else {
                 gridClothStep(host, st.skirtCloth, skirtParams)
