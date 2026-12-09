@@ -7,6 +7,7 @@
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use kernel.webgpu.{WgBuf, WgComputeHost, WgCompiledKernel, wgBufFromExternal, wgDispatch}
+use three.math.{Vec3, Mat4, mat4WriteF32}
 use three.geometry.{MeshData, meshRecomputeNormalsAndTangents}
 
 // ============================================================================
@@ -106,6 +107,64 @@ pub data RenderPipelineDesc {
     // Vertex layout preset: 0 = standard 48B MeshData (pos3, nrm3, uv2, tan4), 1 = fullscreen (no VBO)
     vertexLayoutKind: Int,
 }
+
+/// Sensible opaque 3D pipeline defaults (customize via record update `RenderPipelineDesc { ..renderPipelineDefaults(...), blend: BlendAlpha }`).
+pub def renderPipelineDefaults(label: String, wgsl: String): RenderPipelineDesc = RenderPipelineDesc {
+    label: label,
+    wgsl: wgsl,
+    vsEntry: "vs_main",
+    fsEntry: "fs_main",
+    blend: BlendOpaque,
+    cull: CullBack,
+    depthTest: true,
+    depthWrite: true,
+    topology: TriangleList,
+    vertexLayoutKind: 0,
+}
+
+/// Declarative sequential `Float32` uniform buffer writer (eliminates hand-counted float offsets!).
+pub data UniformBuf {
+    buf: BufferId,
+    words: MutArray Float32,
+    cursor: Cell Int,
+}
+
+pub def gpuUniformBuf(host: GpuHost, floatCount: Int): UniformBuf = {
+    let n = if (floatCount < 4) 4 else floatCount;
+    UniformBuf {
+        buf: gpuCreateBuffer(host, n * 4, bufUniform() | bufCopyDst()),
+        words: arrayNewZeroed(n),
+        cursor: cell 0,
+    }
+}
+
+pub def uniformReset(u: UniformBuf): UniformBuf = {
+    u.cursor <- 0;
+    u
+}
+
+pub def putMat4(m: Mat4): (UniformBuf) -> UniformBuf = (u) -> {
+    let off = @(u.cursor);
+    mat4WriteF32(m, u.words, off);
+    u.cursor <- off + 16;
+    u
+}
+
+pub def putVec4(x: Float, y: Float, z: Float, w: Float): (UniformBuf) -> UniformBuf = (u) -> {
+    let off = @(u.cursor);
+    arraySet(u.words, off + 0, floatToF32(x));
+    arraySet(u.words, off + 1, floatToF32(y));
+    arraySet(u.words, off + 2, floatToF32(z));
+    arraySet(u.words, off + 3, floatToF32(w));
+    u.cursor <- off + 4;
+    u
+}
+
+pub def putVec3(v: Vec3, w: Float): (UniformBuf) -> UniformBuf =
+    putVec4(v.x, v.y, v.z, w)
+
+pub def flushUniforms(host: GpuHost): (UniformBuf) -> Void = (u) ->
+    gpuWriteBufferF32(host, u.buf, 0, u.words, @(u.cursor))
 
 /// Bind group entry encoded into flat `(binding, kind, handleId)` triplets for WasmGC ABI.
 /// kind: 0 = Buffer, 1 = TextureView, 2 = Sampler
@@ -280,6 +339,24 @@ pub def gpuCreateComputeBindGroup(host: GpuHost, ComputePipelineId(pid): Compute
     BindGroupId(host.createBindGroup(1i32, pid, intToI32(groupIdx), packed, n))
 }
 
+def packBindList(entries: List BindEntry): (MutArray Int32, Int32) = {
+    let vec: Vec BindEntry = vecNew();
+    for e in entries { vecPush(vec, e) };
+    packBindEntries(vec)
+}
+
+/// Declarative list-literal render bind group (`gpuBindGroup(host, pipe, 0, [BindBuffer(0, u), ...])`).
+pub def gpuBindGroup(host: GpuHost, RenderPipelineId(pid): RenderPipelineId, groupIdx: Int, entries: List BindEntry): BindGroupId = {
+    let (packed, n) = packBindList(entries);
+    BindGroupId(host.createBindGroup(0i32, pid, intToI32(groupIdx), packed, n))
+}
+
+/// Declarative list-literal compute bind group.
+pub def gpuComputeBindGroup(host: GpuHost, ComputePipelineId(pid): ComputePipelineId, groupIdx: Int, entries: List BindEntry): BindGroupId = {
+    let (packed, n) = packBindList(entries);
+    BindGroupId(host.createBindGroup(1i32, pid, intToI32(groupIdx), packed, n))
+}
+
 /// Uploaded GPU mesh (`vertexBuf` also carries `STORAGE` so `kernel.sdr` compute passes can deform vertices in-place!).
 pub data GpuMesh {
     vertexBuf: BufferId,
@@ -327,6 +404,27 @@ pub def gpuDrawMesh(host: GpuHost, mesh: GpuMesh): Void = {
     host.setVertexBuffer(0i32, bufferRawId(mesh.vertexBuf));
     host.setIndexBuffer(bufferRawId(mesh.indexBuf));
     host.drawIndexed(intToI32(mesh.indexCount), 1i32)
+}
+
+/// Bind pipeline + group 0 bind group and draw indexed mesh in one declarative call.
+pub def gpuDraw(host: GpuHost, pipe: RenderPipelineId, bg: BindGroupId, mesh: GpuMesh): Void = {
+    gpuSetPipeline(host, pipe);
+    gpuSetBindGroup(host, 0, bg);
+    gpuDrawMesh(host, mesh)
+}
+
+/// Scoped clear render pass combinator (`gpuRenderPass(host, r, g, b, a, () -> { ... })`).
+pub def gpuRenderPass(host: GpuHost, r: Float, g: Float, b: Float, a: Float, body: () -> Void): Void = {
+    gpuBeginRenderPassClear(host, r, g, b, a);
+    body();
+    host.endRenderPass()
+}
+
+/// Scoped GPU frame combinator (`gpuFrame(host, () -> { ... })`).
+pub def gpuFrame(host: GpuHost, body: () -> Void): Void = {
+    host.beginFrame();
+    body();
+    host.submitFrame()
 }
 
 pub def gpuDispatchCompute(host: GpuHost, ComputePipelineId(pid): ComputePipelineId, BindGroupId(bg): BindGroupId, wgX: Int, wgY: Int, wgZ: Int): Void =
