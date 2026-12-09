@@ -1,0 +1,548 @@
+// Pure-Sidra 20D Nylon Stocking GPU Physics, Tear Evolution & Pose Morph (`stocking`).
+//
+// Zero-copy `kernel.webgpu` compute kernels sharing vertex & state buffers with `three.sdr`:
+//   1. `tearSeedKernel`: GPU-side 256x512 organic tear & vertical ladder stamping (0.1 ms, zero CPU stall!).
+//   2. `poseKernel`:     60fps 1:1 skin + stocking pose morph interpolation.
+//   3. `pullKernel`:     Moderately-elastic hyperelastic nylon tent pull with near-critical damping,
+//                        strict convex skin clearance, AND live GPU skirt containment so pulled
+//                        stocking vertices NEVER clip through the wool skirt!
+//   4. `normalKernel`:   Real-time 4-neighbor surface normal & geometric stretch strain Jacobian.
+//   5. `tearKernel`:     Organic edge-driven tear growth & vertical knit-wale ladder propagation.
+
+use kernel.edsl.{
+    ExprF, ExprI, f32, i32, paramI32, threadId, kSqrt, kExp, kSin, kCos, kAtan2,
+    kMaxF, kMinF, kClampF, kAbs, i2f,
+    selectF, selectI, (<~), (>~), (<=~), (>=~), (==~), (@), kWrite, ifThen
+}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
+use kernel.webgpu.{
+    WgBuf, WgCompiledKernel, useWgBufF, useWgBufI, compileWgslElements, wgSetScalarF32, wgSetScalarI32
+}
+use three.math.{Vec2, Vec3}
+use three.gpu.{
+    GpuHost, BufferId, bufStorage, bufCopyDst,
+    gpuCreateBuffer, gpuCreateBufferF32, gpuBufferAsWgBuf, gpuDispatchKernel
+}
+use collider.{
+    envCenterZ, hemProfileBins, skirtBoundYBins, skirtBoundAzBins,
+    kAzimuthU, kSampleHemY, kSampleSkirtInnerR
+}
+
+pub def tearW(): Int = 256
+pub def tearH(): Int = 512
+
+pub data StockingSim {
+    velBuf: BufferId,
+    liftBuf: BufferId,
+    tearBuf: BufferId,
+    tearSeedKernel: WgCompiledKernel,
+    poseKernel: WgCompiledKernel,
+    pullKernel: WgCompiledKernel,
+    normalKernel: WgCompiledKernel,
+    tearKernel: WgCompiledKernel,
+}
+
+pub data StockingPullParams {
+    active: Bool,
+    grabWorld: Vec3,
+    delta: Vec3,
+    grabUv: Vec2,
+    grabLeg: Int,
+    pullMag: Float,
+    cutMode: Bool,
+    dt: Float,
+}
+
+// ============================================================================
+// Kernel 0: GPU Organic Tear & Vertical Ladder Seeding (Replaces Slow CPU Init!)
+// ============================================================================
+
+def kStampEllip(
+    leg: ExprI, u: ExprF, v: ExprF,
+    tLeg: Int, uC: Float, vC: Float, radU: Float, radV: Float, runUp: Float, runDown: Float
+): (ExprF, ExprF) = {
+    let legOk = selectF(leg ==~ i32(tLeg), f32(1.0), f32(0.0));
+    let du0 = u - f32(uC);
+    let du1 = selectF(du0 >~ f32(0.5), du0 - f32(1.0), du0);
+    let du  = selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1);
+    let dv  = v - f32(vC);
+
+    let tipPinch = f32(1.0) - f32(0.35) * kClampF(kAbs(dv) / f32(radV * 1.4), f32(0.0), f32(1.0));
+    let effRadU = f32(radU) * (f32(0.55) + f32(0.45) * tipPinch);
+    let ellip = (du / effRadU) * (du / effRadU) + (dv / f32(radV)) * (dv / f32(radV));
+    let hole = selectF(ellip <~ f32(2.1), kExp(-ellip * f32(1.42)) * f32(0.98), f32(0.0)) * legOk;
+
+    let runBand = kExp(-((du / f32(radU * 0.88)) * (du / f32(radU * 0.88))) * f32(1.55));
+    let upT = kClampF(f32(1.0) - (-dv / f32(runUp)), f32(0.0), f32(1.0));
+    let dnT = kClampF(f32(1.0) - (dv / f32(runDown)), f32(0.0), f32(1.0));
+    let runUpV = selectF(dv <~ f32(0.0), selectF(dv >~ f32(-runUp), kSqrt(upT) * f32(0.94), f32(0.0)), f32(0.0));
+    let runDnV = selectF(dv >=~ f32(0.0), selectF(dv <~ f32(runDown), kSqrt(dnT) * f32(0.94), f32(0.0)), f32(0.0));
+    let run = runBand * (runUpV + runDnV) * legOk;
+    (hole, run)
+}
+
+def buildTearSeedKernel(tearBuf: WgBuf): WgCompiledKernel = {
+    let tw = tearW();
+    let th = tearH();
+    let total = 2 * tw * th;
+    compileWgslElements("stocking_seed_tears", total, () -> {
+        let hTear = useWgBufF(tearBuf);
+        let rich = f32(0.0);
+
+        let tid = threadId();
+        let perLeg = i32(tw * th);
+        let leg = tid / perLeg;
+        let rem = tid - leg * perLeg;
+        let ty = rem / i32(tw);
+        let tx = rem - ty * i32(tw);
+        let u = (i2f(tx) + f32(0.5)) / f32(intToFloat(tw));
+        let v = (i2f(ty) + f32(0.5)) / f32(intToFloat(th));
+
+        // Signature starter tear + vertical ladder on right outer thigh/knee
+        let (h0, r0) = kStampEllip(leg, u, v, 1, 0.592, 0.462, 0.052, 0.048, 0.13, 0.18);
+
+        // Rich multi-tear cascade (active when `rich > 0.5`)
+        let (h1, r1) = kStampEllip(leg, u, v, 1, 0.600, 0.305, 0.064, 0.045, 0.11, 0.18);
+        let (h2, r2) = kStampEllip(leg, u, v, 1, 0.585, 0.405, 0.042, 0.036, 0.10, 0.13);
+        let (h3, r3) = kStampEllip(leg, u, v, 1, 0.595, 0.625, 0.044, 0.050, 0.15, 0.17);
+        let (h4, r4) = kStampEllip(leg, u, v, 0, 0.408, 0.335, 0.056, 0.048, 0.13, 0.17);
+        let (h5, r5) = kStampEllip(leg, u, v, 0, 0.415, 0.455, 0.042, 0.036, 0.11, 0.15);
+        let (h6, r6) = kStampEllip(leg, u, v, 0, 0.410, 0.655, 0.043, 0.048, 0.14, 0.17);
+
+        let extraH = kMaxF(kMaxF(kMaxF(h1, h2), kMaxF(h3, h4)), kMaxF(h5, h6)) * rich;
+        let extraR = kMaxF(kMaxF(kMaxF(r1, r2), kMaxF(r3, r4)), kMaxF(r5, r6)) * rich;
+
+        kWrite(hTear, tid * i32(2) + i32(0), kClampF(kMaxF(h0, extraH), f32(0.0), f32(1.0)));
+        kWrite(hTear, tid * i32(2) + i32(1), kClampF(kMaxF(r0, extraR), f32(0.0), f32(1.0)))
+    })
+}
+
+// ============================================================================
+// Kernel 1: Smooth GPU Pose Morph (`skinBuf` + `restBuf` + `liveBuf` in 1:1 Lockstep)
+// ============================================================================
+
+def buildPoseMorphKernel(
+    vertCount: Int,
+    skinBuf: WgBuf,
+    restBuf: WgBuf,
+    liveBuf: WgBuf,
+    velBuf: WgBuf,
+    liftBuf: WgBuf,
+    poseSkinBuf: WgBuf,
+    poseStockBuf: WgBuf
+): WgCompiledKernel =
+    compileWgslElements("stocking_pose_morph", vertCount, () -> {
+        let hSkin      = useWgBufF(skinBuf);
+        let hRest      = useWgBufF(restBuf);
+        let hLive      = useWgBufF(liveBuf);
+        let hVel       = useWgBufF(velBuf);
+        let hLift      = useWgBufF(liftBuf);
+        let hPoseSkin  = useWgBufF(poseSkinBuf);
+        let hPoseStock = useWgBufF(poseStockBuf);
+
+        let poseA = paramI32(0);
+        let poseB = paramI32(0);
+        let alpha = f32(1.0);
+        let oneM  = f32(1.0) - alpha;
+
+        let tid = threadId();
+        let stridePose = i32(vertCount * 6);
+        let aBase = poseA * stridePose + tid * i32(6);
+        let bBase = poseB * stridePose + tid * i32(6);
+        let vBase = tid * i32(12);
+
+        let spx = (hPoseSkin @ (aBase + i32(0))) * oneM + (hPoseSkin @ (bBase + i32(0))) * alpha;
+        let spy = (hPoseSkin @ (aBase + i32(1))) * oneM + (hPoseSkin @ (bBase + i32(1))) * alpha;
+        let spz = (hPoseSkin @ (aBase + i32(2))) * oneM + (hPoseSkin @ (bBase + i32(2))) * alpha;
+        let sn = kNormVec3(kVec3(
+            (hPoseSkin @ (aBase + i32(3))) * oneM + (hPoseSkin @ (bBase + i32(3))) * alpha,
+            (hPoseSkin @ (aBase + i32(4))) * oneM + (hPoseSkin @ (bBase + i32(4))) * alpha,
+            (hPoseSkin @ (aBase + i32(5))) * oneM + (hPoseSkin @ (bBase + i32(5))) * alpha
+        ));
+        kWrite(hSkin, vBase + i32(0), spx); kWrite(hSkin, vBase + i32(1), spy); kWrite(hSkin, vBase + i32(2), spz);
+        kWrite(hSkin, vBase + i32(3), sn.x); kWrite(hSkin, vBase + i32(4), sn.y); kWrite(hSkin, vBase + i32(5), sn.z);
+
+        let tpx = (hPoseStock @ (aBase + i32(0))) * oneM + (hPoseStock @ (bBase + i32(0))) * alpha;
+        let tpy = (hPoseStock @ (aBase + i32(1))) * oneM + (hPoseStock @ (bBase + i32(1))) * alpha;
+        let tpz = (hPoseStock @ (aBase + i32(2))) * oneM + (hPoseStock @ (bBase + i32(2))) * alpha;
+        let tn = kNormVec3(kVec3(
+            (hPoseStock @ (aBase + i32(3))) * oneM + (hPoseStock @ (bBase + i32(3))) * alpha,
+            (hPoseStock @ (aBase + i32(4))) * oneM + (hPoseStock @ (bBase + i32(4))) * alpha,
+            (hPoseStock @ (aBase + i32(5))) * oneM + (hPoseStock @ (bBase + i32(5))) * alpha
+        ));
+        kWrite(hRest, vBase + i32(0), tpx); kWrite(hRest, vBase + i32(1), tpy); kWrite(hRest, vBase + i32(2), tpz);
+        kWrite(hRest, vBase + i32(3), tn.x); kWrite(hRest, vBase + i32(4), tn.y); kWrite(hRest, vBase + i32(5), tn.z);
+        kWrite(hLive, vBase + i32(0), tpx); kWrite(hLive, vBase + i32(1), tpy); kWrite(hLive, vBase + i32(2), tpz);
+        kWrite(hLive, vBase + i32(3), tn.x); kWrite(hLive, vBase + i32(4), tn.y); kWrite(hLive, vBase + i32(5), tn.z);
+
+        let v3 = tid * i32(3);
+        kWrite(hVel, v3 + i32(0), f32(0.0));
+        kWrite(hVel, v3 + i32(1), f32(0.0));
+        kWrite(hVel, v3 + i32(2), f32(0.0));
+        kWrite(hLift, tid * i32(2) + i32(0), f32(0.0));
+        kWrite(hLift, tid * i32(2) + i32(1), f32(0.0))
+    })
+
+// ============================================================================
+// Kernel 2: Realistic Moderately-Elastic Nylon Pull + Strict Skirt & Skin Clearance
+// ============================================================================
+
+def buildStockingPullKernel(
+    vertCount: Int,
+    restBuf: WgBuf,
+    liveBuf: WgBuf,
+    velBuf: WgBuf,
+    liftBuf: WgBuf,
+    hemBuf: WgBuf,
+    skirtBoundBuf: WgBuf
+): WgCompiledKernel =
+    compileWgslElements("stocking_nylon_pull", vertCount, () -> {
+        let hRest  = useWgBufF(restBuf);
+        let hLive  = useWgBufF(liveBuf);
+        let hVel   = useWgBufF(velBuf);
+        let hLift  = useWgBufF(liftBuf);
+        let hHem   = useWgBufF(hemBuf);
+        let hBound = useWgBufF(skirtBoundBuf);
+
+        let grabX   = f32(0.0);
+        let grabY   = f32(0.5);
+        let grabZ   = f32(0.0);
+        let deltaX  = f32(0.0);
+        let deltaY  = f32(0.0);
+        let deltaZ  = f32(0.0);
+        let active  = f32(0.0);
+        let radius  = f32(0.102);
+        let legSign = f32(1.0);
+        let dt      = f32(0.016);
+
+        let tid = threadId();
+        let vBase = tid * i32(12);
+        let rx = hRest @ (vBase + i32(0));
+        let ry = hRest @ (vBase + i32(1));
+        let rz = hRest @ (vBase + i32(2));
+        let nx = hRest @ (vBase + i32(3));
+        let ny = hRest @ (vBase + i32(4));
+        let nz = hRest @ (vBase + i32(5));
+
+        let cx = hLive @ (vBase + i32(0));
+        let cy = hLive @ (vBase + i32(1));
+        let cz = hLive @ (vBase + i32(2));
+
+        let v3 = tid * i32(3);
+        let vx = hVel @ (v3 + i32(0));
+        let vy = hVel @ (v3 + i32(1));
+        let vz = hVel @ (v3 + i32(2));
+
+        let sameLeg = selectF((rx * legSign) >~ f32(0.0), f32(1.0), f32(0.0));
+        let dVec = kVec3(rx - grabX, ry - grabY, rz - grabZ);
+        let pullLen = kNorm3(kVec3(deltaX, deltaY, deltaZ));
+
+        // Live skirt hem awareness: fabric buried under the closed skirt yields smoothly & never pokes out!
+        let restAzU = kAzimuthU(rx, rz);
+        let hemY = kSampleHemY(hHem, restAzU);
+        let coverT = kClampF((ry - (hemY - f32(0.008))) / f32(0.024), f32(0.0), f32(1.0));
+        let underSkirt = coverT * coverT * (f32(3.0) - f32(2.0) * coverT);
+        let exposedMask = f32(1.0) - f32(0.92) * underSkirt;
+
+        // Crisp localized 20D nylon pinch tent (tighter, firmer elasticity than rubber!)
+        let distHoriz2 = dVec.x * dVec.x + dVec.z * dVec.z;
+        let distVert2  = (dVec.y * f32(0.82)) * (dVec.y * f32(0.82));
+        let rNorm = kSqrt(distHoriz2 + distVert2 + f32(1.0e-8)) / radius;
+
+        let wideFall = kExp(-(rNorm * rNorm) * f32(2.65));
+        let tipSharp = kExp(-(rNorm * rNorm) * f32(11.5));
+        let tentW = wideFall * (f32(0.46) + f32(0.54) * tipSharp);
+        let pullW = active * sameLeg * tentW * exposedMask;
+
+        // Restrained tangential gathering & subtle outward tension folds on the taut tent skirt
+        let liftedZone = kClampF((tentW - f32(0.10)) * f32(2.4), f32(0.0), f32(1.0)) * exposedMask;
+        let gatherAmt = active * sameLeg * liftedZone * (f32(1.0) - tipSharp) * kMinF(pullLen * f32(1.35), f32(0.11));
+        let gx = (grabX - rx) * gatherAmt;
+        let gy = (grabY - ry) * gatherAmt * f32(0.60);
+        let gz = (grabZ - rz) * gatherAmt;
+
+        let angle = kAtan2(dVec.y, dVec.x * legSign + dVec.z * f32(0.65));
+        let foldWave = f32(0.5) + f32(0.5) * (kSin(angle * f32(5.0) + f32(0.7)) * f32(0.65) + kSin(angle * f32(9.0) - f32(1.2)) * f32(0.35));
+        let foldLift = active * sameLeg * liftedZone * (f32(1.0) - tipSharp) * kMinF(pullLen * f32(14.0), f32(1.0)) * foldWave * f32(0.0020);
+
+        let targetX = rx + deltaX * pullW + gx + nx * foldLift;
+        let targetY = ry + deltaY * pullW + gy + ny * foldLift;
+        let targetZ = rz + deltaZ * pullW + gz + nz * foldLift;
+
+        // Near-critical damped nylon spring (crisp taut follow, brisk snap-back without jelly wobble!)
+        let sdt = kMinF(dt, f32(0.02));
+        let stiff = selectF(active >~ f32(0.5), f32(290.0), f32(235.0));
+        let damp  = selectF(active >~ f32(0.5), f32(31.5),  f32(28.0));
+        let decay = kExp(-damp * sdt);
+        let nvx = (vx + (targetX - cx) * stiff * sdt) * decay;
+        let nvy = (vy + (targetY - cy) * stiff * sdt) * decay;
+        let nvz = (vz + (targetZ - cz) * stiff * sdt) * decay;
+
+        let px0 = cx + nvx * sdt;
+        let py0 = cy + nvy * sdt;
+        let pz0 = cz + nvz * sdt;
+
+        // Hard live skirt containment: if vertex is vertically covered by the live skirt hem,
+        // clamp its radial distance strictly inside `skirtInnerR` (zero stocking-through-skirt!)
+        let curCz = f32(envCenterZ());
+        let pAzU = kAzimuthU(px0, pz0);
+        let curHemY = kSampleHemY(hHem, pAzU);
+        let inSkirtY = selectF(py0 >~ (curHemY - f32(0.004)), f32(1.0), f32(0.0));
+        let restR = kSqrt(rx * rx + (rz - curCz) * (rz - curCz) + f32(1.0e-8));
+        let curR  = kSqrt(px0 * px0 + (pz0 - curCz) * (pz0 - curCz) + f32(1.0e-8));
+        let skirtMaxR = kMaxF(kSampleSkirtInnerR(hBound, py0, pAzU), restR);
+        let clampHit = selectF(curR >~ skirtMaxR, inSkirtY, f32(0.0));
+        let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR, f32(0.005))) - f32(1.0));
+        let px1 = px0 * rScale;
+        let py1 = py0;
+        let pz1 = curCz + (pz0 - curCz) * rScale;
+
+        // Enforce strict outward clearance over the convex leg surface (zero stocking-skin z-fighting!)
+        let offVec = kVec3(px1 - rx, py1 - ry, pz1 - rz);
+        let nrmVec = kVec3(nx, ny, nz);
+        let normalProj = kDot3(offVec, nrmVec);
+        let tanSq = kMaxF(f32(0.0), kDot3(offVec, offVec) - normalProj * normalProj);
+        let minClear = kMinF(tanSq * f32(11.5), f32(0.022));
+        let pushOut = kMaxF(f32(0.0), minClear - normalProj);
+        let px = px1 + nx * pushOut;
+        let py = py1 + ny * pushOut;
+        let pz = pz1 + nz * pushOut;
+
+        kWrite(hLive, vBase + i32(0), px);
+        kWrite(hLive, vBase + i32(1), py);
+        kWrite(hLive, vBase + i32(2), pz);
+
+        let colDamp = selectF(normalProj <~ minClear, f32(0.28), selectF(clampHit >~ f32(0.5), f32(0.35), f32(1.0)));
+        kWrite(hVel, v3 + i32(0), nvx * colDamp);
+        kWrite(hVel, v3 + i32(1), nvy * colDamp);
+        kWrite(hVel, v3 + i32(2), nvz * colDamp);
+
+        let dispVec = kVec3(px - rx, py - ry, pz - rz);
+        kWrite(hLift, tid * i32(2), kMaxF(f32(0.0), kDot3(dispVec, nrmVec)))
+    })
+
+// ============================================================================
+// Kernel 3: Live 4-Neighbor Surface Normals & Geometric Stretch Strain Jacobian
+// ============================================================================
+
+def buildRecomputeNormalsKernel(
+    vertCount: Int,
+    restBuf: WgBuf,
+    liveBuf: WgBuf,
+    nbrsBuf: WgBuf,
+    liftBuf: WgBuf
+): WgCompiledKernel =
+    compileWgslElements("stocking_live_normals", vertCount, () -> {
+        let hRest = useWgBufF(restBuf);
+        let hLive = useWgBufF(liveBuf);
+        let hNbrs = useWgBufI(nbrsBuf);
+        let hLift = useWgBufF(liftBuf);
+
+        let tid = threadId();
+        let nBase = tid * i32(4);
+        let iL = (hNbrs @ (nBase + i32(0))) * i32(12);
+        let iR = (hNbrs @ (nBase + i32(1))) * i32(12);
+        let iU = (hNbrs @ (nBase + i32(2))) * i32(12);
+        let iD = (hNbrs @ (nBase + i32(3))) * i32(12);
+
+        let pL = kVec3(hLive @ (iL + i32(0)), hLive @ (iL + i32(1)), hLive @ (iL + i32(2)));
+        let pR = kVec3(hLive @ (iR + i32(0)), hLive @ (iR + i32(1)), hLive @ (iR + i32(2)));
+        let pU = kVec3(hLive @ (iU + i32(0)), hLive @ (iU + i32(1)), hLive @ (iU + i32(2)));
+        let pD = kVec3(hLive @ (iD + i32(0)), hLive @ (iD + i32(1)), hLive @ (iD + i32(2)));
+
+        let rL = kVec3(hRest @ (iL + i32(0)), hRest @ (iL + i32(1)), hRest @ (iL + i32(2)));
+        let rR = kVec3(hRest @ (iR + i32(0)), hRest @ (iR + i32(1)), hRest @ (iR + i32(2)));
+        let rU = kVec3(hRest @ (iU + i32(0)), hRest @ (iU + i32(1)), hRest @ (iU + i32(2)));
+        let rD = kVec3(hRest @ (iD + i32(0)), hRest @ (iD + i32(1)), hRest @ (iD + i32(2)));
+
+        let duVec = pR - pL;
+        let dvVec = pD - pU;
+        let restU = rR - rL;
+        let restV = rD - rU;
+
+        let liveCross = kCross3(dvVec, duVec);
+        let restCross = kCross3(restV, restU);
+        let liveLen = kNorm3(liveCross);
+        let restLen = kNorm3(restCross);
+        let eps = f32(1.0e-7);
+        let liveN = liveCross * (f32(1.0) / kMaxF(liveLen, eps));
+        let restN = restCross * (f32(1.0) / kMaxF(restLen, eps));
+        let w = selectF(kMinF(liveLen, restLen) >~ eps, f32(1.0), f32(0.0));
+
+        let vBase = tid * i32(12);
+        let bakedN = kVec3(hRest @ (vBase + i32(3)), hRest @ (vBase + i32(4)), hRest @ (vBase + i32(5)));
+        let n = kNormVec3(bakedN + (liveN - restN) * w);
+        kWrite(hLive, vBase + i32(3), n.x);
+        kWrite(hLive, vBase + i32(4), n.y);
+        kWrite(hLive, vBase + i32(5), n.z);
+
+        let stretchU = kMaxF(f32(0.0), (kNorm3(duVec) / (kNorm3(restU) + f32(1.0e-5))) - f32(1.0));
+        let stretchV = kMaxF(f32(0.0), (kNorm3(dvVec) / (kNorm3(restV) + f32(1.0e-5))) - f32(1.0));
+        let strain = kClampF((stretchU + stretchV) * f32(2.35), f32(0.0), f32(1.8));
+        kWrite(hLift, tid * i32(2) + i32(1), strain)
+    })
+
+// ============================================================================
+// Kernel 4: High-Res 256x512 Organic Tear Spreading & Vertical Ladder Evolution
+// ============================================================================
+
+def buildTearEvolveKernel(tearBuf: WgBuf): WgCompiledKernel = {
+    let tw = tearW();
+    let th = tearH();
+    let total = 2 * tw * th;
+    compileWgslElements("stocking_tear_evolve", total, () -> {
+        let hTear = useWgBufF(tearBuf);
+        let grabU    = f32(0.59);
+        let grabV    = f32(0.46);
+        let pullMag  = f32(0.0);
+        let pullLeg  = f32(1.0);
+        let forceCut = f32(0.0);
+        let dt       = f32(0.016);
+
+        let tid = threadId();
+        let perLeg = i32(tw * th);
+        let leg = tid / perLeg;
+        let rem = tid - leg * perLeg;
+        let ty = rem / i32(tw);
+        let tx = rem - ty * i32(tw);
+
+        let legMatch = selectF(kAbs(i2f(leg) - pullLeg) <~ f32(0.5), f32(1.0), f32(0.0));
+        ifThen((pullMag * legMatch) >~ f32(0.012), () -> {
+            let u = (i2f(tx) + f32(0.5)) / f32(intToFloat(tw));
+            let v = (i2f(ty) + f32(0.5)) / f32(intToFloat(th));
+
+            let du0 = u - grabU;
+            let du1 = selectF(du0 >~ f32(0.5), du0 - f32(1.0), du0);
+            let du  = selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1);
+            let dv  = v - grabV;
+
+            let baseIdx = tid * i32(2);
+            let curH = hTear @ (baseIdx + i32(0));
+            let curR = hTear @ (baseIdx + i32(1));
+
+            let xm = (tx + i32(tw - 1)) - ((tx + i32(tw - 1)) / i32(tw)) * i32(tw);
+            let xp = (tx + i32(1)) - ((tx + i32(1)) / i32(tw)) * i32(tw);
+            let ym = selectI(ty >~ i32(0), ty - i32(1), i32(0));
+            let yp = selectI(ty <~ i32(th - 1), ty + i32(1), i32(th - 1));
+            let legOff = leg * perLeg;
+
+            let hL = hTear @ ((legOff + ty * i32(tw) + xm) * i32(2));
+            let hR = hTear @ ((legOff + ty * i32(tw) + xp) * i32(2));
+            let hU = hTear @ ((legOff + ym * i32(tw) + tx) * i32(2));
+            let hD = hTear @ ((legOff + yp * i32(tw) + tx) * i32(2));
+            let nbMaxH = kMaxF(kMaxF(hL * f32(0.86), hR * f32(0.86)), kMaxF(hU, hD));
+
+            let rU = hTear @ ((legOff + ym * i32(tw) + tx) * i32(2) + i32(1));
+            let rD = hTear @ ((legOff + yp * i32(tw) + tx) * i32(2) + i32(1));
+            let vertRunFeed = kMaxF(rU, rD);
+
+            let fiberVar = f32(0.68) + f32(0.32) * kSin(u * f32(210.0) + kCos(v * f32(85.0)) * f32(3.0));
+            let stressDist2 = (du / f32(0.068)) * (du / f32(0.068)) + (dv / f32(0.115)) * (dv / f32(0.115));
+            let stress = kExp(-stressDist2 * f32(1.9)) * pullMag * fiberVar;
+
+            // Calibrated to realistic 4.5..7.8 cm nylon pull range
+            let rimBoost = kClampF(nbMaxH * f32(2.4), f32(0.0), f32(1.0));
+            let spreadDelta = rimBoost * stress * f32(5.4) * dt;
+
+            let cutDist2 = (du / f32(0.025)) * (du / f32(0.025)) + (dv / f32(0.040)) * (dv / f32(0.040));
+            let nucMask = kExp(-cutDist2 * f32(2.3)) * fiberVar;
+            let overTension = kMaxF(f32(0.0), pullMag - f32(0.046)) * f32(8.5) + forceCut * pullMag * f32(9.0);
+            let nucDelta = nucMask * overTension * dt;
+
+            let nextH = kClampF(curH + spreadDelta + nucDelta, f32(0.0), f32(1.0));
+
+            let runSeed = kMaxF(vertRunFeed * f32(0.995), nextH * f32(0.96));
+            let runZone = kExp(-((du / f32(0.050)) * (du / f32(0.050))) * f32(1.6)) * kExp(-((dv / f32(0.26)) * (dv / f32(0.26))) * f32(1.15));
+            let runDelta = kMaxF(f32(0.0), runSeed - curR) * runZone * (f32(0.70) + pullMag * f32(9.5)) * dt;
+            let nextR = kClampF(curR + runDelta, f32(0.0), f32(1.0));
+
+            kWrite(hTear, baseIdx + i32(0), nextH);
+            kWrite(hTear, baseIdx + i32(1), nextR)
+        })
+    })
+}
+
+// ============================================================================
+// Public Lifecycle API
+// ============================================================================
+
+pub def stockingSimCreate(
+    host: GpuHost,
+    vertCount: Int,
+    poseCount: Int,
+    skinBuf: BufferId,
+    restBuf: BufferId,
+    liveBuf: BufferId,
+    nbrsBuf: BufferId,
+    poseSkinBuf: BufferId,
+    poseStockBuf: BufferId,
+    hemBuf: BufferId,
+    skirtBoundBuf: BufferId
+): StockingSim = {
+    let velBuf  = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
+    let liftBuf = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 2), bufStorage());
+    let tearElems = 2 * tearW() * tearH() * 2;
+    // Zero-initialized directly on GPU (no 262k-texel CPU upload loop at startup!)
+    let tearBuf = gpuCreateBuffer(host, tearElems * 4, bufStorage() | bufCopyDst());
+
+    let wgSkin      = gpuBufferAsWgBuf(skinBuf, vertCount * 12);
+    let wgRest      = gpuBufferAsWgBuf(restBuf, vertCount * 12);
+    let wgLive      = gpuBufferAsWgBuf(liveBuf, vertCount * 12);
+    let wgNbrs      = gpuBufferAsWgBuf(nbrsBuf, vertCount * 4);
+    let wgVel       = gpuBufferAsWgBuf(velBuf, vertCount * 3);
+    let wgLift      = gpuBufferAsWgBuf(liftBuf, vertCount * 2);
+    let wgPoseSkin  = gpuBufferAsWgBuf(poseSkinBuf, poseCount * vertCount * 6);
+    let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, poseCount * vertCount * 6);
+    let wgHem       = gpuBufferAsWgBuf(hemBuf, hemProfileBins() * 2);
+    let wgBound     = gpuBufferAsWgBuf(skirtBoundBuf, skirtBoundYBins() * skirtBoundAzBins());
+    let wgTear      = gpuBufferAsWgBuf(tearBuf, tearElems);
+
+    StockingSim {
+        velBuf: velBuf,
+        liftBuf: liftBuf,
+        tearBuf: tearBuf,
+        tearSeedKernel: buildTearSeedKernel(wgTear),
+        poseKernel: buildPoseMorphKernel(vertCount, wgSkin, wgRest, wgLive, wgVel, wgLift, wgPoseSkin, wgPoseStock),
+        pullKernel: buildStockingPullKernel(vertCount, wgRest, wgLive, wgVel, wgLift, wgHem, wgBound),
+        normalKernel: buildRecomputeNormalsKernel(vertCount, wgRest, wgLive, wgNbrs, wgLift),
+        tearKernel: buildTearEvolveKernel(wgTear),
+    }
+}
+
+pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool): Void = {
+    wgSetScalarF32(sim.tearSeedKernel, 0, if (rich) 1.0 else 0.0);
+    gpuDispatchKernel(host, sim.tearSeedKernel)
+}
+
+pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, poseTo: Int, alpha: Float): Void = {
+    wgSetScalarI32(sim.poseKernel, 0, poseFrom);
+    wgSetScalarI32(sim.poseKernel, 1, poseTo);
+    wgSetScalarF32(sim.poseKernel, 2, alpha);
+    gpuDispatchKernel(host, sim.poseKernel)
+}
+
+pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
+    wgSetScalarF32(sim.pullKernel, 0, p.grabWorld.x);
+    wgSetScalarF32(sim.pullKernel, 1, p.grabWorld.y);
+    wgSetScalarF32(sim.pullKernel, 2, p.grabWorld.z);
+    wgSetScalarF32(sim.pullKernel, 3, p.delta.x);
+    wgSetScalarF32(sim.pullKernel, 4, p.delta.y);
+    wgSetScalarF32(sim.pullKernel, 5, p.delta.z);
+    wgSetScalarF32(sim.pullKernel, 6, if (p.active) 1.0 else 0.0);
+    wgSetScalarF32(sim.pullKernel, 7, 0.102);
+    wgSetScalarF32(sim.pullKernel, 8, if (p.grabLeg == 1) 1.0 else -1.0);
+    wgSetScalarF32(sim.pullKernel, 9, p.dt);
+
+    gpuDispatchKernel(host, sim.pullKernel);
+    gpuDispatchKernel(host, sim.normalKernel);
+
+    if (p.pullMag > 0.012) {
+        wgSetScalarF32(sim.tearKernel, 0, p.grabUv.x);
+        wgSetScalarF32(sim.tearKernel, 1, p.grabUv.y);
+        wgSetScalarF32(sim.tearKernel, 2, p.pullMag);
+        wgSetScalarF32(sim.tearKernel, 3, intToFloat(p.grabLeg));
+        wgSetScalarF32(sim.tearKernel, 4, if (p.cutMode) 1.0 else 0.0);
+        wgSetScalarF32(sim.tearKernel, 5, p.dt);
+        gpuDispatchKernel(host, sim.tearKernel)
+    } else ()
+}

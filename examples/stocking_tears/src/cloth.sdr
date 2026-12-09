@@ -1,65 +1,59 @@
-// Pure-Sidra GPU Structured-Grid Skirt Cloth Physics (`cloth`, showcase-local).
+// Pure-Sidra Inextensible Woven Wool Skirt GPU Cloth Solver (`cloth`).
 //
-// Built cleanly on `three.gpu` + `kernel.webgpu` (zero FFI, zero coupling in `three.sdr` core).
-//
-// Features:
-//   - Semi-implicit Verlet integration with gravity, traveling aerodynamic wind/gusts,
-//     shape-preserving rest-pleat memory, and interactive geodesic pinch-drag.
-//   - Parallel Jacobi XPBD structural (warp + weft) & bending constraints (race-free ping-pong).
-//   - Dynamic elliptical dual-capsule body collision (e.g., articulated thighs across poses).
-//   - Live seam-closed 3D normal recomputation, live pleat-unfold metric (written to `tan.w`),
-//     and 1:1 inner garment lining synchronization.
-//   - GPU azimuthal hem-occlusion profile (`192` bins of `[hemY, hemRadius]`) for real-time
-//     dynamic moving garment shadows on underlying meshes with zero CPU readback.
+// Built on `three.gpu` + `kernel.webgpu` + `collider`:
+//   - Woven wool is virtually inextensible (< 1.5% stretch): enforces Long-Range Attachment (LRA)
+//     geodesic warp tether from the pinned waistband + 4 full Red-Black Gauss-Seidel (8 passes)
+//     structural (warp, weft, diagonal shear) & pleat-bending constraint sweeps per frame.
+//   - Zero skirt-through-leg clipping: collides every sweep against the exact pose-blended GPU
+//     `BodyCollider` polar envelope (knee -> thigh -> hip -> glutes -> waist).
+//   - Zero stocking-through-skirt clipping: publishes a live `16 x 64` GPU inner-surface radius
+//     map (`skirtBoundBuf`) and `192`-bin azimuthal hem profile (`hemProfileBuf`) every frame.
 
-use std.math.{sin, cos}
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kSin, kCos, kAtan2,
-    kMaxF, kMinF, kClampF, kAbs, i2f,
-    selectF, selectI, (<~), (>~), (<=~), (>=~), (==~), (@), kWrite, ifThen
+    ExprF, ExprI, f32, i32, paramI32, threadId, kSqrt, kExp, kSin, kCos, kAtan2,
+    kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
+    selectF, selectI, (<~), (>~), (<=~), (>=~), (==~), (@), kWrite, ifThen, forRange
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
-use kernel.webgpu.{WgBuf, WgCompiledKernel, useWgBufF, compileWgslElements, wgSetScalarF32}
+use kernel.webgpu.{
+    WgBuf, WgHandleF, WgCompiledKernel, useWgBufF, compileWgslElements, wgSetScalarF32, wgSetScalarI32
+}
 use three.math.{Vec3, vec3}
 use three.gpu.{
     GpuHost, BufferId, bufStorage, bufCopyDst,
     gpuCreateBufferF32, gpuBufferAsWgBuf, gpuDispatchKernel
 }
+use collider.{
+    BodyCollider, envCenterZ, envStride,
+    skirtBoundYMin, skirtBoundYMax, skirtBoundYBins, skirtBoundAzBins, hemProfileBins,
+    kCollideBodyEnv
+}
 
 // ============================================================================
-// Declarative Sidra Cloth Descriptors & Per-Frame Force Records
+// Declarative Cloth Descriptors & Per-Frame Force Records
 // ============================================================================
 
 pub data ClothDrape {
-    taperX: Float,   // radial X drape scale at free hem (1.0 = keep asset flare, <1.0 = hang vertically)
-    taperZ: Float,   // radial Z drape scale at free hem
-    hipSmoothX: Float, // smooths mid-hip X ballooning into a continuous waist-to-hem fall
-    hipSmoothZ: Float, // smooths mid-hip Z ballooning cleanly over glutes
-    dropY: Float,    // vertical gravity drop at free hem as flare relaxes downward (meters)
-}
-
-pub def clothDrapeIdentity(): ClothDrape = ClothDrape {
-    taperX: 1.0,
-    taperZ: 1.0,
-    hipSmoothX: 0.0,
-    hipSmoothZ: 0.0,
-    dropY: 0.0,
+    taperX: Float,
+    taperZ: Float,
+    hipSmoothX: Float,
+    hipSmoothZ: Float,
+    dropY: Float,
 }
 
 pub data GridClothSpec {
-    cols: Int,              // U segments (stride = cols + 1; periodic seam col 0 == col cols)
-    rows: Int,              // V segments (row 0 = free hem, row rows = top pinned seam)
-    vertOffset: Int,        // starting vertex index in the shared GpuMesh vertex buffer
-    liningOffset: Int,      // optional 1:1 inner lining vertex offset (< 0 disables lining sync)
-    liningThickness: Float, // normal offset for inner lining (meters)
-    periodicU: Bool,        // true for cylindrical garments (skirt/sleeve), false for open sheets
-    pinTopFrac: Float,      // top fraction anchored to rest (e.g. 0.06)
-    restStiffness: Float,   // base rest-pleat shape memory at free hem
-    gravity: Float,         // downward gravity acceleration
-    damping: Float,         // velocity damping coefficient
-    hemCenterZ: Float,      // garment vertical axis Z center for azimuthal hem-shadow bins
-    hemAzimuthOffset: Float,// azimuth angle (radians) of column 0 at row 0
-    drape: ClothDrape,      // natural gravity-hung drape relaxation for flared garment rest meshes
+    cols: Int,
+    rows: Int,
+    vertOffset: Int,
+    liningOffset: Int,
+    liningThickness: Float,
+    periodicU: Bool,
+    pinTopFrac: Float,
+    restStiffness: Float,
+    gravity: Float,
+    damping: Float,
+    hemAzimuthOffset: Float,
+    drape: ClothDrape,
 }
 
 pub data ClothPinch {
@@ -76,53 +70,42 @@ pub data ClothWind {
     time: Float,
 }
 
-pub data ClothCapsule {
-    a: Vec3,
-    b: Vec3,
-    rx: Float,
-    rz: Float,
-}
-
 pub data GridClothStepParams {
     dt: Float,
     pinch: ClothPinch,
     wind: ClothWind,
-    leftLeg: ClothCapsule,
-    rightLeg: ClothCapsule,
+    poseFrom: Int,
+    poseTo: Int,
+    poseAlpha: Float,
 }
 
 pub data GridClothSim {
     spec: GridClothSpec,
     vertCount: Int,
     velBuf: BufferId,
-    scratchBuf: BufferId,
+    prevPosBuf: BufferId,
+    warpLenBuf: BufferId,
     hemProfileBuf: BufferId,
+    skirtBoundBuf: BufferId,
+    initWarpKernel: WgCompiledKernel,
     stepKernel: WgCompiledKernel,
-    constrainToLiveKernel: WgCompiledKernel,
-    constrainToScratchKernel: WgCompiledKernel,
+    rbgsKernel: WgCompiledKernel,
+    velSyncKernel: WgCompiledKernel,
     normalsKernel: WgCompiledKernel,
     hemKernel: WgCompiledKernel,
+    boundKernel: WgCompiledKernel,
     resetKernel: WgCompiledKernel,
 }
-
-pub def clothHemBins(): Int = 192
 
 pub def clothPinchNone(): ClothPinch = ClothPinch {
     active: false,
     grab: vec3(0.0, 0.7, 0.0),
     target: vec3(0.0, 0.7, 0.0),
-    radius: 0.14,
-}
-
-pub def clothWindCalm(time: Float): ClothWind = ClothWind {
-    dir: vec3(0.85, 0.12, 0.50),
-    strength: 0.22,
-    turbulence: 0.35,
-    time: time,
+    radius: 0.13,
 }
 
 // ============================================================================
-// Pure EDSL Helpers (Elliptical Capsule Collision & Distance Constraint)
+// Pure EDSL Helpers (Drape Equilibrium, Distance Projection & LRA Tether)
 // ============================================================================
 
 def kSmoothstep(e0: ExprF, e1: ExprF, x: ExprF): ExprF = {
@@ -130,8 +113,7 @@ def kSmoothstep(e0: ExprF, e1: ExprF, x: ExprF): ExprF = {
     t * t * (f32(3.0) - f32(2.0) * t)
 }
 
-/// Smooth natural gravity-hung drape transform from a flared asset mesh to vertical equilibrium.
-def kApplyDrape(p: KVec3, vFrac: ExprF, centerZ: Float, drape: ClothDrape): KVec3 = {
+def kApplyDrape(p: KVec3, vFrac: ExprF, drape: ClothDrape): KVec3 = {
     let s = f32(1.0) - vFrac;
     let dHipX = (s - f32(0.50)) / f32(0.20);
     let dHipZ = (s - f32(0.48)) / f32(0.20);
@@ -140,64 +122,108 @@ def kApplyDrape(p: KVec3, vFrac: ExprF, centerZ: Float, drape: ClothDrape): KVec
     let w = s * s;
     let sx = f32(1.0) - f32(1.0 - drape.taperX) * w - bulgeX;
     let sz = f32(1.0) - f32(1.0 - drape.taperZ) * w - bulgeZ;
-    kVec3(
-        p.x * sx,
-        p.y - f32(drape.dropY) * w,
-        f32(centerZ) + (p.z - f32(centerZ)) * sz
-    )
+    let cz = f32(envCenterZ());
+    kVec3(p.x * sx, p.y - f32(drape.dropY) * w, cz + (p.z - cz) * sz)
 }
 
-/// Push point `p` strictly outside a FINITE 3D elliptical capsule `(a -> b, rx, rz)`.
-/// Properly caps both ends in 3D so the upper hip cap rounds smoothly into the pelvis
-/// instead of extending vertically into the waist.
-def kCollideEllipCapsule(
-    p: KVec3,
-    ax: ExprF, ay: ExprF, az: ExprF,
-    bx: ExprF, by: ExprF, bz: ExprF,
-    rx: ExprF, rz: ExprF
-): KVec3 = {
-    let abx = bx - ax;
-    let aby = by - ay;
-    let abz = bz - az;
-    let ab2 = abx * abx + aby * aby + abz * abz + f32(1.0e-6);
-    let t = kClampF(((p.x - ax) * abx + (p.y - ay) * aby + (p.z - az) * abz) / ab2, f32(0.0), f32(1.0));
-    let qx = ax + abx * t;
-    let qy = ay + aby * t;
-    let qz = az + abz * t;
-    let dx = p.x - qx;
-    let dy = p.y - qy;
-    let dz = p.z - qz;
-    let ry = (rx + rz) * f32(0.5);
-    let ex = dx / rx;
-    let ey = dy / ry;
-    let ez = dz / rz;
-    let ed = kSqrt(ex * ex + ey * ey + ez * ez + f32(1.0e-8));
-    let inside = selectF(ed <~ f32(1.0), f32(1.0), f32(0.0));
-    let invEd = f32(1.0) / kMaxF(ed, f32(0.05));
-    let pushScale = f32(1.0) + inside * (invEd - f32(1.0));
-    kVec3(qx + dx * pushScale, qy + dy * pushScale, qz + dz * pushScale)
-}
-
-/// Weighted Jacobi distance correction toward one neighbor `q` preserving rest length `restLen`.
-def kDistCorrection(p: KVec3, q: KVec3, restLen: ExprF, stiffness: ExprF): KVec3 = {
+def kDistProj(p: KVec3, q: KVec3, restLen: ExprF, stiff: ExprF): KVec3 = {
     let d = q - p;
-    let curLen = kNorm3(d) + f32(1.0e-6);
-    let err = (curLen - restLen) / curLen;
-    d * (err * stiffness)
+    let cur = kNorm3(d) + f32(1.0e-6);
+    let err = (cur - restLen) / cur;
+    d * (err * stiff)
+}
+
+/// Long-Range Attachment (LRA): clamps distance from waistband anchor `anchor` to `<= maxLen`
+/// so woven wool NEVER stretches like elastic rubber regardless of mouse pull or wind force!
+def kEnforceLra(p: KVec3, anchor: KVec3, maxLen: ExprF): KVec3 = {
+    let d = p - anchor;
+    let dist = kNorm3(d) + f32(1.0e-7);
+    let over = selectF(dist >~ maxLen, f32(1.0), f32(0.0));
+    let scale = f32(1.0) + over * ((maxLen / dist) - f32(1.0));
+    kVec3(anchor.x + d.x * scale, anchor.y + d.y * scale, anchor.z + d.z * scale)
+}
+
+def kReadVert(hBuf: WgHandleF, vOff: Int, idx: ExprI): KVec3 = {
+    let b = (i32(vOff) + idx) * i32(12);
+    kVec3(hBuf @ (b + i32(0)), hBuf @ (b + i32(1)), hBuf @ (b + i32(2)))
+}
+
+def kWrapCol(c: ExprI, cols: Int): ExprI = {
+    let m = c - (c / i32(cols)) * i32(cols);
+    selectI(m <~ i32(0), m + i32(cols), m)
+}
+
+/// Compute exact physical radial thickness of a folded knife pleat (`r_rest - min_pleat_r`)
+/// so thigh/hip collisions lift inner & outer pleat walls together without self-intersection!
+def kPleatStackRelief(
+    hRest: WgHandleF,
+    vOff: Int,
+    stride: Int,
+    cols: Int,
+    row: ExprI,
+    col: ExprI,
+    vFrac: ExprF,
+    drape: ClothDrape,
+    rD: KVec3
+): ExprF = {
+    let cz = f32(envCenterZ());
+    let rad = (q: KVec3) -> kSqrt(q.x * q.x + (q.z - cz) * (q.z - cz) + f32(1.0e-8));
+    let cA = kWrapCol(col - i32(6), cols);
+    let cB = kWrapCol(col + i32(6), cols);
+    let cC = kWrapCol(col - i32(3), cols);
+    let cD = kWrapCol(col + i32(3), cols);
+    let rA = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cA), vFrac, drape));
+    let rB = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cB), vFrac, drape));
+    let rC = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cC), vFrac, drape));
+    let rD2 = rad(kApplyDrape(kReadVert(hRest, vOff, row * i32(stride) + cD), vFrac, drape));
+    let rMin = kMinF(kMinF(rA, rB), kMinF(rC, rD2));
+    let hipFade = f32(1.0) - kSmoothstep(f32(0.52), f32(0.80), vFrac);
+    kClampF(rad(rD) - rMin, f32(0.0), f32(0.0095)) * hipFade
 }
 
 // ============================================================================
 // GPU Compute Kernel Builders (`kernel.webgpu`)
 // ============================================================================
 
-def buildGridStepKernel(
+/// Precompute exact geodesic warp arc length from top pinned row down to every vertex `(row, col)`.
+def buildInitWarpKernel(spec: GridClothSpec, restBuf: WgBuf, warpLenBuf: WgBuf): WgCompiledKernel = {
+    let cols = spec.cols;
+    let stride = cols + 1;
+    let rows = spec.rows;
+    let rowsF = intToFloat(rows);
+    let vOff = spec.vertOffset;
+    let drape = spec.drape;
+
+    compileWgslElements("wool_init_warp_len", stride, () -> {
+        let hRest = useWgBufF(restBuf);
+        let hWarp = useWgBufF(warpLenBuf);
+        let col = threadId();
+        let topIdx = i32(rows * stride) + col;
+        kWrite(hWarp, topIdx, f32(0.0));
+        let acc = kVar(0.0);
+        forRange(0, rows, (step) -> {
+            let rHi = i32(rows) - step;
+            let rLo = rHi - i32(1);
+            let pHi = kApplyDrape(kReadVert(hRest, vOff, rHi * i32(stride) + col), i2f(rHi) / f32(rowsF), drape);
+            let pLo = kApplyDrape(kReadVert(hRest, vOff, rLo * i32(stride) + col), i2f(rLo) / f32(rowsF), drape);
+            acc := val(acc) + kNorm3(pHi - pLo);
+            kWrite(hWarp, rLo * i32(stride) + col, val(acc))
+        })
+    })
+}
+
+/// Step 1: Verlet prediction with wool gravity, gentle breeze, soft pinch, and body collision.
+/// Saves pre-step position into `prevPosBuf` so XPBD/RBGS velocity projection stays exact and crisp!
+def buildStepKernel(
     spec: GridClothSpec,
     liveBuf: WgBuf,
     restBuf: WgBuf,
     velBuf: WgBuf,
-    scratchBuf: WgBuf
+    prevPosBuf: WgBuf,
+    bodyEnvBuf: WgBuf
 ): WgCompiledKernel = {
-    let stride = spec.cols + 1;
+    let cols = spec.cols;
+    let stride = cols + 1;
     let total = stride * (spec.rows + 1);
     let vOff = spec.vertOffset;
     let rowsF = intToFloat(spec.rows);
@@ -205,57 +231,47 @@ def buildGridStepKernel(
     let baseStiff = spec.restStiffness;
     let grav = spec.gravity;
     let damp = spec.damping;
-    let centerZ = spec.hemCenterZ;
     let drape = spec.drape;
 
-    compileWgslElements("three_cloth_grid_step", total, () -> {
-        let hLive    = useWgBufF(liveBuf);
-        let hRest    = useWgBufF(restBuf);
-        let hVel     = useWgBufF(velBuf);
-        let hScratch = useWgBufF(scratchBuf);
+    compileWgslElements("wool_cloth_step", total, () -> {
+        let hLive = useWgBufF(liveBuf);
+        let hRest = useWgBufF(restBuf);
+        let hVel  = useWgBufF(velBuf);
+        let hPrev = useWgBufF(prevPosBuf);
+        let hEnv  = useWgBufF(bodyEnvBuf);
 
-        // Scalar uniform slots (29 floats):
-        // [0] dt, [1] pinchActive, [2..4] grab, [5..7] target, [8] grabRad,
-        // [9..11] windDir, [12] windStrength, [13] windTurb, [14] time,
-        // [15..20] leftLeg (a, b), [21..22] leftLeg (rx, rz),
-        // [23..28] rightLeg (a, b), [29..30] rightLeg (rx, rz)
-        let dt       = f32(0.016);
-        let pAct     = f32(0.0);
-        let grabX    = f32(0.0);
-        let grabY    = f32(0.7);
-        let grabZ    = f32(0.0);
-        let tarX     = f32(0.0);
-        let tarY     = f32(0.7);
-        let tarZ     = f32(0.0);
-        let grabRad  = f32(0.14);
-        let wDirX    = f32(0.85);
-        let wDirY    = f32(0.12);
-        let wDirZ    = f32(0.50);
-        let wStr     = f32(0.2);
-        let wTurb    = f32(0.35);
-        let time     = f32(0.0);
-        let lAx = f32(-0.062); let lAy = f32(0.78); let lAz = f32(0.002);
-        let lBx = f32(-0.048); let lBy = f32(0.44); let lBz = f32(0.014);
-        let lRx = f32(0.066);  let lRz = f32(0.086);
-        let rAx = f32(0.062);  let rAy = f32(0.78); let rAz = f32(0.002);
-        let rBx = f32(0.048);  let rBy = f32(0.44); let rBz = f32(0.014);
-        let rRx = f32(0.066);  let rRz = f32(0.086);
+        // Uniform slots:
+        // [0] dt, [1] pinchAct, [2..4] grab, [5..7] target, [8] grabRad,
+        // [9..11] windDir, [12] windStr, [13] windTurb, [14] time,
+        // [15] poseA (i32), [16] poseB (i32), [17] poseAlpha (f32)
+        let dt      = f32(0.008);
+        let pAct    = f32(0.0);
+        let grabX   = f32(0.0);
+        let grabY   = f32(0.65);
+        let grabZ   = f32(0.0);
+        let tarX    = f32(0.0);
+        let tarY    = f32(0.65);
+        let tarZ    = f32(0.0);
+        let grabRad = f32(0.13);
+        let wDirX   = f32(0.85);
+        let wDirY   = f32(0.12);
+        let wDirZ   = f32(0.50);
+        let wStr    = f32(0.05);
+        let wTurb   = f32(0.30);
+        let time    = f32(0.0);
+        let poseA   = paramI32(0);
+        let poseB   = paramI32(0);
+        let pAlpha  = f32(1.0);
 
         let tid = threadId();
         let row = tid / i32(stride);
         let vFrac = i2f(row) / f32(rowsF);
-        // Only the stitched upper yoke is anchored; lower pleats swing continuously from hip to hem!
-        let pinW = kSmoothstep(f32(0.76), f32(pinStart), vFrac);
+        let pinW = kSmoothstep(f32(0.79), f32(pinStart), vFrac);
         let freeW = f32(1.0) - pinW;
         let swingW = (f32(1.0) - vFrac) * (f32(1.0) - vFrac);
 
         let vb = (i32(vOff) + tid) * i32(12);
-        let rRaw = kVec3(hRest @ (vb + i32(0)), hRest @ (vb + i32(1)), hRest @ (vb + i32(2)));
-        let rD = kApplyDrape(rRaw, vFrac, centerZ, drape);
-        let rx = rD.x;
-        let ry = rD.y;
-        let rz = rD.z;
-
+        let rD = kApplyDrape(kReadVert(hRest, vOff, tid), vFrac, drape);
         let cx = hLive @ (vb + i32(0));
         let cy = hLive @ (vb + i32(1));
         let cz = hLive @ (vb + i32(2));
@@ -264,94 +280,75 @@ def buildGridStepKernel(
         let cnz = hLive @ (vb + i32(5));
 
         let v3 = tid * i32(3);
+        kWrite(hPrev, v3 + i32(0), cx);
+        kWrite(hPrev, v3 + i32(1), cy);
+        kWrite(hPrev, v3 + i32(2), cz);
+
         let vx = hVel @ (v3 + i32(0));
         let vy = hVel @ (v3 + i32(1));
         let vz = hVel @ (v3 + i32(2));
 
-        // 1. Soft wool pleat-crease memory + woven-warp asymmetric gravity:
-        //    Woven wool cannot rubber-stretch below its hung rest length (`cy <= ry`),
-        //    while falling freely under full gravity whenever lifted by wind or hand (`cy > ry`)!
-        let stiff = f32(baseStiff) + pinW * f32(240.0);
-        let aboveRest = kClampF((cy - ry) * f32(28.0), f32(0.0), f32(1.0));
-        let gravWeight = f32(0.025) + f32(0.975) * aboveRest;
-        let ax0 = (rx - cx) * stiff;
-        let ay0 = (ry - cy) * stiff + f32(grav) * freeW * gravWeight;
-        let az0 = (rz - cz) * stiff;
+        // 1. Pressed knife-pleat angular memory + crisp woven wool gravity (LRA prevents stretch!)
+        let stiff = f32(baseStiff) * (f32(0.55) + f32(0.45) * vFrac) + pinW * f32(240.0);
+        let ax0 = (rD.x - cx) * stiff;
+        let ay0 = (rD.y - cy) * stiff + f32(grav) * freeW;
+        let az0 = (rD.z - cz) * stiff;
 
-        // 2. Aerodynamic swirling studio breeze + traveling gust wave around pleats
-        let az = kAtan2(rx, rz - f32(centerZ));
-        let gustA = f32(0.55) + f32(0.45) * kSin(time * f32(2.35) + az * f32(2.0) - vFrac * f32(2.8));
-        let gustB = f32(0.50) + f32(0.50) * kCos(time * f32(4.60) - az * f32(3.0) + vFrac * f32(4.2));
-        let gust = gustA * (f32(1.0) - wTurb * f32(0.45) + wTurb * f32(0.90) * gustB);
+        // 2. Aerodynamic studio breeze (heavier wool inertia, no tissue-paper blowup!)
+        let az = kAtan2(rD.x, rD.z - f32(envCenterZ()));
+        let gustA = f32(0.55) + f32(0.45) * kSin(time * f32(2.2) + az * f32(2.0) - vFrac * f32(2.5));
+        let gustB = f32(0.50) + f32(0.50) * kCos(time * f32(4.1) - az * f32(3.0) + vFrac * f32(3.8));
+        let gust = gustA * (f32(1.0) - wTurb * f32(0.40) + wTurb * f32(0.80) * gustB);
         let windDot = kAbs(cnx * wDirX + cny * wDirY + cnz * wDirZ);
-        let flutter = kSin(time * f32(5.4) + az * f32(6.0) - vFrac * f32(5.0)) * f32(0.28) * wTurb;
+        let flutter = kSin(time * f32(4.8) + az * f32(5.0) - vFrac * f32(4.0)) * f32(0.22) * wTurb;
         let windAmp = wStr * gust * swingW * freeW;
-        let windAx = windAmp * (wDirX * (f32(0.55) + f32(0.45) * windDot) + cnx * (f32(0.26) + flutter));
-        let windAy = windAmp * (wDirY * f32(0.55) + cny * f32(0.18) + f32(0.24) * gustB);
-        let windAz = windAmp * (wDirZ * (f32(0.55) + f32(0.45) * windDot) + cnz * (f32(0.26) + flutter));
+        let windAx = windAmp * (wDirX * (f32(0.55) + f32(0.45) * windDot) + cnx * (f32(0.20) + flutter));
+        let windAy = windAmp * (wDirY * f32(0.40) + cny * f32(0.14) + f32(0.16) * gustB);
+        let windAz = windAmp * (wDirZ * (f32(0.55) + f32(0.45) * windDot) + cnz * (f32(0.20) + flutter));
 
-        // 3. Interactive pinch-drag on skirt hem (smoothly lifts & unfolds neighboring pleats!)
-        let dgx = rx - grabX;
-        let dgy = ry - grabY;
-        let dgz = rz - grabZ;
-        let dist2 = dgx * dgx + dgy * dgy * f32(0.75) + dgz * dgz;
+        // 3. Soft pinch pull (applied BEFORE inextensible RBGS+LRA solver so fabric swings taut without stretching!)
+        let dgx = rD.x - grabX;
+        let dgy = rD.y - grabY;
+        let dgz = rD.z - grabZ;
+        let dist2 = dgx * dgx + dgy * dgy * f32(0.80) + dgz * dgz;
         let r2 = grabRad * grabRad + f32(1.0e-5);
-        let grabW = pAct * freeW * kExp(-(dist2 / r2) * f32(2.15));
-        let pullDx = tarX - grabX;
-        let pullDy = tarY - grabY;
-        let pullDz = tarZ - grabZ;
-        let sideLift = kSqrt(pullDx * pullDx + pullDz * pullDz + f32(1.0e-6)) * f32(0.22);
-        let goalX = rx + pullDx * grabW;
-        let goalY = ry + (pullDy + sideLift) * grabW;
-        let goalZ = rz + pullDz * grabW;
-        let pinchStiff = f32(240.0) * grabW;
-        let pAx = (goalX - cx) * pinchStiff;
-        let pAy = (goalY - cy) * pinchStiff;
-        let pAz = (goalZ - cz) * pinchStiff;
+        let grabW = pAct * freeW * kExp(-(dist2 / r2) * f32(2.4));
+        let goalX = rD.x + (tarX - grabX) * grabW;
+        let goalY = rD.y + (tarY - grabY) * grabW;
+        let goalZ = rD.z + (tarZ - grabZ) * grabW;
+        let pStiff = f32(160.0) * grabW;
+        let pAx = (goalX - cx) * pStiff;
+        let pAy = (goalY - cy) * pStiff;
+        let pAz = (goalZ - cz) * pStiff;
 
-        // 4. Damped semi-implicit integration
-        let sdt = kClampF(dt, f32(0.001), f32(0.018));
+        // 4. Damped semi-implicit prediction
+        let sdt = kClampF(dt, f32(0.001), f32(0.012));
         let decay = kExp(-f32(damp) * sdt);
         let nvx = (vx + (ax0 + windAx + pAx) * sdt) * decay;
         let nvy = (vy + (ay0 + windAy + pAy) * sdt) * decay;
         let nvz = (vz + (az0 + windAz + pAz) * sdt) * decay;
 
-        let pRaw = kVec3(cx + nvx * sdt, cy + nvy * sdt, cz + nvz * sdt);
+        let pPred = kVec3(cx + nvx * sdt, cy + nvy * sdt, cz + nvz * sdt);
+        let colRaw = tid - row * i32(stride);
+        let colSafe = selectI(colRaw ==~ i32(cols), i32(0), colRaw);
+        let pleatRelief = kPleatStackRelief(hRest, vOff, stride, cols, row, colSafe, vFrac, drape, rD);
+        let colMargin = (f32(0.0042) + pleatRelief) * (f32(0.15) + f32(0.85) * freeW);
+        let pCol = kCollideBodyEnv(pPred, hEnv, poseA, poseB, pAlpha, colMargin);
 
-        // 5. Pose-aware dual elliptical thigh capsule collision (skirt drapes cleanly over moving thighs!)
-        let pC1 = kCollideEllipCapsule(pRaw, lAx, lAy, lAz, lBx, lBy, lBz, lRx, lRz);
-        let pC2 = kCollideEllipCapsule(pC1, rAx, rAy, rAz, rBx, rBy, rBz, rRx, rRz);
-
-        // Hard-lock pinned top rows to exact rest waistband seam
-        let finalX = pC2.x * freeW + rx * pinW;
-        let finalY = pC2.y * freeW + ry * pinW;
-        let finalZ = pC2.z * freeW + rz * pinW;
-
-        kWrite(hScratch, v3 + i32(0), finalX);
-        kWrite(hScratch, v3 + i32(1), finalY);
-        kWrite(hScratch, v3 + i32(2), finalZ);
-
-        // Update velocity accounting for collision deflection
-        let invDt = f32(1.0) / sdt;
-        let cvx = (finalX - cx) * invDt;
-        let cvy = (finalY - cy) * invDt;
-        let cvz = (finalZ - cz) * invDt;
-        kWrite(hVel, v3 + i32(0), (nvx * f32(0.55) + cvx * f32(0.45)) * freeW);
-        kWrite(hVel, v3 + i32(1), (nvy * f32(0.55) + cvy * f32(0.45)) * freeW);
-        kWrite(hVel, v3 + i32(2), (nvz * f32(0.55) + cvz * f32(0.45)) * freeW)
+        kWrite(hLive, vb + i32(0), pCol.x * freeW + rD.x * pinW);
+        kWrite(hLive, vb + i32(1), pCol.y * freeW + rD.y * pinW);
+        kWrite(hLive, vb + i32(2), pCol.z * freeW + rD.z * pinW)
     })
 }
 
-/// Parallel Jacobi XPBD structural (warp + weft) + bending constraint pass.
-/// `writeToLive = true`: reads `srcScratch`, writes resolved positions into `liveBuf` (stride 12).
-/// `writeToLive = false`: reads `liveBuf` (stride 12), writes resolved positions into `dstScratch` (stride 3).
-def buildGridConstraintKernel(
-    name: String,
+/// Step 2: Race-free Red-Black Gauss-Seidel Inextensible Constraint + LRA Tether + Exact Body Collision.
+/// Uniform slots: [0] color (0=red, 1=black), [1] poseA (i32), [2] poseB (i32), [3] poseAlpha (f32).
+def buildRbgsConstraintKernel(
     spec: GridClothSpec,
     liveBuf: WgBuf,
     restBuf: WgBuf,
-    scratchBuf: WgBuf,
-    writeToLive: Bool
+    warpLenBuf: WgBuf,
+    bodyEnvBuf: WgBuf
 ): WgCompiledKernel = {
     let cols = spec.cols;
     let rows = spec.rows;
@@ -361,118 +358,153 @@ def buildGridConstraintKernel(
     let rowsF = intToFloat(rows);
     let pinStart = 1.0 - spec.pinTopFrac;
     let periodic = spec.periodicU;
-    let centerZ = spec.hemCenterZ;
     let drape = spec.drape;
 
-    compileWgslElements(name, total, () -> {
-        let hLive    = useWgBufF(liveBuf);
-        let hRest    = useWgBufF(restBuf);
-        let hScratch = useWgBufF(scratchBuf);
+    compileWgslElements("wool_rbgs_inextensible", total, () -> {
+        let hLive = useWgBufF(liveBuf);
+        let hRest = useWgBufF(restBuf);
+        let hWarp = useWgBufF(warpLenBuf);
+        let hEnv  = useWgBufF(bodyEnvBuf);
 
-        // Capsule collider scalars (16 floats) so constraints never pull cloth into legs
-        let lAx = f32(-0.062); let lAy = f32(0.78); let lAz = f32(0.002);
-        let lBx = f32(-0.048); let lBy = f32(0.44); let lBz = f32(0.014);
-        let lRx = f32(0.066);  let lRz = f32(0.086);
-        let rAx = f32(0.062);  let rAy = f32(0.78); let rAz = f32(0.002);
-        let rBx = f32(0.048);  let rBy = f32(0.44); let rBz = f32(0.014);
-        let rRx = f32(0.066);  let rRz = f32(0.086);
+        let color  = paramI32(0);
+        let poseA  = paramI32(0);
+        let poseB  = paramI32(0);
+        let pAlpha = f32(1.0);
 
         let tid = threadId();
         let row = tid / i32(stride);
         let colRaw = tid - row * i32(stride);
-        // Periodic seam lock: column `cols` shares exact position of column `0`!
-        let col = if (periodic) selectI(colRaw ==~ i32(cols), i32(0), colRaw) else colRaw;
-        let idx = row * i32(stride) + col;
 
-        let vFrac = i2f(row) / f32(rowsF);
-        let pinW = kSmoothstep(f32(0.76), f32(pinStart), vFrac);
-        let freeW = f32(1.0) - pinW;
+        // Update vertices matching active checkerboard color; on color 1 copy col 0 -> seam col `cols`
+        let isSeam = colRaw ==~ i32(cols);
+        let parity = (row + colRaw) - ((row + colRaw) / i32(2)) * i32(2);
 
-        let colL = if (periodic) selectI(col ==~ i32(0), i32(cols - 1), col - i32(1))
-                   else selectI(col >~ i32(0), col - i32(1), i32(0));
-        let colR = if (periodic) selectI(col >=~ i32(cols - 1), i32(0), col + i32(1))
-                   else selectI(col <~ i32(cols), col + i32(1), i32(cols));
-        let rowD = selectI(row >~ i32(0), row - i32(1), i32(0));
-        let rowU = selectI(row <~ i32(rows), row + i32(1), i32(rows));
-        let rowU2 = selectI(row + i32(2) <=~ i32(rows), row + i32(2), i32(rows));
+        ifThen(isSeam, () -> {
+            ifThen(color ==~ i32(1), () -> {
+                let p0 = kReadVert(hLive, vOff, row * i32(stride));
+                let dst = (i32(vOff) + tid) * i32(12);
+                kWrite(hLive, dst + i32(0), p0.x);
+                kWrite(hLive, dst + i32(1), p0.y);
+                kWrite(hLive, dst + i32(2), p0.z)
+            })
+        });
 
-        let idL  = row * i32(stride) + colL;
-        let idR  = row * i32(stride) + colR;
-        let idD  = rowD * i32(stride) + col;
-        let idU  = rowU * i32(stride) + col;
-        let idU2 = rowU2 * i32(stride) + col;
+        let active = selectI(isSeam, i32(0), selectI(parity ==~ color, i32(1), i32(0)));
 
-        let readPos = (k: ExprI) -> {
-            if (writeToLive) {
-                let s = k * i32(3);
-                kVec3(hScratch @ (s + i32(0)), hScratch @ (s + i32(1)), hScratch @ (s + i32(2)))
-            } else {
-                let b = (i32(vOff) + k) * i32(12);
-                kVec3(hLive @ (b + i32(0)), hLive @ (b + i32(1)), hLive @ (b + i32(2)))
-            }
-        };
-        let readRest = (rIdx: ExprI, k: ExprI) -> {
-            let b = (i32(vOff) + k) * i32(12);
-            let raw = kVec3(hRest @ (b + i32(0)), hRest @ (b + i32(1)), hRest @ (b + i32(2)));
-            kApplyDrape(raw, i2f(rIdx) / f32(rowsF), centerZ, drape)
-        };
+        ifThen(active ==~ i32(1), () -> {
+            let col = colRaw;
+            let idx = row * i32(stride) + col;
+            let vFrac = i2f(row) / f32(rowsF);
+            let pinW = kSmoothstep(f32(0.79), f32(pinStart), vFrac);
+            let freeW = f32(1.0) - pinW;
 
-        let p  = readPos(idx);
-        let pL = readPos(idL);
-        let pR = readPos(idR);
-        let pD = readPos(idD);
-        let pU = readPos(idU);
-        let pU2 = readPos(idU2);
+            let colL = if (periodic) selectI(col ==~ i32(0), i32(cols - 1), col - i32(1))
+                       else selectI(col >~ i32(0), col - i32(1), i32(0));
+            let colR = if (periodic) selectI(col >=~ i32(cols - 1), i32(0), col + i32(1))
+                       else selectI(col <~ i32(cols), col + i32(1), i32(cols));
+            let rowD = selectI(row >~ i32(0), row - i32(1), i32(0));
+            let rowU = selectI(row <~ i32(rows), row + i32(1), i32(rows));
+            let rowU2 = selectI(row + i32(2) <=~ i32(rows), row + i32(2), i32(rows));
 
-        let r  = readRest(row, idx);
-        let rL = readRest(row, idL);
-        let rR = readRest(row, idR);
-        let rD = readRest(rowD, idD);
-        let rU = readRest(rowU, idU);
-        let rU2 = readRest(rowU2, idU2);
+            let idL  = row * i32(stride) + colL;
+            let idR  = row * i32(stride) + colR;
+            let idD  = rowD * i32(stride) + col;
+            let idU  = rowU * i32(stride) + col;
+            let idU2 = rowU2 * i32(stride) + col;
+            let idTop = i32(rows * stride) + col;
 
-        // Weighted Jacobi XPBD projection: strong warp (prevents vertical stretch!),
-        // moderate weft (keeps crisp pleats while letting pleats fan/unfold organically!)
-        let hasD = selectF(row >~ i32(0), f32(1.0), f32(0.0));
-        let hasU = selectF(row <~ i32(rows), f32(1.0), f32(0.0));
-        let hasU2 = selectF(row + i32(2) <=~ i32(rows), f32(1.0), f32(0.0));
+            let readRest = (rI: ExprI, k: ExprI) ->
+                kApplyDrape(kReadVert(hRest, vOff, k), i2f(rI) / f32(rowsF), drape);
 
-        let cL  = kDistCorrection(p, pL,  kNorm3(rL - r),  f32(0.22));
-        let cR  = kDistCorrection(p, pR,  kNorm3(rR - r),  f32(0.22));
-        let cD  = kDistCorrection(p, pD,  kNorm3(rD - r),  f32(0.32) * hasD);
-        let cU  = kDistCorrection(p, pU,  kNorm3(rU - r),  f32(0.42) * hasU);
-        let cU2 = kDistCorrection(p, pU2, kNorm3(rU2 - r), f32(0.16) * hasU2);
+            let p  = kReadVert(hLive, vOff, idx);
+            let pL = kReadVert(hLive, vOff, idL);
+            let pR = kReadVert(hLive, vOff, idR);
+            let pD = kReadVert(hLive, vOff, idD);
+            let pU = kReadVert(hLive, vOff, idU);
+            let pU2 = kReadVert(hLive, vOff, idU2);
 
-        let corr = cL + cR + cD + cU + cU2;
-        let pMoved = kVec3(p.x + corr.x * freeW, p.y + corr.y * freeW, p.z + corr.z * freeW);
+            let r  = readRest(row, idx);
+            let rL = readRest(row, idL);
+            let rR = readRest(row, idR);
+            let rD = readRest(rowD, idD);
+            let rU = readRest(rowU, idU);
+            let rU2 = readRest(rowU2, idU2);
+            let anchor = readRest(i32(rows), idTop);
 
-        let pC1 = kCollideEllipCapsule(pMoved, lAx, lAy, lAz, lBx, lBy, lBz, lRx, lRz);
-        let pC2 = kCollideEllipCapsule(pC1, rAx, rAy, rAz, rBx, rBy, rBz, rRx, rRz);
+            let hasD = selectF(row >~ i32(0), f32(1.0), f32(0.0));
+            let hasU = selectF(row <~ i32(rows), f32(1.0), f32(0.0));
+            let hasU2 = selectF(row + i32(2) <=~ i32(rows), f32(1.0), f32(0.0));
 
-        let fx = pC2.x * freeW + r.x * pinW;
-        let fy = pC2.y * freeW + r.y * pinW;
-        let fz = pC2.z * freeW + r.z * pinW;
+            // High-stiffness woven wool projection: strong inextensible warp + crisp weft + 2-ring pleat fold bending
+            let colL2 = if (periodic) kWrapCol(col - i32(2), cols) else selectI(col >=~ i32(2), col - i32(2), i32(0));
+            let colR2 = if (periodic) kWrapCol(col + i32(2), cols) else selectI(col + i32(2) <=~ i32(cols), col + i32(2), i32(cols));
+            let idL2 = row * i32(stride) + colL2;
+            let idR2 = row * i32(stride) + colR2;
+            let pL2 = kReadVert(hLive, vOff, idL2);
+            let pR2 = kReadVert(hLive, vOff, idR2);
+            let rL2 = readRest(row, idL2);
+            let rR2 = readRest(row, idR2);
 
-        if (writeToLive) {
+            let cU  = kDistProj(p, pU,  kNorm3(rU - r),  f32(0.68) * hasU);
+            let cD  = kDistProj(p, pD,  kNorm3(rD - r),  f32(0.50) * hasD);
+            let cL  = kDistProj(p, pL,  kNorm3(rL - r),  f32(0.32));
+            let cR  = kDistProj(p, pR,  kNorm3(rR - r),  f32(0.32));
+            let cL2 = kDistProj(p, pL2, kNorm3(rL2 - r), f32(0.18));
+            let cR2 = kDistProj(p, pR2, kNorm3(rR2 - r), f32(0.18));
+            let cU2 = kDistProj(p, pU2, kNorm3(rU2 - r), f32(0.24) * hasU2);
+
+            let corr = (cU + cD + cL + cR + cL2 + cR2 + cU2) * f32(0.60);
+            let pMoved = kVec3(p.x + corr.x * freeW, p.y + corr.y * freeW, p.z + corr.z * freeW);
+
+            // Hard Long-Range Attachment (LRA) warp tether: max 1.5% elongation from waistband!
+            let maxWarp = (hWarp @ idx) * f32(1.015);
+            let pTaut = kEnforceLra(pMoved, anchor, kMaxF(maxWarp, f32(0.002)));
+
+            // Exact pose-blended body collision preserving knife-pleat stack thickness (zero self-clip!)
+            let pleatRelief = kPleatStackRelief(hRest, vOff, stride, cols, row, col, vFrac, drape, r);
+            let colMargin = (f32(0.0042) + pleatRelief) * (f32(0.15) + f32(0.85) * freeW);
+            let pCol = kCollideBodyEnv(pTaut, hEnv, poseA, poseB, pAlpha, colMargin);
+
             let dst = (i32(vOff) + tid) * i32(12);
-            kWrite(hLive, dst + i32(0), fx);
-            kWrite(hLive, dst + i32(1), fy);
-            kWrite(hLive, dst + i32(2), fz)
-        } else {
-            let dst = tid * i32(3);
-            kWrite(hScratch, dst + i32(0), fx);
-            kWrite(hScratch, dst + i32(1), fy);
-            kWrite(hScratch, dst + i32(2), fz)
-        }
+            kWrite(hLive, dst + i32(0), pCol.x * freeW + r.x * pinW);
+            kWrite(hLive, dst + i32(1), pCol.y * freeW + r.y * pinW);
+            kWrite(hLive, dst + i32(2), pCol.z * freeW + r.z * pinW)
+        })
     })
 }
 
-/// Live seam-closed smooth 3D normals + live pleat-unfold metric (`tan.w`) + 1:1 inner lining sync!
-def buildGridNormalsAndLiningKernel(
-    spec: GridClothSpec,
-    liveBuf: WgBuf,
-    restBuf: WgBuf
-): WgCompiledKernel = {
+/// Step 3: Exact XPBD velocity derivation `v = (p_solved - p_prev) / dt` (eliminates energy injection!).
+def buildVelSyncKernel(spec: GridClothSpec, liveBuf: WgBuf, prevPosBuf: WgBuf, velBuf: WgBuf): WgCompiledKernel = {
+    let cols = spec.cols;
+    let stride = cols + 1;
+    let total = stride * (spec.rows + 1);
+    let vOff = spec.vertOffset;
+    let rowsF = intToFloat(spec.rows);
+    let pinStart = 1.0 - spec.pinTopFrac;
+
+    compileWgslElements("wool_vel_sync", total, () -> {
+        let hLive = useWgBufF(liveBuf);
+        let hPrev = useWgBufF(prevPosBuf);
+        let hVel  = useWgBufF(velBuf);
+        let dt    = f32(0.008);
+
+        let tid = threadId();
+        let row = tid / i32(stride);
+        let freeW = f32(1.0) - kSmoothstep(f32(0.79), f32(pinStart), i2f(row) / f32(rowsF));
+        let p = kReadVert(hLive, vOff, tid);
+        let v3 = tid * i32(3);
+        let invDt = f32(1.0) / kMaxF(dt, f32(0.001));
+        let vx = kClampF((p.x - (hPrev @ (v3 + i32(0)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.92);
+        let vy = kClampF((p.y - (hPrev @ (v3 + i32(1)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.92);
+        let vz = kClampF((p.z - (hPrev @ (v3 + i32(2)))) * invDt, f32(-2.2), f32(2.2)) * freeW * f32(0.92);
+        kWrite(hVel, v3 + i32(0), vx);
+        kWrite(hVel, v3 + i32(1), vy);
+        kWrite(hVel, v3 + i32(2), vz)
+    })
+}
+
+/// Step 4: Live seam-closed smooth 3D normals + pleat-unfold metric (`tan.w`) + 1:1 inner lining sync.
+def buildNormalsAndLiningKernel(spec: GridClothSpec, liveBuf: WgBuf, restBuf: WgBuf): WgCompiledKernel = {
     let cols = spec.cols;
     let rows = spec.rows;
     let stride = cols + 1;
@@ -482,10 +514,9 @@ def buildGridNormalsAndLiningKernel(
     let linThick = spec.liningThickness;
     let periodic = spec.periodicU;
     let rowsF = intToFloat(rows);
-    let centerZ = spec.hemCenterZ;
     let drape = spec.drape;
 
-    compileWgslElements("three_cloth_grid_normals_lining", total, () -> {
+    compileWgslElements("wool_normals_lining", total, () -> {
         let hLive = useWgBufF(liveBuf);
         let hRest = useWgBufF(restBuf);
 
@@ -501,15 +532,9 @@ def buildGridNormalsAndLiningKernel(
         let rowD = selectI(row >~ i32(0), row - i32(1), i32(0));
         let rowU = selectI(row <~ i32(rows), row + i32(1), i32(rows));
 
-        let readLive = (rI: ExprI, cI: ExprI) -> {
-            let b = (i32(vOff) + rI * i32(stride) + cI) * i32(12);
-            kVec3(hLive @ (b + i32(0)), hLive @ (b + i32(1)), hLive @ (b + i32(2)))
-        };
-        let readRest = (rI: ExprI, cI: ExprI) -> {
-            let b = (i32(vOff) + rI * i32(stride) + cI) * i32(12);
-            let raw = kVec3(hRest @ (b + i32(0)), hRest @ (b + i32(1)), hRest @ (b + i32(2)));
-            kApplyDrape(raw, i2f(rI) / f32(rowsF), centerZ, drape)
-        };
+        let readLive = (rI: ExprI, cI: ExprI) -> kReadVert(hLive, vOff, rI * i32(stride) + cI);
+        let readRest = (rI: ExprI, cI: ExprI) ->
+            kApplyDrape(kReadVert(hRest, vOff, rI * i32(stride) + cI), i2f(rI) / f32(rowsF), drape);
 
         let p  = readLive(row, col);
         let pL = readLive(row, colL);
@@ -529,22 +554,19 @@ def buildGridNormalsAndLiningKernel(
         let nLen = kNorm3(nRaw);
         let vb = (i32(vOff) + tid) * i32(12);
         let rn = kVec3(hRest @ (vb + i32(3)), hRest @ (vb + i32(4)), hRest @ (vb + i32(5)));
-        // Topological orientation from REST grid (never flips when lifted > 90 deg!)
         let rCross = kCross3(rR - rL, rU - rD);
         let restSign = selectF(kDot3(rCross, rn) >=~ f32(0.0), f32(1.0), f32(-1.0));
         let nUnit = nRaw * (f32(1.0) / kMaxF(nLen, f32(1.0e-7)));
-        let n = selectF(nLen >~ f32(1.0e-6), f32(1.0), f32(0.0));
-        let fnx = nUnit.x * restSign * n + rn.x * (f32(1.0) - n);
-        let fny = nUnit.y * restSign * n + rn.y * (f32(1.0) - n);
-        let fnz = nUnit.z * restSign * n + rn.z * (f32(1.0) - n);
-        let nFinal = kNormVec3(kVec3(fnx, fny, fnz));
+        let valid = selectF(nLen >~ f32(1.0e-6), f32(1.0), f32(0.0));
+        let nFinal = kNormVec3(kVec3(
+            nUnit.x * restSign * valid + rn.x * (f32(1.0) - valid),
+            nUnit.y * restSign * valid + rn.y * (f32(1.0) - valid),
+            nUnit.z * restSign * valid + rn.z * (f32(1.0) - valid)
+        ));
 
-        // Write live normal + live tangent + pleat-unfold factor in tan.w!
         let restWeft = kNorm3(rR - rL) + f32(1.0e-5);
-        let curWeft  = kNorm3(du);
-        let disp     = kNorm3(p - r);
-        let unfold   = kClampF((curWeft / restWeft - f32(1.0)) * f32(2.4) + disp * f32(3.6), f32(0.0), f32(1.0));
-        let tUnit    = kNormVec3(du);
+        let unfold = kClampF((kNorm3(du) / restWeft - f32(1.0)) * f32(2.4) + kNorm3(p - r) * f32(3.6), f32(0.0), f32(1.0));
+        let tUnit = kNormVec3(du);
 
         kWrite(hLive, vb + i32(3), nFinal.x);
         kWrite(hLive, vb + i32(4), nFinal.y);
@@ -556,9 +578,18 @@ def buildGridNormalsAndLiningKernel(
 
         if (linOff >= 0) {
             let lb = (i32(linOff) + tid) * i32(12);
-            kWrite(hLive, lb + i32(0), p.x - nFinal.x * f32(linThick));
-            kWrite(hLive, lb + i32(1), p.y - nFinal.y * f32(linThick));
-            kWrite(hLive, lb + i32(2), p.z - nFinal.z * f32(linThick));
+            // Offset inner lining strictly toward the interior axis + gentle -normal so sharp knife-pleat
+            // creases NEVER poke the dark lining out through adjacent outer pleat faces!
+            let cz = f32(envCenterZ());
+            let radLen = kSqrt(p.x * p.x + (p.z - cz) * (p.z - cz) + f32(1.0e-8));
+            let inX = -p.x / radLen;
+            let inZ = -(p.z - cz) / radLen;
+            let offX = inX * f32(linThick * 0.85) - nFinal.x * f32(linThick * 0.35);
+            let offY = -nFinal.y * f32(linThick * 0.35);
+            let offZ = inZ * f32(linThick * 0.85) - nFinal.z * f32(linThick * 0.35);
+            kWrite(hLive, lb + i32(0), p.x + offX);
+            kWrite(hLive, lb + i32(1), p.y + offY);
+            kWrite(hLive, lb + i32(2), p.z + offZ);
             kWrite(hLive, lb + i32(3), -nFinal.x);
             kWrite(hLive, lb + i32(4), -nFinal.y);
             kWrite(hLive, lb + i32(5), -nFinal.z);
@@ -567,46 +598,32 @@ def buildGridNormalsAndLiningKernel(
     })
 }
 
-/// GPU azimuthal skirt-hem occlusion profile (`192` bins of `[hemY, hemRadius]`).
-/// Scans the live moving hem (row 0) so thighs receive real-time dynamic moving skirt shadows!
-def buildHemOcclusionKernel(spec: GridClothSpec, liveBuf: WgBuf, hemBuf: WgBuf): WgCompiledKernel = {
-    let bins = clothHemBins();
+/// Step 5a: GPU 192-bin azimuthal hem profile `[hemY, hemRadius]` for dynamic thigh shadows & stocking clearance.
+def buildHemProfileKernel(spec: GridClothSpec, liveBuf: WgBuf, hemBuf: WgBuf): WgCompiledKernel = {
+    let bins = hemProfileBins();
     let cols = spec.cols;
     let vOff = spec.vertOffset;
-    let centerZ = spec.hemCenterZ;
     let azOff = spec.hemAzimuthOffset;
     let tau = 6.2831853;
 
-    compileWgslElements("three_cloth_hem_occlusion", bins, () -> {
+    compileWgslElements("wool_hem_profile", bins, () -> {
         let hLive = useWgBufF(liveBuf);
         let hHem  = useWgBufF(hemBuf);
-
         let tid = threadId();
-        // Map bin [0..bins) -> matching skirt hem column shifted by hemAzimuthOffset
         let c0 = tid * i32(cols) / i32(bins);
         let shiftCols = floatToInt((azOff / tau) * intToFloat(cols));
         let colC = (c0 + i32(cols - shiftCols)) - ((c0 + i32(cols - shiftCols)) / i32(cols)) * i32(cols);
         let colL = selectI(colC ==~ i32(0), i32(cols - 1), colC - i32(1));
         let colR = selectI(colC >=~ i32(cols - 1), i32(0), colC + i32(1));
 
-        let bC = (i32(vOff) + colC) * i32(12);
-        let bL = (i32(vOff) + colL) * i32(12);
-        let bR = (i32(vOff) + colR) * i32(12);
-
-        let yC = hLive @ (bC + i32(1));
-        let yL = hLive @ (bL + i32(1));
-        let yR = hLive @ (bR + i32(1));
-        let hemY = (yL + yC * f32(2.0) + yR) * f32(0.25);
-
-        let xC = hLive @ (bC + i32(0));
-        let zC = hLive @ (bC + i32(2)) - f32(centerZ);
-        let xL = hLive @ (bL + i32(0));
-        let zL = hLive @ (bL + i32(2)) - f32(centerZ);
-        let xR = hLive @ (bR + i32(0));
-        let zR = hLive @ (bR + i32(2)) - f32(centerZ);
-        let rC = kSqrt(xC * xC + zC * zC + f32(1.0e-8));
-        let rL = kSqrt(xL * xL + zL * zL + f32(1.0e-8));
-        let rR = kSqrt(xR * xR + zR * zR + f32(1.0e-8));
+        let pC = kReadVert(hLive, vOff, colC);
+        let pL = kReadVert(hLive, vOff, colL);
+        let pR = kReadVert(hLive, vOff, colR);
+        let hemY = (pL.y + pC.y * f32(2.0) + pR.y) * f32(0.25);
+        let cz = f32(envCenterZ());
+        let rC = kSqrt(pC.x * pC.x + (pC.z - cz) * (pC.z - cz) + f32(1.0e-8));
+        let rL = kSqrt(pL.x * pL.x + (pL.z - cz) * (pL.z - cz) + f32(1.0e-8));
+        let rR = kSqrt(pR.x * pR.x + (pR.z - cz) * (pR.z - cz) + f32(1.0e-8));
         let hemR = (rL + rC * f32(2.0) + rR) * f32(0.25);
 
         kWrite(hHem, tid * i32(2) + i32(0), hemY);
@@ -614,17 +631,66 @@ def buildHemOcclusionKernel(spec: GridClothSpec, liveBuf: WgBuf, hemBuf: WgBuf):
     })
 }
 
-/// Reset cloth mesh cleanly back to rest state (e.g. when entering clay mode or resetting scene).
-def buildGridResetKernel(spec: GridClothSpec, liveBuf: WgBuf, restBuf: WgBuf, velBuf: WgBuf): WgCompiledKernel = {
-    let stride = spec.cols + 1;
+/// Step 5b: Live `16 x 64` skirt inner-surface radius bound (`skirtBoundBuf`) so pulled stocking
+/// vertices under the skirt NEVER pierce out through the wool fabric!
+def buildSkirtBoundKernel(spec: GridClothSpec, liveBuf: WgBuf, boundBuf: WgBuf): WgCompiledKernel = {
+    let nY = skirtBoundYBins();
+    let nA = skirtBoundAzBins();
+    let total = nY * nA;
+    let cols = spec.cols;
+    let rows = spec.rows;
+    let stride = cols + 1;
+    let vOff = spec.vertOffset;
+    let azOff = spec.hemAzimuthOffset;
+    let tau = 6.2831853;
+    let shiftCols = floatToInt((azOff / tau) * intToFloat(cols));
+    let clear = spec.liningThickness + 0.0038;
+
+    compileWgslElements("wool_skirt_inner_bound", total, () -> {
+        let hLive  = useWgBufF(liveBuf);
+        let hBound = useWgBufF(boundBuf);
+        let tid = threadId();
+        let yBin = tid / i32(nA);
+        let aBin = tid - yBin * i32(nA);
+
+        let yC = f32(skirtBoundYMin()) + (i2f(yBin) / f32(intToFloat(nY - 1))) * f32(skirtBoundYMax() - skirtBoundYMin());
+        let c0 = aBin * i32(cols) / i32(nA);
+        let colCenter = (c0 + i32(cols - shiftCols)) - ((c0 + i32(cols - shiftCols)) / i32(cols)) * i32(cols);
+
+        let minR = kVar(1.0);
+        let cz = f32(envCenterZ());
+        // Scan a local angular window (11 cols x 13 rows) around `colCenter` to capture pleat valleys cleanly!
+        forRange(0, 11, (dc) -> {
+            let rawC = colCenter + dc - i32(5);
+            let wC = rawC - (rawC / i32(cols)) * i32(cols);
+            let col = selectI(wC <~ i32(0), wC + i32(cols), wC);
+            forRange(0, 13, (rk) -> {
+                let row = rk * i32(2);
+                let safeRow = selectI(row <=~ i32(rows), row, i32(rows));
+                let p = kReadVert(hLive, vOff, safeRow * i32(stride) + col);
+                ifThen(kAbs(p.y - yC) <=~ f32(0.022), () -> {
+                    let r = kSqrt(p.x * p.x + (p.z - cz) * (p.z - cz) + f32(1.0e-8));
+                    minR := kMinF(val(minR), r)
+                })
+            })
+        });
+        let safeR = selectF(val(minR) <~ f32(0.9), kMaxF(val(minR) - f32(clear), f32(0.04)), f32(1.0));
+        kWrite(hBound, tid, safeR)
+    })
+}
+
+/// Reset cloth cleanly to draped equilibrium (also re-runs body collision so Pose 0..3 never clip!).
+def buildResetKernel(spec: GridClothSpec, liveBuf: WgBuf, restBuf: WgBuf, velBuf: WgBuf): WgCompiledKernel = {
+    let cols = spec.cols;
+    let stride = cols + 1;
     let total = stride * (spec.rows + 1);
     let vOff = spec.vertOffset;
     let linOff = spec.liningOffset;
     let linThick = spec.liningThickness;
     let rowsF = intToFloat(spec.rows);
-    let centerZ = spec.hemCenterZ;
     let drape = spec.drape;
-    compileWgslElements("three_cloth_grid_reset", total, () -> {
+
+    compileWgslElements("wool_cloth_reset", total, () -> {
         let hLive = useWgBufF(liveBuf);
         let hRest = useWgBufF(restBuf);
         let hVel  = useWgBufF(velBuf);
@@ -632,8 +698,7 @@ def buildGridResetKernel(spec: GridClothSpec, liveBuf: WgBuf, restBuf: WgBuf, ve
         let row = tid / i32(stride);
         let vFrac = i2f(row) / f32(rowsF);
         let vb = (i32(vOff) + tid) * i32(12);
-        let raw = kVec3(hRest @ (vb + i32(0)), hRest @ (vb + i32(1)), hRest @ (vb + i32(2)));
-        let dp = kApplyDrape(raw, vFrac, centerZ, drape);
+        let dp = kApplyDrape(kReadVert(hRest, vOff, tid), vFrac, drape);
         let rnx = hRest @ (vb + i32(3));
         let rny = hRest @ (vb + i32(4));
         let rnz = hRest @ (vb + i32(5));
@@ -646,9 +711,13 @@ def buildGridResetKernel(spec: GridClothSpec, liveBuf: WgBuf, restBuf: WgBuf, ve
         kWrite(hLive, vb + i32(11), f32(0.0));
         if (linOff >= 0) {
             let lb = (i32(linOff) + tid) * i32(12);
-            kWrite(hLive, lb + i32(0), dp.x - rnx * f32(linThick));
-            kWrite(hLive, lb + i32(1), dp.y - rny * f32(linThick));
-            kWrite(hLive, lb + i32(2), dp.z - rnz * f32(linThick));
+            let cz = f32(envCenterZ());
+            let radLen = kSqrt(dp.x * dp.x + (dp.z - cz) * (dp.z - cz) + f32(1.0e-8));
+            let inX = -dp.x / radLen;
+            let inZ = -(dp.z - cz) / radLen;
+            kWrite(hLive, lb + i32(0), dp.x + inX * f32(linThick * 0.85) - rnx * f32(linThick * 0.35));
+            kWrite(hLive, lb + i32(1), dp.y - rny * f32(linThick * 0.35));
+            kWrite(hLive, lb + i32(2), dp.z + inZ * f32(linThick * 0.85) - rnz * f32(linThick * 0.35));
             kWrite(hLive, lb + i32(3), -rnx);
             kWrite(hLive, lb + i32(4), -rny);
             kWrite(hLive, lb + i32(5), -rnz);
@@ -662,77 +731,71 @@ def buildGridResetKernel(spec: GridClothSpec, liveBuf: WgBuf, restBuf: WgBuf, ve
 }
 
 // ============================================================================
-// Public Sidra Lifecycle API (`gridClothCreate`, `gridClothStep`, `gridClothReset`)
+// Public Cloth Lifecycle API
 // ============================================================================
 
-/// Allocate GPU cloth state buffers and compile all zero-copy `kernel.webgpu` passes.
 pub def gridClothCreate(
     host: GpuHost,
     spec: GridClothSpec,
     meshBuf: BufferId,
     restBuf: BufferId,
-    totalMeshVerts: Int
+    totalMeshVerts: Int,
+    bodyCollider: BodyCollider
 ): GridClothSim = {
     let vertCount = (spec.cols + 1) * (spec.rows + 1);
-    let velInit: MutArray Float32 = arrayNewZeroed(vertCount * 3);
-    let velBuf = gpuCreateBufferF32(host, velInit, bufStorage());
-    let scratchInit: MutArray Float32 = arrayNewZeroed(vertCount * 3);
-    let scratchBuf = gpuCreateBufferF32(host, scratchInit, bufStorage());
-    let hemInit: MutArray Float32 = arrayNewZeroed(clothHemBins() * 2);
-    // Initialize hem profile to safe neutral height before first compute pass
+    let velBuf     = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
+    let prevPosBuf = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
+    let warpLenBuf = gpuCreateBufferF32(host, arrayNewZeroed(vertCount), bufStorage());
+
+    let hemInit: MutArray Float32 = arrayNewZeroed(hemProfileBins() * 2);
     let bi = cell 0;
-    while (@bi < clothHemBins()) {
-        arraySet(hemInit, @bi * 2 + 0, 0.642f32);
-        arraySet(hemInit, @bi * 2 + 1, 0.165f32);
+    while (@bi < hemProfileBins()) {
+        arraySet(hemInit, @bi * 2 + 0, 0.598f32);
+        arraySet(hemInit, @bi * 2 + 1, 0.160f32);
         bi <- @bi + 1
     };
     let hemProfileBuf = gpuCreateBufferF32(host, hemInit, bufStorage() | bufCopyDst());
 
-    let wgLive    = gpuBufferAsWgBuf(meshBuf, totalMeshVerts * 12);
-    let wgRest    = gpuBufferAsWgBuf(restBuf, totalMeshVerts * 12);
-    let wgVel     = gpuBufferAsWgBuf(velBuf, vertCount * 3);
-    let wgScratch = gpuBufferAsWgBuf(scratchBuf, vertCount * 3);
-    let wgHem     = gpuBufferAsWgBuf(hemProfileBuf, clothHemBins() * 2);
+    let boundSize = skirtBoundYBins() * skirtBoundAzBins();
+    let boundInit: MutArray Float32 = arrayNewZeroed(boundSize);
+    let ki = cell 0;
+    while (@ki < boundSize) { arraySet(boundInit, @ki, 1.0f32); ki <- @ki + 1 };
+    let skirtBoundBuf = gpuCreateBufferF32(host, boundInit, bufStorage() | bufCopyDst());
+
+    let wgLive  = gpuBufferAsWgBuf(meshBuf, totalMeshVerts * 12);
+    let wgRest  = gpuBufferAsWgBuf(restBuf, totalMeshVerts * 12);
+    let wgVel   = gpuBufferAsWgBuf(velBuf, vertCount * 3);
+    let wgPrev  = gpuBufferAsWgBuf(prevPosBuf, vertCount * 3);
+    let wgWarp  = gpuBufferAsWgBuf(warpLenBuf, vertCount);
+    let wgEnv   = gpuBufferAsWgBuf(bodyCollider.envBuf, bodyCollider.poseCount * envStride());
+    let wgHem   = gpuBufferAsWgBuf(hemProfileBuf, hemProfileBins() * 2);
+    let wgBound = gpuBufferAsWgBuf(skirtBoundBuf, boundSize);
 
     GridClothSim {
         spec: spec,
         vertCount: vertCount,
         velBuf: velBuf,
-        scratchBuf: scratchBuf,
+        prevPosBuf: prevPosBuf,
+        warpLenBuf: warpLenBuf,
         hemProfileBuf: hemProfileBuf,
-        stepKernel: buildGridStepKernel(spec, wgLive, wgRest, wgVel, wgScratch),
-        constrainToLiveKernel: buildGridConstraintKernel("three_cloth_constrain_live", spec, wgLive, wgRest, wgScratch, true),
-        constrainToScratchKernel: buildGridConstraintKernel("three_cloth_constrain_scratch", spec, wgLive, wgRest, wgScratch, false),
-        normalsKernel: buildGridNormalsAndLiningKernel(spec, wgLive, wgRest),
-        hemKernel: buildHemOcclusionKernel(spec, wgLive, wgHem),
-        resetKernel: buildGridResetKernel(spec, wgLive, wgRest, wgVel),
+        skirtBoundBuf: skirtBoundBuf,
+        initWarpKernel: buildInitWarpKernel(spec, wgRest, wgWarp),
+        stepKernel: buildStepKernel(spec, wgLive, wgRest, wgVel, wgPrev, wgEnv),
+        rbgsKernel: buildRbgsConstraintKernel(spec, wgLive, wgRest, wgWarp, wgEnv),
+        velSyncKernel: buildVelSyncKernel(spec, wgLive, wgPrev, wgVel),
+        normalsKernel: buildNormalsAndLiningKernel(spec, wgLive, wgRest),
+        hemKernel: buildHemProfileKernel(spec, wgLive, wgHem),
+        boundKernel: buildSkirtBoundKernel(spec, wgLive, wgBound),
+        resetKernel: buildResetKernel(spec, wgLive, wgRest, wgVel),
     }
 }
 
-def setCapsuleScalars(k: WgCompiledKernel, baseSlot: Int, left: ClothCapsule, right: ClothCapsule): Void = {
-    wgSetScalarF32(k, baseSlot + 0, left.a.x);
-    wgSetScalarF32(k, baseSlot + 1, left.a.y);
-    wgSetScalarF32(k, baseSlot + 2, left.a.z);
-    wgSetScalarF32(k, baseSlot + 3, left.b.x);
-    wgSetScalarF32(k, baseSlot + 4, left.b.y);
-    wgSetScalarF32(k, baseSlot + 5, left.b.z);
-    wgSetScalarF32(k, baseSlot + 6, left.rx);
-    wgSetScalarF32(k, baseSlot + 7, left.rz);
-    wgSetScalarF32(k, baseSlot + 8, right.a.x);
-    wgSetScalarF32(k, baseSlot + 9, right.a.y);
-    wgSetScalarF32(k, baseSlot + 10, right.a.z);
-    wgSetScalarF32(k, baseSlot + 11, right.b.x);
-    wgSetScalarF32(k, baseSlot + 12, right.b.y);
-    wgSetScalarF32(k, baseSlot + 13, right.b.z);
-    wgSetScalarF32(k, baseSlot + 14, right.rx);
-    wgSetScalarF32(k, baseSlot + 15, right.rz)
-}
-
-/// Dispatch one frame of GPU cloth physics (1 Verlet+wind+pinch step, 4 Jacobi XPBD
-/// structural+bending constraint iterations, live seam-closed normals & lining sync,
-/// and live 192-bin GPU hem-shadow profile update).
+/// Dispatch one frame of inextensible woven wool physics:
+/// 2 substeps x (Verlet + 2 Red-Black Gauss-Seidel sweeps w/ LRA + body collision + XPBD vel sync),
+/// followed by live seam-closed normals/lining, 192-bin hem profile, and live skirt inner-bound.
 pub def gridClothStep(host: GpuHost, sim: GridClothSim, p: GridClothStepParams): Void = {
-    wgSetScalarF32(sim.stepKernel, 0, p.dt);
+    let subDt = p.dt * 0.5;
+    wgSetScalarF32(sim.stepKernel, 0, subDt);
     wgSetScalarF32(sim.stepKernel, 1, if (p.pinch.active) 1.0 else 0.0);
     wgSetScalarF32(sim.stepKernel, 2, p.pinch.grab.x);
     wgSetScalarF32(sim.stepKernel, 3, p.pinch.grab.y);
@@ -747,22 +810,39 @@ pub def gridClothStep(host: GpuHost, sim: GridClothSim, p: GridClothStepParams):
     wgSetScalarF32(sim.stepKernel, 12, p.wind.strength);
     wgSetScalarF32(sim.stepKernel, 13, p.wind.turbulence);
     wgSetScalarF32(sim.stepKernel, 14, p.wind.time);
-    setCapsuleScalars(sim.stepKernel, 15, p.leftLeg, p.rightLeg);
-    setCapsuleScalars(sim.constrainToLiveKernel, 0, p.leftLeg, p.rightLeg);
-    setCapsuleScalars(sim.constrainToScratchKernel, 0, p.leftLeg, p.rightLeg);
+    wgSetScalarI32(sim.stepKernel, 15, p.poseFrom);
+    wgSetScalarI32(sim.stepKernel, 16, p.poseTo);
+    wgSetScalarF32(sim.stepKernel, 17, p.poseAlpha);
 
-    gpuDispatchKernel(host, sim.stepKernel);
-    // 4 race-free Jacobi XPBD iterations (scratch -> live -> scratch -> live)
-    gpuDispatchKernel(host, sim.constrainToLiveKernel);
-    gpuDispatchKernel(host, sim.constrainToScratchKernel);
-    gpuDispatchKernel(host, sim.constrainToLiveKernel);
+    wgSetScalarI32(sim.rbgsKernel, 1, p.poseFrom);
+    wgSetScalarI32(sim.rbgsKernel, 2, p.poseTo);
+    wgSetScalarF32(sim.rbgsKernel, 3, p.poseAlpha);
+    wgSetScalarF32(sim.velSyncKernel, 0, subDt);
+
+    let sub = cell 0;
+    while (@sub < 2) {
+        gpuDispatchKernel(host, sim.stepKernel);
+        let it = cell 0;
+        while (@it < 2) {
+            wgSetScalarI32(sim.rbgsKernel, 0, 0);
+            gpuDispatchKernel(host, sim.rbgsKernel);
+            wgSetScalarI32(sim.rbgsKernel, 0, 1);
+            gpuDispatchKernel(host, sim.rbgsKernel);
+            it <- @it + 1
+        };
+        gpuDispatchKernel(host, sim.velSyncKernel);
+        sub <- @sub + 1
+    };
+
     gpuDispatchKernel(host, sim.normalsKernel);
-    gpuDispatchKernel(host, sim.hemKernel)
+    gpuDispatchKernel(host, sim.hemKernel);
+    gpuDispatchKernel(host, sim.boundKernel)
 }
 
-/// Snap cloth cleanly back to its draped rest geometry, recompute exact normals & hem profile.
 pub def gridClothReset(host: GpuHost, sim: GridClothSim): Void = {
+    gpuDispatchKernel(host, sim.initWarpKernel);
     gpuDispatchKernel(host, sim.resetKernel);
     gpuDispatchKernel(host, sim.normalsKernel);
-    gpuDispatchKernel(host, sim.hemKernel)
+    gpuDispatchKernel(host, sim.hemKernel);
+    gpuDispatchKernel(host, sim.boundKernel)
 }

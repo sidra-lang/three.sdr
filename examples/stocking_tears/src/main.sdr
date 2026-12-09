@@ -1,57 +1,33 @@
-// Interactive WebGPU Stocking Tears Showcase v2 (`three.sdr` + `kernel.sdr` WebGPU Compute).
+// Interactive WebGPU Stocking Tears Showcase (`three.sdr` + `kernel.sdr`).
 //
-// Full GPU compute-to-render pipeline in pure Sidra (WasmGC + WebGPU):
-//   1. `stocking_cloth_pull`       (`kernel.webgpu`): 3D elastic tent pull, tangential gather,
-//                                  radial tension fold ridges, skin non-penetration & spring snap-back.
-//   2. `stocking_recompute_normals`(`kernel.webgpu`): live deformed 3D vertex normals & true geometric
-//                                  surface stretch Jacobian written zero-copy into the vertex buffer.
-//   3. `tear_field_evolve`         (`kernel.webgpu`): 256x512 per-leg UV organic tear spreading &
-//                                  vertical ladder propagation.
-//   4. `three.sdr` Multi-Pass Render: Seamless Studio Cyclorama + Knife-Pleated Skirt -> Skin (SSS +
-//                                  cloth contact shading) -> Double-Pass Sheer Stocking
-//                                  (Beer-Lambert optics, Kajiya-Kay sheen, fwidth 420x680 knit,
-//                                  residual threads & vertical ladders) -> Minimal Pull Anchor Ring.
+// Idiomatic pure-Sidra showcase architecture:
+//   - Algebraic Data Types (`Appearance`, `ViewPreset`, `DragMode`, `GrabState`) eliminate magic ints & flags.
+//   - Declarative `three.gpu` pipelines (`RenderPipelineDesc { ..renderPipelineDefaults(...), ... }`),
+//     list-literal `gpuBindGroup`, fluent `|>` `UniformBuf` packing, and scoped `gpuFrame`/`gpuRenderPass`.
+//   - Zero-copy `kernel.webgpu` compute pipeline (`collider` -> `cloth` -> `stocking`) -> multi-pass WebGPU render.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush}
-use std.math.{sin, cos, exp, sqrt, abs, floor}
-use kernel.edsl.{
-    ExprF, ExprI, f32, i32, paramI32, threadId, kSqrt, kExp, kSin, kCos, kAtan2,
-    kMaxF, kMinF, kClampF, kAbs, i2f,
-    selectF, selectI, (<~), (>~), (<=~), (>=~), (==~), (@), kWrite, ifThen
-}
-use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
-use kernel.webgpu.{
-    WgBuf, WgCompiledKernel, useWgBufF, useWgBufI, compileWgslElements, wgSetScalarF32, wgSetScalarI32
-}
-use three.math.{
-    Vec2, Vec3, Ray, vec2, vec3, vec3Zero, dot3, len3, normalize3, clampF, smoothstep, pi,
-    mat4WriteF32, rayPlaneIntersect, rayAt
-}
+use std.control.{(|>)}
+use std.math.{sin, cos, tanh}
+use three.math.{Vec2, Vec3, vec2, vec3, len3, normalize3, clampF, lerp, pi, rayPlaneIntersect, rayAt}
 use three.camera.{
     OrbitCamera, orbitCameraNew, orbitSetAspect, orbitSetPreset, orbitDrag, orbitZoom,
     orbitStep, cameraPosition, cameraForward, cameraViewProjMatrix, cameraScreenRay
 }
-use three.geometry.{MeshData, MeshHit, meshParametric, meshRaycast, meshRecomputeNormalsAndTangents}
+use three.geometry.{MeshData, meshParametric, meshRaycast, meshRecomputeNormalsAndTangents}
 use three.gpu.{
-    BufferId, TextureId, SamplerId, RenderPipelineId, BindGroupId, GpuHost, GpuMesh,
-    RenderPipelineDesc, BindEntry, BindBuffer, BindTexture, BindSampler,
+    RenderPipelineId, BindGroupId, GpuHost, GpuMesh, UniformBuf,
+    RenderPipelineDesc, renderPipelineDefaults, gpuUniformBuf,
+    uniformReset, putMat4, putVec4, putVec3, flushUniforms,
+    BindBuffer, BindTexture, BindSampler,
     FilterLinear, WrapRepeat, SamplerDesc,
-    BlendOpaque, BlendAlpha, CullNone, CullBack, CullFront, TriangleList,
-    bufUniform, bufStorage, bufCopyDst,
-    gpuCreateBuffer, gpuCreateBufferF32, gpuWriteBufferF32, gpuUploadMesh,
-    gpuCreateSamplerDesc,
-    gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBufferAsWgBuf,
+    BlendAlpha, CullNone, CullBack, CullFront,
+    gpuUploadMesh, gpuCreateSamplerDesc, gpuCreateRenderPipeline, gpuBindGroup,
     gpuAssetMesh, gpuAssetBuffer, gpuAssetCount, gpuAssetRawInt, gpuAssetSectionF32,
     gpuAssetProxyMesh, gpuAssetGridProxy,
-    gpuDispatchKernel, gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh
+    gpuFrame, gpuRenderPass, gpuDraw
 }
 use three.texture.gpuUploadTexImage
-use materials.{texWoolFlannel, texNylonKnit, texSkinMicroGrain}
-use cloth.{
-    ClothDrape, GridClothSpec, ClothPinch, ClothWind, ClothCapsule, GridClothStepParams, GridClothSim,
-    clothPinchNone, gridClothCreate, gridClothStep, gridClothReset
-}
 use three.host.webGpuHost
 use three.app.{
     AppCallbacks, mountApp,
@@ -59,549 +35,132 @@ use three.app.{
     dispatchPointerDown, dispatchPointerMove, dispatchPointerUp,
     dispatchWheel, dispatchKeyDown, dispatchAction
 }
+use materials.{texWoolFlannel, texNylonKnit, texSkinMicroGrain}
+use collider.{BodyCollider, bodyColliderCreate, bodyColliderBakePose, bodyColliderBakeAll}
+use cloth.{
+    ClothDrape, GridClothSpec, ClothPinch, ClothWind, GridClothStepParams, GridClothSim,
+    clothPinchNone, gridClothCreate, gridClothStep, gridClothReset
+}
+use stocking.{
+    StockingSim, StockingPullParams, tearW, tearH,
+    stockingSimCreate, stockingSeedTears, stockingStepPoseMorph, stockingStepCloth
+}
 use shaders.{skinWgsl, stockingWgsl, studioWgsl, gizmoWgsl}
 
 // ============================================================================
-// High-Resolution Constants & Minimal Anchor Gizmo
-// The sculpted lower-body mesh and pose targets are loaded from `legs_pack.bin`.
+// Orthogonal Domain ADTs (Zero Magic Integers, Exhaustive Pattern Matching)
 // ============================================================================
 
-def tearW(): Int = 256
-def tearH(): Int = 512
+data Appearance : Eq {
+    Black,
+    White,
+    Clay,
+}
 
-/// Subtle thin 3D torus ring anchor gizmo (shows exact pinch point cleanly without obscuring fabric!).
+data ViewPreset : Eq {
+    ViewFront,
+    ViewFeet,
+}
+
+data DragMode : Eq {
+    ModePull,
+    ModeCut,
+}
+
+data TearSeed : Eq {
+    SeedNone,
+    SeedStarter,
+    SeedRich,
+}
+
+data GrabState {
+    GrabIdle,
+    GrabOrbit,
+    GrabStocking { leg: Int, world: Vec3, uv: Vec2, target: Vec3, pinned: Bool },
+    GrabSkirt    { world: Vec3, target: Vec3, pinned: Bool },
+}
+
+def appearanceCode(a: Appearance): Float = match a {
+    Black -> 0.0,
+    White -> 1.0,
+    Clay  -> 2.0,
+}
+
+def appearanceJson(a: Appearance): String = match a {
+    Black -> "black",
+    White -> "white",
+    Clay  -> "clay",
+}
+
+def isPinned(g: GrabState): Bool = match g {
+    GrabStocking { leg: _, world: _, uv: _, target: _, pinned } -> pinned,
+    GrabSkirt { world: _, target: _, pinned }                   -> pinned,
+    _                                                           -> false,
+}
+
+/// Hyperelastic 20D nylon stretch curve: responsive at small pull, saturates crisply at ~7.6 cm.
+def nylonHyperelasticDelta(raw: Vec3): Vec3 = {
+    let dist = len3(raw);
+    if (dist < 1.0e-6) raw
+    else {
+        let eff = 0.076 * tanh(dist / 0.105);
+        (eff / dist) * raw
+    }
+}
+
+/// Subtle thin 3D torus ring anchor gizmo.
 def buildRingGizmoMesh(): MeshData =
     meshParametric(28, 12, true, (u, v) -> {
         let a = u * 2.0 * pi();
         let b = v * 2.0 * pi();
-        let major = 0.012;
-        let minor = 0.0022;
-        let r = major + minor * cos(b);
-        vec3(r * cos(a), r * sin(a), minor * sin(b))
+        let r = 0.011 + 0.0020 * cos(b);
+        vec3(r * cos(a), r * sin(a), 0.0020 * sin(b))
     })
 
 // ============================================================================
-// High-Res 256x512 Organic Tear Field Seeding (Spindle Openings + Long Ladders)
+// Application State
 // ============================================================================
-
-def stampSeedTear(buf: MutArray Float32, legId: Int, uCenter: Float, vCenter: Float, radU: Float, radV: Float, runUp: Float, runDown: Float): Void = {
-    let tw = tearW();
-    let th = tearH();
-    let legOff = legId * tw * th * 2;
-    let y = cell 0;
-    while (@y < th) {
-        let v = (intToFloat(@y) + 0.5) / intToFloat(th);
-        let dv = v - vCenter;
-        let x = cell 0;
-        while (@x < tw) {
-            let u = (intToFloat(@x) + 0.5) / intToFloat(tw);
-            let duRaw = u - uCenter;
-            let du = if (duRaw > 0.5) duRaw - 1.0 else if (duRaw < -0.5) duRaw + 1.0 else duRaw;
-            let idx = legOff + (@y * tw + @x) * 2;
-
-            // Organic spindle tear shape (slightly pointed at top/bottom tips along vertical wales!)
-            let tipPinch = 1.0 - 0.35 * clampF(abs(dv) / (radV * 1.4), 0.0, 1.0);
-            let effRadU = radU * (0.55 + 0.45 * tipPinch);
-            let ellip = (du / effRadU) * (du / effRadU) + (dv / radV) * (dv / radV);
-            let holeAdd = if (ellip < 2.1) exp(-ellip * 1.42) * 0.98 else 0.0;
-
-            // Long realistic vertical ladder/run streaks shooting up & down along vertical knit wales
-            let runBand = exp(-((du / (radU * 0.92)) * (du / (radU * 0.92))) * 1.45);
-            let runV = if (dv < 0.0 && dv > -runUp) {
-                let t = 1.0 - (-dv / runUp);
-                sqrt(t) * 0.96
-            } else if (dv >= 0.0 && dv < runDown) {
-                let t = 1.0 - (dv / runDown);
-                sqrt(t) * 0.96
-            } else 0.0;
-            let runAdd = runBand * runV;
-
-            let prevH = f32ToFloat(arrayGet(buf, idx));
-            let prevR = f32ToFloat(arrayGet(buf, idx + 1));
-            let nextH = if (holeAdd > prevH) holeAdd else prevH;
-            let nextR = if (runAdd > prevR) runAdd else prevR;
-            arraySet(buf, idx, floatToF32(clampF(nextH, 0.0, 1.0)));
-            arraySet(buf, idx + 1, floatToF32(clampF(nextR, 0.0, 1.0)));
-            x <- @x + 1
-        };
-        y <- @y + 1
-    }
-}
-
-def makeStarterTearData(richSample: Bool): MutArray Float32 = {
-    let total = 2 * tearW() * tearH() * 2;
-    let buf: MutArray Float32 = arrayNewZeroed(total);
-    // Note: u = 0.50 is front (+Z), u = 0.75 is outer right (+X), u = 0.25 is outer left (-X).
-    // Signature starter oval tear + crisp vertical ladder on right front-outer thigh/knee (matching reference .mov!)
-    stampSeedTear(buf, 1, 0.592, 0.462, 0.056, 0.052, 0.13, 0.18);
-    if (richSample) {
-        // Cascading right thigh-to-knee-to-calf rounded-oval tears linked by translucent vertical ladders
-        stampSeedTear(buf, 1, 0.600, 0.305, 0.068, 0.048, 0.11, 0.18);
-        stampSeedTear(buf, 1, 0.585, 0.405, 0.045, 0.038, 0.10, 0.13);
-        stampSeedTear(buf, 1, 0.595, 0.625, 0.046, 0.052, 0.15, 0.17);
-        // Left thigh, knee & shin organic cascading tears
-        stampSeedTear(buf, 0, 0.408, 0.335, 0.060, 0.050, 0.13, 0.17);
-        stampSeedTear(buf, 0, 0.415, 0.455, 0.044, 0.038, 0.11, 0.15);
-        stampSeedTear(buf, 0, 0.410, 0.655, 0.045, 0.050, 0.14, 0.17)
-    } else ();
-    buf
-}
-
-// ============================================================================
-// Pure-Sidra `kernel.webgpu` GPU Compute Kernels (Zero-Copy Shared Buffers!)
-// ============================================================================
-
-/// Kernel 0: Smooth GPU Pose Morph (`kernel.webgpu`).
-/// Blends `skinBuf`, `restBuf`, AND `liveBuf` smoothly in 1:1 lockstep between `poseA` and `poseB`
-/// (zeroing cloth velocity & lift) so switching `并拢 / 前后 / 内八 / 踮脚` animates at 60fps
-/// with ZERO baggy lag or skin-clipping!
-/// Uniform scalar slots: [0] poseA (i32), [1] poseB (i32), [2] alpha (f32 in [0, 1])
-def buildPoseMorphKernel(
-    vertCount: Int,
-    skinBuf: WgBuf,
-    restBuf: WgBuf,
-    liveBuf: WgBuf,
-    velBuf: WgBuf,
-    liftBuf: WgBuf,
-    poseSkinBuf: WgBuf,
-    poseStockBuf: WgBuf
-): WgCompiledKernel =
-    compileWgslElements("pose_morph_blend", vertCount, () -> {
-        let hSkin      = useWgBufF(skinBuf);
-        let hRest      = useWgBufF(restBuf);
-        let hLive      = useWgBufF(liveBuf);
-        let hVel       = useWgBufF(velBuf);
-        let hLift      = useWgBufF(liftBuf);
-        let hPoseSkin  = useWgBufF(poseSkinBuf);
-        let hPoseStock = useWgBufF(poseStockBuf);
-
-        let poseA = paramI32(0);
-        let poseB = paramI32(0);
-        let alpha = f32(1.0);
-        let oneM  = 1.0 - alpha;
-
-        let tid = threadId();
-        let stridePose = i32(vertCount * 6);
-        let aBase = poseA * stridePose + tid * 6;
-        let bBase = poseB * stridePose + tid * 6;
-        let vBase = tid * 12;
-
-        // 1. Blend skin vertex position & re-normalized smooth normal
-        let spx = (hPoseSkin @ (aBase + 0)) * oneM + (hPoseSkin @ (bBase + 0)) * alpha;
-        let spy = (hPoseSkin @ (aBase + 1)) * oneM + (hPoseSkin @ (bBase + 1)) * alpha;
-        let spz = (hPoseSkin @ (aBase + 2)) * oneM + (hPoseSkin @ (bBase + 2)) * alpha;
-        let snx = (hPoseSkin @ (aBase + 3)) * oneM + (hPoseSkin @ (bBase + 3)) * alpha;
-        let sny = (hPoseSkin @ (aBase + 4)) * oneM + (hPoseSkin @ (bBase + 4)) * alpha;
-        let snz = (hPoseSkin @ (aBase + 5)) * oneM + (hPoseSkin @ (bBase + 5)) * alpha;
-        let sn  = kNormVec3(kVec3(snx, sny, snz));
-        kWrite(hSkin, vBase + 0, spx);
-        kWrite(hSkin, vBase + 1, spy);
-        kWrite(hSkin, vBase + 2, spz);
-        kWrite(hSkin, vBase + 3, sn.x);
-        kWrite(hSkin, vBase + 4, sn.y);
-        kWrite(hSkin, vBase + 5, sn.z);
-
-        // 2. Blend stocking rest & live vertices in 1:1 lockstep so stocking stays skin-tight during pose morph!
-        let tpx = (hPoseStock @ (aBase + 0)) * oneM + (hPoseStock @ (bBase + 0)) * alpha;
-        let tpy = (hPoseStock @ (aBase + 1)) * oneM + (hPoseStock @ (bBase + 1)) * alpha;
-        let tpz = (hPoseStock @ (aBase + 2)) * oneM + (hPoseStock @ (bBase + 2)) * alpha;
-        let tnx = (hPoseStock @ (aBase + 3)) * oneM + (hPoseStock @ (bBase + 3)) * alpha;
-        let tny = (hPoseStock @ (aBase + 4)) * oneM + (hPoseStock @ (bBase + 4)) * alpha;
-        let tnz = (hPoseStock @ (aBase + 5)) * oneM + (hPoseStock @ (bBase + 5)) * alpha;
-        let tn  = kNormVec3(kVec3(tnx, tny, tnz));
-        kWrite(hRest, vBase + 0, tpx);
-        kWrite(hRest, vBase + 1, tpy);
-        kWrite(hRest, vBase + 2, tpz);
-        kWrite(hRest, vBase + 3, tn.x);
-        kWrite(hRest, vBase + 4, tn.y);
-        kWrite(hRest, vBase + 5, tn.z);
-        kWrite(hLive, vBase + 0, tpx);
-        kWrite(hLive, vBase + 1, tpy);
-        kWrite(hLive, vBase + 2, tpz);
-        kWrite(hLive, vBase + 3, tn.x);
-        kWrite(hLive, vBase + 4, tn.y);
-        kWrite(hLive, vBase + 5, tn.z);
-
-        let v3 = tid * 3;
-        kWrite(hVel, v3 + 0, f32(0.0));
-        kWrite(hVel, v3 + 1, f32(0.0));
-        kWrite(hVel, v3 + 2, f32(0.0));
-        kWrite(hLift, tid * 2 + 0, f32(0.0));
-        kWrite(hLift, tid * 2 + 1, f32(0.0))
-    })
-
-/// Kernel 1: Fine Elastic Cloth Pull with Tangential Gathering, Radial Tension Fold Ridges,
-/// Strict Skin Non-Penetration & Unconditionally Stable Damped Elastic Snap-Back.
-/// Uniform scalar slots:
-///   [0..2] grabWorld (x, y, z)
-///   [3..5] pullDelta (x, y, z)
-///   [6] active (0/1), [7] radius, [8] legSign (-1/+1), [9] dt
-def buildClothPullKernel(
-    vertCount: Int,
-    restBuf: WgBuf,
-    liveBuf: WgBuf,
-    velBuf: WgBuf,
-    liftBuf: WgBuf
-): WgCompiledKernel =
-    compileWgslElements("stocking_cloth_pull_v2", vertCount, () -> {
-        let hRest = useWgBufF(restBuf);
-        let hLive = useWgBufF(liveBuf);
-        let hVel  = useWgBufF(velBuf);
-        let hLift = useWgBufF(liftBuf);
-
-        let grabX   = f32(0.0);
-        let grabY   = f32(0.5);
-        let grabZ   = f32(0.0);
-        let deltaX  = f32(0.0);
-        let deltaY  = f32(0.0);
-        let deltaZ  = f32(0.0);
-        let active  = f32(0.0);
-        let radius  = f32(0.15);
-        let legSign = f32(1.0);
-        let dt      = f32(0.016);
-
-        let tid = threadId();
-        let vBase = tid * 12;
-        let rx = hRest @ (vBase + 0);
-        let ry = hRest @ (vBase + 1);
-        let rz = hRest @ (vBase + 2);
-        let nx = hRest @ (vBase + 3);
-        let ny = hRest @ (vBase + 4);
-        let nz = hRest @ (vBase + 5);
-
-        let cx = hLive @ (vBase + 0);
-        let cy = hLive @ (vBase + 1);
-        let cz = hLive @ (vBase + 2);
-
-        let v3 = tid * 3;
-        let vx = hVel @ (v3 + 0);
-        let vy = hVel @ (v3 + 1);
-        let vz = hVel @ (v3 + 2);
-
-        let sameLeg = selectF((rx * legSign) >~ 0.0, f32(1.0), f32(0.0));
-        let dVec = kVec3(rx - grabX, ry - grabY, rz - grabZ);
-        let pullVec = kVec3(deltaX, deltaY, deltaZ);
-        let pullLen = kNorm3(pullVec);
-
-        // Anisotropic falloff: nylon stretches slightly further vertically along leg wales than horizontally
-        let distHoriz2 = dVec.x * dVec.x + dVec.z * dVec.z;
-        let distVert2  = (dVec.y * 0.78) * (dVec.y * 0.78);
-        let dAniso = kSqrt(distHoriz2 + distVert2 + 1.0e-8);
-        let rNorm = dAniso / radius;
-
-        // Sharp-tipped catenary tent profile (taut pinched peak + graceful curved skirt!)
-        let wideFall = kExp(-(rNorm * rNorm) * 2.05);
-        let tipSharp = kExp(-(rNorm * rNorm) * 9.5);
-        let tentW = wideFall * (0.52 + 0.48 * tipSharp);
-        let pullW = active * sameLeg * tentW;
-
-        // Tangential fabric gathering only in the pulled tent region (zero unwanted front-knee crease!)
-        let liftedZone = kClampF((tentW - 0.08) * 2.2, f32(0.0), f32(1.0));
-        let gatherAmt = active * sameLeg * liftedZone * (1.0 - tipSharp) * kMinF(pullLen * 1.15, f32(0.18));
-        let gx = (grabX - rx) * gatherAmt;
-        let gy = (grabY - ry) * gatherAmt * 0.65;
-        let gz = (grabZ - rz) * gatherAmt;
-
-        // Strictly outward radial tension fold ridges ONLY on the lifted tent skirt (never clips into skin!)
-        let angle = kAtan2(dVec.y, dVec.x * legSign + dVec.z * 0.65);
-        let foldWave = 0.5 + 0.5 * (kSin(angle * 5.0 + 0.7) * 0.65 + kSin(angle * 9.0 - 1.2) * 0.35);
-        let foldBand = liftedZone * (1.0 - tipSharp) * kMinF(pullLen * 10.0, f32(1.0));
-        let foldLift = active * sameLeg * foldBand * foldWave * 0.0028;
-
-        let targetX = rx + deltaX * pullW + gx + nx * foldLift;
-        let targetY = ry + deltaY * pullW + gy + ny * foldLift;
-        let targetZ = rz + deltaZ * pullW + gz + nz * foldLift;
-
-        // Unconditionally stable damped elastic spring
-        let sdt = kMinF(dt, f32(0.02));
-        let stiff = selectF(active >~ 0.5, f32(250.0), f32(195.0));
-        let damp  = selectF(active >~ 0.5, f32(21.0), f32(13.5));
-        let decay = kExp(-damp * sdt);
-        let nvx = (vx + (targetX - cx) * stiff * sdt) * decay;
-        let nvy = (vy + (targetY - cy) * stiff * sdt) * decay;
-        let nvz = (vz + (targetZ - cz) * stiff * sdt) * decay;
-
-        let px0 = cx + nvx * sdt;
-        let py0 = cy + nvy * sdt;
-        let pz0 = cz + nvz * sdt;
-
-        // Enforce strict outward clearance over the convex leg surface:
-        // On a convex limb of radius R, tangential slide `t` dips inward by ~t^2 / (2R);
-        // requiring `normalProj >= tanSq * 10.5` mathematically prevents stocking-skin z-fighting!
-        let offVec = kVec3(px0 - rx, py0 - ry, pz0 - rz);
-        let nrmVec = kVec3(nx, ny, nz);
-        let normalProj = kDot3(offVec, nrmVec);
-        let tanSq = kMaxF(f32(0.0), kDot3(offVec, offVec) - normalProj * normalProj);
-        let minClear = kMinF(tanSq * 11.5, f32(0.025));
-        let pushOut = kMaxF(f32(0.0), minClear - normalProj);
-        let px = px0 + nx * pushOut;
-        let py = py0 + ny * pushOut;
-        let pz = pz0 + nz * pushOut;
-
-        kWrite(hLive, vBase + 0, px);
-        kWrite(hLive, vBase + 1, py);
-        kWrite(hLive, vBase + 2, pz);
-
-        let colDamp = selectF(normalProj <~ minClear, f32(0.35), f32(1.0));
-        kWrite(hVel, v3 + 0, nvx * colDamp);
-        kWrite(hVel, v3 + 1, nvy * colDamp);
-        kWrite(hVel, v3 + 2, nvz * colDamp);
-
-        // Store lift height (channel 0); live normal kernel will fill exact geometric strain (channel 1)!
-        let dispVec = kVec3(px - rx, py - ry, pz - rz);
-        let lift = kMaxF(f32(0.0), kDot3(dispVec, nrmVec));
-        kWrite(hLift, tid * 2, lift)
-    })
-
-/// Kernel 2: Live GPU Surface Normal & Geometric Stretch Jacobian Recomputation (`kernel.webgpu`).
-/// Applies the change in the four-neighbor normal to the baked smooth normal.
-/// The neutral shape keeps its smooth shading across irregular mesh loops.
-def buildRecomputeNormalsKernel(
-    vertCount: Int,
-    restBuf: WgBuf,
-    liveBuf: WgBuf,
-    nbrsBuf: WgBuf,
-    liftBuf: WgBuf
-): WgCompiledKernel =
-    compileWgslElements("stocking_recompute_normals_mesh", vertCount, () -> {
-        let hRest = useWgBufF(restBuf);
-        let hLive = useWgBufF(liveBuf);
-        let hNbrs = useWgBufI(nbrsBuf);
-        let hLift = useWgBufF(liftBuf);
-
-        let tid = threadId();
-        let nBase = tid * 4;
-        let iL = (hNbrs @ (nBase + 0)) * 12;
-        let iR = (hNbrs @ (nBase + 1)) * 12;
-        let iU = (hNbrs @ (nBase + 2)) * 12;
-        let iD = (hNbrs @ (nBase + 3)) * 12;
-
-        let pL = kVec3(hLive @ (iL + 0), hLive @ (iL + 1), hLive @ (iL + 2));
-        let pR = kVec3(hLive @ (iR + 0), hLive @ (iR + 1), hLive @ (iR + 2));
-        let pU = kVec3(hLive @ (iU + 0), hLive @ (iU + 1), hLive @ (iU + 2));
-        let pD = kVec3(hLive @ (iD + 0), hLive @ (iD + 1), hLive @ (iD + 2));
-
-        let duVec = pR - pL;
-        let dvVec = pD - pU;
-        let rL = kVec3(hRest @ (iL + 0), hRest @ (iL + 1), hRest @ (iL + 2));
-        let rR = kVec3(hRest @ (iR + 0), hRest @ (iR + 1), hRest @ (iR + 2));
-        let rU = kVec3(hRest @ (iU + 0), hRest @ (iU + 1), hRest @ (iU + 2));
-        let rD = kVec3(hRest @ (iD + 0), hRest @ (iD + 1), hRest @ (iD + 2));
-        let restU = rR - rL;
-        let restV = rD - rU;
-
-        let liveCross = kCross3(dvVec, duVec);
-        let restCross = kCross3(restV, restU);
-        let liveLength = kNorm3(liveCross);
-        let restLength = kNorm3(restCross);
-        let epsilon = f32(1.0e-7);
-        let liveNormal = liveCross * (f32(1.0) / kMaxF(liveLength, epsilon));
-        let restNormal = restCross * (f32(1.0) / kMaxF(restLength, epsilon));
-        let weight = selectF(kMinF(liveLength, restLength) >~ epsilon, f32(1.0), f32(0.0));
-        let vBase = tid * 12;
-        let bakedNormal = kVec3(hRest @ (vBase + 3), hRest @ (vBase + 4), hRest @ (vBase + 5));
-        let corrected = bakedNormal + (liveNormal - restNormal) * weight;
-        let n = kNormVec3(corrected);
-        kWrite(hLive, vBase + 3, n.x);
-        kWrite(hLive, vBase + 4, n.y);
-        kWrite(hLive, vBase + 5, n.z);
-
-        let restDu = kNorm3(restU) + 1.0e-5;
-        let restDv = kNorm3(restV) + 1.0e-5;
-        let curDu = kNorm3(duVec);
-        let curDv = kNorm3(dvVec);
-
-        let stretchU = kMaxF(f32(0.0), (curDu / restDu) - 1.0);
-        let stretchV = kMaxF(f32(0.0), (curDv / restDv) - 1.0);
-        let strain = kClampF((stretchU + stretchV) * 1.65, f32(0.0), f32(1.8));
-        kWrite(hLift, tid * 2 + 1, strain)
-    })
-
-/// Kernel 3: High-Res 256x512 UV Tear Spreading & Vertical Ladder Propagation (`kernel.webgpu`).
-def buildTearEvolveKernel(tearBuf: WgBuf): WgCompiledKernel = {
-    let tw = tearW();
-    let th = tearH();
-    let totalTexels = 2 * tw * th;
-    compileWgslElements("tear_field_evolve_v2", totalTexels, () -> {
-        let hTear = useWgBufF(tearBuf);
-        let grabU    = f32(0.115);
-        let grabV    = f32(0.435);
-        let pullMag  = f32(0.0);
-        let pullLeg  = f32(1.0);
-        let forceCut = f32(0.0);
-        let dt       = f32(0.016);
-
-        let tid = threadId();
-        let perLeg = i32(tw * th);
-        let leg = tid / perLeg;
-        let rem = tid - leg * perLeg;
-        let ty = rem / i32(tw);
-        let tx = rem - ty * i32(tw);
-
-        let myLegF = i2f(leg);
-        let legMatch = selectF(kAbs(myLegF - pullLeg) <~ 0.5, f32(1.0), f32(0.0));
-
-        ifThen((pullMag * legMatch) >~ 0.012, () -> {
-            let u = (i2f(tx) + 0.5) / intToFloat(tw);
-            let v = (i2f(ty) + 0.5) / intToFloat(th);
-
-            let du0 = u - grabU;
-            let du1 = selectF(du0 >~ 0.5, du0 - 1.0, du0);
-            let du  = selectF(du1 <~ -0.5, du1 + 1.0, du1);
-            let dv  = v - grabV;
-
-            let baseIdx = tid * 2;
-            let curH = hTear @ (baseIdx + 0);
-            let curR = hTear @ (baseIdx + 1);
-
-            let xm = (tx + i32(tw - 1)) - ((tx + i32(tw - 1)) / i32(tw)) * i32(tw);
-            let xp = (tx + i32(1)) - ((tx + i32(1)) / i32(tw)) * i32(tw);
-            let ym = selectI(ty >~ i32(0), ty - i32(1), i32(0));
-            let yp = selectI(ty <~ i32(th - 1), ty + i32(1), i32(th - 1));
-            let legOff = leg * perLeg;
-
-            let hL = hTear @ ((legOff + ty * i32(tw) + xm) * 2);
-            let hR = hTear @ ((legOff + ty * i32(tw) + xp) * 2);
-            let hU = hTear @ ((legOff + ym * i32(tw) + tx) * 2);
-            let hD = hTear @ ((legOff + yp * i32(tw) + tx) * 2);
-            // Vertical neighbors carry higher weight so rips tear naturally upward/downward along knit wales!
-            let nbMaxH = kMaxF(kMaxF(hL * 0.88, hR * 0.88), kMaxF(hU, hD));
-
-            let rU = hTear @ ((legOff + ym * i32(tw) + tx) * 2 + 1);
-            let rD = hTear @ ((legOff + yp * i32(tw) + tx) * 2 + 1);
-            let vertRunFeed = kMaxF(rU, rD);
-
-            // Organic multi-frequency fiber resistance so tear boundaries never spread as smooth circles
-            let fiberVar = 0.68 + 0.32 * kSin(u * 210.0 + kCos(v * 85.0) * 3.0);
-
-            let stressDist2 = (du / 0.075) * (du / 0.075) + (dv / 0.13) * (dv / 0.13);
-            let stress = kExp(-stressDist2 * 1.9) * pullMag * fiberVar;
-
-            // 1. Edge-driven tear spread along existing tear borders
-            let rimBoost = kClampF(nbMaxH * 2.35, f32(0.0), f32(1.0));
-            let spreadDelta = rimBoost * stress * 3.2 * dt;
-
-            // 2. Fresh tear nucleation when over-pulled or in Cut mode
-            let cutDist2 = (du / 0.028) * (du / 0.028) + (dv / 0.044) * (dv / 0.044);
-            let nucMask = kExp(-cutDist2 * 2.3) * fiberVar;
-            let overTension = kMaxF(f32(0.0), pullMag - 0.105) * 4.8 + forceCut * pullMag * 4.4;
-            let nucDelta = nucMask * overTension * dt;
-
-            let nextH = kClampF(curH + spreadDelta + nucDelta, f32(0.0), f32(1.0));
-
-            // 3. Fast vertical ladder/run propagation along knit wales
-            let runSeed = kMaxF(vertRunFeed * 0.995, nextH * 0.96);
-            let runZone = kExp(-((du / 0.055) * (du / 0.055)) * 1.6) * kExp(-((dv / 0.28) * (dv / 0.28)) * 1.15);
-            let runDelta = kMaxF(f32(0.0), runSeed - curR) * runZone * (0.65 + pullMag * 5.2) * dt;
-            let nextR = kClampF(curR + runDelta, f32(0.0), f32(1.0));
-
-            kWrite(hTear, baseIdx + 0, nextH);
-            kWrite(hTear, baseIdx + 1, nextR)
-        })
-    })
-}
-
-// ============================================================================
-// Showcase Application State & Interaction
-// ============================================================================
-
-data GrabTarget {
-    GrabNone,
-    GrabStocking,
-    GrabSkirt,
-}
-
-def lerpVec3(a: Vec3, b: Vec3, t: Float): Vec3 =
-    vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
-
-def lerpCapsule(a: ClothCapsule, b: ClothCapsule, t: Float): ClothCapsule = ClothCapsule {
-    a: lerpVec3(a.a, b.a, t),
-    b: lerpVec3(a.b, b.b, t),
-    rx: a.rx + (b.rx - a.rx) * t,
-    rz: a.rz + (b.rz - a.rz) * t,
-}
-
-/// Finite thigh collision capsules measured on the shortened poses in `legs_pack.bin`.
-def poseThighCapsules(poseIdx: Int): (ClothCapsule, ClothCapsule) = {
-    let hipY = 0.665;
-    let kneeY = 0.415;
-    if (poseIdx == 1) {
-        (
-            ClothCapsule { a: vec3(-0.063, hipY, 0.006), b: vec3(-0.047, kneeY,  0.043), rx: 0.064, rz: 0.080 },
-            ClothCapsule { a: vec3( 0.062, hipY, -0.002), b: vec3( 0.051, kneeY, -0.045), rx: 0.064, rz: 0.079 }
-        )
-    } else if (poseIdx == 2) {
-        (
-            ClothCapsule { a: vec3(-0.062, hipY, 0.0), b: vec3(-0.048, kneeY, -0.003), rx: 0.063, rz: 0.079 },
-            ClothCapsule { a: vec3( 0.062, hipY, 0.0), b: vec3( 0.048, kneeY, -0.003), rx: 0.063, rz: 0.079 }
-        )
-    } else if (poseIdx == 3) {
-        (
-            ClothCapsule { a: vec3(-0.063, hipY, 0.004), b: vec3(-0.046, kneeY,  0.024), rx: 0.064, rz: 0.079 },
-            ClothCapsule { a: vec3( 0.063, hipY, 0.0), b: vec3( 0.050, kneeY, -0.030), rx: 0.064, rz: 0.078 }
-        )
-    } else {
-        (
-            ClothCapsule { a: vec3(-0.063, hipY, 0.003), b: vec3(-0.043, kneeY,  0.013), rx: 0.063, rz: 0.079 },
-            ClothCapsule { a: vec3( 0.063, hipY, 0.003), b: vec3( 0.043, kneeY,  0.013), rx: 0.063, rz: 0.079 }
-        )
-    }
-}
 
 data DemoState {
     cam: OrbitCamera,
     viewW: Cell Float,
     viewH: Cell Float,
     time: Cell Float,
-    viewPreset: Cell Int,
+    viewPreset: Cell ViewPreset,
     poseFrom: Cell Int,
     poseTo: Cell Int,
     poseBlend: Cell Float,
     poseCount: Int,
     poseMeta: MutArray Float32,
     poseProxyPos: MutArray Float32,
-    appearance: Cell Int,
-    cutMode: Cell Bool,
-    pinned: Cell Bool,
+    appearance: Cell Appearance,
+    dragMode: Cell DragMode,
     windOn: Cell Bool,
-
-    draggingOrbit: Cell Bool,
-    draggingPull: Cell Bool,
-    grabTarget: Cell GrabTarget,
-    lastPx: Cell Float,
-    lastPy: Cell Float,
-    grabActive: Cell Bool,
-    grabLeg: Cell Int,
-    grabWorld: Cell Vec3,
-    grabUv: Cell Vec2,
-    pullTarget: Cell Vec3,
-
-    skirtPinchActive: Cell Bool,
-    skirtPinned: Cell Bool,
-    skirtInited: Cell Bool,
-    skirtGrabWorld: Cell Vec3,
-    skirtPullTarget: Cell Vec3,
-
-    // Fast lightweight proxy meshes for <1ms pure-Sidra raycasting (legs + skirt)!
-    rayProxyMesh: MeshData,
-    skirtProxyMesh: MeshData,
+    grab: Cell GrabState,
+    lastPointer: Cell Vec2,
     rightKnee: Cell Vec3,
 
-    uniformBuf: BufferId,
-    uniformArr: MutArray Float32,
+    // Deferred GPU init flags (keeps `three_init` instantaneous!)
+    skirtInited: Cell Bool,
+    envPose0Baked: Cell Bool,
+    envAllPending: Cell Bool,
+    pendingTearSeed: Cell TearSeed,
+
+    // Fast lightweight proxy meshes for <1ms pure-Sidra raycasting
+    rayProxyMesh: MeshData,
+    skirtProxyMesh: MeshData,
+
+    // GPU Resources & Compute Solvers
+    uniforms: UniformBuf,
     skinMesh: GpuMesh,
     stockingMesh: GpuMesh,
     studioMesh: GpuMesh,
     gizmoMesh: GpuMesh,
-    tearBuf: BufferId,
-    liftBuf: BufferId,
+    bodyCollider: BodyCollider,
     skirtCloth: GridClothSim,
+    stockingSim: StockingSim,
 
-    poseKernel: WgCompiledKernel,
-    clothKernel: WgCompiledKernel,
-    normalKernel: WgCompiledKernel,
-    tearKernel: WgCompiledKernel,
-
+    // Render Pipelines & Bind Groups
     skinPipe: RenderPipelineId,
     skinBg: BindGroupId,
     stockingBackPipe: RenderPipelineId,
@@ -617,18 +176,27 @@ data DemoState {
 def gState: Cell (Option DemoState) = cell None
 
 def pushUiState(host: GpuHost, st: DemoState): Void = {
-    let v = if (@(st.viewPreset) == 0) "1" else "2";
+    let v = match @(st.viewPreset) { ViewFront -> "1", ViewFeet -> "2" };
     let pIdx = @(st.poseTo);
     let ps = if (pIdx == 0) "0" else if (pIdx == 1) "1" else if (pIdx == 2) "2" else "3";
-    let c = if (@(st.appearance) == 2) "clay" else if (@(st.appearance) == 1) "white" else "black";
-    let p = if (@(st.pinned)) "true" else "false";
+    let c = appearanceJson(@(st.appearance));
+    let p = if (isPinned(@(st.grab))) "true" else "false";
     let w = if (@(st.windOn)) "true" else "false";
-    let m = if (@(st.cutMode)) "cut" else "pull";
+    let m = match @(st.dragMode) { ModePull -> "pull", ModeCut -> "cut" };
     host.setUiState("{\"view\":" + v + ",\"pose\":" + ps + ",\"color\":\"" + c + "\",\"pinned\":" + p + ",\"wind\":" + w + ",\"mode\":\"" + m + "\"}")
 }
 
 def poseMetaVal(st: DemoState, poseIdx: Int, field: Int): Float =
     f32ToFloat(arrayGet(st.poseMeta, poseIdx * 8 + field))
+
+def refreshPoseProxyData(host: GpuHost, st: DemoState): Void = {
+    let total = st.poseCount * st.rayProxyMesh.vertexCount * 3;
+    let i = cell 0;
+    while (@i < total) {
+        arraySet(st.poseProxyPos, @i, floatToF32(gpuAssetSectionF32(host, 3, @i)));
+        i <- @i + 1
+    }
+}
 
 def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
     let nv = st.rayProxyMesh.vertexCount;
@@ -645,16 +213,32 @@ def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
     meshRecomputeNormalsAndTangents(st.rayProxyMesh)
 }
 
+def viewDistScale(w: Float, h: Float): Float = {
+    let asp = if (h > 1.0) w / h else 1.5;
+    if (asp < 0.75) 1.38 else if (asp < 1.0) 1.18 else 1.0
+}
+
+def applyViewPreset(st: DemoState, preset: ViewPreset): Void = {
+    st.viewPreset <- preset;
+    let sc = viewDistScale(@(st.viewW), @(st.viewH));
+    let clay = @(st.appearance) == Clay;
+    st.cam.fovYDeg <- match (clay, preset) {
+        (true, ViewFront)  -> 17.5,
+        (true, ViewFeet)   -> 22.0,
+        (false, _)         -> 34.0,
+    };
+    match (clay, preset) {
+        (true, ViewFront)  -> orbitSetPreset(st.cam, vec3(0.0, 0.449, 0.019), 0.0, 0.008, 3.70 * sc),
+        (true, ViewFeet)   -> orbitSetPreset(st.cam, vec3(0.0, 0.156, 0.039), 0.0, -0.036, 1.21 * sc),
+        (false, ViewFront) -> orbitSetPreset(st.cam, vec3(0.0, 0.535, 0.02),  0.0, 0.035, 1.24 * sc),
+        (false, ViewFeet)  -> orbitSetPreset(st.cam, vec3(0.0, 0.181, 0.025), 0.0, -0.082, 0.855 * sc),
+    }
+}
+
 def setPose(st: DemoState, targetPose: Int): Void = {
     let clamped = if (targetPose < 0) 0 else if (targetPose >= st.poseCount) st.poseCount - 1 else targetPose;
     if (clamped != @(st.poseTo)) {
-        // Release any active pull pin cleanly so stocking & skirt glide with the posed legs
-        st.pinned <- false;
-        st.grabActive <- false;
-        st.skirtPinned <- false;
-        st.skirtPinchActive <- false;
-        st.grabTarget <- GrabNone;
-        st.draggingPull <- false;
+        st.grab <- GrabIdle;
         st.poseFrom <- @(st.poseTo);
         st.poseTo <- clamped;
         st.poseBlend <- 0.0;
@@ -667,66 +251,36 @@ def setPose(st: DemoState, targetPose: Int): Void = {
     } else ()
 }
 
-def viewDistScale(w: Float, h: Float): Float = {
-    let asp = if (h > 1.0) w / h else 1.5;
-    if (asp < 0.75) 1.38 else if (asp < 1.0) 1.18 else 1.0
-}
-
-def applyViewPreset(st: DemoState, idx: Int): Void = {
-    st.viewPreset <- idx;
-    let sc = viewDistScale(@(st.viewW), @(st.viewH));
-    let clay = @(st.appearance) == 2;
-    st.cam.fovYDeg <- if (clay && idx == 0) 17.5 else if (clay) 22.0 else 34.0;
-    if (clay && idx == 0) {
-        orbitSetPreset(st.cam, vec3(0.0, 0.449, 0.019), 0.0, 0.008, 3.70 * sc)
-    } else if (clay) {
-        orbitSetPreset(st.cam, vec3(0.0, 0.156, 0.039), 0.0, -0.036, 1.21 * sc)
-    } else if (idx == 0) {
-        // Centre the front view on the shared neutral stance.
-        orbitSetPreset(st.cam, vec3(0.0, 0.535, 0.02), 0.0, 0.035, 1.24 * sc)
-    } else {
-        // VIEW 02: Low eye-level framing matching IMG_3336.PNG (slender ankles, plump sheer sock toes on light floor!)
-        orbitSetPreset(st.cam, vec3(0.0, 0.181, 0.025), 0.0, -0.082, 0.855 * sc)
-    }
-}
-
-def setAppearance(st: DemoState, appearance: Int): Void = {
-    let switchingClay = (@(st.appearance) == 2) != (appearance == 2);
-    st.appearance <- appearance;
+def setAppearance(st: DemoState, next: Appearance): Void = {
+    let switchingClay = (@(st.appearance) == Clay) != (next == Clay);
+    st.appearance <- next;
     if (switchingClay) {
-        st.pinned <- false;
-        st.grabActive <- false;
-        st.skirtPinned <- false;
-        st.skirtPinchActive <- false;
-        st.grabTarget <- GrabNone;
-        st.draggingPull <- false;
-        st.draggingOrbit <- false;
+        st.grab <- GrabIdle;
         applyViewPreset(st, @(st.viewPreset))
     } else ()
 }
 
-def uploadTearData(host: GpuHost, st: DemoState, rich: Bool): Void = {
-    let vals = makeStarterTearData(rich);
-    gpuWriteBufferF32(host, st.tearBuf, 0, vals, arrayLen(vals))
-}
+// ============================================================================
+// Initialization (Zero CPU Tear Loop, Fast Declarative Pipeline Setup)
+// ============================================================================
 
 def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let sc = viewDistScale(w, h);
     let cam = orbitCameraNew(vec3(0.0, 0.535, 0.02), 0.0, 0.035, 1.24 * sc, w / h);
 
-    // 1. Bind zero-copy GPU buffers preloaded from CC0 Blender Studio `legs_pack.bin` (S3M2, 4 poses)
-    let skinMesh     = gpuAssetMesh(host, 0, 1, 0, 1);
-    let stockingMesh = gpuAssetMesh(host, 2, 3, 2, 3);
-    let restBuf      = gpuAssetBuffer(host, 4);
-    let nbrsBuf      = gpuAssetBuffer(host, 5);
+    // 1. Bind zero-copy GPU buffers from preloaded asset pack (S3Z1/S3M2)
+    let skinMesh       = gpuAssetMesh(host, 0, 1, 0, 1);
+    let stockingMesh   = gpuAssetMesh(host, 2, 3, 2, 3);
+    let restBuf        = gpuAssetBuffer(host, 4);
+    let nbrsBuf        = gpuAssetBuffer(host, 5);
     let studioMesh     = gpuAssetMesh(host, 6, 7, 4, 5);
     let studioRestBuf  = gpuAssetBuffer(host, 19);
     let proxyVerts     = gpuAssetCount(host, 6);
     let rayProxyMesh   = gpuAssetProxyMesh(host, proxyVerts, gpuAssetCount(host, 7));
     let skirtProxyMesh = gpuAssetGridProxy(host, 0, 216, 24, 6, 3);
     let poseCount      = gpuAssetRawInt(host, 16);
-    let poseSkinBuf  = gpuAssetBuffer(host, 17);
-    let poseStockBuf = gpuAssetBuffer(host, 18);
+    let poseSkinBuf    = gpuAssetBuffer(host, 17);
+    let poseStockBuf   = gpuAssetBuffer(host, 18);
 
     let poseMetaArr: MutArray Float32 = arrayNewZeroed(poseCount * 8);
     let pmI = cell 0;
@@ -746,21 +300,9 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         f32ToFloat(arrayGet(poseMetaArr, 6))
     );
     let gizmoMesh = gpuUploadMesh(host, buildRingGizmoMesh(), false);
+    let uniforms  = gpuUniformBuf(host, 36);
 
-    // 2. Allocate dynamic GPU compute state buffers
-    let stockVerts = stockingMesh.vertexCount;
-    let velInit: MutArray Float32 = arrayNewZeroed(stockVerts * 3);
-    let velBuf = gpuCreateBufferF32(host, velInit, bufStorage());
-    let liftInit: MutArray Float32 = arrayNewZeroed(stockVerts * 2);
-    let liftBuf = gpuCreateBufferF32(host, liftInit, bufStorage());
-
-    let tearInit = makeStarterTearData(false);
-    let tearBuf = gpuCreateBufferF32(host, tearInit, bufStorage() | bufCopyDst());
-
-    let uniformArr: MutArray Float32 = arrayNewZeroed(36);
-    let uniformBuf = gpuCreateBuffer(host, 144, bufUniform() | bufCopyDst());
-
-    // 2b. Synthesize & upload pure-Sidra mipmapped textile textures (`three.texture`) + 8x aniso sampler
+    // 2. Synthesize & upload pure-Sidra mipmapped textile maps (`three.texture`) + 8x aniso sampler
     let woolTex    = gpuUploadTexImage(host, texWoolFlannel(128), true);
     let knitTex    = gpuUploadTexImage(host, texNylonKnit(128), true);
     let skinTex    = gpuUploadTexImage(host, texSkinMicroGrain(128), true);
@@ -770,189 +312,105 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         anisotropy: 8,
     });
 
-    // 2c. Set the cloth grid on the fitted skirt mesh, with gentle runtime drape.
+    // 3. Build GPU Compute Solvers (Exact Body Collider -> Inextensible Wool Cloth -> Nylon Stocking)
+    let bodyCollider = bodyColliderCreate(host, poseCount, stockingMesh.vertexCount, poseStockBuf);
     let skirtCloth = gridClothCreate(host, GridClothSpec {
         cols: 216,
         rows: 24,
         vertOffset: 0,
-        liningOffset: 5425,
-        liningThickness: 0.0018,
+        liningOffset: -1,
+        liningThickness: 0.0009,
         periodicU: true,
         pinTopFrac: 0.06,
-        restStiffness: 11.5,
-        gravity: -5.5,
-        damping: 4.8,
-        hemCenterZ: 0.022,
-        hemAzimuthOffset: 0.269,
+        restStiffness: 6.5,
+        gravity: -8.6,
+        damping: 7.2,
+        hemAzimuthOffset: 0.1426,
         drape: ClothDrape {
             taperX: 0.96,
             taperZ: 0.98,
             hipSmoothX: 0.012,
             hipSmoothZ: 0.010,
-            dropY: 0.006,
+            dropY: 0.005,
         },
-    }, studioMesh.vertexBuf, studioRestBuf, studioMesh.vertexCount);
+    }, studioMesh.vertexBuf, studioRestBuf, studioMesh.vertexCount, bodyCollider);
 
-    // 3. Compile all 4 `kernel.sdr` WebGPU Compute Kernels sharing GPU buffers zero-copy!
-    let wgSkin      = gpuBufferAsWgBuf(skinMesh.vertexBuf, stockVerts * 12);
-    let wgRest      = gpuBufferAsWgBuf(restBuf, stockVerts * 12);
-    let wgLive      = gpuBufferAsWgBuf(stockingMesh.vertexBuf, stockVerts * 12);
-    let wgNbrs      = gpuBufferAsWgBuf(nbrsBuf, stockVerts * 4);
-    let wgVel       = gpuBufferAsWgBuf(velBuf, stockVerts * 3);
-    let wgLift      = gpuBufferAsWgBuf(liftBuf, stockVerts * 2);
-    let wgPoseSkin  = gpuBufferAsWgBuf(poseSkinBuf, poseCount * stockVerts * 6);
-    let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, poseCount * stockVerts * 6);
+    let stockingSim = stockingSimCreate(
+        host, stockingMesh.vertexCount, poseCount,
+        skinMesh.vertexBuf, restBuf, stockingMesh.vertexBuf, nbrsBuf,
+        poseSkinBuf, poseStockBuf,
+        skirtCloth.hemProfileBuf, skirtCloth.skirtBoundBuf
+    );
 
-    let poseKernel   = buildPoseMorphKernel(stockVerts, wgSkin, wgRest, wgLive, wgVel, wgLift, wgPoseSkin, wgPoseStock);
-    let clothKernel  = buildClothPullKernel(stockVerts, wgRest, wgLive, wgVel, wgLift);
-    let normalKernel = buildRecomputeNormalsKernel(stockVerts, wgRest, wgLive, wgNbrs, wgLift);
-    let tearKernel   = buildTearEvolveKernel(gpuBufferAsWgBuf(tearBuf, arrayLen(tearInit)));
+    // 4. Declarative Render Pipelines & List-Literal Bind Groups
+    let skinPipe = gpuCreateRenderPipeline(host, renderPipelineDefaults("skin_surface", skinWgsl()));
+    let skinBg = gpuBindGroup(host, skinPipe, 0, [
+        BindBuffer(0, uniforms.buf), BindBuffer(1, stockingSim.tearBuf), BindBuffer(2, stockingSim.liftBuf),
+        BindBuffer(3, skirtCloth.hemProfileBuf), BindTexture(4, skinTex), BindSampler(5, texSampler),
+    ]);
 
-    // 4. Create Fine WGSL Render Pipelines
-    let skinPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        label: "skin_surface",
-        wgsl: skinWgsl(),
-        vsEntry: "vs_main",
-        fsEntry: "fs_main",
-        blend: BlendOpaque,
-        cull: CullBack,
-        depthTest: true,
-        depthWrite: true,
-        topology: TriangleList,
-        vertexLayoutKind: 0,
-    });
-    let skinEnt: Vec BindEntry = vecNew();
-    vecPush(skinEnt, BindBuffer(0, uniformBuf));
-    vecPush(skinEnt, BindBuffer(1, tearBuf));
-    vecPush(skinEnt, BindBuffer(2, liftBuf));
-    vecPush(skinEnt, BindBuffer(3, skirtCloth.hemProfileBuf));
-    vecPush(skinEnt, BindTexture(4, skinTex));
-    vecPush(skinEnt, BindSampler(5, texSampler));
-    let skinBg = gpuCreateRenderBindGroup(host, skinPipe, 0, skinEnt);
-
-    let stockingBackPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        label: "stocking_sheer_back",
-        wgsl: stockingWgsl(),
-        vsEntry: "vs_main",
-        fsEntry: "fs_main",
+    let stockBase = RenderPipelineDesc {
+        ..renderPipelineDefaults("stocking_sheer", stockingWgsl()),
         blend: BlendAlpha,
-        cull: CullFront,
-        depthTest: true,
         depthWrite: false,
-        topology: TriangleList,
-        vertexLayoutKind: 0,
-    });
-    let stockBackEnt: Vec BindEntry = vecNew();
-    vecPush(stockBackEnt, BindBuffer(0, uniformBuf));
-    vecPush(stockBackEnt, BindBuffer(1, tearBuf));
-    vecPush(stockBackEnt, BindBuffer(2, liftBuf));
-    vecPush(stockBackEnt, BindBuffer(3, skirtCloth.hemProfileBuf));
-    vecPush(stockBackEnt, BindTexture(4, knitTex));
-    vecPush(stockBackEnt, BindSampler(5, texSampler));
-    let stockingBackBg = gpuCreateRenderBindGroup(host, stockingBackPipe, 0, stockBackEnt);
-
-    let stockingPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        label: "stocking_sheer_front",
-        wgsl: stockingWgsl(),
-        vsEntry: "vs_main",
-        fsEntry: "fs_main",
-        blend: BlendAlpha,
-        cull: CullBack,
-        depthTest: true,
-        depthWrite: false,
-        topology: TriangleList,
-        vertexLayoutKind: 0,
-    });
-    let stockEnt: Vec BindEntry = vecNew();
-    vecPush(stockEnt, BindBuffer(0, uniformBuf));
-    vecPush(stockEnt, BindBuffer(1, tearBuf));
-    vecPush(stockEnt, BindBuffer(2, liftBuf));
-    vecPush(stockEnt, BindBuffer(3, skirtCloth.hemProfileBuf));
-    vecPush(stockEnt, BindTexture(4, knitTex));
-    vecPush(stockEnt, BindSampler(5, texSampler));
-    let stockingBg = gpuCreateRenderBindGroup(host, stockingPipe, 0, stockEnt);
+    };
+    let stockingBackPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc { ..stockBase, label: "stocking_back", cull: CullFront });
+    let stockingPipe     = gpuCreateRenderPipeline(host, RenderPipelineDesc { ..stockBase, label: "stocking_front", cull: CullBack });
+    let stockEntries = [
+        BindBuffer(0, uniforms.buf), BindBuffer(1, stockingSim.tearBuf), BindBuffer(2, stockingSim.liftBuf),
+        BindBuffer(3, skirtCloth.hemProfileBuf), BindTexture(4, knitTex), BindSampler(5, texSampler),
+    ];
+    let stockingBackBg = gpuBindGroup(host, stockingBackPipe, 0, stockEntries);
+    let stockingBg     = gpuBindGroup(host, stockingPipe, 0, stockEntries);
 
     let studioPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        label: "studio_skirt_floor",
-        wgsl: studioWgsl(),
-        vsEntry: "vs_main",
-        fsEntry: "fs_main",
-        blend: BlendOpaque,
+        ..renderPipelineDefaults("studio_skirt_floor", studioWgsl()),
         cull: CullNone,
-        depthTest: true,
-        depthWrite: true,
-        topology: TriangleList,
-        vertexLayoutKind: 0,
     });
-    let studioEnt: Vec BindEntry = vecNew();
-    vecPush(studioEnt, BindBuffer(0, uniformBuf));
-    vecPush(studioEnt, BindTexture(1, woolTex));
-    vecPush(studioEnt, BindSampler(2, texSampler));
-    let studioBg = gpuCreateRenderBindGroup(host, studioPipe, 0, studioEnt);
+    let studioBg = gpuBindGroup(host, studioPipe, 0, [
+        BindBuffer(0, uniforms.buf), BindTexture(1, woolTex), BindSampler(2, texSampler),
+    ]);
 
     let gizmoPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        label: "pull_gizmo_ring",
-        wgsl: gizmoWgsl(),
-        vsEntry: "vs_main",
-        fsEntry: "fs_main",
+        ..renderPipelineDefaults("pull_gizmo_ring", gizmoWgsl()),
         blend: BlendAlpha,
         cull: CullNone,
-        depthTest: true,
         depthWrite: false,
-        topology: TriangleList,
-        vertexLayoutKind: 0,
     });
-    let gizmoEnt: Vec BindEntry = vecNew();
-    vecPush(gizmoEnt, BindBuffer(0, uniformBuf));
-    let gizmoBg = gpuCreateRenderBindGroup(host, gizmoPipe, 0, gizmoEnt);
+    let gizmoBg = gpuBindGroup(host, gizmoPipe, 0, [BindBuffer(0, uniforms.buf)]);
 
     let st = DemoState {
         cam: cam,
         viewW: cell w,
         viewH: cell h,
         time: cell 0.0,
-        viewPreset: cell 0,
+        viewPreset: cell ViewFront,
         poseFrom: cell 0,
         poseTo: cell 0,
         poseBlend: cell 1.0,
         poseCount: poseCount,
         poseMeta: poseMetaArr,
         poseProxyPos: poseProxyArr,
-        appearance: cell 0,
-        cutMode: cell false,
-        pinned: cell false,
+        appearance: cell Black,
+        dragMode: cell ModePull,
         windOn: cell false,
-        draggingOrbit: cell false,
-        draggingPull: cell false,
-        grabTarget: cell GrabNone,
-        lastPx: cell 0.0,
-        lastPy: cell 0.0,
-        grabActive: cell false,
-        grabLeg: cell 1,
-        grabWorld: cell rightKnee0,
-        grabUv: cell vec2(0.64, 0.455),
-        pullTarget: cell rightKnee0,
-        skirtPinchActive: cell false,
-        skirtPinned: cell false,
+        grab: cell GrabIdle,
+        lastPointer: cell vec2(0.0, 0.0),
+        rightKnee: cell rightKnee0,
         skirtInited: cell false,
-        skirtGrabWorld: cell vec3(0.115, 0.632, 0.088),
-        skirtPullTarget: cell vec3(0.115, 0.632, 0.088),
+        envPose0Baked: cell false,
+        envAllPending: cell false,
+        pendingTearSeed: cell SeedStarter,
         rayProxyMesh: rayProxyMesh,
         skirtProxyMesh: skirtProxyMesh,
-        rightKnee: cell rightKnee0,
-        uniformBuf: uniformBuf,
-        uniformArr: uniformArr,
+        uniforms: uniforms,
         skinMesh: skinMesh,
         stockingMesh: stockingMesh,
         studioMesh: studioMesh,
         gizmoMesh: gizmoMesh,
-        tearBuf: tearBuf,
-        liftBuf: liftBuf,
+        bodyCollider: bodyCollider,
         skirtCloth: skirtCloth,
-        poseKernel: poseKernel,
-        clothKernel: clothKernel,
-        normalKernel: normalKernel,
-        tearKernel: tearKernel,
+        stockingSim: stockingSim,
         skinPipe: skinPipe,
         skinBg: skinBg,
         stockingBackPipe: stockingBackPipe,
@@ -968,239 +426,188 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     pushUiState(host, st)
 }
 
+// ============================================================================
+// Per-Frame Compute + Multi-Pass Render Loop
+// ============================================================================
+
 def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
     None -> (),
     Some(st) -> {
         let clampedDt = clampF(dt, 0.001, 0.033);
-        let clay = @(st.appearance) == 2;
+        let app = @(st.appearance);
+        let clay = app == Clay;
         st.time <- @(st.time) + clampedDt;
         orbitStep(st.cam, clampedDt);
 
-        // Smooth GPU pose morph transition (~0.32s cubic ease!)
         let morphing = @(st.poseBlend) < 1.0;
         let nextB = if (morphing) clampF(@(st.poseBlend) + clampedDt * 3.2, 0.0, 1.0) else 1.0;
         st.poseBlend <- nextB;
         let easeT = nextB * nextB * (3.0 - 2.0 * nextB);
 
         let pFrom = @(st.poseFrom);
-        let pTo = @(st.poseTo);
-        let fLx = poseMetaVal(st, pFrom, 0) * (1.0 - easeT) + poseMetaVal(st, pTo, 0) * easeT;
-        let fLz = poseMetaVal(st, pFrom, 1) * (1.0 - easeT) + poseMetaVal(st, pTo, 1) * easeT;
-        let fRx = poseMetaVal(st, pFrom, 2) * (1.0 - easeT) + poseMetaVal(st, pTo, 2) * easeT;
-        let fRz = poseMetaVal(st, pFrom, 3) * (1.0 - easeT) + poseMetaVal(st, pTo, 3) * easeT;
+        let pTo   = @(st.poseTo);
+        let fLx = lerp(poseMetaVal(st, pFrom, 0), poseMetaVal(st, pTo, 0), easeT);
+        let fLz = lerp(poseMetaVal(st, pFrom, 1), poseMetaVal(st, pTo, 1), easeT);
+        let fRx = lerp(poseMetaVal(st, pFrom, 2), poseMetaVal(st, pTo, 2), easeT);
+        let fRz = lerp(poseMetaVal(st, pFrom, 3), poseMetaVal(st, pTo, 3), easeT);
 
+        // Extract active stocking pull or skirt pinch directly from the `GrabState` ADT!
+        let (stockActive, grabLeg, grabWorld, grabUv, stockDelta, pullMag) = match @(st.grab) {
+            GrabStocking { leg, world, uv, target, pinned: _ } -> {
+                let d = nylonHyperelasticDelta(target - world);
+                (true, leg, world, uv, d, len3(d))
+            },
+            _ -> (false, 1, @(st.rightKnee), vec2(0.64, 0.455), vec3(0.0, 0.0, 0.0), 0.0),
+        };
+
+        let skirtPinch = match @(st.grab) {
+            GrabSkirt { world, target, pinned: _ } if (!clay) -> {
+                let raw = target - world;
+                let rd = len3(raw);
+                let maxLift = 0.115;
+                let d = if (rd > maxLift) (maxLift / rd) * raw else raw;
+                let goal = world + d;
+                ClothPinch {
+                    active: true,
+                    grab: world,
+                    target: vec3(goal.x, clampF(goal.y, 0.56, 0.80), goal.z),
+                    radius: 0.135,
+                }
+            },
+            _ -> clothPinchNone(),
+        };
+
+        let gizmoActive = stockActive || skirtPinch.active;
+        let gizmoPos = if (skirtPinch.active) skirtPinch.target else grabWorld + stockDelta;
         let eye = cameraPosition(st.cam);
-        let vp = cameraViewProjMatrix(st.cam);
-
-        let active = @(st.grabActive);
-        let grabP = @(st.grabWorld);
-        let targetP = @(st.pullTarget);
-        let rawDelta = targetP - grabP;
-        let rawDist = len3(rawDelta);
-        let maxPull = 0.21;
-        let delta = if (rawDist > maxPull) (maxPull / rawDist) * rawDelta else rawDelta;
-        let pullMag = if (active) len3(delta) else 0.0;
-        let clampedTarget = grabP + delta;
-
-        // Skirt pinch drag target (clamped gracefully so heavy wool pleats lift naturally)
-        let skirtActive = @(st.skirtPinchActive) && !clay;
-        let skirtGrab = @(st.skirtGrabWorld);
-        let skirtRaw = @(st.skirtPullTarget) - skirtGrab;
-        let skirtRawDist = len3(skirtRaw);
-        let maxSkirtPull = 0.24;
-        let skirtDelta = if (skirtRawDist > maxSkirtPull) (maxSkirtPull / skirtRawDist) * skirtRaw else skirtRaw;
-        let skirtClamped0 = skirtGrab + skirtDelta;
-        let skirtClamped = vec3(
-            skirtClamped0.x,
-            clampF(skirtClamped0.y, 0.56, 0.90),
-            skirtClamped0.z
-        );
-
-        let showSkirtGizmo = skirtActive && (!active || match @(st.grabTarget) { GrabSkirt -> true, _ -> false });
-        let gizmoActive = active || skirtActive;
-        let gizmoPos = if (showSkirtGizmo) skirtClamped else clampedTarget;
-
-        // Pack 144-byte FrameUniforms
-        mat4WriteF32(vp, st.uniformArr, 0);
-        arraySet(st.uniformArr, 16, floatToF32(eye.x));
-        arraySet(st.uniformArr, 17, floatToF32(eye.y));
-        arraySet(st.uniformArr, 18, floatToF32(eye.z));
-        arraySet(st.uniformArr, 19, floatToF32(@(st.time)));
-        arraySet(st.uniformArr, 20, floatToF32(-0.34));
-        arraySet(st.uniformArr, 21, floatToF32(0.56));
-        arraySet(st.uniformArr, 22, floatToF32(0.75));
-        arraySet(st.uniformArr, 23, floatToF32(intToFloat(@(st.appearance))));
-        arraySet(st.uniformArr, 24, floatToF32(gizmoPos.x));
-        arraySet(st.uniformArr, 25, floatToF32(gizmoPos.y));
-        arraySet(st.uniformArr, 26, floatToF32(gizmoPos.z));
-        arraySet(st.uniformArr, 27, floatToF32(if (gizmoActive) 1.0 else 0.0));
-        arraySet(st.uniformArr, 28, floatToF32(intToFloat(tearW())));
-        arraySet(st.uniformArr, 29, floatToF32(intToFloat(tearH())));
-        arraySet(st.uniformArr, 30, floatToF32(0.0));
-        arraySet(st.uniformArr, 31, floatToF32(intToFloat(@(st.grabLeg))));
-        arraySet(st.uniformArr, 32, floatToF32(fLx));
-        arraySet(st.uniformArr, 33, floatToF32(fLz));
-        arraySet(st.uniformArr, 34, floatToF32(fRx));
-        arraySet(st.uniformArr, 35, floatToF32(fRz));
-        gpuWriteBufferF32(host, st.uniformBuf, 0, st.uniformArr, 36);
-
-        // Pose-aware interpolated elliptical thigh capsules for skirt collision
-        let (capL0, capR0) = poseThighCapsules(pFrom);
-        let (capL1, capR1) = poseThighCapsules(pTo);
-        let leftLegCap  = lerpCapsule(capL0, capL1, easeT);
-        let rightLegCap = lerpCapsule(capR0, capR1, easeT);
+        let vp  = cameraViewProjMatrix(st.cam);
         let tNow = @(st.time);
+
+        // Fluent zero-offset FrameUniforms upload
+        uniformReset(st.uniforms)
+            |> putMat4(vp)
+            |> putVec3(eye, tNow)
+            |> putVec4(-0.34, 0.56, 0.75, appearanceCode(app))
+            |> putVec3(gizmoPos, if (gizmoActive) 1.0 else 0.0)
+            |> putVec4(intToFloat(tearW()), intToFloat(tearH()), 0.0, intToFloat(grabLeg))
+            |> putVec4(fLx, fLz, fRx, fRz)
+            |> flushUniforms(host);
+
         let windOn = @(st.windOn);
         let windDir = normalize3(vec3(
             0.84 + 0.16 * sin(tNow * 0.7),
-            if (windOn) 0.24 else 0.08,
+            if (windOn) 0.16 else 0.04,
             0.48 + 0.22 * cos(tNow * 0.55)
         ));
-        let skirtStepParams = GridClothStepParams {
+        let skirtParams = GridClothStepParams {
             dt: clampedDt,
-            pinch: if (skirtActive) ClothPinch {
-                active: true,
-                grab: skirtGrab,
-                target: skirtClamped,
-                radius: 0.145,
-            } else clothPinchNone(),
+            pinch: skirtPinch,
             wind: ClothWind {
                 dir: windDir,
-                strength: if (windOn) 2.25 else 0.12,
-                turbulence: if (windOn) 0.80 else 0.25,
+                strength: if (windOn) 1.45 else 0.04,
+                turbulence: if (windOn) 0.65 else 0.20,
                 time: tNow,
             },
-            leftLeg: leftLegCap,
-            rightLeg: rightLegCap,
+            poseFrom: pFrom,
+            poseTo: pTo,
+            poseAlpha: easeT,
         };
 
-        // Zero-recompile scalar uniform updates for `kernel.webgpu`
-        if (morphing) {
-            wgSetScalarI32(st.poseKernel, 0, pFrom);
-            wgSetScalarI32(st.poseKernel, 1, pTo);
-            wgSetScalarF32(st.poseKernel, 2, easeT)
-        } else ();
-
-        wgSetScalarF32(st.clothKernel, 0, grabP.x);
-        wgSetScalarF32(st.clothKernel, 1, grabP.y);
-        wgSetScalarF32(st.clothKernel, 2, grabP.z);
-        wgSetScalarF32(st.clothKernel, 3, delta.x);
-        wgSetScalarF32(st.clothKernel, 4, delta.y);
-        wgSetScalarF32(st.clothKernel, 5, delta.z);
-        wgSetScalarF32(st.clothKernel, 6, if (active) 1.0 else 0.0);
-        wgSetScalarF32(st.clothKernel, 7, 0.145);
-        wgSetScalarF32(st.clothKernel, 8, if (@(st.grabLeg) == 1) 1.0 else -1.0);
-        wgSetScalarF32(st.clothKernel, 9, clampedDt);
-
-        let uv = @(st.grabUv);
-        wgSetScalarF32(st.tearKernel, 0, uv.x);
-        wgSetScalarF32(st.tearKernel, 1, uv.y);
-        wgSetScalarF32(st.tearKernel, 2, pullMag);
-        wgSetScalarF32(st.tearKernel, 3, intToFloat(@(st.grabLeg)));
-        wgSetScalarF32(st.tearKernel, 4, if (@(st.cutMode)) 1.0 else 0.0);
-        wgSetScalarF32(st.tearKernel, 5, clampedDt);
-
-        // Multi-Pass Frame Execution:
-        //   Compute(SkirtClothXPBD + PoseMorph / StockingPull -> LiveNormals -> TearEvolve) -> Render(...)
-        host.beginFrame();
-
-        if (!@(st.skirtInited)) {
-            gridClothReset(host, st.skirtCloth);
-            st.skirtInited <- true
-        } else if (clay) {
-            gridClothReset(host, st.skirtCloth)
-        } else {
-            gridClothStep(host, st.skirtCloth, skirtStepParams)
+        let pullParams = StockingPullParams {
+            active: stockActive,
+            grabWorld: grabWorld,
+            delta: stockDelta,
+            grabUv: grabUv,
+            grabLeg: grabLeg,
+            pullMag: pullMag,
+            cutMode: @(st.dragMode) == ModeCut,
+            dt: clampedDt,
         };
 
-        if (morphing) {
-            gpuDispatchKernel(host, st.poseKernel)
-        } else {
-            gpuDispatchKernel(host, st.clothKernel);
-            gpuDispatchKernel(host, st.normalKernel);
-            if (pullMag > 0.012) {
-                gpuDispatchKernel(host, st.tearKernel)
-            } else ()
-        };
+        gpuFrame(host, () -> {
+            // One-time GPU setup passes (body envelope bake & tear seeding run on GPU in <1ms!)
+            if (!@(st.envPose0Baked)) {
+                bodyColliderBakePose(host, st.bodyCollider, 0);
+                st.envPose0Baked <- true
+            } else ();
+            if (@(st.envAllPending)) {
+                bodyColliderBakeAll(host, st.bodyCollider);
+                st.envAllPending <- false
+            } else ();
+            match @(st.pendingTearSeed) {
+                SeedNone    -> (),
+                SeedStarter -> { stockingSeedTears(host, st.stockingSim, false); st.pendingTearSeed <- SeedNone },
+                SeedRich    -> { stockingSeedTears(host, st.stockingSim, true);  st.pendingTearSeed <- SeedNone },
+            };
 
-        if (clay) gpuBeginRenderPassClear(host, 0.565, 0.565, 0.565, 1.0)
-        else gpuBeginRenderPassClear(host, 0.088, 0.132, 0.160, 1.0);
+            // 1. Inextensible wool skirt compute pass (also refreshes `hemProfileBuf` & `skirtBoundBuf`!)
+            if (!@(st.skirtInited)) {
+                gridClothReset(host, st.skirtCloth);
+                st.skirtInited <- true
+            } else if (clay) {
+                gridClothReset(host, st.skirtCloth)
+            } else {
+                gridClothStep(host, st.skirtCloth, skirtParams)
+            };
 
-        gpuSetPipeline(host, st.studioPipe);
-        gpuSetBindGroup(host, 0, st.studioBg);
-        gpuDrawMesh(host, st.studioMesh);
+            // 2. Stocking pose morph or hyperelastic pull + live normals + tear propagation
+            if (morphing) {
+                stockingStepPoseMorph(host, st.stockingSim, pFrom, pTo, easeT)
+            } else {
+                stockingStepCloth(host, st.stockingSim, pullParams)
+            };
 
-        gpuSetPipeline(host, st.skinPipe);
-        gpuSetBindGroup(host, 0, st.skinBg);
-        gpuDrawMesh(host, st.skinMesh);
-
-        if (!clay) {
-            gpuSetPipeline(host, st.stockingBackPipe);
-            gpuSetBindGroup(host, 0, st.stockingBackBg);
-            gpuDrawMesh(host, st.stockingMesh);
-
-            gpuSetPipeline(host, st.stockingPipe);
-            gpuSetBindGroup(host, 0, st.stockingBg);
-            gpuDrawMesh(host, st.stockingMesh)
-        } else ();
-
-        if (gizmoActive) {
-            gpuSetPipeline(host, st.gizmoPipe);
-            gpuSetBindGroup(host, 0, st.gizmoBg);
-            gpuDrawMesh(host, st.gizmoMesh)
-        } else ();
-
-        host.endRenderPass();
-        host.submitFrame()
+            // 3. Multi-pass WebGPU Render
+            let (bgR, bgG, bgB) = if (clay) (0.565, 0.565, 0.565) else (0.088, 0.132, 0.160);
+            gpuRenderPass(host, bgR, bgG, bgB, 1.0, () -> {
+                gpuDraw(host, st.studioPipe, st.studioBg, st.studioMesh);
+                gpuDraw(host, st.skinPipe, st.skinBg, st.skinMesh);
+                if (!clay) {
+                    gpuDraw(host, st.stockingBackPipe, st.stockingBackBg, st.stockingMesh);
+                    gpuDraw(host, st.stockingPipe, st.stockingBg, st.stockingMesh)
+                } else ();
+                if (gizmoActive) gpuDraw(host, st.gizmoPipe, st.gizmoBg, st.gizmoMesh) else ()
+            })
+        })
     },
 }
+
+// ============================================================================
+// Pointer, Keyboard & HUD Action Dispatch
+// ============================================================================
 
 def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
     None -> (),
     Some(st) -> {
-        st.lastPx <- px;
-        st.lastPy <- py;
-        if (button == 2 || (button == 0 && @(st.appearance) == 2)) {
-            st.draggingOrbit <- true
+        st.lastPointer <- vec2(px, py);
+        if (button == 2 || (button == 0 && @(st.appearance) == Clay)) {
+            st.grab <- GrabOrbit
         } else if (button == 0) {
             let ray = cameraScreenRay(st.cam, px, py, @(st.viewW), @(st.viewH));
             let skirtHit = meshRaycast(st.skirtProxyMesh, ray);
-            let legHit = meshRaycast(st.rayProxyMesh, ray);
-            // Pick whichever surface is closer to the camera (skirt hem vs legs/stocking)
+            let legHit   = meshRaycast(st.rayProxyMesh, ray);
             let pickedSkirt = match skirtHit {
-                Some(sh) -> if (sh.uv.y < 0.80) match legHit {
+                Some(sh) if (sh.uv.y < 0.80) -> match legHit {
                     Some(lh) -> sh.t <= lh.t + 0.015,
-                    None -> true,
-                } else false,
-                None -> false,
+                    None     -> true,
+                },
+                _ -> false,
             };
-            if (pickedSkirt) {
+            st.grab <- if (pickedSkirt) {
                 match skirtHit {
-                    Some(sh) -> {
-                        st.draggingPull <- true;
-                        st.grabTarget <- GrabSkirt;
-                        st.skirtPinchActive <- true;
-                        st.skirtPinned <- false;
-                        st.skirtGrabWorld <- sh.point;
-                        st.skirtPullTarget <- sh.point + 0.015 * sh.normal
-                    },
-                    None -> (),
+                    Some(sh) -> GrabSkirt { world: sh.point, target: sh.point + 0.012 * sh.normal, pinned: false },
+                    None     -> GrabOrbit,
                 }
             } else {
                 match legHit {
-                    Some(hit) -> {
-                        st.draggingPull <- true;
-                        st.grabTarget <- GrabStocking;
-                        st.grabActive <- true;
-                        st.pinned <- false;
-                        st.grabLeg <- if (hit.point.x >= 0.0) 1 else 0;
-                        st.grabWorld <- hit.point;
-                        st.grabUv <- hit.uv;
-                        st.pullTarget <- hit.point + 0.016 * hit.normal
+                    Some(lh) -> GrabStocking {
+                        leg: if (lh.point.x >= 0.0) 1 else 0,
+                        world: lh.point,
+                        uv: lh.uv,
+                        target: lh.point + 0.014 * lh.normal,
+                        pinned: false,
                     },
-                    None -> {
-                        st.draggingOrbit <- true
-                    },
+                    None -> GrabOrbit,
                 }
             }
         } else ()
@@ -1210,103 +617,88 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
 def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
     None -> (),
     Some(st) -> {
-        let dx = px - @(st.lastPx);
-        let dy = py - @(st.lastPy);
-        st.lastPx <- px;
-        st.lastPy <- py;
-        if (@(st.draggingOrbit)) {
-            orbitDrag(st.cam, dx, dy)
-        } else if (@(st.draggingPull)) {
-            let ray = cameraScreenRay(st.cam, px, py, @(st.viewW), @(st.viewH));
-            let planeN = -cameraForward(st.cam);
-            match @(st.grabTarget) {
-                GrabSkirt -> match rayPlaneIntersect(ray, @(st.skirtGrabWorld), planeN) {
-                    Some(t) -> st.skirtPullTarget <- rayAt(ray, t),
-                    None -> (),
-                },
-                GrabStocking -> match rayPlaneIntersect(ray, @(st.grabWorld), planeN) {
-                    Some(t) -> st.pullTarget <- rayAt(ray, t),
-                    None -> (),
-                },
-                GrabNone -> (),
-            }
-        } else ()
+        let prev = @(st.lastPointer);
+        let dx = px - prev.x;
+        let dy = py - prev.y;
+        st.lastPointer <- vec2(px, py);
+        let ray = cameraScreenRay(st.cam, px, py, @(st.viewW), @(st.viewH));
+        let planeN = -cameraForward(st.cam);
+        match @(st.grab) {
+            GrabOrbit -> orbitDrag(st.cam, dx, dy),
+            GrabSkirt { world, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, world, planeN) {
+                Some(t) -> st.grab <- GrabSkirt { world: world, target: rayAt(ray, t), pinned: false },
+                None    -> (),
+            },
+            GrabStocking { leg, world, uv, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, world, planeN) {
+                Some(t) -> st.grab <- GrabStocking { leg: leg, world: world, uv: uv, target: rayAt(ray, t), pinned: false },
+                None    -> (),
+            },
+            _ -> (),
+        }
     },
 }
 
 def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
     None -> (),
-    Some(st) -> {
-        st.draggingOrbit <- false;
-        st.draggingPull <- false;
-        match @(st.grabTarget) {
-            GrabSkirt -> if (!@(st.skirtPinned)) st.skirtPinchActive <- false else (),
-            GrabStocking -> if (!@(st.pinned)) st.grabActive <- false else (),
-            GrabNone -> (),
-        };
-        st.grabTarget <- GrabNone
+    Some(st) -> match @(st.grab) {
+        GrabStocking { leg: _, world: _, uv: _, target: _, pinned: true } -> (),
+        GrabSkirt { world: _, target: _, pinned: true }                   -> (),
+        _                                                                 -> st.grab <- GrabIdle,
     },
 }
 
 def handleAction(host: GpuHost, action: String): Void = match @gState {
     None -> (),
     Some(st) -> {
-        if (action == "view1") applyViewPreset(st, 0)
-        else if (action == "view2") applyViewPreset(st, 1)
+        let notClay = @(st.appearance) != Clay;
+        if (action == "poses_ready") {
+            refreshPoseProxyData(host, st);
+            st.envAllPending <- true
+        }
+        else if (action == "view1") applyViewPreset(st, ViewFront)
+        else if (action == "view2") applyViewPreset(st, ViewFeet)
         else if (action == "pose0") setPose(st, 0)
         else if (action == "pose1") setPose(st, 1)
         else if (action == "pose2") setPose(st, 2)
         else if (action == "pose3") setPose(st, 3)
-        else if (action == "black") setAppearance(st, 0)
-        else if (action == "white") setAppearance(st, 1)
-        else if (action == "clay") setAppearance(st, 2)
-        else if (action == "pin" && @(st.appearance) != 2) {
-            if (@(st.grabActive)) {
-                if (@(st.pinned)) {
-                    st.pinned <- false;
-                    st.grabActive <- false
-                } else {
-                    st.pinned <- true
-                }
-            } else {
-                // Quick-pin the right outer-knee tear rim to show the folds in the pulled fabric.
-                let pGrab = @(st.rightKnee);
-                st.grabLeg <- 1;
-                st.grabWorld <- pGrab;
-                st.grabUv <- vec2(0.64, 0.455);
-                st.pullTarget <- pGrab + vec3(0.145, -0.015, 0.032);
-                st.grabActive <- true;
-                st.pinned <- true
+        else if (action == "black") setAppearance(st, Black)
+        else if (action == "white") setAppearance(st, White)
+        else if (action == "clay")  setAppearance(st, Clay)
+        else if (action == "wind" && notClay) st.windOn <- !@(st.windOn)
+        else if (action == "mode_pull") st.dragMode <- ModePull
+        else if (action == "mode_cut")  st.dragMode <- ModeCut
+        else if (action == "sample" && notClay) st.pendingTearSeed <- SeedRich
+        else if (action == "repair" && notClay) {
+            st.pendingTearSeed <- SeedStarter;
+            st.grab <- GrabIdle
+        }
+        else if (action == "pin" && notClay) {
+            st.grab <- match @(st.grab) {
+                GrabStocking { leg: _, world: _, uv: _, target: _, pinned: true } -> GrabIdle,
+                GrabStocking { leg, world, uv, target, pinned: _ } ->
+                    GrabStocking { leg: leg, world: world, uv: uv, target: target, pinned: true },
+                _ -> {
+                    let pGrab = @(st.rightKnee);
+                    GrabStocking {
+                        leg: 1,
+                        world: pGrab,
+                        uv: vec2(0.64, 0.455),
+                        target: pGrab + vec3(0.095, -0.010, 0.025),
+                        pinned: true,
+                    }
+                },
             }
         }
-        else if (action == "wind" && @(st.appearance) != 2) {
-            st.windOn <- !@(st.windOn)
-        }
-        else if (action == "skirt_pin" && @(st.appearance) != 2) {
-            if (@(st.skirtPinned)) {
-                st.skirtPinned <- false;
-                st.skirtPinchActive <- false
-            } else {
-                st.skirtGrabWorld <- vec3(0.115, 0.632, 0.088);
-                st.skirtPullTarget <- vec3(0.215, 0.745, 0.148);
-                st.skirtPinchActive <- true;
-                st.skirtPinned <- true
+        else if (action == "skirt_pin" && notClay) {
+            st.grab <- match @(st.grab) {
+                GrabSkirt { world: _, target: _, pinned: true } -> GrabIdle,
+                _ -> GrabSkirt {
+                    world: vec3(0.115, 0.605, 0.088),
+                    target: vec3(0.178, 0.668, 0.118),
+                    pinned: true,
+                },
             }
         }
-        else if (action == "repair" && @(st.appearance) != 2) {
-            uploadTearData(host, st, false);
-            st.pinned <- false;
-            st.grabActive <- false;
-            st.skirtPinned <- false;
-            st.skirtPinchActive <- false;
-            st.grabTarget <- GrabNone
-        }
-        else if (action == "sample" && @(st.appearance) != 2) {
-            uploadTearData(host, st, true)
-        }
-        else if (action == "mode_pull") st.cutMode <- false
-        else if (action == "mode_cut") st.cutMode <- true
-        else if (action == "toggle_cut") st.cutMode <- !@(st.cutMode)
         else ();
         pushUiState(host, st)
     },

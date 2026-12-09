@@ -1,0 +1,269 @@
+#!/usr/bin/env -S sidra run --no-project
+// Pure-Sidra S3M2 -> S3Z1/S3P1 Split Asset Packer (`scripts/pack_asset.sdr`).
+//
+// Zero Python: uses Sidra's `$Scoped` binary `Bytes` pointer reads (`sys.ffi`),
+// `std.bytes`, `sys.fs`, and `sys.proc` to quantize & delta-encode `legs_pack.bin` (9.7 MB)
+// into a fast first-frame pack (`legs_base.s3z`, ~1.3 MB) + lazy pose pack (`legs_poses.s3z`, ~0.8 MB).
+
+use std.math.floor
+use std.str.intToStr
+use std.bytes.{Bytes, bytesWithCap, bytesLen, bytesPushByte, bytesPushStr, bytesPushSlice, bytesWithPtr}
+use sys.env.{argCount, argAt}
+use sys.fs.{readFileBytes, writeFileBytes, mkdirAll, renameFile, fileSize}
+use sys.ffi.{readU32Le, readI32Le, readF32Le}
+use sys.proc.{command, run, Exited}
+
+def pushU16Le(dst: Bytes, v: Int): Void = {
+    bytesPushByte(dst, v & 255);
+    bytesPushByte(dst, (v >> 8) & 255)
+}
+
+def pushU32Le(dst: Bytes, v: Int): Void = {
+    bytesPushByte(dst, v & 255);
+    bytesPushByte(dst, (v >> 8) & 255);
+    bytesPushByte(dst, (v >> 16) & 255);
+    bytesPushByte(dst, (v >> 24) & 255)
+}
+
+def quantI16(x: Float, scale: Float): Int = {
+    let s = x * scale;
+    let r = if (s >= 0.0) floatToInt(floor(s + 0.5)) else -floatToInt(floor(-s + 0.5));
+    if (r > 32767) 32767 else if (r < -32767) -32767 else r
+}
+
+def readF32Arr(raw: Bytes, byteOff: Int, count: Int): MutArray Float32 = {
+    let arr: MutArray Float32 = arrayNewZeroed(count);
+    bytesWithPtr(raw, (p, _len) -> {
+        let i = cell 0;
+        while (@i < count) {
+            arraySet(arr, @i, readF32Le(p, byteOff + @i * 4));
+            i <- @i + 1
+        }
+    });
+    arr
+}
+
+def readU32Arr(raw: Bytes, byteOff: Int, count: Int): MutArray Int = {
+    let arr: MutArray Int = arrayNewZeroed(count);
+    bytesWithPtr(raw, (p, _len) -> {
+        let i = cell 0;
+        while (@i < count) {
+            arraySet(arr, @i, readU32Le(p, byteOff + @i * 4));
+            i <- @i + 1
+        }
+    });
+    arr
+}
+
+def readI32Arr(raw: Bytes, byteOff: Int, count: Int): MutArray Int = {
+    let arr: MutArray Int = arrayNewZeroed(count);
+    bytesWithPtr(raw, (p, _len) -> {
+        let i = cell 0;
+        while (@i < count) {
+            arraySet(arr, @i, readI32Le(p, byteOff + @i * 4));
+            i <- @i + 1
+        }
+    });
+    arr
+}
+
+/// Quantize strided `[count, stride]` float32 channels -> transposed `[channels, count]` int16 deltas.
+def pushQ16Strided(dst: Bytes, src: MutArray Float32, count: Int, stride: Int, colOff: Int, channels: Int, scale: Float): Void = {
+    let c = cell 0;
+    while (@c < channels) {
+        let prev = cell 0;
+        let idx = cell (colOff + @c);
+        let i = cell 0;
+        while (@i < count) {
+            let v = quantI16(f32ToFloat(arrayGet(src, @idx)), scale);
+            pushU16Le(dst, (v - @prev) & 65535);
+            prev <- v;
+            idx <- @idx + stride;
+            i <- @i + 1
+        };
+        c <- @c + 1
+    }
+}
+
+/// Quantize `(a - b)` strided float32 channels -> transposed `[channels, count]` int16 deltas.
+def pushQ16Diff(dst: Bytes, a: MutArray Float32, b: MutArray Float32, count: Int, stride: Int, colOff: Int, channels: Int, scale: Float): Void = {
+    let c = cell 0;
+    while (@c < channels) {
+        let prev = cell 0;
+        let idx = cell (colOff + @c);
+        let i = cell 0;
+        while (@i < count) {
+            let diff = f32ToFloat(arrayGet(a, @idx)) - f32ToFloat(arrayGet(b, @idx));
+            let v = quantI16(diff, scale);
+            pushU16Le(dst, (v - @prev) & 65535);
+            prev <- v;
+            idx <- @idx + stride;
+            i <- @i + 1
+        };
+        c <- @c + 1
+    }
+}
+
+/// Lossless uint16 wraparound delta encoding for mesh indices & 4-neighbor IDs (< 65535).
+def pushU16Delta(dst: Bytes, src: MutArray Int, count: Int): Void = {
+    let prev = cell 0;
+    let i = cell 0;
+    while (@i < count) {
+        let u = arrayGet(src, @i) & 65535;
+        pushU16Le(dst, (u - @prev) & 65535);
+        prev <- u;
+        i <- @i + 1
+    }
+}
+
+def writeGzipped(rawBuf: Bytes, outPath: String): Result Int String = {
+    let tmpPath = outPath + ".raw";
+    writeFileBytes(tmpPath, rawBuf)?;
+    let out = run(command("gzip", ["-9", "-n", "-f", tmpPath]))?;
+    match out.status {
+        Exited(0) -> {
+            renameFile(tmpPath + ".gz", outPath)?;
+            match fileSize(outPath) {
+                Some(sz) -> Ok(sz),
+                None     -> Err("failed to stat " + outPath),
+            }
+        },
+        _ -> Err("gzip failed: " + out.stderr),
+    }
+}
+
+def packAsset(srcPath: String, outDir: String): Result Void String = {
+    let raw = readFileBytes(srcPath)?;
+    let hdr = readU32Arr(raw, 4, 9);
+    let skinV     = arrayGet(hdr, 0);
+    let skinI     = arrayGet(hdr, 1);
+    let stockV    = arrayGet(hdr, 2);
+    let stockI    = arrayGet(hdr, 3);
+    let studioV   = arrayGet(hdr, 4);
+    let studioI   = arrayGet(hdr, 5);
+    let proxyV    = arrayGet(hdr, 6);
+    let proxyI    = arrayGet(hdr, 7);
+    let poseCount = arrayGet(hdr, 8);
+
+    let off = cell 64;
+    let takeF = (n: Int) -> { let a = readF32Arr(raw, @off, n); off <- @off + n * 4; a };
+    let takeU = (n: Int) -> { let a = readU32Arr(raw, @off, n); off <- @off + n * 4; a };
+    let takeI = (n: Int) -> { let a = readI32Arr(raw, @off, n); off <- @off + n * 4; a };
+
+    let skinVerts   = takeF(skinV * 12);
+    let skinIdx     = takeU(skinI);
+    let stockVerts  = takeF(stockV * 12);
+    let stockIdx    = takeU(stockI);
+    let stockNbrs   = takeI(stockV * 4);
+    let studioVerts = takeF(studioV * 12);
+    let studioIdx   = takeU(studioI);
+    let proxyVerts  = takeF(proxyV * 6);
+    let proxyIdx    = takeU(proxyI);
+    let poseMetaOff = @off;
+    let poseMetaLen = poseCount * 8 * 4;
+    off <- @off + poseMetaLen;
+    let poseSkinPN  = takeF(poseCount * skinV * 6);
+    let poseStockPN = takeF(poseCount * stockV * 6);
+    let poseProxy   = takeF(poseCount * proxyV * 3);
+
+    // 1. Base pack (S3Z1): Pose 0 + all render & raycast meshes
+    let base = bytesWithCap(3 * 1024 * 1024);
+    bytesPushStr(base, "S3Z1");
+    pushU32Le(base, skinV);   pushU32Le(base, skinI);
+    pushU32Le(base, stockV);  pushU32Le(base, stockI);
+    pushU32Le(base, studioV); pushU32Le(base, studioI);
+    pushU32Le(base, proxyV);  pushU32Le(base, proxyI);
+    pushU32Le(base, poseCount);
+    // Zero pad bytes 40..51, then copy meta[0..2] bytes 52..63
+    pushU32Le(base, 0); pushU32Le(base, 0); pushU32Le(base, 0);
+    bytesPushSlice(base, raw, 52, 12);
+
+    pushQ16Strided(base, skinVerts, skinV, 12, 0, 3, 20000.0);
+    pushQ16Strided(base, skinVerts, skinV, 12, 3, 3, 10000.0);
+    pushQ16Strided(base, skinVerts, skinV, 12, 6, 2, 16000.0);
+    pushQ16Strided(base, skinVerts, skinV, 12, 8, 4, 10000.0);
+    pushU16Delta(base, skinIdx, skinI);
+
+    pushQ16Diff(base, stockVerts, skinVerts, stockV, 12, 0, 3, 20000.0);
+    pushQ16Diff(base, stockVerts, skinVerts, stockV, 12, 3, 3, 10000.0);
+    pushQ16Strided(base, stockVerts, stockV, 12, 6, 2, 16000.0);
+    pushQ16Strided(base, stockVerts, stockV, 12, 8, 4, 10000.0);
+    pushU16Delta(base, stockIdx, stockI);
+    pushU16Delta(base, stockNbrs, stockV * 4);
+
+    pushQ16Strided(base, studioVerts, studioV, 12, 0, 3, 8000.0);
+    pushQ16Strided(base, studioVerts, studioV, 12, 3, 3, 10000.0);
+    pushQ16Strided(base, studioVerts, studioV, 12, 6, 2, 6000.0);
+    pushQ16Strided(base, studioVerts, studioV, 12, 8, 4, 10000.0);
+    pushU16Delta(base, studioIdx, studioI);
+
+    pushQ16Strided(base, proxyVerts, proxyV, 6, 0, 3, 20000.0);
+    pushQ16Strided(base, proxyVerts, proxyV, 6, 3, 3, 16000.0);
+    pushU16Delta(base, proxyIdx, proxyI);
+    bytesPushSlice(base, raw, poseMetaOff, poseMetaLen);
+
+    // 2. Lazy extra poses pack (S3P1): Poses 1..poseCount-1 deltas from Pose 0
+    let extra = if (poseCount > 1) poseCount - 1 else 0;
+    let poses = bytesWithCap(2 * 1024 * 1024);
+    bytesPushStr(poses, "S3P1");
+    pushU32Le(poses, extra);
+    pushU32Le(poses, skinV);
+    pushU32Le(poses, stockV);
+    pushU32Le(poses, proxyV);
+    pushU32Le(poses, 0); pushU32Le(poses, 0); pushU32Le(poses, 0);
+
+    if (extra > 0) {
+        let sStride = skinV * 6;
+        let dSkin: MutArray Float32 = arrayNewZeroed(extra * sStride);
+        let dStockExtra: MutArray Float32 = arrayNewZeroed(extra * sStride);
+        let ep = cell 0;
+        while (@ep < extra) {
+            let srcBase = (@ep + 1) * sStride;
+            let dstBase = @ep * sStride;
+            let j = cell 0;
+            while (@j < sStride) {
+                let ds = f32ToFloat(arrayGet(poseSkinPN, srcBase + @j)) - f32ToFloat(arrayGet(poseSkinPN, @j));
+                let dt = f32ToFloat(arrayGet(poseStockPN, srcBase + @j)) - f32ToFloat(arrayGet(poseStockPN, @j));
+                arraySet(dSkin, dstBase + @j, floatToF32(ds));
+                arraySet(dStockExtra, dstBase + @j, floatToF32(dt - ds));
+                j <- @j + 1
+            };
+            ep <- @ep + 1
+        };
+
+        let pStride = proxyV * 3;
+        let dProxy: MutArray Float32 = arrayNewZeroed(extra * pStride);
+        let pp = cell 0;
+        while (@pp < extra) {
+            let srcBase = (@pp + 1) * pStride;
+            let dstBase = @pp * pStride;
+            let j = cell 0;
+            while (@j < pStride) {
+                let dp = f32ToFloat(arrayGet(poseProxy, srcBase + @j)) - f32ToFloat(arrayGet(poseProxy, @j));
+                arraySet(dProxy, dstBase + @j, floatToF32(dp));
+                j <- @j + 1
+            };
+            pp <- @pp + 1
+        };
+
+        pushQ16Strided(poses, dSkin, extra * skinV, 6, 0, 3, 20000.0);
+        pushQ16Strided(poses, dSkin, extra * skinV, 6, 3, 3, 10000.0);
+        pushQ16Strided(poses, dStockExtra, extra * stockV, 6, 0, 3, 20000.0);
+        pushQ16Strided(poses, dStockExtra, extra * stockV, 6, 3, 3, 10000.0);
+        pushQ16Strided(poses, dProxy, extra * proxyV, 3, 0, 3, 20000.0)
+    } else ();
+
+    mkdirAll(outDir)?;
+    let baseBytes = writeGzipped(base, outDir + "/legs_base.s3z")?;
+    let posesBytes = writeGzipped(poses, outDir + "/legs_poses.s3z")?;
+    printLn(
+        "Packed S3M2 (" + intToStr(bytesLen(raw) / 1024) + " KB) -> legs_base.s3z ("
+        + intToStr(baseBytes / 1024) + " KB) + legs_poses.s3z ("
+        + intToStr(posesBytes / 1024) + " KB)"
+    );
+    Ok(())
+}
+
+def main(): Result Void String =
+    if (argCount() < 3) Err("Usage: sidra run pack_asset.sdr <legs_pack.bin> <out_dir>")
+    else packAsset(argAt(1), argAt(2))

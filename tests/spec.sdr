@@ -1,26 +1,31 @@
 // Pure-Sidra Verification Suite for `three.sdr` (math, camera, geometry, OBJ, raycast, GPU & kernel.webgpu interop).
 
 use std.option.{Option, Some, None}
+use std.control.{(|>)}
 use std.vec.{Vec, vecNew, vecPush}
 use std.math.abs
 use std.str.{intToStr, strContains}
 use kernel.edsl.{threadId, f32, (@), kWrite}
 use kernel.webgpu.{useWgBufF, compileWgslElements}
 use three.math.{
-    Vec3, Vec4, Ray, vec3, vec4, dot3, cross3, len3, normalize3,
+    Vec2, Vec3, Vec4, Ray, vec2, vec3, vec4, dot3, cross3, len3, normalize3, lerp,
     mat4Identity, mat4Translate, mat4Perspective, mat4LookAt, mat4Mul, mat4MulVec4,
     rayTriangleIntersect, degToRad
 }
 use three.camera.{orbitCameraNew, orbitStep, orbitSetPreset, cameraPosition, cameraScreenRay}
 use three.geometry.{meshSphere, meshPlane, meshParseObj, meshRaycast, meshVertNormal}
 use three.gpu.{
-    RenderPipelineDesc, BindEntry, BindBuffer, BindTexture, BindSampler,
+    RenderPipelineDesc, renderPipelineDefaults, gpuUniformBuf,
+    uniformReset, putMat4, putVec3, putVec4, flushUniforms,
+    BindEntry, BindBuffer, BindTexture, BindSampler,
     FilterLinear, WrapRepeat, SamplerDesc,
     BlendAlpha, CullBack, TriangleList,
     bufUniform, bufStorage, headlessGpuHost, gpuCreateBuffer, gpuUploadMesh,
     gpuCreateSamplerDesc, textureRawId, samplerRawId,
-    gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBufferAsWgBuf, gpuDispatchKernel,
-    gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh
+    gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBindGroup,
+    gpuBufferAsWgBuf, gpuDispatchKernel,
+    gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh,
+    gpuFrame, gpuRenderPass, gpuDraw
 }
 use three.texture.{packRgba8, texGenerate, tileValueNoise, tileFbm, gpuUploadTexImage}
 
@@ -145,6 +150,31 @@ def main(): Void = {
     });
     let texBindOk = textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32 && @(stats.textures) == 1;
     check("gpuUploadTexImage & SamplerDesc register mipmapped texture and aniso sampler", texBindOk);
+
+    // 7. Idiomatic Sidra API: `Lerp` concept, Vec2/Vec4 operators, `UniformBuf` |> pipeline, list `gpuBindGroup`, `gpuFrame`/`gpuRenderPass`
+    let v2 = lerp(vec2(0.0, 2.0), vec2(4.0, 6.0), 0.25) + vec2(1.0, 0.0);
+    let v4 = lerp(vec4(0.0, 0.0, 0.0, 0.0), vec4(2.0, 4.0, 6.0, 8.0), 0.5);
+    let ubuf = gpuUniformBuf(host, 24);
+    uniformReset(ubuf)
+        |> putMat4(mat4Identity())
+        |> putVec3(vec3(1.0, 2.0, 3.0), 4.0)
+        |> putVec4(5.0, 6.0, 7.0, 8.0)
+        |> flushUniforms(host);
+    let p2 = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineDefaults("declarative_pipe", "// wgsl"),
+        blend: BlendAlpha,
+        depthWrite: false,
+    });
+    let bg2 = gpuBindGroup(host, p2, 0, [BindBuffer(0, ubuf.buf), BindTexture(1, tid), BindSampler(2, sampId)]);
+    gpuFrame(host, () -> {
+        gpuRenderPass(host, 0.1, 0.1, 0.1, 1.0, () -> {
+            gpuDraw(host, p2, bg2, gpuMesh)
+        })
+    });
+    let sidraApiOk = approx(v2.x, 2.0, 1.0e-6) && approx(v2.y, 3.0, 1.0e-6)
+        && approx(v4.z, 3.0, 1.0e-6) && @(ubuf.cursor) == 24
+        && @(stats.framesSubmitted) == 2 && @(stats.drawCalls) == 2;
+    check("Lerp concept, UniformBuf |> pipeline, list gpuBindGroup & scoped gpuFrame/gpuRenderPass", sidraApiOk);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
