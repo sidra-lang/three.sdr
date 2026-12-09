@@ -8,7 +8,7 @@
 
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
-use std.math.{sin, cos, tanh}
+use std.math.{sin, cos, tanh, sqrt}
 use three.math.{Vec2, Vec3, vec2, vec3, len3, normalize3, clampF, lerp, pi, rayPlaneIntersect, rayAt}
 use three.camera.{
     OrbitCamera, orbitCameraNew, orbitSetAspect, orbitSetPreset, orbitDrag, orbitZoom,
@@ -306,11 +306,11 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         damping: 16.0,
         hemAzimuthOffset: 0.1426,
         drape: ClothDrape {
-            taperX: 1.03,
-            taperZ: 1.02,
-            hipSmoothX: 0.008,
-            hipSmoothZ: 0.008,
-            dropY: 0.004,
+            taperX: 1.0,
+            taperZ: 1.0,
+            hipSmoothX: 0.0,
+            hipSmoothZ: 0.0,
+            dropY: 0.0,
         },
     }, studioMesh.vertexBuf, studioRestBuf, studioMesh.vertexCount, bodyCollider);
 
@@ -441,16 +441,41 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 
         let skirtPinch = match @(st.grab) {
             GrabSkirt { world, target, pinned: _ } if (!clay) -> {
+                let cz = 0.005;
                 let raw = target - world;
                 let rd = len3(raw);
-                let maxLift = 0.135;
+                let maxLift = 0.145;
                 let d = if (rd > maxLift) (maxLift / rd) * raw else raw;
-                let goal = world + d;
+                let goal0 = world + d;
+                // Hinged-arc outward target guidance: lifting upward swings radially outward around the
+                // waistband hinge, and lateral drags glide cleanly outside the skirt/thigh cylinder!
+                let wDx = world.x;
+                let wDz = world.z - cz;
+                let rWorld = sqrt(wDx * wDx + wDz * wDz + 1.0e-8);
+                let hinge = vec3(wDx * 0.72, 0.742, cz + wDz * 0.72);
+                let restLen = len3(world - hinge);
+                let gy = clampF(goal0.y, 0.545, 0.748);
+                let liftY = if (gy > world.y) gy - world.y else 0.0;
+                let latDx = goal0.x - world.x;
+                let latDz = goal0.z - world.z;
+                let latDist = sqrt(latDx * latDx + latDz * latDz + 1.0e-8);
+                let gDx = goal0.x;
+                let gDz = goal0.z - cz;
+                let rGoal = sqrt(gDx * gDx + gDz * gDz + 1.0e-8);
+                let rMinOut = rWorld + 0.008 + liftY * 0.72 + latDist * 0.22;
+                let rFinal = if (rGoal < rMinOut) rMinOut else rGoal;
+                let ux = if (rGoal > 1.0e-4) gDx / rGoal else wDx / rWorld;
+                let uz = if (rGoal > 1.0e-4) gDz / rGoal else wDz / rWorld;
+                let guided0 = vec3(ux * rFinal, gy, cz + uz * rFinal);
+                let fromHinge = guided0 - hinge;
+                let hDist = len3(fromHinge);
+                let maxArc = restLen + 0.028;
+                let guided = if (hDist > maxArc && hDist > 1.0e-6) hinge + (maxArc / hDist) * fromHinge else guided0;
                 ClothPinch {
                     active: true,
                     grab: world,
-                    target: vec3(goal.x, clampF(goal.y, 0.56, 0.80), goal.z),
-                    radius: 0.042,
+                    target: guided,
+                    radius: 0.072,
                 }
             },
             _ -> clothPinchNone(),
@@ -663,8 +688,8 @@ def handleAction(host: GpuHost, action: String): Void = match @gState {
             st.grab <- match @(st.grab) {
                 GrabSkirt { world: _, target: _, pinned: true } -> GrabIdle,
                 _ -> GrabSkirt {
-                    world: vec3(0.116, 0.602, 0.090),
-                    target: vec3(0.205, 0.646, 0.116),
+                    world: vec3(0.102, 0.580, 0.075),
+                    target: vec3(0.158, 0.622, 0.108),
                     pinned: true,
                 },
             }

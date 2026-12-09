@@ -1,5 +1,6 @@
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use three.math.{Vec3, vec2, vec3, normalize3, lerp3}
+use std.math.{exp, sqrt}
+use three.math.{Vec3, vec2, vec3, normalize3, lerp3, clampF}
 use three.geometry.{MeshData, meshVertPos, meshVertNormal,
                     meshSetVert, meshRecomputeNormalsAndTangents, meshMerge}
 use surface_model.modelIntegers
@@ -7,6 +8,56 @@ use model_coefficients.{skirtControlRows, waistbandControlRows}
 
 pub def skirtColumns(): Int = 216
 pub def skirtRows(): Int = 24
+
+def smoothstepF(e0: Float, e1: Float, x: Float): Float = {
+    let t = clampF((x - e0) / (e1 - e0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Tailor raw skirt control surface into a heavy gravity-draped, ironed knife-pleat silhouette:
+///   - Strictly monotonic gentle A-line from waist -> hip -> hem (removes raw mid-hip bell bulge & lampshade flare).
+///   - Straight vertical back fall below glutes under wool weight + subtle diagonal thigh clearance at ±45 deg.
+///   - Sleek ~8.5mm flat-shingled ironed knife pleats (tucked underfold + flat outer blade, zero radial spikes).
+def tailorSkirtPoint(p: Vec3, col: Int, row: Int): Vec3 = {
+    let cz = 0.005;
+    let vFrac = intToFloat(row) / intToFloat(skirtRows());
+    let s = 1.0 - vFrac;
+    let w = smoothstepF(0.06, 0.94, s);
+    let dHip = (s - 0.56) / 0.25;
+    let hipPull = exp(-(dHip * dHip));
+    let sx = 1.0 - 0.118 * w - 0.012 * hipPull;
+    let sz = 1.0 - 0.145 * w - 0.014 * hipPull;
+    let dz0 = p.z - cz;
+    let backW = smoothstepF(0.0, 0.075, -dz0) * w;
+    let bx0 = p.x * sx;
+    let bz0 = dz0 * (sz - 0.036 * backW) + 0.002 * w;
+    // Subtle ±45 deg squircle relief over thigh curves (zero effect on front/back/side cardinal silhouette)
+    let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
+    let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
+    let diagBoost = 1.0 + 0.040 * diag * smoothstepF(0.15, 0.70, s);
+    let bx = bx0 * diagBoost;
+    let bz = bz0 * diagBoost;
+    let r = sqrt(bx * bx + bz * bz + 1.0e-8);
+    let k = col - (col / 12) * 12;
+    let rawRefine =
+        if (k == 0) -0.0004
+        else if (k == 1) -0.0018
+        else if (k == 2) -0.0006
+        else if (k == 3) 0.0032
+        else if (k == 4) 0.0036
+        else if (k == 5) 0.0014
+        else if (k == 6) -0.0003
+        else if (k == 7) -0.0005
+        else if (k == 8) -0.0004
+        else if (k == 9) -0.0002
+        else if (k == 10) 0.0
+        else -0.0001;
+    let pleatMask = 1.0 - smoothstepF(0.66, 0.90, vFrac);
+    let dr = rawRefine * pleatMask;
+    let rSafe = if (r > 0.01) r else 0.01;
+    let rScale = (r + dr) / rSafe;
+    vec3(bx * rScale, p.y - 0.022 * s, cz + bz * rScale)
+}
 
 def tri(indices: MutArray Int32, i: Int, a: Int, b: Int, c: Int): Void = {
     arraySet(indices, i, intToI32(a));
@@ -139,7 +190,8 @@ pub def buildStudio(body: MeshData): (MeshData, MeshData) = {
     let beltKnots = modelIntegers("0 2 4 6 7 8", 6);
     let skirt = modelIntegers(skirtControlRows(), 8 * skirtColumns() * 3);
     let belt = modelIntegers(waistbandControlRows(), 6 * skirtColumns() * 3);
-    let outer = grid(skirtColumns(), skirtRows(), (i, j) -> drapePoint(skirt, skirtKnots, i, j), 0.0, 1.0, true);
+    let outer = grid(skirtColumns(), skirtRows(),
+                     (i, j) -> tailorSkirtPoint(drapePoint(skirt, skirtKnots, i, j), i, j), 0.0, 1.0, true);
     let band = grid(skirtColumns(), 8, (i, j) -> drapePoint(belt, beltKnots, i, j), 0.85, 0.99, true);
     let floor = grid(1, 1, (i, j) -> vec3(intToFloat(i) * 7.0 - 3.5, 0.0, 3.5 - intToFloat(j) * 7.0),
                      0.0, 1.0, false);
@@ -149,6 +201,7 @@ pub def buildStudio(body: MeshData): (MeshData, MeshData) = {
     vecPush(parts, floor);
     vecPush(parts, waistCap(body));
     let proxy = grid(skirtColumns() / 6, skirtRows() / 3,
-                     (i, j) -> drapePoint(skirt, skirtKnots, i * 6, j * 3), 0.0, 1.0, true);
+                     (i, j) -> tailorSkirtPoint(drapePoint(skirt, skirtKnots, i * 6, j * 3), i * 6, j * 3),
+                     0.0, 1.0, true);
     (meshMerge(parts), proxy)
 }
