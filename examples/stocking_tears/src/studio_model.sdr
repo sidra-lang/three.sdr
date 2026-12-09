@@ -14,49 +14,133 @@ def smoothstepF(e0: Float, e1: Float, x: Float): Float = {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Tailor raw skirt control surface into a heavy gravity-draped, ironed knife-pleat silhouette:
-///   - Strictly monotonic gentle A-line from waist -> hip -> hem (removes raw mid-hip bell bulge & lampshade flare).
-///   - Straight vertical back fall below glutes under wool weight + subtle diagonal thigh clearance at ±45 deg.
-///   - Sleek ~8.5mm flat-shingled ironed knife pleats (tucked underfold + flat outer blade, zero radial spikes).
-def tailorSkirtPoint(p: Vec3, col: Int, row: Int): Vec3 = {
+/// Average across one full 12-column pleat window to extract the smooth underlying base oval
+/// seamlessly matching the waistband without raw sinusoidal radial waves.
+def smoothBasePoint(values: MutArray Int, rows: MutArray Int, col: Int, j: Int): Vec3 = {
+    let cols = skirtColumns();
+    let sx = cell 0.0;
+    let sy = cell 0.0;
+    let sz = cell 0.0;
+    let d = cell -6;
+    while (@d <= 5) {
+        let c0 = col + @d;
+        let c = if (c0 < 0) c0 + cols else if (c0 >= cols) c0 - cols else c0;
+        let q: Vec3 = drapePoint(values, rows, c, j);
+        sx <- @sx + q.x;
+        sy <- @sy + q.y;
+        sz <- @sz + q.z;
+        d <- @d + 1
+    };
+    vec3(@sx / 12.0, @sy / 12.0, @sz / 12.0)
+}
+
+/// True tangential Z-folded knife-pleat generator (18 pleats, 12 cols/pleat, ~1.78x real folded cloth):
+///   - `k = 0`: sharp outer knife crest (+3.8mm)
+///   - `k = 1..3`: tucked return leg folding BACKWARD in azimuth (-2.6, -5.2, -7.8 deg) inside the fold
+///   - `k = 4..5`: inner valley crease & rising underfold concealed behind the previous blade
+///   - `k = 6..11`: crisp flat pressed outer shingle panel stepping evenly forward to the next crest
+///   - Tailored monotonic heavy-wool A-line silhouette (zero lampshade flare, straight vertical back fall).
+def zFoldSkirtPoint(values: MutArray Int, rows: MutArray Int, col: Int, j: Int): Vec3 = {
+    let cols = skirtColumns();
     let cz = 0.005;
-    let vFrac = intToFloat(row) / intToFloat(skirtRows());
+    let vFrac = intToFloat(j) / intToFloat(skirtRows());
     let s = 1.0 - vFrac;
+    let pIdx = col / 12;
+    let k = col - pIdx * 12;
+
+    let zAng =
+        if (k == 0) 0.0
+        else if (k == 1) -2.6
+        else if (k == 2) -5.2
+        else if (k == 3) -7.8
+        else if (k == 4) -4.6
+        else if (k == 5) -1.2
+        else if (k == 6) 2.2
+        else if (k == 7) 5.6
+        else if (k == 8) 9.0
+        else if (k == 9) 12.4
+        else if (k == 10) 15.6
+        else 17.8;
+
+    let zRad =
+        if (k == 0) 0.0038
+        else if (k == 1) 0.0016
+        else if (k == 2) -0.0010
+        else if (k == 3) -0.0034
+        else if (k == 4) -0.0033
+        else if (k == 5) -0.0025
+        else if (k == 6) -0.0014
+        else if (k == 7) -0.0003
+        else if (k == 8) 0.0008
+        else if (k == 9) 0.0019
+        else if (k == 10) 0.0029
+        else 0.0034;
+
+    // Fold starts crisp right below the stitched upper-hip yoke (seamless at vFrac = 1.0)
+    let foldW = 1.0 - smoothstepF(0.72, 0.92, vFrac);
+    let uFlat = (intToFloat(k) / 12.0) * 20.0;
+    let targetDeg = uFlat * (1.0 - foldW) + zAng * foldW;
+    let rawColF = intToFloat(pIdx * 12) + (targetDeg / 20.0) * 12.0;
+    let colsF = intToFloat(cols);
+    let wrappedF = if (rawColF < 0.0) rawColF + colsF else if (rawColF >= colsF) rawColF - colsF else rawColF;
+    let c0 = floatToInt(wrappedF);
+    let c0Safe = if (c0 >= cols) 0 else if (c0 < 0) c0 + cols else c0;
+    let c1Safe = if (c0Safe + 1 >= cols) 0 else c0Safe + 1;
+    let frac = clampF(wrappedF - intToFloat(c0Safe), 0.0, 1.0);
+
+    let b0 = smoothBasePoint(values, rows, c0Safe, j);
+    let b1 = smoothBasePoint(values, rows, c1Safe, j);
+    let sm = lerp3(b0, b1, frac);
+    let rawP: Vec3 = drapePoint(values, rows, col, j);
+    let baseP = lerp3(rawP, sm, foldW);
+
+    // Tailored heavy-wool monotonic A-line silhouette + straight back drop + subtle ±45 deg thigh relief
     let w = smoothstepF(0.06, 0.94, s);
     let dHip = (s - 0.56) / 0.25;
     let hipPull = exp(-(dHip * dHip));
-    let sx = 1.0 - 0.118 * w - 0.012 * hipPull;
-    let sz = 1.0 - 0.145 * w - 0.014 * hipPull;
-    let dz0 = p.z - cz;
+    let sx = 1.0 - 0.112 * w - 0.008 * hipPull;
+    let sz = 1.0 - 0.138 * w - 0.010 * hipPull;
+    let dz0 = baseP.z - cz;
     let backW = smoothstepF(0.0, 0.075, -dz0) * w;
-    let bx0 = p.x * sx;
-    let bz0 = dz0 * (sz - 0.036 * backW) + 0.002 * w;
-    // Subtle ±45 deg squircle relief over thigh curves (zero effect on front/back/side cardinal silhouette)
+    let bx0 = baseP.x * sx;
+    let bz0 = dz0 * (sz - 0.034 * backW) + 0.002 * w;
     let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
     let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
-    let diagBoost = 1.0 + 0.040 * diag * smoothstepF(0.15, 0.70, s);
+    let diagBoost = 1.0 + 0.044 * diag * smoothstepF(0.15, 0.70, s);
     let bx = bx0 * diagBoost;
     let bz = bz0 * diagBoost;
     let r = sqrt(bx * bx + bz * bz + 1.0e-8);
-    let k = col - (col / 12) * 12;
-    let rawRefine =
-        if (k == 0) -0.0004
-        else if (k == 1) -0.0018
-        else if (k == 2) -0.0006
-        else if (k == 3) 0.0032
-        else if (k == 4) 0.0036
-        else if (k == 5) 0.0014
-        else if (k == 6) -0.0003
-        else if (k == 7) -0.0005
-        else if (k == 8) -0.0004
-        else if (k == 9) -0.0002
-        else if (k == 10) 0.0
-        else -0.0001;
-    let pleatMask = 1.0 - smoothstepF(0.66, 0.90, vFrac);
-    let dr = rawRefine * pleatMask;
+
+    let dr = zRad * foldW;
     let rSafe = if (r > 0.01) r else 0.01;
     let rScale = (r + dr) / rSafe;
-    vec3(bx * rScale, p.y - 0.022 * s, cz + bz * rScale)
+    vec3(bx * rScale, baseP.y - 0.022 * s, cz + bz * rScale)
+}
+
+/// Smooth outer envelope point for raycasting proxy (1:1 silhouette match without Z-fold self-overlap).
+def skirtProxyPoint(values: MutArray Int, rows: MutArray Int, col: Int, j: Int): Vec3 = {
+    let cz = 0.005;
+    let vFrac = intToFloat(j) / intToFloat(skirtRows());
+    let s = 1.0 - vFrac;
+    let baseP = smoothBasePoint(values, rows, col, j);
+    let w = smoothstepF(0.06, 0.94, s);
+    let dHip = (s - 0.56) / 0.25;
+    let hipPull = exp(-(dHip * dHip));
+    let sx = 1.0 - 0.112 * w - 0.008 * hipPull;
+    let sz = 1.0 - 0.138 * w - 0.010 * hipPull;
+    let dz0 = baseP.z - cz;
+    let backW = smoothstepF(0.0, 0.075, -dz0) * w;
+    let bx0 = baseP.x * sx;
+    let bz0 = dz0 * (sz - 0.034 * backW) + 0.002 * w;
+    let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
+    let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
+    let diagBoost = 1.0 + 0.044 * diag * smoothstepF(0.15, 0.70, s);
+    let bx = bx0 * diagBoost;
+    let bz = bz0 * diagBoost;
+    let r = sqrt(bx * bx + bz * bz + 1.0e-8);
+    let rSafe = if (r > 0.01) r else 0.01;
+    let rScale = (r + 0.0030 * (1.0 - smoothstepF(0.72, 0.92, vFrac))) / rSafe;
+    vec3(bx * rScale, baseP.y - 0.022 * s, cz + bz * rScale)
 }
 
 def tri(indices: MutArray Int32, i: Int, a: Int, b: Int, c: Int): Void = {
@@ -191,7 +275,7 @@ pub def buildStudio(body: MeshData): (MeshData, MeshData) = {
     let skirt = modelIntegers(skirtControlRows(), 8 * skirtColumns() * 3);
     let belt = modelIntegers(waistbandControlRows(), 6 * skirtColumns() * 3);
     let outer = grid(skirtColumns(), skirtRows(),
-                     (i, j) -> tailorSkirtPoint(drapePoint(skirt, skirtKnots, i, j), i, j), 0.0, 1.0, true);
+                     (i, j) -> zFoldSkirtPoint(skirt, skirtKnots, i, j), 0.0, 1.0, true);
     let band = grid(skirtColumns(), 8, (i, j) -> drapePoint(belt, beltKnots, i, j), 0.85, 0.99, true);
     let floor = grid(1, 1, (i, j) -> vec3(intToFloat(i) * 7.0 - 3.5, 0.0, 3.5 - intToFloat(j) * 7.0),
                      0.0, 1.0, false);
@@ -201,7 +285,7 @@ pub def buildStudio(body: MeshData): (MeshData, MeshData) = {
     vecPush(parts, floor);
     vecPush(parts, waistCap(body));
     let proxy = grid(skirtColumns() / 6, skirtRows() / 3,
-                     (i, j) -> tailorSkirtPoint(drapePoint(skirt, skirtKnots, i * 6, j * 3), i * 6, j * 3),
+                     (i, j) -> skirtProxyPoint(skirt, skirtKnots, i * 6, j * 3),
                      0.0, 1.0, true);
     (meshMerge(parts), proxy)
 }
