@@ -20,8 +20,9 @@ struct FrameUniforms {
 
 fn sq(x: f32) -> f32 { return x * x; }
 
-const PELVIS_DROP: f32 = 0.034;
+const PELVIS_DROP: f32 = 0.079;
 const CLAY_WAIST_Y: f32 = 0.912 - PELVIS_DROP;
+const GARMENT_WAIST_Y: f32 = 0.896 - PELVIS_DROP;
 
 fn clayColor(N: vec3<f32>, camera: vec3<f32>, waist: f32) -> vec4<f32> {
   let view = normalize(vec3<f32>(camera.x, 0.0, camera.z));
@@ -105,7 +106,7 @@ fn sampleTearField(uv: vec2<f32>, legId: f32, tw: f32, th: f32) -> vec2<f32> {
 /// Real-time GPU azimuthal skirt-hem contact shadow sampler (reads `hemBuf` from `three.cloth`).
 def hemShadowWgsl(): String = "
 fn sampleSkirtHemLight(p: vec3<f32>) -> f32 {
-  let radial = vec2<f32>(p.x, p.z - 0.0132);
+  let radial = vec2<f32>(p.x, p.z - 0.022);
   let az = atan2(radial.x, radial.y);
   let u = fract(az / 6.2831853);
   let fBin = u * 192.0 - 0.5;
@@ -203,6 +204,8 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     let navel = 0.063 * exp(-sq(p.x / 0.0041) - sq((p.y - 0.857) / 0.0046)) * smoothstep(0.32, 0.82, normal.z);
     return vec4<f32>(color.rgb + vec3<f32>(bevel - cuff - innerRelief - navel - waistband), 1.0);
   }
+  // The fitted abdomen panel supplies the surface above the waistband.
+  if (inp.worldPos.y > GARMENT_WAIST_Y) { discard; }
 
   let legId = inp.liftAndLeg.y;
   let lift = inp.liftAndLeg.x;
@@ -353,6 +356,7 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let knitUv = inp.uv * vec2<f32>(36.0, 62.0);
   let knitSample = textureSample(knitTex, texSampler, knitUv);
   let knitFine = textureSample(knitTex, texSampler, knitUv * 1.85 + vec2<f32>(0.13, 0.27));
+  if (inp.worldPos.y > GARMENT_WAIST_Y) { discard; }
 
   let tw = u.extra.x;
   let th = u.extra.y;
@@ -629,11 +633,11 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   // Cropped lower abdomen & sculpted navel (encoded with uv.y >= 1.5)
   if (inp.uv.y > 1.5) {
-    let navelY = 0.9626;
+    let navelY = 0.940;
     let waistY = inp.worldPos.y + PELVIS_DROP;
     let nr = length(vec2<f32>(inp.worldPos.x / 0.0064, (waistY - navelY) / 0.014));
     let navelAO = 1.0 - 0.36 * exp(-nr * nr * 1.5) * smoothstep(0.2, 0.8, N.z);
-    let waistAO = mix(0.76, 1.0, smoothstep(0.921, 0.948, waistY));
+    let waistAO = mix(0.76, 1.0, smoothstep(0.902, 0.927, waistY));
     let perf = (skinMicro.b - 0.5) * 0.03;
     let albedo = vec3<f32>(0.975, 0.705, 0.642) + vec3<f32>(perf, -perf * 0.6, -perf * 0.4);
     let ndl = dot(N, L);
