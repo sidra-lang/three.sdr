@@ -87,7 +87,101 @@ export class ThreeWebGpuHost {
 
     this.encoder = null;
     this.pass = null;
+    this.assetInts = null;
+    this.assetMeta = null;
+    this.assetProxyVerts = null;
+    this.assetProxyIdx = null;
+    this.assetPoseMeta = null;
+    this.assetPoseProxyPos = null;
+    this.assetStudioVerts = null;
+    this.assetStudioIdx = null;
     this.ensureTargets();
+  }
+
+  uploadBufferRaw(typedArray, usage) {
+    const byteLen = Math.max(16, Math.ceil(typedArray.byteLength / 4) * 4);
+    const buf = this.device.createBuffer({
+      size: byteLen,
+      usage: usage | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(buf, 0, typedArray);
+    const id = this.allocId();
+    this.buffers.set(id, buf);
+    return id;
+  }
+
+  async loadAssetPack(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Failed to fetch asset pack ${url}: HTTP ${res.status}`);
+    const ab = await res.arrayBuffer();
+    const dv = new DataView(ab);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== "S3M1" && magic !== "S3M2") throw new Error(`Invalid asset pack magic: ${magic}`);
+
+    const skinV   = dv.getUint32(4, true);
+    const skinI   = dv.getUint32(8, true);
+    const stockV  = dv.getUint32(12, true);
+    const stockI  = dv.getUint32(16, true);
+    const studioV = dv.getUint32(20, true);
+    const studioI = dv.getUint32(24, true);
+    const proxyV  = dv.getUint32(28, true);
+    const proxyI  = dv.getUint32(32, true);
+
+    const isV2 = magic === "S3M2";
+    const poseCount = isV2 ? dv.getUint32(36, true) : 0;
+    const meta = new Float32Array(7);
+    if (isV2) {
+      for (let i = 0; i < 3; i++) meta[i] = dv.getFloat32(52 + i * 4, true);
+    } else {
+      for (let i = 0; i < 7; i++) meta[i] = dv.getFloat32(36 + i * 4, true);
+    }
+
+    let off = 64;
+    const takeF32 = (n) => { const a = new Float32Array(ab, off, n); off += n * 4; return a; };
+    const takeU32 = (n) => { const a = new Uint32Array(ab, off, n); off += n * 4; return a; };
+    const takeI32 = (n) => { const a = new Int32Array(ab, off, n); off += n * 4; return a; };
+
+    const skinVerts   = takeF32(skinV * 12);
+    const skinIdx     = takeU32(skinI);
+    const stockVerts  = takeF32(stockV * 12);
+    const stockIdx    = takeU32(stockI);
+    const stockNbrs   = takeI32(stockV * 4);
+    const studioVerts = takeF32(studioV * 12);
+    const studioIdx   = takeU32(studioI);
+    const proxyVerts  = takeF32(proxyV * 6);
+    const proxyIdx    = takeU32(proxyI);
+
+    const skinVB   = this.uploadBufferRaw(skinVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
+    const skinIB   = this.uploadBufferRaw(skinIdx, GPUBufferUsage.INDEX);
+    const stockVB  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
+    const stockIB  = this.uploadBufferRaw(stockIdx, GPUBufferUsage.INDEX);
+    const restBuf  = this.uploadBufferRaw(stockVerts, GPUBufferUsage.STORAGE);
+    const nbrsBuf  = this.uploadBufferRaw(stockNbrs, GPUBufferUsage.STORAGE);
+    const studioVB = this.uploadBufferRaw(studioVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE);
+    const studioIB = this.uploadBufferRaw(studioIdx, GPUBufferUsage.INDEX);
+    const studioRestBuf = this.uploadBufferRaw(studioVerts, GPUBufferUsage.STORAGE);
+
+    let poseSkinBuf = -1;
+    let poseStockBuf = -1;
+    if (isV2 && poseCount > 0) {
+      this.assetPoseMeta = takeF32(poseCount * 8);
+      const poseSkinPN   = takeF32(poseCount * skinV * 6);
+      const poseStockPN  = takeF32(poseCount * stockV * 6);
+      this.assetPoseProxyPos = takeF32(poseCount * proxyV * 3);
+      poseSkinBuf  = this.uploadBufferRaw(poseSkinPN, GPUBufferUsage.STORAGE);
+      poseStockBuf = this.uploadBufferRaw(poseStockPN, GPUBufferUsage.STORAGE);
+    }
+
+    this.assetInts = new Int32Array([
+      skinVB, skinIB, stockVB, stockIB, restBuf, nbrsBuf, studioVB, studioIB,
+      skinV, skinI, stockV, stockI, studioV, studioI, proxyV, proxyI,
+      poseCount, poseSkinBuf, poseStockBuf, studioRestBuf,
+    ]);
+    this.assetMeta = meta;
+    this.assetProxyVerts = proxyVerts;
+    this.assetProxyIdx = proxyIdx;
+    this.assetStudioVerts = studioVerts;
+    this.assetStudioIdx = studioIdx;
   }
 
   ensureTargets() {
@@ -143,29 +237,82 @@ export class ThreeWebGpuHost {
         self.device.queue.writeBuffer(buf, byteOffset | 0, view);
       },
 
-      three_host_create_texture_2d(width, height, fmtCode, isStorage) {
+      three_host_create_texture_2d(width, height, fmtCode, flags) {
+        const w = Math.max(1, width | 0);
+        const h = Math.max(1, height | 0);
         const fmt = TEX_FORMATS[fmtCode | 0] || "rgba8unorm";
+        const f = flags | 0;
+        const isStorage = (f & 1) !== 0;
+        const mipmapped = (f & 2) !== 0;
+        const mipLevelCount = mipmapped ? (Math.floor(Math.log2(Math.max(w, h))) + 1) : 1;
         let usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
         if (isStorage) usage |= GPUTextureUsage.STORAGE_BINDING;
         const tex = self.device.createTexture({
-          size: [Math.max(1, width | 0), Math.max(1, height | 0)],
+          size: [w, h],
+          mipLevelCount,
           format: fmt,
           usage,
         });
         const id = self.allocId();
-        self.textures.set(id, { tex, view: tex.createView() });
+        self.textures.set(id, { tex, view: tex.createView(), width: w, height: h, mipLevelCount });
         return id;
       },
 
-      three_host_create_sampler(linear, repeat) {
+      three_host_write_texture_rgba8(id, width, height, pixelsI32) {
+        const entry = self.textures.get(id | 0);
+        if (!entry) return;
+        const w0 = Math.max(1, width | 0);
+        const h0 = Math.max(1, height | 0);
+        const srcI32 = pixelsI32 instanceof Int32Array ? pixelsI32 : new Int32Array(pixelsI32);
+        let curW = w0;
+        let curH = h0;
+        let cur = new Uint8Array(srcI32.buffer, srcI32.byteOffset, w0 * h0 * 4);
+        for (let level = 0; level < entry.mipLevelCount; level++) {
+          self.device.queue.writeTexture(
+            { texture: entry.tex, mipLevel: level },
+            cur,
+            { bytesPerRow: curW * 4, rowsPerImage: curH },
+            [curW, curH]
+          );
+          if (level + 1 >= entry.mipLevelCount) break;
+          const nw = Math.max(1, curW >> 1);
+          const nh = Math.max(1, curH >> 1);
+          const next = new Uint8Array(nw * nh * 4);
+          for (let y = 0; y < nh; y++) {
+            const sy0 = (y * 2) % curH;
+            const sy1 = (sy0 + 1) % curH;
+            for (let x = 0; x < nw; x++) {
+              const sx0 = (x * 2) % curW;
+              const sx1 = (sx0 + 1) % curW;
+              const i00 = (sy0 * curW + sx0) * 4;
+              const i10 = (sy0 * curW + sx1) * 4;
+              const i01 = (sy1 * curW + sx0) * 4;
+              const i11 = (sy1 * curW + sx1) * 4;
+              const d = (y * nw + x) * 4;
+              next[d + 0] = (cur[i00 + 0] + cur[i10 + 0] + cur[i01 + 0] + cur[i11 + 0] + 2) >> 2;
+              next[d + 1] = (cur[i00 + 1] + cur[i10 + 1] + cur[i01 + 1] + cur[i11 + 1] + 2) >> 2;
+              next[d + 2] = (cur[i00 + 2] + cur[i10 + 2] + cur[i01 + 2] + cur[i11 + 2] + 2) >> 2;
+              next[d + 3] = (cur[i00 + 3] + cur[i10 + 3] + cur[i01 + 3] + cur[i11 + 3] + 2) >> 2;
+            }
+          }
+          cur = next;
+          curW = nw;
+          curH = nh;
+        }
+      },
+
+      three_host_create_sampler(linearOrAniso, repeat) {
         const mode = repeat ? "repeat" : "clamp-to-edge";
-        const filter = linear ? "linear" : "nearest";
+        const lv = linearOrAniso | 0;
+        const filter = lv > 0 ? "linear" : "nearest";
+        const maxAnisotropy = lv > 1 ? Math.min(16, lv) : 1;
         const smp = self.device.createSampler({
           magFilter: filter,
           minFilter: filter,
           mipmapFilter: filter,
           addressModeU: mode,
           addressModeV: mode,
+          maxAnisotropy,
         });
         const id = self.allocId();
         self.samplers.set(id, smp);
@@ -413,6 +560,31 @@ export class ThreeWebGpuHost {
       three_host_set_ui_state(json) {
         if (self.onUiState) self.onUiState(json);
       },
+
+      three_host_asset_int(slot) {
+        if (!self.assetInts) return -1;
+        const idx = slot | 0;
+        return idx >= 0 && idx < self.assetInts.length ? self.assetInts[idx] : -1;
+      },
+
+      three_host_asset_f32(section, index) {
+        const s = section | 0;
+        const i = index | 0;
+        if (s === 0 && self.assetMeta && i >= 0 && i < self.assetMeta.length) return self.assetMeta[i];
+        if (s === 1 && self.assetProxyVerts && i >= 0 && i < self.assetProxyVerts.length) return self.assetProxyVerts[i];
+        if (s === 2 && self.assetPoseMeta && i >= 0 && i < self.assetPoseMeta.length) return self.assetPoseMeta[i];
+        if (s === 3 && self.assetPoseProxyPos && i >= 0 && i < self.assetPoseProxyPos.length) return self.assetPoseProxyPos[i];
+        if (s === 4 && self.assetStudioVerts && i >= 0 && i < self.assetStudioVerts.length) return self.assetStudioVerts[i];
+        return 0.0;
+      },
+
+      three_host_asset_i32(section, index) {
+        const s = section | 0;
+        const i = index | 0;
+        if (s === 0 && self.assetProxyIdx && i >= 0 && i < self.assetProxyIdx.length) return self.assetProxyIdx[i] | 0;
+        if (s === 1 && self.assetStudioIdx && i >= 0 && i < self.assetStudioIdx.length) return self.assetStudioIdx[i] | 0;
+        return 0;
+      },
     };
   }
 }
@@ -421,7 +593,7 @@ export class ThreeWebGpuHost {
  * Mount a compiled Sidra `three.sdr` WasmGC module onto a `<canvas>` using WebGPU.
  * @param {{ canvas: HTMLCanvasElement, wasmModuleUrl: string, onUiState?: (s: string) => void }} opts
  */
-export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null }) {
+export async function mountThreeWebGpu({ canvas, wasmModuleUrl, assetPackUrl = null, onUiState = null }) {
   if (!navigator.gpu) {
     throw new Error("WebGPU is not available in this browser. Please use Chrome/Edge/Safari/Firefox with WebGPU enabled.");
   }
@@ -433,6 +605,9 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   context.configure({ device, format, alphaMode: "premultiplied" });
 
   const host = new ThreeWebGpuHost(device, context, format, canvas, onUiState);
+  if (assetPackUrl) {
+    await host.loadAssetPack(assetPackUrl);
+  }
   const glue = await import(wasmModuleUrl);
   const inst = await glue.instantiate(undefined, { env: host.makeEnvImports() });
   // Prefer companion `.mjs` wrappers (they marshal JS Strings & TypedArrays for WasmGC!)
@@ -469,25 +644,103 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   api.three_init(initW, initH);
 
   window.addEventListener("resize", resize);
+  canvas.style.touchAction = "none";
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  // Prevent Safari iOS pinch-zoom / page bounce on the 3D viewport
+  canvas.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
+  canvas.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
 
   const localPos = (e) => {
     const r = canvas.getBoundingClientRect();
     return [e.clientX - r.left, e.clientY - r.top];
   };
+
+  // Multi-touch aware thin pointer router:
+  // - 1 finger / mouse: direct down/move/up (pull stocking or orbit background)
+  // - 2 fingers: smoothly release any single-finger pull, then pinch-to-zoom + 2-finger orbit
+  const activePointers = new Map();
+  let primaryPointerId = null;
+  let twoFingerMode = false;
+  let lastPinchDist = 0;
+  let lastMidX = 0;
+  let lastMidY = 0;
+
+  const twoFingerMetrics = () => {
+    const pts = Array.from(activePointers.values());
+    const a = pts[0], b = pts[1];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    return {
+      dist: Math.hypot(dx, dy),
+      mx: (a.x + b.x) * 0.5,
+      my: (a.y + b.y) * 0.5,
+    };
+  };
+
   canvas.addEventListener("pointerdown", (e) => {
-    canvas.setPointerCapture(e.pointerId);
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     const [x, y] = localPos(e);
-    api.three_pointer_down?.(x, y, e.button | 0);
+    activePointers.set(e.pointerId, { x, y, button: e.button | 0 });
+
+    if (activePointers.size === 1) {
+      primaryPointerId = e.pointerId;
+      twoFingerMode = false;
+      api.three_pointer_down?.(x, y, e.button | 0);
+    } else if (activePointers.size === 2) {
+      // Cancel single-finger pull before entering 2-finger pinch/orbit gesture
+      if (primaryPointerId !== null) {
+        api.three_pointer_up?.(x, y, 0);
+        primaryPointerId = null;
+      }
+      twoFingerMode = true;
+      const m = twoFingerMetrics();
+      lastPinchDist = m.dist;
+      lastMidX = m.mx;
+      lastMidY = m.my;
+      // Start right-button orbit anchor at midpoint
+      api.three_pointer_down?.(m.mx, m.my, 2);
+    }
   });
+
   canvas.addEventListener("pointermove", (e) => {
     const [x, y] = localPos(e);
-    api.three_pointer_move?.(x, y, e.buttons | 0);
+    if (activePointers.has(e.pointerId)) {
+      activePointers.get(e.pointerId).x = x;
+      activePointers.get(e.pointerId).y = y;
+    }
+    if (twoFingerMode && activePointers.size >= 2) {
+      const m = twoFingerMetrics();
+      const dd = m.dist - lastPinchDist;
+      lastPinchDist = m.dist;
+      if (Math.abs(dd) > 0.3) {
+        // Pinch out -> zoom in (negative wheel delta)
+        api.three_wheel?.(-dd * 3.2);
+      }
+      api.three_pointer_move?.(m.mx, m.my, 2);
+      lastMidX = m.mx;
+      lastMidY = m.my;
+    } else if (!twoFingerMode && (e.pointerId === primaryPointerId || activePointers.size === 0)) {
+      api.three_pointer_move?.(x, y, e.buttons | 0);
+    }
   });
-  canvas.addEventListener("pointerup", (e) => {
+
+  const endPointer = (e) => {
     const [x, y] = localPos(e);
-    api.three_pointer_up?.(x, y, e.button | 0);
-  });
+    const wasTracked = activePointers.delete(e.pointerId);
+    if (!wasTracked) return;
+    if (twoFingerMode) {
+      if (activePointers.size < 2) {
+        api.three_pointer_up?.(lastMidX, lastMidY, 2);
+        twoFingerMode = false;
+        primaryPointerId = null;
+      }
+    } else if (e.pointerId === primaryPointerId) {
+      api.three_pointer_up?.(x, y, e.button | 0);
+      primaryPointerId = null;
+    }
+  };
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", endPointer);
+
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     api.three_wheel?.(e.deltaY);

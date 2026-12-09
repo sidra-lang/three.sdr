@@ -1,0 +1,90 @@
+// Domain Procedural Textile Maps for the Stocking Tears Showcase (`materials`).
+//
+// Built on `three.texture` generic combinators (`texGenerate`, `tileValueNoise`, `tileFbm`).
+
+use std.math.{sin, cos, exp, floor, abs}
+use three.math.{Vec4, vec4, clampF, pi}
+use three.texture.{TexImage, texGenerate, tileValueNoise, tileFbm}
+
+/// Tailored heavy brushed wool serge / flannel tile:
+///   - `R`: woven yarn tonal slub & multi-ply heather variation (readable wool texture!)
+///   - `G`: micro-weave + brushed fiber elevation for tangent normal perturbation
+///   - `B`: raised pale grazing wool fuzz / nap tips (Charlie velvet sheen mask)
+///   - `A`: crisp 2/2 diagonal school-skirt serge twill weave
+pub def texWoolFlannel(size: Int): TexImage = {
+    let tau = 2.0 * pi();
+    texGenerate(size, size, (u, v) -> {
+        let yarnSlubV = tileFbm(u, v, 8, 24, 19);
+        let yarnSlubU = tileFbm(u, v, 24, 8, 43);
+        let fiberGrain = tileFbm(u, v, 16, 16, 73);
+        let microFuzz = tileValueNoise(u, v, 48, 48, 131);
+
+        // Authentic 2/2 diagonal worsted wool serge twill with subtle hand-woven organic wobble
+        let wobble = (fiberGrain - 0.5) * 0.85;
+        let diag = (u * 14.0 + v * 14.0);
+        let twillWave = 0.5 + 0.5 * sin(diag * tau + wobble);
+        let warp = 0.5 + 0.5 * sin(u * 28.0 * tau + (yarnSlubV - 0.5) * 0.6);
+        let weft = 0.5 + 0.5 * sin(v * 28.0 * tau + (yarnSlubU - 0.5) * 0.6);
+        let twill = clampF(twillWave * 0.58 + (warp * 0.52 + weft * 0.48) * 0.42, 0.0, 1.0);
+
+        // Multi-ply wool yarn tonal variation (subtle organic weave slub, never camo blotches!)
+        let marl = clampF(yarnSlubV * 0.42 + yarnSlubU * 0.34 + microFuzz * 0.24, 0.0, 1.0);
+        // Tactile weave + brushed wool relief height for tangent-space normal bumps
+        let height = clampF(twill * 0.56 + yarnSlubV * 0.22 + microFuzz * 0.22, 0.0, 1.0);
+        // Raised surface fuzz fibers catching grazing light (velvety wool halo!)
+        let rawNap = (microFuzz * 0.55 + fiberGrain * 0.45) - 0.42;
+        let nap = clampF(rawNap * 2.1, 0.0, 1.0);
+
+        vec4(marl, height, nap, twill)
+    })
+}
+
+/// 20D sheer nylon interlock knit tile:
+///   - `R`: yarn loop coverage with open micro-pores
+///   - `G`: vertical wale rib phase
+///   - `B`: course loop height
+///   - `A`: fine organic yarn slub
+pub def texNylonKnit(size: Int): TexImage = {
+    let tau = 2.0 * pi();
+    texGenerate(size, size, (u, v) -> {
+        let wales = 8.0;
+        let courses = 12.0;
+        let fx = u * wales;
+        let fy = v * courses;
+        let cx = fx - floor(fx);
+        let cy = fy - floor(fy);
+
+        let needle = abs(cx - 0.5);
+        let yarnPath = 0.11 + 0.26 * sin(cy * pi());
+        let dStrand = abs(needle - yarnPath);
+        let loopStrand = exp(-((dStrand / 0.105) * (dStrand / 0.105)));
+
+        let sinkerY = if (cy < 0.5) cy else 1.0 - cy;
+        let sinker = exp(-((sinkerY / 0.14) * (sinkerY / 0.14))) * exp(-(((needle - 0.42) / 0.14) * ((needle - 0.42) / 0.14)));
+
+        let coverage = clampF(loopStrand * 0.92 + sinker * 0.58, 0.0, 1.0);
+        let waleRib = 0.5 + 0.5 * cos(fx * tau + 0.22 * sin(fy * tau));
+        let courseH = clampF(loopStrand * (0.45 + 0.55 * sin(cy * pi())), 0.0, 1.0);
+        let slub = tileFbm(u, v, 4, 24, 97);
+
+        vec4(coverage, waleRib, courseH, slub)
+    })
+}
+
+/// Seamless dermal micro-grain tile:
+///   - `R/G`: tangent normal slope centered at 0.5
+///   - `B`: subtle organic perfusion warmth
+///   - `A`: micro-roughness
+pub def texSkinMicroGrain(size: Int): TexImage = {
+    let eps = 1.0 / intToFloat(if (size < 4) 4 else size);
+    texGenerate(size, size, (u, v) -> {
+        let hC = tileFbm(u, v, 12, 12, 211) * 0.60 + tileValueNoise(u, v, 48, 48, 241) * 0.40;
+        let hR = tileFbm(u + eps, v, 12, 12, 211) * 0.60 + tileValueNoise(u + eps, v, 48, 48, 241) * 0.40;
+        let hU = tileFbm(u, v + eps, 12, 12, 211) * 0.60 + tileValueNoise(u, v + eps, 48, 48, 241) * 0.40;
+        let sx = clampF(0.5 + (hR - hC) * 2.4, 0.0, 1.0);
+        let sy = clampF(0.5 + (hU - hC) * 2.4, 0.0, 1.0);
+        let perfusion = tileFbm(u, v, 6, 6, 277);
+        let rough = clampF(0.35 + hC * 0.35, 0.0, 1.0);
+        vec4(sx, sy, perfusion, rough)
+    })
+}

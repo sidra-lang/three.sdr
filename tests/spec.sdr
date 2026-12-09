@@ -14,11 +14,15 @@ use three.math.{
 use three.camera.{orbitCameraNew, orbitStep, orbitSetPreset, cameraPosition, cameraScreenRay}
 use three.geometry.{meshSphere, meshPlane, meshParseObj, meshRaycast, meshVertNormal}
 use three.gpu.{
-    RenderPipelineDesc, BindEntry, BindBuffer, BlendAlpha, CullBack, TriangleList,
+    RenderPipelineDesc, BindEntry, BindBuffer, BindTexture, BindSampler,
+    FilterLinear, WrapRepeat, SamplerDesc,
+    BlendAlpha, CullBack, TriangleList,
     bufUniform, bufStorage, headlessGpuHost, gpuCreateBuffer, gpuUploadMesh,
+    gpuCreateSamplerDesc, textureRawId, samplerRawId,
     gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBufferAsWgBuf, gpuDispatchKernel,
     gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh
 }
+use three.texture.{packRgba8, texGenerate, tileValueNoise, tileFbm, gpuUploadTexImage}
 
 def gFailed: Cell Int = cell 0
 
@@ -118,6 +122,29 @@ def main(): Void = {
         && @(stats.framesSubmitted) == 1
         && strContains(kCloth.wgsl, "@compute @workgroup_size(64, 1, 1)");
     check("L0+L1 GpuHost + zero-copy kernel.webgpu Compute-to-Render pipeline", interopOk);
+
+    // 6. Generic Pure-Sidra Procedural Texture Combinators (`three.texture`) + SamplerDesc Upload
+    let procImg = texGenerate(32, 32, (u, v) -> {
+        let f = tileFbm(u, v, 4, 4, 17);
+        let n = tileValueNoise(u, v, 8, 8, 53);
+        vec4(f, n, 0.5, 1.0)
+    });
+    let packed = packRgba8(1.0, 0.5, 0.0, 1.0);
+    // Verify exact integer-periodic continuity across tile boundary u=0 vs u=1 and v=0 vs v=1
+    let seamU = approx(tileFbm(0.0, 0.37, 4, 4, 17), tileFbm(1.0, 0.37, 4, 4, 17), 1.0e-6);
+    let seamV = approx(tileFbm(0.61, 0.0, 4, 4, 17), tileFbm(0.61, 1.0, 4, 4, 17), 1.0e-6);
+    let texOk = procImg.width == 32 && procImg.height == 32 && arrayLen(procImg.pixels) == 1024
+        && packed != 0i32 && seamU && seamV;
+    check("three.texture generic texGenerate & integer-periodic tileFbm seam continuity", texOk);
+
+    let tid = gpuUploadTexImage(host, procImg, true);
+    let sampId = gpuCreateSamplerDesc(host, SamplerDesc {
+        filter: FilterLinear,
+        wrap: WrapRepeat,
+        anisotropy: 8,
+    });
+    let texBindOk = textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32 && @(stats.textures) == 1;
+    check("gpuUploadTexImage & SamplerDesc register mipmapped texture and aniso sampler", texBindOk);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

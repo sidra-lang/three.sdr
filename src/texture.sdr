@@ -1,0 +1,104 @@
+// Pure-Sidra Generic Seamless Procedural Texture Synthesis (`three.texture`).
+//
+// Zero FFI: provides composable procedural RGBA8 texture synthesis primitives
+// (`TexImage`, `packRgba8`, higher-order `texGenerate`, seamless integer-periodic
+// `tileValueNoise` / `tileFbm`, and `gpuUploadTexImage`) for any `three.sdr` app.
+
+use std.math.{sin, floor}
+use three.math.{Vec4, clampF}
+use three.gpu.{GpuHost, TextureId, gpuCreateTextureRgba8}
+
+/// CPU RGBA8 image buffer (`0xAABBGGRR` packed little-endian per pixel).
+pub data TexImage {
+    width: Int,
+    height: Int,
+    pixels: MutArray Int32,
+}
+
+def floatToByte(v: Float): Int = {
+    let c = clampF(v, 0.0, 1.0);
+    let i = floatToInt(floor(c * 255.0 + 0.5));
+    if (i < 0) 0 else if (i > 255) 255 else i
+}
+
+/// Pack normalized `[0, 1]` RGBA channels into a little-endian `0xAABBGGRR` WebGPU pixel word.
+pub def packRgba8(r: Float, g: Float, b: Float, a: Float): Int32 = {
+    let rb = floatToByte(r);
+    let gb = floatToByte(g);
+    let bb = floatToByte(b);
+    let ab = floatToByte(a);
+    let word = rb + gb * 256 + bb * 65536 + ab * 16777216;
+    intToI32(word)
+}
+
+/// Higher-order periodic texture builder: evaluates `eval(u, v)` on `[0, 1)^2` into a `TexImage`.
+pub def texGenerate(width: Int, height: Int, eval: (Float, Float) -> Vec4): TexImage = {
+    let w = if (width < 1) 1 else width;
+    let h = if (height < 1) 1 else height;
+    let pixels: MutArray Int32 = arrayNewZeroed(w * h);
+    let invW = 1.0 / intToFloat(w);
+    let invH = 1.0 / intToFloat(h);
+    let y = cell 0;
+    while (@y < h) {
+        let v = (intToFloat(@y) + 0.5) * invH;
+        let row = @y * w;
+        let x = cell 0;
+        while (@x < w) {
+            let u = (intToFloat(@x) + 0.5) * invW;
+            let c = eval(u, v);
+            arraySet(pixels, row + @x, packRgba8(c.x, c.y, c.z, c.w));
+            x <- @x + 1
+        };
+        y <- @y + 1
+    };
+    TexImage { width: w, height: h, pixels: pixels }
+}
+
+/// Upload a synthesized `TexImage` to `three.gpu` (with optional full mipmap chain).
+pub def gpuUploadTexImage(host: GpuHost, img: TexImage, mipmapped: Bool): TextureId =
+    gpuCreateTextureRgba8(host, img.width, img.height, img.pixels, mipmapped)
+
+// ============================================================================
+// Seamless Integer-Periodic Noise Combinators (Zero Tile Seam Lines)
+// ============================================================================
+
+def wrapMod(i: Int, period: Int): Int = {
+    let m = i % period;
+    if (m < 0) m + period else m
+}
+
+def tileHash(ix: Int, iy: Int, px: Int, py: Int, seed: Int): Float = {
+    let wx = wrapMod(ix, px);
+    let wy = wrapMod(iy, py);
+    let n = wx * 374761393 + wy * 668265263 + seed * 1442695041;
+    let h = sin(intToFloat(n) * 0.000129898) * 43758.5453;
+    h - floor(h)
+}
+
+/// Smooth periodic value noise with exact integer period `(px, py)` over `u, v in [0, 1)`.
+pub def tileValueNoise(u: Float, v: Float, px: Int, py: Int, seed: Int): Float = {
+    let fx = u * intToFloat(px);
+    let fy = v * intToFloat(py);
+    let ix = floatToInt(floor(fx));
+    let iy = floatToInt(floor(fy));
+    let tx = fx - floor(fx);
+    let ty = fy - floor(fy);
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let a = tileHash(ix, iy, px, py, seed);
+    let b = tileHash(ix + 1, iy, px, py, seed);
+    let c = tileHash(ix, iy + 1, px, py, seed);
+    let d = tileHash(ix + 1, iy + 1, px, py, seed);
+    let ab = a + (b - a) * sx;
+    let cd = c + (d - c) * sx;
+    ab + (cd - ab) * sy
+}
+
+/// 4-octave periodic fBM guaranteed to tile seamlessly at period `(basePx, basePy)`.
+pub def tileFbm(u: Float, v: Float, basePx: Int, basePy: Int, seed: Int): Float = {
+    let n0 = tileValueNoise(u, v, basePx, basePy, seed);
+    let n1 = tileValueNoise(u, v, basePx * 2, basePy * 2, seed + 17);
+    let n2 = tileValueNoise(u, v, basePx * 4, basePy * 4, seed + 53);
+    let n3 = tileValueNoise(u, v, basePx * 8, basePy * 8, seed + 109);
+    n0 * 0.50 + n1 * 0.26 + n2 * 0.15 + n3 * 0.09
+}
