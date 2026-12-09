@@ -144,6 +144,7 @@ data DemoState {
 
     // Deferred GPU init flags (keeps `three_init` instantaneous!)
     skirtInited: Cell Bool,
+    skirtIdleTime: Cell Float,
     collidersReady: Cell Bool,
     pendingTearSeed: Cell TearSeed,
 
@@ -248,6 +249,7 @@ def setAppearance(st: DemoState, next: Appearance): Void = {
     st.appearance <- next;
     if (switchingClay) {
         st.grab <- GrabIdle;
+        if (next != Clay) { st.skirtInited <- false } else ();
         applyViewPreset(st, @(st.viewPreset))
     } else ()
 }
@@ -303,8 +305,8 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         periodicU: true,
         pinTopFrac: 0.11,
         restStiffness: 0.0,
-        gravity: -8.6,
-        damping: 3.2,
+        gravity: -9.8,
+        damping: 4.0,
         hemAzimuthOffset: 0.1426,
         drape: ClothDrape {
             taperX: 1.0,
@@ -379,6 +381,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         lastPointer: cell vec2(0.0, 0.0),
         rightKnee: cell rightKnee0,
         skirtInited: cell false,
+        skirtIdleTime: cell 3.0,
         collidersReady: cell false,
         pendingTearSeed: cell SeedStarter,
         rayProxyMesh: model.nylonProxy,
@@ -498,6 +501,12 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             |> flushUniforms(host);
 
         let windOn = @(st.windOn);
+        let skirtActive = skirtPinch.active || windOn || morphing || stockActive;
+        let nextIdle = if (skirtActive) 0.0 else clampF(@(st.skirtIdleTime) + clampedDt, 0.0, 4.0);
+        st.skirtIdleTime <- nextIdle;
+        let calmFactor = clampF((nextIdle - 1.2) / 1.1, 0.0, 1.0);
+        let skirtSleeping = !skirtActive && nextIdle >= 2.35;
+
         let windDir = normalize3(vec3(
             0.84 + 0.16 * sin(tNow * 0.7),
             if (windOn) 0.16 else 0.04,
@@ -515,6 +524,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             poseFrom: pFrom,
             poseTo: pTo,
             poseAlpha: easeT,
+            calmFactor: calmFactor,
         };
 
         let pullParams = StockingPullParams {
@@ -546,12 +556,14 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 poseFrom: pFrom,
                 poseTo: pTo,
                 poseAlpha: easeT,
+                calmFactor: 0.65,
             };
             let si = cell 0;
-            while (@si < 80) {
+            while (@si < 90) {
                 gpuFrame(host, () -> gridClothStep(host, st.skirtCloth, settleParams));
                 si <- @si + 1
             };
+            st.skirtIdleTime <- 3.0;
             st.skirtInited <- true
         } else ();
 
@@ -567,11 +579,12 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             };
 
             // 1. Inextensible wool skirt compute pass (also refreshes `hemProfileBuf` & `skirtBoundBuf`!)
+            //    Enters true physics island sleep once settled idle >= 2.35s (zero residual phantom wind!).
             if (clay) {
                 gridClothReset(host, st.skirtCloth)
-            } else {
+            } else if (!skirtSleeping) {
                 gridClothStep(host, st.skirtCloth, skirtParams)
-            };
+            } else ();
 
             // 2. Stocking pose morph or hyperelastic pull + live normals + tear propagation
             if (morphing) {

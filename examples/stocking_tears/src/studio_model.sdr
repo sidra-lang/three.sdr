@@ -45,7 +45,7 @@ def zFoldSkirtPoint(values: MutArray Int, _rows: MutArray Int, col: Int, j: Int)
     let pIdx = col / 12;
     let k = col - pIdx * 12;
 
-    let zAng =
+    let zAngBase =
         if (k == 0) 0.0
         else if (k == 1) -5.0
         else if (k == 2) -10.2
@@ -58,41 +58,49 @@ def zFoldSkirtPoint(values: MutArray Int, _rows: MutArray Int, col: Int, j: Int)
         else if (k == 9) 11.8
         else if (k == 10) 15.6
         else 18.0;
+    // Straight & tightly closed into waistband (s <= 0.26), naturally relaxing ~22% looser toward hem
+    let openHem = smoothstepF(0.26, 1.0, s);
+    let zAng = if (k >= 1 && k <= 6) zAngBase * (1.0 - 0.22 * openHem) else zAngBase;
 
     let zRad =
-        if (k == 0) 0.0056
-        else if (k == 1) 0.0012
+        if (k == 0) 0.0074
+        else if (k == 1) 0.0018
         else if (k == 2) 0.0000
-        else if (k == 3) -0.0024
-        else if (k == 4) -0.0042
-        else if (k == 5) -0.0032
+        else if (k == 3) -0.0026
+        else if (k == 4) -0.0046
+        else if (k == 5) -0.0036
         else if (k == 6) -0.0016
-        else if (k == 7) 0.0022
-        else if (k == 8) 0.0031
-        else if (k == 9) 0.0040
-        else if (k == 10) 0.0048
-        else 0.0052;
+        else if (k == 7) 0.0028
+        else if (k == 8) 0.0040
+        else if (k == 9) 0.0052
+        else if (k == 10) 0.0062
+        else 0.0069;
 
     let wp = waistRingPoint(values, intToFloat(pIdx * 12) + (zAng / 20.0) * 12.0);
     let wx = wp.x;
     let wz = wp.z - cz;
     let backMask = smoothstepF(-0.01, 0.055, -wz);
-    let backEase = 1.0 - exp(-2.8 * s);
+    let uBack = 1.0 - s;
+    let gluteCubic = 1.0 - uBack * uBack * uBack;
     let sx = 1.0 + 0.56 * s;
     let szFront = 1.0 + 0.42 * s;
-    let szBack  = 1.0 + 0.76 * backEase + 0.32 * s;
+    let szBack  = 1.0 + 0.92 * gluteCubic + 0.20 * s;
     let sz = szFront * (1.0 - backMask) + szBack * backMask;
     let bx0 = wx * sx;
-    let bz0 = wz * sz;
+    // Natural 3D rounded lower-abdomen / pelvic front fullness (eliminates flat front billboard!)
+    let frontCos2 = (wz * wz) / (wx * wx + wz * wz + 1.0e-8);
+    let bellyMask = smoothstepF(0.0, 0.035, wz) * frontCos2;
+    let bellyRound = 0.0085 * bellyMask * smoothstepF(0.0, 0.42, s);
+    let bz0 = wz * sz + bellyRound;
     let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
     let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
-    let diagBoost = 1.0 + 0.055 * diag * (1.0 - exp(-3.5 * s));
+    let diagBoost = 1.0 + 0.055 * diag * smoothstepF(0.02, 0.45, s);
     let bx = bx0 * diagBoost;
     let bz = bz0 * diagBoost;
     let r = sqrt(bx * bx + bz * bz + 1.0e-8);
 
-    // Tightly pressed flat into waistband seam at s=0, opening cleanly to full 3-layer stack below hip
-    let radScaleW = 0.22 + 0.78 * smoothstepF(0.0, 0.35, s);
+    // Tightly pressed flat into waistband seam at s=0, opening cleanly to dimensional 3D pleats below hip
+    let radScaleW = 0.20 + 0.80 * smoothstepF(0.0, 0.42, s);
     let dr = zRad * radScaleW;
     let rSafe = if (r > 0.01) r else 0.01;
     let rScale = (r + dr) / rSafe;
@@ -108,21 +116,25 @@ def skirtProxyPoint(values: MutArray Int, _rows: MutArray Int, col: Int, j: Int)
     let wx = wp.x;
     let wz = wp.z - cz;
     let backMask = smoothstepF(-0.01, 0.055, -wz);
-    let backEase = 1.0 - exp(-2.8 * s);
+    let uBack = 1.0 - s;
+    let gluteCubic = 1.0 - uBack * uBack * uBack;
     let sx = 1.0 + 0.56 * s;
     let szFront = 1.0 + 0.42 * s;
-    let szBack  = 1.0 + 0.76 * backEase + 0.32 * s;
+    let szBack  = 1.0 + 0.92 * gluteCubic + 0.20 * s;
     let sz = szFront * (1.0 - backMask) + szBack * backMask;
     let bx0 = wx * sx;
-    let bz0 = wz * sz;
+    let frontCos2 = (wz * wz) / (wx * wx + wz * wz + 1.0e-8);
+    let bellyMask = smoothstepF(0.0, 0.035, wz) * frontCos2;
+    let bellyRound = 0.0085 * bellyMask * smoothstepF(0.0, 0.42, s);
+    let bz0 = wz * sz + bellyRound;
     let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
     let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
-    let diagBoost = 1.0 + 0.055 * diag * (1.0 - exp(-3.5 * s));
+    let diagBoost = 1.0 + 0.055 * diag * smoothstepF(0.02, 0.45, s);
     let bx = bx0 * diagBoost;
     let bz = bz0 * diagBoost;
     let r = sqrt(bx * bx + bz * bz + 1.0e-8);
     let rSafe = if (r > 0.01) r else 0.01;
-    let rScale = (r + 0.0040 * (0.22 + 0.78 * smoothstepF(0.0, 0.35, s))) / rSafe;
+    let rScale = (r + 0.0054 * (0.20 + 0.80 * smoothstepF(0.0, 0.42, s))) / rSafe;
     vec3(bx * rScale, wp.y - 0.223 * s, cz + bz * rScale)
 }
 
@@ -140,7 +152,7 @@ def buildSkirtInnerAndRim(outer: MeshData): (MeshData, MeshData) = {
     while (@j <= rows) {
         let i = cell 0;
         let v = intToFloat(@j) / intToFloat(rows);
-        let radScaleW = 0.22 + 0.78 * smoothstepF(0.0, 0.35, 1.0 - v);
+        let radScaleW = 0.20 + 0.80 * smoothstepF(0.0, 0.42, 1.0 - v);
         let thick = (0.0011 + 0.0005 * (1.0 - smoothstepF(0.0, 0.14, v))) * radScaleW;
         while (@i <= cols) {
             let a = @j * stride + @i;
