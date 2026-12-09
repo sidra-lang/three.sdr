@@ -79,7 +79,6 @@ pub data GridClothStepParams {
     poseTo: Int,
     poseAlpha: Float,
     calmFactor: Float,
-    settleCrease: Float,
 }
 
 pub data GridClothSim {
@@ -393,7 +392,7 @@ def buildStepKernel(
         //    (keeps dragging silky & jitter-free AND gives released wool a slow, zero-bounce gravity glide!)
         let sdt = kClampF(dt, f32(0.001), f32(0.010));
         let vDotN = vx * cnx + vy * cny + vz * cnz;
-        let airDrag = f32(16.0) * freeW * (f32(1.0) - pAct * f32(0.45));
+        let airDrag = f32(10.0) * freeW * (f32(1.0) - pAct * f32(0.45));
         let dragAx = -cnx * vDotN * airDrag;
         let dragAy = -cny * vDotN * airDrag;
         let dragAz = -cnz * vDotN * airDrag;
@@ -621,7 +620,6 @@ def buildBendApplyKernel(
         let poseB  = paramI32(0);
         let pAlpha = f32(1.0);
         let pAct   = f32(0.0);
-        let settleC = f32(0.0);
 
         let tid = threadId();
         let row = tid / i32(stride);
@@ -701,9 +699,10 @@ def buildBendApplyKernel(
         let restR2 = kNorm3(rR2 - r);
         let curL2  = kNorm3(pL2 - p) + f32(1.0e-6);
         let curR2  = kNorm3(pR2 - p) + f32(1.0e-6);
-        // Constant soft crease hinges (ZERO sudden stiffness jump on release -> ZERO rubber-band snap!)
-        let creaseOpenW  = f32(0.08) + f32(0.08) * settleC;
-        let creaseCloseW = f32(0.16);
+        // 100% time-invariant soft crease hinges (tiny `creaseCloseW = 0.03` so pleats hanging naturally
+        // between the thighs NEVER build up circumferential ring compression or Euler-buckle!)
+        let creaseOpenW  = f32(0.11);
+        let creaseCloseW = f32(0.03);
         let wL2 = selectF(curL2 >~ restL2, creaseOpenW + flatLeft * f32(1.05),  creaseCloseW + flatLeft * f32(0.55));
         let wR2 = selectF(curR2 >~ restR2, creaseOpenW + flatRight * f32(1.05), creaseCloseW + flatRight * f32(0.55));
 
@@ -714,12 +713,18 @@ def buildBendApplyKernel(
         let rP12Early   = readRest(row, colP12Early);
         let rN12Early   = readRest(row, colN12Early);
 
-        // ZERO horizontal rubber-band yank during drag or free fall (`0.025`), gently tidying settled pleats
-        // ONLY after the skirt has already fallen naturally under gravity (`settleC`: 0.55s -> 1.55s)!
-        let isCrest = selectF(k ==~ i32(0), f32(1.0), f32(0.22));
-        let wPleatPitch = (f32(0.025) + f32(0.16) * settleC) * isCrest;
+        // STRICTLY TENSION-ONLY (`cur > rest`) pleat-pitch cohesion:
+        // Pulls pulled-open pleat gaps smoothly back together, while exerting EXACTLY ZERO outward
+        // compressive force when `cur <= rest` -> MATHEMATICALLY ELIMINATES delayed ring Euler buckling!
+        let restP12E = kNorm3(rP12Early - r);
+        let restN12E = kNorm3(rN12Early - r);
+        let curP12E  = kNorm3(pP12Early - p) + f32(1.0e-6);
+        let curN12E  = kNorm3(pN12Early - p) + f32(1.0e-6);
+        let isCrest = selectF(k ==~ i32(0), f32(1.0), f32(0.28));
+        let wP12 = selectF(curP12E >~ restP12E, f32(0.14) * isCrest, f32(0.0));
+        let wN12 = selectF(curN12E >~ restN12E, f32(0.14) * isCrest, f32(0.0));
 
-        let wSum = wUL + wUR + wDL + wDR + wU2 + wD2 + wU3 + wD3 + wL2 + wR2 + wPleatPitch * f32(2.0) + f32(1.0e-5);
+        let wSum = wUL + wUR + wDL + wDR + wU2 + wD2 + wU3 + wD3 + wL2 + wR2 + wP12 + wN12 + f32(1.0e-5);
 
         let cUL = kDistProj(p, pUL, kNorm3(rUL - r), wUL);
         let cUR = kDistProj(p, pUR, kNorm3(rUR - r), wUR);
@@ -731,8 +736,8 @@ def buildBendApplyKernel(
         let cD3 = kDistProj(p, pD3, kNorm3(rD3 - r), wD3);
         let cL2 = (pL2 - p) * (((curL2 - restL2) / curL2) * wL2);
         let cR2 = (pR2 - p) * (((curR2 - restR2) / curR2) * wR2);
-        let cP12 = kDistProj(p, pP12Early, kNorm3(rP12Early - r), wPleatPitch);
-        let cN12 = kDistProj(p, pN12Early, kNorm3(rN12Early - r), wPleatPitch);
+        let cP12 = (pP12Early - p) * (((curP12E - restP12E) / curP12E) * wP12);
+        let cN12 = (pN12Early - p) * (((curN12E - restN12E) / curN12E) * wN12);
 
         let corrShear = kClampStep((cUL + cUR + cDL + cDR + cU2 + cD2 + cU3 + cD3 + cL2 + cR2 + cP12 + cN12) * (f32(0.38) / wSum), f32(0.012));
 
@@ -752,8 +757,8 @@ def buildBendApplyKernel(
         let lowerFree = f32(1.0) - kSmoothstep(f32(0.38), f32(0.74), vFrac);
         let radDrop = (f32(1.0) - lowerFree) * lapRad;
         let lapKeep = kVec3(lapRaw.x - rxC * radDrop, lapRaw.y, lapRaw.z - rzC * radDrop);
-        // Ultra-soft during free fall (`settleC == 0`), gently tidying residual lateral pleat curve once landed
-        let cantCorr = kClampStep(lapKeep * (f32(1.0) + f32(1.4) * settleC), f32(0.004));
+        // 100% time-invariant gentle vertical smoothing (ZERO delayed equilibrium shift or jump!)
+        let cantCorr = kClampStep(lapKeep, f32(0.004));
         let pBend = kVec3(
             p.x + (corrShear.x + cantCorr.x) * freeW,
             p.y + (corrShear.y + cantCorr.y) * freeW,
@@ -897,35 +902,28 @@ def buildBendApplyKernel(
             pBase.z + tanUZ * tanShift + radUZ * radBoost
         );
 
-        // 3. Co-Rotational Intrinsic Signed Z-Pleat Frame + Hard Layer-Order Barrier (ZERO world magnet!):
-        //    CRITICAL GEOMETRY:
-        //      - Inner tucked layers (`k = 1..6`) physically sit UNDER the PREVIOUS pleat's outer blade
-        //        (`pC_prev -> pC0`), so we anchor their local frame on `pC_prev -> pC0` (pure interpolation,
-        //        ZERO backward extrapolation across cylinder curvature!).
-        //      - Outer blade (`k = 7..11`) physically spans `pC0 -> pC1`, so it uses `pC0 -> pC1`.
-        //    Crest vertices (`k == 0`) move 100% freely under gravity; interior vertices obey a hard
-        //    co-rotational normal-order barrier so dark inner folds can NEVER poke through outer blades!
-        let isInterior = selectF(k >~ i32(0), f32(1.0), f32(0.0));
+        // 3. One-sided inward-only inner-fold barrier (`k = 1..6` ONLY, ZERO `outerUnder` airbag!):
+        //    Hidden tucked layers (`k = 1..6`) sit beneath the previous pleat's outer blade (`pPrevCol -> pBaseCol`).
+        //    ONLY if an inner layer actually pokes outward past its rest depth (`curH > hLocal + 0.8mm`),
+        //    gently nudge ONLY that hidden inner vertex inward (`-eN`) so dark inner triangles never poke through.
+        //    Outer blades (`k = 0, 7..11`) receive ZERO normal force -> ZERO hem inflation & ZERO delayed jump-back!
         let isInnerLayer = selectF(k >=~ i32(1), selectF(k <=~ i32(6), f32(1.0), f32(0.0)), f32(0.0));
         let pBaseCol = (col / i32(12)) * i32(12);
         let pPrevCol = kWrapCol(pBaseCol - i32(12), cols);
-        let pNextCol = kWrapCol(pBaseCol + i32(12), cols);
-        let frameCol0 = selectI(k <=~ i32(6), pPrevCol, pBaseCol);
-        let frameCol1 = selectI(k <=~ i32(6), pBaseCol, pNextCol);
 
-        let pF0  = kReadVec3(hSnap, rowOff + frameCol0);
-        let pF1  = kReadVec3(hSnap, rowOff + frameCol1);
-        let pF0U = kReadVec3(hSnap, rowU * i32(stride) + frameCol0);
-        let pF0D = kReadVec3(hSnap, rowD * i32(stride) + frameCol0);
-        let pF1U = kReadVec3(hSnap, rowU * i32(stride) + frameCol1);
-        let pF1D = kReadVec3(hSnap, rowD * i32(stride) + frameCol1);
+        let pF0  = kReadVec3(hSnap, rowOff + pPrevCol);
+        let pF1  = kReadVec3(hSnap, rowOff + pBaseCol);
+        let pF0U = kReadVec3(hSnap, rowU * i32(stride) + pPrevCol);
+        let pF0D = kReadVec3(hSnap, rowD * i32(stride) + pPrevCol);
+        let pF1U = kReadVec3(hSnap, rowU * i32(stride) + pBaseCol);
+        let pF1D = kReadVec3(hSnap, rowD * i32(stride) + pBaseCol);
 
-        let rF0  = readRest(row, frameCol0);
-        let rF1  = readRest(row, frameCol1);
-        let rF0U = readRest(rowU, frameCol0);
-        let rF0D = readRest(rowD, frameCol0);
-        let rF1U = readRest(rowU, frameCol1);
-        let rF1D = readRest(rowD, frameCol1);
+        let rF0  = readRest(row, pPrevCol);
+        let rF1  = readRest(row, pBaseCol);
+        let rF0U = readRest(rowU, pPrevCol);
+        let rF0D = readRest(rowD, pPrevCol);
+        let rF1U = readRest(rowU, pBaseCol);
+        let rF1D = readRest(rowD, pBaseCol);
 
         let rMid = (rF0 + rF1) * f32(0.5);
         let rChord = rF1 - rF0;
@@ -942,15 +940,12 @@ def buildBendApplyKernel(
         let lUp = kNormVec3((pF0U - pF0D) + (pF1U - pF1D));
         let eN = kNormVec3(kCross3(eT, lUp));
 
-        // Strictly one-sided normal-order anti-poke barrier (ZERO rest force, ZERO drift, ZERO torque!):
-        // Only activates if an inner dark layer actually tries to cross outward past its covering outer blade.
         let openRatio = lChordLen / rChordLen;
-        let unfoldFade = f32(1.0) - f32(0.76) * kSmoothstep(f32(1.06), f32(1.85), openRatio);
+        let unfoldFade = f32(1.0) - f32(0.80) * kSmoothstep(f32(1.08), f32(1.85), openRatio);
         let curH = kDot3(pSelf - pMid, eN);
-        let innerOver  = kMaxF(curH - (hLocal + f32(0.0005)), f32(0.0)) * isInnerLayer;
-        let outerUnder = kMaxF((hLocal - f32(0.0006)) - curH, f32(0.0)) * (f32(1.0) - isInnerLayer) * isInterior;
-        let hTotal = kClampF((outerUnder - innerOver) * f32(0.85) * unfoldFade * freeW, f32(-0.012), f32(0.012));
-        let pMoved = kVec3(pSelf.x + eN.x * hTotal, pSelf.y + eN.y * hTotal, pSelf.z + eN.z * hTotal);
+        let innerOver = kMaxF(curH - (hLocal + f32(0.0008)), f32(0.0)) * isInnerLayer;
+        let hPushIn = kClampF(innerOver * f32(0.75) * unfoldFade * freeW, f32(0.0), f32(0.010));
+        let pMoved = kVec3(pSelf.x - eN.x * hPushIn, pSelf.y - eN.y * hPushIn, pSelf.z - eN.z * hPushIn);
 
         // Enforce strict zero-stretch warp LRA (`1.001`) & exact body collision (keep `hPrev` 100% immutable!)
         let maxWarp = (hWarp @ idx) * f32(1.001);
@@ -999,7 +994,7 @@ def buildVelSyncKernel(spec: GridClothSpec, liveBuf: WgBuf, prevPosBuf: WgBuf, v
         let isWind = selectF(wStr >~ f32(0.001), f32(1.0), f32(0.0));
         let isDrag = selectF(pAct >~ f32(0.5), f32(1.0), f32(0.0));
         let isActive = kMaxF(isDrag, isWind);
-        let idleRetain = f32(0.84) * (f32(1.0) - calm * f32(0.50));
+        let idleRetain = f32(0.88) * (f32(1.0) - calm * f32(0.45));
         // Keep drag firmly overdamped (`0.84`) so pulling against taut warp/weft NEVER chatters or jumps!
         let activeRetain = f32(0.84) * (f32(1.0) - isWind) + f32(0.955) * isWind;
         let retain = idleRetain * (f32(1.0) - isActive) + activeRetain * isActive;
@@ -1007,8 +1002,8 @@ def buildVelSyncKernel(spec: GridClothSpec, liveBuf: WgBuf, prevPosBuf: WgBuf, v
         let vy0 = kClampF((p.y - (hPrev @ (v3 + i32(1)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
         let vz0 = kClampF((p.z - (hPrev @ (v3 + i32(2)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
         let spd = kSqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0 + f32(1.0e-10));
-        let sleepLo = f32(0.016) + calm * f32(0.060);
-        let sleepHi = f32(0.055) + calm * f32(0.110);
+        let sleepLo = f32(0.003) + calm * f32(0.018);
+        let sleepHi = f32(0.012) + calm * f32(0.035);
         let idleFric = kSmoothstep(sleepLo, sleepHi, spd);
         let fric = idleFric * (f32(1.0) - isActive) + isActive;
         kWrite(hVel, v3 + i32(0), vx0 * fric);
@@ -1416,7 +1411,6 @@ pub def gridClothStep(host: GpuHost, sim: GridClothSim, p: GridClothStepParams):
     wgSetScalarI32(sim.bendApplyKernel, 1, p.poseTo);
     wgSetScalarF32(sim.bendApplyKernel, 2, p.poseAlpha);
     wgSetScalarF32(sim.bendApplyKernel, 3, if (p.pinch.active) 1.0 else 0.0);
-    wgSetScalarF32(sim.bendApplyKernel, 4, p.settleCrease);
     wgSetScalarF32(sim.velSyncKernel, 0, subDt);
     wgSetScalarF32(sim.velSyncKernel, 1, if (p.pinch.active) 1.0 else 0.0);
     wgSetScalarF32(sim.velSyncKernel, 2, p.wind.strength);
