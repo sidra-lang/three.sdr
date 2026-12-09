@@ -1,0 +1,207 @@
+use std.map.{Map, mapGet, mapInsert, mapWithCapacity}
+use std.math.{floor, sqrt}
+use three.math.{Vec3, len3Sq}
+use three.geometry.{MeshData, meshVertPos, meshVertUv}
+use model_coefficients.{
+    bodyControls, bodyTriangles, bodyControlValues, bodyControlFaces,
+    nylonControls, nylonTriangles, nylonControlValues, nylonControlFaces, poseLandmarks
+}
+use surface_model.{GeneratedSurface, generateSurface, modelIntegers, modelPoseCount}
+use studio_model.buildStudio
+
+pub data GeneratedModel {
+    skin: MeshData,
+    nylon: MeshData,
+    studio: MeshData,
+    nylonNeighbors: MutArray Int32,
+    skinContacts: MutArray Int32,
+    skinPoses: MutArray Float32,
+    nylonPoses: MutArray Float32,
+    poseMeta: MutArray Float32,
+    nylonProxy: MeshData,
+    nylonProxyPoses: MutArray Float32,
+    skirtProxy: MeshData,
+}
+
+/// Physical adjacency follows the canonical vertices even on a wrapped UV
+/// seam. Choose a neighbor on each side in U and V for the cloth shader.
+def stockingNeighbors(mesh: MeshData, sources: MutArray Int, capacity: Int): MutArray Int32 = {
+    let score: MutArray Float = arrayNewZeroed(mesh.vertexCount * 4);
+    let nearest: MutArray Int32 = arrayNewZeroed(capacity * 4);
+    let i = cell 0;
+    while (@i < mesh.vertexCount) {
+        let k = cell 0;
+        while (@k < 4) {
+            arraySet(nearest, @i * 4 + @k, intToI32(@i));
+            k <- @k + 1
+        };
+        i <- @i + 1
+    };
+    let consider = (i: Int, j: Int) -> {
+        let a = arrayGet(sources, i);
+        let b = arrayGet(sources, j);
+        let u = meshVertUv(mesh, a);
+        let v = meshVertUv(mesh, b);
+        let du = v.x - u.x;
+        let along = 0.54 * (du - floor(du + 0.5));
+        let down = v.y - u.y;
+        let span = along*along + down*down;
+        if (span > 1.0e-10) {
+            let magnitude = sqrt(span);
+            let choose = (slot: Int, quality: Float) -> {
+                let at = a * 4 + slot;
+                if (quality > arrayGet(score, at)) {
+                    arraySet(score, at, quality);
+                    arraySet(nearest, at, intToI32(b))
+                }
+            };
+            choose(0, -along / magnitude);
+            choose(1, along / magnitude);
+            choose(2, -down / magnitude);
+            choose(3, down / magnitude)
+        }
+    };
+    i <- 0;
+    while (@i < mesh.indexCount) {
+        let a = i32ToInt(arrayGet(mesh.indices, @i));
+        let b = i32ToInt(arrayGet(mesh.indices, @i + 1));
+        let c = i32ToInt(arrayGet(mesh.indices, @i + 2));
+        consider(a, b); consider(b, a); consider(a, c);
+        consider(c, a); consider(b, c); consider(c, b);
+        i <- @i + 3
+    };
+    i <- 0;
+    while (@i < mesh.vertexCount) {
+        let source = arrayGet(sources, @i);
+        if (source != @i) {
+            let k = cell 0;
+            while (@k < 4) {
+                arraySet(nearest, @i * 4 + @k, arrayGet(nearest, source * 4 + @k));
+                k <- @k + 1
+            }
+        };
+        i <- @i + 1
+    };
+    nearest
+}
+
+def contactBin(v: Vec3): (Int, Int, Int) =
+    (floatToInt(floor(v.x * 64.0)), floatToInt(floor(v.y * 64.0)), floatToInt(floor(v.z * 64.0)))
+
+def contactKey(x: Int, y: Int, z: Int): Int = x + 1024 * y + 1048576 * z
+
+/// The skin and the nylon have distinct control surfaces at the toe box.
+/// Store which cloth sample drives each skin vertex's lift and stretch tint.
+def skinContacts(skin: MeshData, cloth: MeshData): MutArray Int32 = {
+    let table: Map Int Int = mapWithCapacity(cloth.vertexCount);
+    let next: MutArray Int = arrayNew(cloth.vertexCount, -1);
+    let i = cell 0;
+    while (@i < cloth.vertexCount) {
+        let (x, y, z) = contactBin(meshVertPos(cloth, @i));
+        let key = contactKey(x, y, z);
+        match mapGet(table, key) {
+            Some(p) -> arraySet(next, @i, p),
+            None -> (),
+        };
+        mapInsert(table, key, @i);
+        i <- @i + 1
+    };
+    let mapping: MutArray Int32 = arrayNewZeroed(skin.vertexCount);
+    i <- 0;
+    while (@i < skin.vertexCount) {
+        let pos = meshVertPos(skin, @i);
+        let (x, y, z) = contactBin(pos);
+        let best = cell 0;
+        let distance = cell 1.0;
+        let bx = cell -1;
+        while (@bx <= 1) {
+            let by = cell -1;
+            while (@by <= 1) {
+                let bz = cell -1;
+                while (@bz <= 1) {
+                    match mapGet(table, contactKey(x + @bx, y + @by, z + @bz)) {
+                        None -> (),
+                        Some(start) -> {
+                            let j = cell start;
+                            while (@j >= 0) {
+                                let other = meshVertPos(cloth, @j);
+                                let gap = len3Sq(pos - other);
+                                if (gap < @distance) {
+                                    best <- @j;
+                                    distance <- gap
+                                };
+                                j <- arrayGet(next, @j)
+                            }
+                        },
+                    };
+                    bz <- @bz + 1
+                };
+                by <- @by + 1
+            };
+            bx <- @bx + 1
+        };
+        arraySet(mapping, @i, intToI32(@best));
+        i <- @i + 1
+    };
+    mapping
+}
+
+// The pose dispatch updates both buffers at once. Unused tail vertices
+// keep the same buffer stride without adding any triangles to either mesh.
+def padMesh(mesh: MeshData, capacity: Int): MeshData = {
+    if (mesh.vertexCount == capacity) mesh else {
+        let verts: MutArray Float32 = arrayNewZeroed(capacity * 12);
+        let i = cell 0;
+        while (@i < arrayLen(mesh.verts)) {
+            arraySet(verts, @i, arrayGet(mesh.verts, @i));
+            i <- @i + 1
+        };
+        MeshData { verts: verts, indices: mesh.indices, vertexCount: capacity, indexCount: mesh.indexCount }
+    }
+}
+
+def padPoses(surface: GeneratedSurface, capacity: Int): MutArray Float32 = {
+    let count = surface.neutral.vertexCount;
+    if (capacity == count) surface.posePositionsNormals else {
+        let poses: MutArray Float32 = arrayNewZeroed(capacity * modelPoseCount() * 6);
+        let pose = cell 0;
+        while (@pose < modelPoseCount()) {
+            let i = cell 0;
+            while (@i < count * 6) {
+                arraySet(poses, @pose * capacity * 6 + @i,
+                         arrayGet(surface.posePositionsNormals, @pose * count * 6 + @i));
+                i <- @i + 1
+            };
+            pose <- @pose + 1
+        };
+        poses
+    }
+}
+
+pub def generateModel(): GeneratedModel = {
+    let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
+    let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
+    let capacity = if (body.neutral.vertexCount > cloth.neutral.vertexCount)
+        body.neutral.vertexCount else cloth.neutral.vertexCount;
+    let (studio, skirtProxy) = buildStudio(body.neutral);
+    let raw = modelIntegers(poseLandmarks(), modelPoseCount() * 8);
+    let landmarks: MutArray Float32 = arrayNewZeroed(modelPoseCount() * 8);
+    let i = cell 0;
+    while (@i < arrayLen(raw)) {
+        arraySet(landmarks, @i, floatToF32(intToFloat(arrayGet(raw, @i)) * 0.00005));
+        i <- @i + 1
+    };
+    GeneratedModel {
+        skin: padMesh(body.neutral, capacity),
+        nylon: padMesh(cloth.neutral, capacity),
+        studio: studio,
+        nylonNeighbors: stockingNeighbors(cloth.neutral, cloth.seamSources, capacity),
+        skinContacts: skinContacts(body.neutral, cloth.neutral),
+        skinPoses: padPoses(body, capacity),
+        nylonPoses: padPoses(cloth, capacity),
+        poseMeta: landmarks,
+        nylonProxy: cloth.coarse,
+        nylonProxyPoses: cloth.coarsePoses,
+        skirtProxy: skirtProxy,
+    }
+}

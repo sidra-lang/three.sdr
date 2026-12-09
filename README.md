@@ -27,6 +27,10 @@ make showcase
 
 ## Showcase (`examples/stocking_tears/`)
 
+The showcase evaluates fitted subdivision surfaces for the skin and nylon in Sidra at startup.
+The same control points produce meshes for four poses and a simplified surface for pointer picking.
+The skirt is lofted from control rows. The browser loads the WASM and its web runtime without a separate model pack.
+
 Demonstrates the complete `three.sdr` + `kernel.sdr` stack in a browser:
 - **`kernel.webgpu` Compute Kernels** (compiled from pure Sidra `kernel.edsl` + `kernel.linalg.Vec3` to WGSL):
   1. `stocking_cloth_pull`: real-time 3D elastic tent pull, skin non-penetration clamp, and damped spring snap-back writing directly into `three.sdr`'s shared vertex `GPUBuffer` (zero CPU readback).
