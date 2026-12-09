@@ -1,0 +1,341 @@
+// Tessellate fitted triangular control surfaces. Smoothing, UV seams,
+// vertex normals and all four articulated poses are evaluated on the CPU.
+
+use std.map.{Map, mapGet, mapInsert, mapWithCapacity}
+use std.math.{sin, cos, atan2}
+use three.math.{Vec3, vec2, vec3, normalize3, pi}
+use three.geometry.{MeshData, meshSetVert, meshVertNormal, meshRecomputeNormalsAndTangents}
+
+pub def modelPoseCount(): Int = 4
+
+/// Read the decimal coefficients in the hand-editable surface data module.
+pub def modelIntegers(text: String, count: Int): MutArray Int = {
+    let values: MutArray Int = arrayNewZeroed(count);
+    let at = cell 0;
+    let n = cell 0;
+    let value = cell 0;
+    let sign = cell 1;
+    let reading = cell false;
+    while (@at < strLen(text) && @n < count) {
+        let c = strByteAt(text, @at);
+        if (c >= 48 && c <= 57) {
+            value <- @value * 10 + c - 48;
+            reading <- true
+        } else if (c == 45) {
+            sign <- -1
+        } else if (@reading) {
+            arraySet(values, @n, @sign * @value);
+            n <- @n + 1;
+            value <- 0;
+            sign <- 1;
+            reading <- false
+        };
+        at <- @at + 1
+    };
+    if (@reading && @n < count) {
+        arraySet(values, @n, @sign * @value);
+        n <- @n + 1
+    };
+    assert(@n == count);
+    values
+}
+
+data LoopPlan {
+    points: Int,
+    edgeCount: Int,
+    // Consecutive values are the endpoints and the two opposite corners.
+    // An open edge has no second opposite corner.
+    edges: MutArray Int,
+    faces: MutArray Int32,
+}
+
+def edgePoint(points: Int, table: Map Int Int, edges: MutArray Int, used: Cell Int,
+              a: Int, b: Int, opposite: Int): Int = {
+    let start = if (a < b) a else b;
+    let end = if (a < b) b else a;
+    let key = start * points + end;
+    match mapGet(table, key) {
+        Some(id) -> {
+            arraySet(edges, id * 4 + 3, opposite);
+            points + id
+        },
+        None -> {
+            let id = @used;
+            let d = id * 4;
+            arraySet(edges, d, start);
+            arraySet(edges, d + 1, end);
+            arraySet(edges, d + 2, opposite);
+            arraySet(edges, d + 3, -1);
+            mapInsert(table, key, id);
+            used <- id + 1;
+            points + id
+        },
+    }
+}
+
+def writeTri(faces: MutArray Int32, at: Int, a: Int, b: Int, c: Int): Void = {
+    arraySet(faces, at, intToI32(a));
+    arraySet(faces, at + 1, intToI32(b));
+    arraySet(faces, at + 2, intToI32(c))
+}
+
+def loopPlan(points: Int, coarse: MutArray Int): LoopPlan = {
+    let indices = arrayLen(coarse);
+    let edges: MutArray Int = arrayNewZeroed(indices * 4);
+    let faces: MutArray Int32 = arrayNewZeroed(indices * 4);
+    let lookup: Map Int Int = mapWithCapacity(indices);
+    let used = cell 0;
+    let i = cell 0;
+    while (@i < indices) {
+        let a = arrayGet(coarse, @i);
+        let b = arrayGet(coarse, @i + 1);
+        let c = arrayGet(coarse, @i + 2);
+        let ab = edgePoint(points, lookup, edges, used, a, b, c);
+        let bc = edgePoint(points, lookup, edges, used, b, c, a);
+        let ca = edgePoint(points, lookup, edges, used, c, a, b);
+        writeTri(faces, @i * 4, a, ab, ca);
+        writeTri(faces, @i * 4 + 3, b, bc, ab);
+        writeTri(faces, @i * 4 + 6, c, ca, bc);
+        writeTri(faces, @i * 4 + 9, ab, bc, ca);
+        i <- @i + 3
+    };
+    LoopPlan { points: points, edgeCount: @used, edges: edges, faces: faces }
+}
+
+def addValue(values: MutArray Float, i: Int, value: Float): Void =
+    arraySet(values, i, arrayGet(values, i) + value)
+
+/// One Loop step. The same stencil interpolates positions and UV coordinates
+/// in each pose. U is stored on the unit circle during interpolation.
+def subdivide(plan: LoopPlan, values: MutArray Float): MutArray Float = {
+    let channels = 6;
+    let degree: MutArray Int = arrayNewZeroed(plan.points);
+    let border: MutArray Int = arrayNewZeroed(plan.points);
+    let across: MutArray Float = arrayNewZeroed(plan.points * channels);
+    let boundary: MutArray Float = arrayNewZeroed(plan.points * channels);
+    let sampled: MutArray Float = arrayNewZeroed((plan.points + plan.edgeCount) * channels);
+    let i = cell 0;
+    while (@i < plan.edgeCount) {
+        let e = @i * 4;
+        let a = arrayGet(plan.edges, e);
+        let b = arrayGet(plan.edges, e + 1);
+        let p = arrayGet(plan.edges, e + 2);
+        let q = arrayGet(plan.edges, e + 3);
+        let openEdge = q < 0;
+        arraySet(degree, a, arrayGet(degree, a) + 1);
+        arraySet(degree, b, arrayGet(degree, b) + 1);
+        if (openEdge) {
+            arraySet(border, a, arrayGet(border, a) + 1);
+            arraySet(border, b, arrayGet(border, b) + 1)
+        };
+        let k = cell 0;
+        while (@k < channels) {
+            let ai = a * channels + @k;
+            let bi = b * channels + @k;
+            let u = arrayGet(values, ai);
+            let v = arrayGet(values, bi);
+            addValue(across, ai, v);
+            addValue(across, bi, u);
+            let midpoint = if (openEdge) {
+                addValue(boundary, ai, v);
+                addValue(boundary, bi, u);
+                (u + v) * 0.5
+            } else {
+                let outer = arrayGet(values, p * channels + @k) + arrayGet(values, q * channels + @k);
+                (u + v) * 0.375 + outer * 0.125
+            };
+            arraySet(sampled, (plan.points + @i) * channels + @k, midpoint);
+            k <- @k + 1
+        };
+        i <- @i + 1
+    };
+    let v = cell 0;
+    while (@v < plan.points) {
+        let n = arrayGet(degree, @v);
+        let b = arrayGet(border, @v);
+        let beta = if (n == 3) 0.1875 else if (n == 0) 0.0 else 0.375 / intToFloat(n);
+        let k = cell 0;
+        while (@k < channels) {
+            let idx = @v * channels + @k;
+            let a = arrayGet(values, idx);
+            let fitted = if (b > 0)
+                a * 0.75 + arrayGet(boundary, idx) * (0.25 / intToFloat(b))
+            else
+                a * (1.0 - intToFloat(n) * beta) + arrayGet(across, idx) * beta;
+            arraySet(sampled, idx, fitted);
+            k <- @k + 1
+        };
+        v <- @v + 1
+    };
+    sampled
+}
+
+def sampleU(points: MutArray Float, vertex: Int): Float = {
+    let u = atan2(arrayGet(points, vertex * 6 + 4), arrayGet(points, vertex * 6 + 3)) / (2.0 * pi());
+    if (u < 0.0) u + 1.0 else u
+}
+
+data RenderPlan {
+    sources: MutArray Int,
+    corners: Int,
+    indices: MutArray Int32,
+    count: Int,
+}
+
+def wrapTriangle(u: MutArray Float, i: Int, j: Int, k: Int): Bool = {
+    let a = arrayGet(u, i);
+    let b = arrayGet(u, j);
+    let c = arrayGet(u, k);
+    let jump = (a - b) * (a - b) > 0.25;
+    jump || (b - c) * (b - c) > 0.25 || (c - a) * (c - a) > 0.25
+}
+
+def renderPlan(corners: Int, triangles: MutArray Int32, values: MutArray Float): RenderPlan = {
+    let u: MutArray Float = arrayNewZeroed(corners);
+    let copies: MutArray Int = arrayNew(corners, -1);
+    let source: MutArray Int = arrayNewZeroed(corners * 2);
+    let i = cell 0;
+    while (@i < corners) {
+        arraySet(u, @i, sampleU(values, @i));
+        arraySet(source, @i, @i);
+        i <- @i + 1
+    };
+    let indices: MutArray Int32 = arrayNewZeroed(arrayLen(triangles));
+    let next = cell corners;
+    i <- 0;
+    while (@i < arrayLen(triangles)) {
+        let a = i32ToInt(arrayGet(triangles, @i));
+        let b = i32ToInt(arrayGet(triangles, @i + 1));
+        let c = i32ToInt(arrayGet(triangles, @i + 2));
+        let wrap = wrapTriangle(u, a, b, c);
+        let k = cell 0;
+        while (@k < 3) {
+            let point = i32ToInt(arrayGet(triangles, @i + @k));
+            let index = if (wrap && arrayGet(u, point) < 0.5) {
+                if (arrayGet(copies, point) < 0) {
+                    arraySet(copies, point, @next);
+                    arraySet(source, @next, point);
+                    next <- @next + 1
+                };
+                arrayGet(copies, point)
+            } else point;
+            arraySet(indices, @i + @k, intToI32(index));
+            k <- @k + 1
+        };
+        i <- @i + 3
+    };
+    RenderPlan { sources: source, corners: corners, indices: indices, count: @next }
+}
+
+def position(values: MutArray Float, i: Int): Vec3 =
+    vec3(arrayGet(values, i * 6), arrayGet(values, i * 6 + 1), arrayGet(values, i * 6 + 2))
+
+def meshFromSamples(plan: RenderPlan, values: MutArray Float): MeshData = {
+    let verts: MutArray Float32 = arrayNewZeroed(plan.count * 12);
+    let mesh = MeshData {
+        verts: verts, indices: plan.indices, vertexCount: plan.count, indexCount: arrayLen(plan.indices),
+    };
+    let i = cell 0;
+    while (@i < plan.count) {
+        let source = arrayGet(plan.sources, @i);
+        let u = sampleU(values, source) + (if (@i >= plan.corners) 1.0 else 0.0);
+        let v = arrayGet(values, source * 6 + 5);
+        meshSetVert(mesh, @i, position(values, source), vec3(0.0, 1.0, 0.0), vec2(u, v), 1.0, 0.0, 0.0, 1.0);
+        i <- @i + 1
+    };
+    meshRecomputeNormalsAndTangents(mesh);
+    // The extra vertices carry unwrapped UVs. Give both copies the same
+    // normal so the back seam stays continuous as the cloth stretches.
+    i <- plan.corners;
+    while (@i < plan.count) {
+        let source = arrayGet(plan.sources, @i);
+        let n = normalize3(meshVertNormal(mesh, source) + meshVertNormal(mesh, @i));
+        let a = source * 12 + 3;
+        let b = @i * 12 + 3;
+        arraySet(verts, a, floatToF32(n.x));
+        arraySet(verts, a + 1, floatToF32(n.y));
+        arraySet(verts, a + 2, floatToF32(n.z));
+        arraySet(verts, b, floatToF32(n.x));
+        arraySet(verts, b + 1, floatToF32(n.y));
+        arraySet(verts, b + 2, floatToF32(n.z));
+        i <- @i + 1
+    };
+    mesh
+}
+
+def controls(rows: MutArray Int, count: Int, pose: Int): MutArray Float = {
+    let fields: MutArray Float = arrayNewZeroed(count * 6);
+    let i = cell 0;
+    while (@i < count) {
+        let row = @i * 14;
+        let k = cell 0;
+        while (@k < 3) {
+            let base = arrayGet(rows, row + @k);
+            let delta = if (pose == 0) 0 else arrayGet(rows, row + 5 + (pose - 1) * 3 + @k);
+            arraySet(fields, @i * 6 + @k, intToFloat(base + delta) * 0.00005);
+            k <- @k + 1
+        };
+        let u = intToFloat(arrayGet(rows, row + 3)) * (2.0 * pi() / 65536.0);
+        arraySet(fields, @i * 6 + 3, cos(u));
+        arraySet(fields, @i * 6 + 4, sin(u));
+        arraySet(fields, @i * 6 + 5, intToFloat(arrayGet(rows, row + 4)) / 65536.0);
+        i <- @i + 1
+    };
+    fields
+}
+
+pub data GeneratedSurface {
+    neutral: MeshData,
+    posePositionsNormals: MutArray Float32,
+    coarse: MeshData,
+    coarsePoses: MutArray Float32,
+    seamSources: MutArray Int,
+}
+
+def writePositions(out: MutArray Float32, mesh: MeshData, pose: Int, stride: Int): Void = {
+    let i = cell 0;
+    while (@i < mesh.vertexCount) {
+        let k = cell 0;
+        while (@k < stride) {
+            arraySet(out, (pose * mesh.vertexCount + @i) * stride + @k,
+                     arrayGet(mesh.verts, @i * 12 + @k));
+            k <- @k + 1
+        };
+        i <- @i + 1
+    }
+}
+
+pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
+                        triangleText: String, needProxy: Bool): GeneratedSurface = {
+    let rows = modelIntegers(pointText, pointCount * 14);
+    let triangles = modelIntegers(triangleText, triangleCount * 3);
+    let loop = loopPlan(pointCount, triangles);
+    let start = subdivide(loop, controls(rows, pointCount, 0));
+    let topology = renderPlan(pointCount + loop.edgeCount, loop.faces, start);
+    let neutral = meshFromSamples(topology, start);
+    let posed: MutArray Float32 = arrayNewZeroed(modelPoseCount() * topology.count * 6);
+    writePositions(posed, neutral, 0, 6);
+
+    let coarseIndices: MutArray Int32 = arrayNewZeroed(if (needProxy) arrayLen(triangles) else 0);
+    let index = cell 0;
+    while (@index < arrayLen(coarseIndices)) {
+        arraySet(coarseIndices, @index, intToI32(arrayGet(triangles, @index)));
+        index <- @index + 1
+    };
+    let proxyPlan = renderPlan(if (needProxy) pointCount else 0, coarseIndices, start);
+    let proxy = meshFromSamples(proxyPlan, start);
+    let proxyPoses: MutArray Float32 = arrayNewZeroed(modelPoseCount() * proxyPlan.count * 3);
+    writePositions(proxyPoses, proxy, 0, 3);
+
+    let pose = cell 1;
+    while (@pose < modelPoseCount()) {
+        let evaluated = subdivide(loop, controls(rows, pointCount, @pose));
+        writePositions(posed, meshFromSamples(topology, evaluated), @pose, 6);
+        if (needProxy) {
+            writePositions(proxyPoses, meshFromSamples(proxyPlan, evaluated), @pose, 3)
+        };
+        pose <- @pose + 1
+    };
+    GeneratedSurface { neutral: neutral, posePositionsNormals: posed, coarse: proxy, coarsePoses: proxyPoses,
+                       seamSources: topology.sources }
+}

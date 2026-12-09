@@ -1,6 +1,6 @@
 # Third-Party 3D Asset Attribution
 
-`assets/legs_pack.bin` (binary `S3M2` multi-pose mesh pack) combines:
+The control surfaces in `src/model_coefficients.sdr` were fitted to the earlier mesh, which used these references:
 
 1. **Blender Studio Human Base Meshes Bundle (v1.4.1)** (`GEO-body_female_realistic`) — **CC0 1.0 Universal (Public Domain Dedication)**:
    - Source: <https://www.blender.org/download/demo-files/#assets> (`human-base-meshes-bundle-v1.4.1.zip`)
@@ -13,4 +13,4 @@
    - Toe landmarks from the shaped mesh guided the spacing and length of the demo's toes. The original mesh topology carries the updated shape through all four demo poses.
 3. **Parametric Anatomical Proportions & Pleated Skirt Surface**:
    - Leg, knee, thigh, pelvis, cropped waist/navel, and 18-pleat double-stripe mini-skirt contours modeled parametrically after the user-supplied reference (`play.liyue.io/filament/`).
-   - Baked with 4 articulated GPU-morphable poses (`并拢`, `前后`, `内八`, `踮脚`), back-seam stocking UVs, an offset nylon shell, and four-neighbor topology for `kernel.sdr` GPU normal updates during stretching.
+   - Fitted to four articulated GPU-morphable poses (`并拢`, `前后`, `内八`, `踮脚`), back-seam stocking UVs, an offset nylon shell, and four-neighbor topology for `kernel.sdr` GPU normal updates during stretching.

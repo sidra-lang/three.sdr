@@ -1,0 +1,154 @@
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use three.math.{Vec3, vec2, vec3, normalize3, lerp3}
+use three.geometry.{MeshData, meshVertPos, meshVertNormal,
+                    meshSetVert, meshRecomputeNormalsAndTangents, meshMerge}
+use surface_model.modelIntegers
+use model_coefficients.{skirtControlRows, waistbandControlRows}
+
+pub def skirtColumns(): Int = 216
+pub def skirtRows(): Int = 24
+
+def tri(indices: MutArray Int32, i: Int, a: Int, b: Int, c: Int): Void = {
+    arraySet(indices, i, intToI32(a));
+    arraySet(indices, i + 1, intToI32(b));
+    arraySet(indices, i + 2, intToI32(c))
+}
+
+def grid(cols: Int, rows: Int, point: (Int, Int) -> Vec3,
+         uvStart: Float, uvEnd: Float, wrap: Bool): MeshData = {
+    let stride = cols + 1;
+    let count = stride * (rows + 1);
+    let verts: MutArray Float32 = arrayNewZeroed(count * 12);
+    let faces: MutArray Int32 = arrayNewZeroed(cols * rows * 6);
+    let surface = MeshData { verts: verts, indices: faces, vertexCount: count, indexCount: arrayLen(faces) };
+    let j = cell 0;
+    while (@j <= rows) {
+        let i = cell 0;
+        let v = intToFloat(@j) / intToFloat(rows);
+        while (@i <= cols) {
+            let a = @j * stride + @i;
+            let u = intToFloat(@i) / intToFloat(cols);
+            let p = point(if (wrap && @i == cols) 0 else @i, @j);
+            meshSetVert(surface, a, p, vec3(0.0, 1.0, 0.0), vec2(u, uvStart + (uvEnd - uvStart) * v),
+                        1.0, 0.0, 0.0, 1.0);
+            if (@j < rows && @i < cols) {
+                let k = (@j * cols + @i) * 6;
+                tri(faces, k, a, a + 1, a + stride + 1);
+                tri(faces, k + 3, a, a + stride + 1, a + stride)
+            };
+            i <- @i + 1
+        };
+        j <- @j + 1
+    };
+    meshRecomputeNormalsAndTangents(surface);
+    if (wrap) {
+        j <- 0;
+        while (@j <= rows) {
+            let a = @j * stride;
+            let b = a + cols;
+            let n = normalize3(meshVertNormal(surface, a) + meshVertNormal(surface, b));
+            arraySet(verts, a * 12 + 3, floatToF32(n.x));
+            arraySet(verts, a * 12 + 4, floatToF32(n.y));
+            arraySet(verts, a * 12 + 5, floatToF32(n.z));
+            arraySet(verts, b * 12 + 3, floatToF32(n.x));
+            arraySet(verts, b * 12 + 4, floatToF32(n.y));
+            arraySet(verts, b * 12 + 5, floatToF32(n.z));
+            j <- @j + 1
+        }
+    };
+    surface
+}
+
+def rowPoint(values: MutArray Int, i: Int, j: Int): Vec3 = {
+    let at = (j * skirtColumns() + i) * 3;
+    vec3(intToFloat(arrayGet(values, at)), intToFloat(arrayGet(values, at + 1)),
+         intToFloat(arrayGet(values, at + 2))) * 0.00005
+}
+
+/// Cubic interpolation along the length of each pleat. The original
+/// horizontal grid is held so the cloth solver keeps the same seam layout.
+def drapePoint(values: MutArray Int, rows: MutArray Int, i: Int, j: Int): Vec3 = {
+    let end = arrayLen(rows) - 1;
+    let k = cell 0;
+    while (@k + 1 < end && j > arrayGet(rows, @k + 1)) { k <- @k + 1 };
+    let a = @k;
+    let b = a + 1;
+    let before = if (a > 0) a - 1 else a;
+    let after = if (b < end) b + 1 else b;
+    let span = intToFloat(arrayGet(rows, b) - arrayGet(rows, a));
+    let t = intToFloat(j - arrayGet(rows, a)) / span;
+    let p = rowPoint(values, i, a);
+    let q = rowPoint(values, i, b);
+    let dp = (q - rowPoint(values, i, before))
+        * (span / intToFloat(arrayGet(rows, b) - arrayGet(rows, before)));
+    let dq = (rowPoint(values, i, after) - p)
+        * (span / intToFloat(arrayGet(rows, after) - arrayGet(rows, a)));
+    let t2 = t * t;
+    let t3 = t2 * t;
+    p * (2.0*t3 - 3.0*t2 + 1.0) + dp * (t3 - 2.0*t2 + t)
+        + q * (3.0*t2 - 2.0*t3) + dq * (t3 - t2)
+}
+
+def cutBetween(a: Vec3, b: Vec3, height: Float): Vec3 =
+    lerp3(a, b, (height - a.y) / (b.y - a.y))
+
+def ringSegment(a: Vec3, b: Vec3, c: Vec3, height: Float): (Vec3, Vec3) = {
+    let first = cutBetween(a, b, height);
+    let second = cutBetween(b, c, height);
+    if (b.y < height) (first, second) else (second, first)
+}
+
+def waistCap(body: MeshData): MeshData = {
+    let height = 0.833;
+    let cuts: Vec (Vec3, Vec3) = vecNew();
+    let i = cell 0;
+    while (@i < body.indexCount) {
+        let a = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i)));
+        let b = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 1)));
+        let c = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 2)));
+        if ((a.y < height) != (b.y < height) && (b.y < height) != (c.y < height)) {
+            vecPush(cuts, ringSegment(a, b, c, height))
+        } else if ((b.y < height) != (c.y < height) && (c.y < height) != (a.y < height)) {
+            vecPush(cuts, ringSegment(b, c, a, height))
+        } else if ((c.y < height) != (a.y < height) && (a.y < height) != (b.y < height)) {
+            vecPush(cuts, ringSegment(c, a, b, height))
+        };
+        i <- @i + 3
+    };
+    let verts: MutArray Float32 = arrayNewZeroed((vecLen(cuts) * 2 + 1) * 12);
+    let ids: MutArray Int32 = arrayNewZeroed(vecLen(cuts) * 3);
+    let mesh = MeshData { verts: verts, indices: ids, vertexCount: vecLen(cuts) * 2 + 1, indexCount: arrayLen(ids) };
+    let axis = vec3(0.0, height, 0.022);
+    let normal = vec3(0.0, 1.0, 0.0);
+    let uv = vec2(0.0, 4.0);
+    meshSetVert(mesh, 0, axis, normal, uv, 1.0, 0.0, 0.0, 1.0);
+    i <- 0;
+    while (@i < vecLen(cuts)) {
+        let (a, b) = vecGetOr(cuts, @i, (axis, axis));
+        let j = @i * 2 + 1;
+        meshSetVert(mesh, j, a, normal, uv, 1.0, 0.0, 0.0, 1.0);
+        meshSetVert(mesh, j + 1, b, normal, uv, 1.0, 0.0, 0.0, 1.0);
+        tri(ids, @i * 3, 0, j, j + 1);
+        i <- @i + 1
+    };
+    mesh
+}
+
+pub def buildStudio(body: MeshData): (MeshData, MeshData) = {
+    let skirtKnots = modelIntegers("0 4 8 12 16 20 22 24", 8);
+    let beltKnots = modelIntegers("0 2 4 6 7 8", 6);
+    let skirt = modelIntegers(skirtControlRows(), 8 * skirtColumns() * 3);
+    let belt = modelIntegers(waistbandControlRows(), 6 * skirtColumns() * 3);
+    let outer = grid(skirtColumns(), skirtRows(), (i, j) -> drapePoint(skirt, skirtKnots, i, j), 0.0, 1.0, true);
+    let band = grid(skirtColumns(), 8, (i, j) -> drapePoint(belt, beltKnots, i, j), 0.85, 0.99, true);
+    let floor = grid(1, 1, (i, j) -> vec3(intToFloat(i) * 7.0 - 3.5, 0.0, 3.5 - intToFloat(j) * 7.0),
+                     0.0, 1.0, false);
+    let parts: Vec MeshData = vecNew();
+    vecPush(parts, outer);
+    vecPush(parts, band);
+    vecPush(parts, floor);
+    vecPush(parts, waistCap(body));
+    let proxy = grid(skirtColumns() / 6, skirtRows() / 3,
+                     (i, j) -> drapePoint(skirt, skirtKnots, i * 6, j * 3), 0.0, 1.0, true);
+    (meshMerge(parts), proxy)
+}

@@ -139,6 +139,7 @@ pub def skinWgsl(): String = commonWgsl() + "
 @group(0) @binding(3) var<storage, read> hemBuf: array<f32>;
 @group(0) @binding(4) var skinTex: texture_2d<f32>;
 @group(0) @binding(5) var texSampler: sampler;
+@group(0) @binding(6) var<storage, read> clothContacts: array<u32>;
 " + tearSamplerWgsl() + hemShadowWgsl() + "
 
 struct VsIn {
@@ -161,7 +162,7 @@ struct VsOut {
 @vertex
 fn vs_main(inp: VsIn) -> VsOut {
   let legId = select(0.0, 1.0, inp.pos.x > 0.0);
-  let lift = liftBuf[inp.vid * 2u];
+  let lift = liftBuf[clothContacts[inp.vid] * 2u];
   let clothContact = select(1.0 - smoothstep(STOCKING_TOP_Y - 0.025, STOCKING_TOP_Y, inp.pos.y), 0.0, u.lightKey.w > 1.5);
 
   var out: VsOut;
@@ -570,7 +571,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   // All texture samples & derivatives in uniform control flow at top of fs_main!
   let d = inp.uv.y * 1.36;
   let w = max(fwidth(d) * 0.85, 0.0018);
-  let uvYGrad = fwidth(inp.uv.y);
   let ribFw = fwidth(d);
   // Fine tailored 2/2 worsted wool serge twill (high density, zero burlap dots!)
   let woolUv = inp.uv * vec2<f32>(44.0, 11.5);
@@ -622,8 +622,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   //   - Charlie/velvet grazing wool fuzz halo along pleat crests & silhouette
   //   - Woven grosgrain double hem ribbons + subtle raised edge catchlight & stitch crease
   //   - Dynamic pleat-crevice AO that relaxes organically as live GPU cloth unfolds pleats!
-  let isLiningMesh = abs(inp.uv.y - 0.55) < 0.0005 && uvYGrad < 0.0002;
-  if (isLiningMesh) { discard; }
   let isLining = !isFront;
   let isWaistband = inp.uv.y > 0.845 && !isLining;
   let ribbon = select(
