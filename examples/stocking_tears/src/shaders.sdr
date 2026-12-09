@@ -593,13 +593,13 @@ fn tartanYarn(coord: f32, fw: f32) -> vec3<f32> {
 @fragment
 fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
   // All texture samples & derivatives in uniform control flow at top of fs_main!
-  let d = inp.uv.y * 1.36;
+  let d = inp.uv.y * 1.76;
   let pu = inp.uv.x * 12.5;
-  let pv = inp.uv.y * 2.10;
+  let pv = inp.uv.y * 2.72;
   let fwU = fwidth(pu);
   let fwV = fwidth(pv);
-  // High-twist dense 2/2 worsted TR/wool suiting twill
-  let woolUv = inp.uv * vec2<f32>(56.0, 14.5);
+  // Heavy 420gsm high-twist dense 2/2 worsted TR/wool suiting twill
+  let woolUv = inp.uv * vec2<f32>(56.0, 18.8);
   let twillFw = max(length(fwidth(woolUv)), 0.001);
   let woolStep = vec2<f32>(1.0 / 128.0, 0.0);
   let woolStepV = vec2<f32>(0.0, 1.0 / 128.0);
@@ -654,17 +654,19 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let pleatPhase = fract(inp.uv.x * 18.0);
   let underfoldMask = smoothstep(0.04, 0.10, pleatPhase) * (1.0 - smoothstep(0.46, 0.56, pleatPhase));
   let valleyCore = exp(-sq((pleatPhase - 0.28) / 0.13));
-  let pleatFade = 1.0 - smoothstep(0.74, 0.92, inp.uv.y);
+  let pleatFade = 1.0 - smoothstep(0.78, 0.94, inp.uv.y);
   let groove = clamp(underfoldMask * 0.85 + valleyCore * 0.62, 0.0, 1.25);
-  let grooveAO = select(1.0 - 0.68 * groove * pleatFade * (1.0 - 0.80 * unfold), 0.62, isLining);
+  let grooveAO = select(1.0 - 0.68 * groove * pleatFade * (1.0 - 0.80 * unfold), 0.54, isLining);
 
-  // Tangent-space tight 2/2 worsted twill micro-normal perturbation
+  // Tangent-space substantial 420gsm 2/2 worsted twill micro-normal relief + thick hem bevel
   let across = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), N) + vec3<f32>(0.0001, 0.0, 0.0));
   let along = normalize(cross(N, across));
-  let slopeU = (woolR.g - woolC.g) + (woolFine.g - 0.5) * 0.10;
-  let slopeV = (woolU.g - woolC.g) + (woolMacro.g - 0.5) * 0.06;
-  let weaveDepth = select(1.0 - 0.15 * groove, 0.50, isLining);
-  let Nwool = normalize(N - weaveDepth * 0.44 * (slopeU * across + slopeV * along));
+  let slopeU = (woolR.g - woolC.g) + (woolFine.g - 0.5) * 0.14;
+  let slopeV = (woolU.g - woolC.g) + (woolMacro.g - 0.5) * 0.08;
+  let weaveDepth = select(1.0 - 0.12 * groove, 0.65, isLining);
+  // Subtle rounded bevel on the very bottom 2.5mm turned hem edge so it reads as thick folded cloth, never paper!
+  let hemEdgeBevel = select(1.0 - smoothstep(0.0, 0.016, d), 0.0, isLining || isWaistband);
+  let Nwool = normalize(N - weaveDepth * 0.62 * (slopeU * across + slopeV * along) - along * (hemEdgeBevel * 0.34));
 
   let twill = woolC.a * 0.72 + woolFine.a * 0.28;
   let yarnSlub = (woolC.r - 0.50) * 0.22 + (woolMacro.r - 0.50) * 0.12;
@@ -710,24 +712,26 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let sinTheta = sqrt(max(1.0 - facing * facing, 0.0));
   let edgeSheen = pow(sinTheta, 3.2) * (0.24 + 0.76 * max(wrapLit, backFill)) * 0.048;
 
-  // Razor-pressed knife-pleat edge micro-catchlight right along the ironed crest (pleatPhase ~ 0 / 1)
+  // Substantial pressed knife-pleat fold ridge catchlight (reads like thick ~1.8mm folded worsted wool, not 0mm paper!)
   let crestDist = min(pleatPhase, 1.0 - pleatPhase);
-  let ironedEdge = exp(-sq(crestDist / 0.036)) * pleatFade * (1.0 - 0.55 * unfold);
-  let foldBounce = vec3<f32>(0.012, 0.016, 0.024) * (1.0 - grooveAO);
+  let ironedEdge = exp(-sq(crestDist / 0.048)) * pleatFade * (1.0 - 0.45 * unfold);
+  let foldBounce = vec3<f32>(0.010, 0.014, 0.022) * (1.0 - grooveAO);
 
-  var col = (woolCol * (0.26 + 1.02 * clothDiff + fillLit + backFill)
-          + vec3<f32>(0.78, 0.84, 0.94) * suitingSpec
-          + vec3<f32>(0.28, 0.33, 0.42) * edgeSheen
-          + vec3<f32>(0.028, 0.034, 0.044) * ironedEdge * (0.35 + 0.65 * max(wrapLit, backFill))) * grooveAO
+  var col = (woolCol * (0.25 + 1.04 * clothDiff + fillLit + backFill)
+          + vec3<f32>(0.76, 0.82, 0.92) * suitingSpec * 0.90
+          + vec3<f32>(0.26, 0.31, 0.40) * edgeSheen
+          + vec3<f32>(0.036, 0.043, 0.056) * ironedEdge * (0.40 + 0.60 * max(wrapLit, backFill))) * grooveAO
           + foldBounce;
 
-  // Crisp tailored stitched waistband seam & double-turned blind-stitched hem
+  // Substantial double-turned weighted hem cuff + blind stitch + crisp bottom thickness rim
   if (!isLining && !isWaistband) {
-    let hemTurn = exp(-sq((d - 0.022) / 0.0032));
-    let hemShadow = exp(-sq((d - 0.028) / 0.0040));
-    let stitchDash = 0.60 + 0.40 * sin(inp.uv.x * 780.0);
-    col += vec3<f32>(0.014, 0.016, 0.020) * hemTurn * stitchDash;
-    col *= (1.0 - 0.14 * hemShadow);
+    let hemTurn = exp(-sq((d - 0.034) / 0.0040));
+    let hemShadow = exp(-sq((d - 0.042) / 0.0055));
+    let hemLipLight = exp(-sq(d / 0.0085));
+    let stitchDash = 0.55 + 0.45 * sin(inp.uv.x * 840.0);
+    col += vec3<f32>(0.018, 0.021, 0.026) * hemTurn * stitchDash;
+    col += vec3<f32>(0.026, 0.031, 0.040) * hemLipLight * (0.45 + 0.55 * ndlRaw);
+    col *= (1.0 - 0.18 * hemShadow);
     // Crisp horizontal yoke seam right below waistband
     let yokeSeam = exp(-sq((inp.uv.y - 0.843) / 0.0038));
     col *= (1.0 - 0.32 * yokeSeam);
