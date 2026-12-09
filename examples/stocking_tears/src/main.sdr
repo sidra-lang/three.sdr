@@ -48,7 +48,7 @@ use three.gpu.{
 }
 use three.texture.{gpuUploadTexImage, texWoolFlannel, texNylonKnit, texSkinMicroGrain}
 use three.cloth.{
-    GridClothSpec, ClothPinch, ClothWind, ClothCapsule, GridClothStepParams, GridClothSim,
+    ClothDrape, GridClothSpec, ClothPinch, ClothWind, ClothCapsule, GridClothStepParams, GridClothSim,
     clothPinchNone, gridClothCreate, gridClothStep, gridClothReset
 }
 use three.host.webGpuHost
@@ -520,27 +520,28 @@ def lerpCapsule(a: ClothCapsule, b: ClothCapsule, t: Float): ClothCapsule = Clot
     rz: a.rz + (b.rz - a.rz) * t,
 }
 
-/// Elliptical thigh collision capsules fitted to each sculpted pose in `legs_pack.bin`.
+/// Finite 3D elliptical thigh collision capsules fitted strictly to the real hip/thigh skin
+/// in `legs_pack.bin` (`a.y = 0.68`, tapering smoothly into the pelvis with zero upper-hip bulge!).
 def poseThighCapsules(poseIdx: Int): (ClothCapsule, ClothCapsule) =
     if (poseIdx == 1) {
         (
-            ClothCapsule { a: vec3(-0.062, 0.76, 0.003), b: vec3(-0.048, 0.44,  0.043), rx: 0.065, rz: 0.086 },
-            ClothCapsule { a: vec3( 0.060, 0.76, 0.000), b: vec3( 0.052, 0.44, -0.047), rx: 0.065, rz: 0.086 }
+            ClothCapsule { a: vec3(-0.059, 0.71, 0.010), b: vec3(-0.048, 0.44,  0.046), rx: 0.065, rz: 0.082 },
+            ClothCapsule { a: vec3( 0.059, 0.71, 0.003), b: vec3( 0.052, 0.44, -0.047), rx: 0.064, rz: 0.076 }
         )
     } else if (poseIdx == 2) {
         (
-            ClothCapsule { a: vec3(-0.061, 0.76, 0.000), b: vec3(-0.049, 0.44, -0.003), rx: 0.064, rz: 0.084 },
-            ClothCapsule { a: vec3( 0.061, 0.76, 0.000), b: vec3( 0.049, 0.44, -0.003), rx: 0.064, rz: 0.084 }
+            ClothCapsule { a: vec3(-0.058, 0.71, 0.004), b: vec3(-0.049, 0.44, -0.003), rx: 0.063, rz: 0.075 },
+            ClothCapsule { a: vec3( 0.058, 0.71, 0.004), b: vec3( 0.049, 0.44, -0.003), rx: 0.063, rz: 0.075 }
         )
     } else if (poseIdx == 3) {
         (
-            ClothCapsule { a: vec3(-0.063, 0.76, 0.002), b: vec3(-0.047, 0.44,  0.024), rx: 0.065, rz: 0.085 },
-            ClothCapsule { a: vec3( 0.062, 0.76, 0.000), b: vec3( 0.050, 0.44, -0.032), rx: 0.065, rz: 0.085 }
+            ClothCapsule { a: vec3(-0.059, 0.71, 0.006), b: vec3(-0.047, 0.44,  0.024), rx: 0.064, rz: 0.076 },
+            ClothCapsule { a: vec3( 0.059, 0.71, 0.004), b: vec3( 0.050, 0.44, -0.032), rx: 0.064, rz: 0.076 }
         )
     } else {
         (
-            ClothCapsule { a: vec3(-0.063, 0.76, 0.001), b: vec3(-0.043, 0.44,  0.013), rx: 0.064, rz: 0.084 },
-            ClothCapsule { a: vec3( 0.063, 0.76, 0.001), b: vec3( 0.043, 0.44,  0.013), rx: 0.064, rz: 0.084 }
+            ClothCapsule { a: vec3(-0.059, 0.71, 0.005), b: vec3(-0.043, 0.44,  0.013), rx: 0.064, rz: 0.076 },
+            ClothCapsule { a: vec3( 0.059, 0.71, 0.005), b: vec3( 0.043, 0.44,  0.013), rx: 0.064, rz: 0.076 }
         )
     }
 
@@ -574,6 +575,7 @@ data DemoState {
 
     skirtPinchActive: Cell Bool,
     skirtPinned: Cell Bool,
+    skirtInited: Cell Bool,
     skirtGrabWorld: Cell Vec3,
     skirtPullTarget: Cell Vec3,
 
@@ -774,11 +776,16 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         liningThickness: 0.0018,
         periodicU: true,
         pinTopFrac: 0.06,
-        restStiffness: 19.0,
-        gravity: -1.4,
-        damping: 5.8,
+        restStiffness: 11.5,
+        gravity: -5.5,
+        damping: 4.8,
         hemCenterZ: 0.0132,
         hemAzimuthOffset: 0.269,
+        drape: ClothDrape {
+            taperX: 0.77,
+            taperZ: 0.93,
+            dropY: 0.012,
+        },
     }, studioMesh.vertexBuf, studioRestBuf, studioMesh.vertexCount);
 
     // 3. Compile all 4 `kernel.sdr` WebGPU Compute Kernels sharing GPU buffers zero-copy!
@@ -923,8 +930,9 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         pullTarget: cell rightKnee0,
         skirtPinchActive: cell false,
         skirtPinned: cell false,
-        skirtGrabWorld: cell vec3(0.140, 0.642, 0.088),
-        skirtPullTarget: cell vec3(0.140, 0.642, 0.088),
+        skirtInited: cell false,
+        skirtGrabWorld: cell vec3(0.115, 0.632, 0.088),
+        skirtPullTarget: cell vec3(0.115, 0.632, 0.088),
         rayProxyMesh: rayProxyMesh,
         skirtProxyMesh: skirtProxyMesh,
         rightKnee: cell rightKnee0,
@@ -1054,8 +1062,8 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             } else clothPinchNone(),
             wind: ClothWind {
                 dir: windDir,
-                strength: if (windOn) 2.55 else 0.16,
-                turbulence: if (windOn) 0.85 else 0.28,
+                strength: if (windOn) 2.25 else 0.12,
+                turbulence: if (windOn) 0.80 else 0.25,
                 time: tNow,
             },
             leftLeg: leftLegCap,
@@ -1092,7 +1100,10 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         //   Compute(SkirtClothXPBD + PoseMorph / StockingPull -> LiveNormals -> TearEvolve) -> Render(...)
         host.beginFrame();
 
-        if (clay) {
+        if (!@(st.skirtInited)) {
+            gridClothReset(host, st.skirtCloth);
+            st.skirtInited <- true
+        } else if (clay) {
             gridClothReset(host, st.skirtCloth)
         } else {
             gridClothStep(host, st.skirtCloth, skirtStepParams)
@@ -1272,8 +1283,8 @@ def handleAction(host: GpuHost, action: String): Void = match @gState {
                 st.skirtPinned <- false;
                 st.skirtPinchActive <- false
             } else {
-                st.skirtGrabWorld <- vec3(0.140, 0.642, 0.088);
-                st.skirtPullTarget <- vec3(0.245, 0.755, 0.148);
+                st.skirtGrabWorld <- vec3(0.115, 0.632, 0.088);
+                st.skirtPullTarget <- vec3(0.215, 0.745, 0.148);
                 st.skirtPinchActive <- true;
                 st.skirtPinned <- true
             }
