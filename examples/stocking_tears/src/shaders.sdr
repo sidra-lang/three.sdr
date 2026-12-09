@@ -593,13 +593,14 @@ fn tartanYarn(coord: f32, fw: f32) -> vec3<f32> {
 @fragment
 fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
   // All texture samples & derivatives in uniform control flow at top of fs_main!
-  let d = inp.uv.y * 1.76;
+  let uvY = abs(inp.uv.y);
+  let d = uvY * 1.76;
   let pu = inp.uv.x * 12.5;
-  let pv = inp.uv.y * 2.72;
+  let pv = uvY * 2.72;
   let fwU = fwidth(pu);
   let fwV = fwidth(pv);
   // Heavy 420gsm high-twist dense 2/2 worsted TR/wool suiting twill
-  let woolUv = inp.uv * vec2<f32>(56.0, 18.8);
+  let woolUv = vec2<f32>(inp.uv.x, uvY) * vec2<f32>(56.0, 18.8);
   let twillFw = max(length(fwidth(woolUv)), 0.001);
   let woolStep = vec2<f32>(1.0 / 128.0, 0.0);
   let woolStepV = vec2<f32>(0.0, 1.0 / 128.0);
@@ -642,21 +643,18 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     return vec4<f32>(col, 1.0);
   }
 
-  // Heavyweight Pressed Knife-Pleat TR/Worsted Suiting Skirt:
-  //   - True 2/2 diagonal twill tartan warp/weft interleave (pattern tucks into folds & reveals on unfold!)
-  //   - Razor-ironed crease-split normals + deep underfold pocket AO that opens as creases unfold
-  //   - Dry crisp planar worsted sheen (GGX micro-sheen + Oren-Nayar, minimal flannel fuzz)
-  let isLining = !isFront;
+  // Solid 3D Heavyweight Pressed Knife-Pleat TR/Worsted Suiting Skirt (outer + inner + 2mm hem rim!):
+  let isLining = (inp.uv.y < 0.0) || !isFront;
   let isWaistband = inp.uv.y > 0.845 && !isLining;
 
-  // Dynamic knife-pleat fold AO: deep tucked shadow inside the 2.6x Z-underfold (k=1..6) that physically opens on unfold!
+  // Dynamic knife-pleat fold AO: deep tucked shadow inside the 2.55x Z-underfold (k=1..6) all the way up to waistband!
   let unfold = clamp(inp.unfold, 0.0, 1.0);
   let pleatPhase = fract(inp.uv.x * 18.0);
   let underfoldMask = smoothstep(0.04, 0.10, pleatPhase) * (1.0 - smoothstep(0.46, 0.56, pleatPhase));
   let valleyCore = exp(-sq((pleatPhase - 0.28) / 0.13));
-  let pleatFade = 1.0 - smoothstep(0.78, 0.94, inp.uv.y);
+  let pleatFade = select(1.0 - smoothstep(0.95, 1.00, uvY), 0.0, isWaistband);
   let groove = clamp(underfoldMask * 0.85 + valleyCore * 0.62, 0.0, 1.25);
-  let grooveAO = select(1.0 - 0.68 * groove * pleatFade * (1.0 - 0.80 * unfold), 0.54, isLining);
+  let grooveAO = select(1.0 - 0.68 * groove * pleatFade * (1.0 - 0.80 * unfold), 0.56, isLining);
 
   // Tangent-space substantial 420gsm 2/2 worsted twill micro-normal relief + thick hem bevel
   let across = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), N) + vec3<f32>(0.0001, 0.0, 0.0));
