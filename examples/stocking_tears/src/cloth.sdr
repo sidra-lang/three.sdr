@@ -379,22 +379,21 @@ def buildStepKernel(
         let windAy = windAmp * (wDirY * f32(0.40) + cny * f32(0.14) + f32(0.16) * gustB);
         let windAz = windAmp * (wDirZ * (f32(0.55) + f32(0.45) * windDot) + cnz * (f32(0.20) + flutter));
 
-        // 3. Focused 1-2 pleat pinch force (inextensible warp + weft constraints always win over cursor!)
+        // 3. Smooth focused 1-2 pleat pinch guidance (exact same target as RBGS `pPull` -> ZERO kernel tug-of-war!)
         let grabW = pAct * freeW * kExp(-(dist2 / r2) * f32(2.8));
-        let goalX = rD.x + (tarX - grabX) * grabW;
-        let goalY = rD.y + (tarY - grabY) * grabW;
-        let goalZ = rD.z + (tarZ - grabZ) * grabW;
-        let pStiff = f32(82.0) * grabW;
+        let goalX = rD.x + (tarX - grabX);
+        let goalY = rD.y + (tarY - grabY);
+        let goalZ = rD.z + (tarZ - grabZ);
+        let pStiff = f32(20.0) * grabW;
         let pAx = (goalX - cx) * pStiff;
         let pAy = (goalY - cy) * pStiff;
         let pAz = (goalZ - cz) * pStiff;
 
         // 4. Heavy overdamped semi-implicit prediction + strong aerodynamic normal air drag
-        //    (traps an air cushion under lifted pleated wool so released cloth glides smoothly down over ~0.5s
-        //    under pure gravity with ZERO rubber-band snap or bounce!)
+        //    (keeps dragging silky & jitter-free AND gives released wool a slow, zero-bounce gravity glide!)
         let sdt = kClampF(dt, f32(0.001), f32(0.010));
         let vDotN = vx * cnx + vy * cny + vz * cnz;
-        let airDrag = f32(16.0) * freeW * (f32(1.0) - pAct * f32(0.80));
+        let airDrag = f32(16.0) * freeW * (f32(1.0) - pAct * f32(0.45));
         let dragAx = -cnx * vDotN * airDrag;
         let dragAy = -cny * vDotN * airDrag;
         let dragAz = -cnz * vDotN * airDrag;
@@ -524,13 +523,13 @@ def buildRbgsConstraintKernel(
             let gDist2 = dgx * dgx + dgy * dgy * f32(0.45) + dgz * dgz;
             let gRad2 = grabRad * grabRad + f32(1.0e-5);
             let pinGrab = pAct * freeW * kExp(-(gDist2 / gRad2) * f32(2.8));
-            let pullAlpha = pinGrab * f32(0.11);
+            let pullAlpha = pinGrab * f32(0.072);
             let gGoalX = r.x + (tarX - grabX);
             let gGoalY = r.y + (tarY - grabY);
             let gGoalZ = r.z + (tarZ - grabZ);
             let pPull = kClampStep(
                 kVec3((gGoalX - p.x) * pullAlpha, (gGoalY - p.y) * pullAlpha, (gGoalZ - p.z) * pullAlpha),
-                f32(0.011)
+                f32(0.0065)
             );
             let pPinched = kVec3(p.x + pPull.x, p.y + pPull.y, p.z + pPull.z);
 
@@ -852,19 +851,19 @@ def buildBendApplyKernel(
         let yCloseP12 = f32(1.0) - kSmoothstep(f32(0.025), f32(0.065), kAbs(pBase.y - pP12.y));
         let yCloseN12 = f32(1.0) - kSmoothstep(f32(0.025), f32(0.065), kAbs(pBase.y - pN12.y));
 
-        // Relative-to-rest same-phase pleat anti-crossover: active ONLY during user dragging (`pAct > 0.5`)
-        // so releasing never traps pleats outside their own resting Z-fold layer!
-        let dragOn = selectF(pAct >~ f32(0.5), f32(1.0), f32(0.0));
-        let penP12 = kMaxF(restGapP12 * f32(0.55) - dAzP12, f32(0.0)) * yCloseP12 * dragOn;
-        let penN12 = kMaxF(restGapN12 * f32(0.55) - dAzN12, f32(0.0)) * yCloseN12 * dragOn;
-        let tanShift = kClampF((penP12 - penN12) * f32(0.30) * rCur, f32(-0.008), f32(0.008)) * freeW;
+        // Smooth C1 same-phase pleat anti-crossover gated by local displacement (`dispP > 1.2cm`)
+        // so untouched pleats on the opposite side of the skirt NEVER twitch or jump while pulling!
+        let dragOn = selectF(pAct >~ f32(0.5), f32(1.0), f32(0.0)) * kSmoothstep(f32(0.012), f32(0.032), dispP);
+        let penP12 = kMaxF(restGapP12 * f32(0.50) - dAzP12, f32(0.0)) * yCloseP12 * dragOn;
+        let penN12 = kMaxF(restGapN12 * f32(0.50) - dAzN12, f32(0.0)) * yCloseN12 * dragOn;
+        let tanShift = kClampF((penP12 - penN12) * f32(0.14) * rCur, f32(-0.0025), f32(0.0025)) * freeW;
 
         let dispP12 = kNorm3(pP12 - rP12Rest);
         let dispN12 = kNorm3(pN12 - rN12Rest);
-        let overP12 = selectF(dispP >~ dispP12 + f32(0.004), f32(1.0), f32(0.0)) * kSmoothstep(restGapP12 * f32(0.62), f32(0.04), dAzP12) * yCloseP12 * dragOn;
-        let overN12 = selectF(dispP >~ dispN12 + f32(0.004), f32(1.0), f32(0.0)) * kSmoothstep(restGapN12 * f32(0.62), f32(0.04), dAzN12) * yCloseN12 * dragOn;
-        let rNeedP12 = (cylR(pP12) + f32(0.0095)) * overP12;
-        let rNeedN12 = (cylR(pN12) + f32(0.0095)) * overN12;
+        let overP12 = kSmoothstep(f32(0.005), f32(0.028), dispP - dispP12) * kSmoothstep(restGapP12 * f32(0.58), f32(0.04), dAzP12) * yCloseP12 * dragOn;
+        let overN12 = kSmoothstep(f32(0.005), f32(0.028), dispP - dispN12) * kSmoothstep(restGapN12 * f32(0.58), f32(0.04), dAzN12) * yCloseN12 * dragOn;
+        let rNeedP12 = (cylR(pP12) + f32(0.0065)) * overP12;
+        let rNeedN12 = (cylR(pN12) + f32(0.0065)) * overN12;
 
         // 2. Vertical fold-over layering: lifted lower cloth ALWAYS rides radially outside upper skirt!
         let rHi1 = selectI(row + i32(5) <=~ i32(rows), row + i32(5), i32(rows));
@@ -890,7 +889,7 @@ def buildBendApplyKernel(
         let rFold3 = foldNeed(pHi3, hasHi3);
 
         let rFloorSelf = kMaxF(kMaxF(rNeedP12, rNeedN12), kMaxF(rFold1, kMaxF(rFold2, rFold3)));
-        let radBoost = kClampF(kMaxF(rFloorSelf - rCur, f32(0.0)) * f32(0.48), f32(0.0), f32(0.014)) * freeW;
+        let radBoost = kClampF(kMaxF(rFloorSelf - rCur, f32(0.0)) * f32(0.22), f32(0.0), f32(0.0045)) * freeW;
 
         let pSelf = kVec3(
             pBase.x + tanUX * tanShift + radUX * radBoost,
@@ -997,9 +996,13 @@ def buildVelSyncKernel(spec: GridClothSpec, liveBuf: WgBuf, prevPosBuf: WgBuf, v
         let v3 = tid * i32(3);
         let sdt = kClampF(dt, f32(0.001), f32(0.010));
         let invDt = f32(1.0) / sdt;
-        let isActive = selectF(pAct >~ f32(0.5), f32(1.0), selectF(wStr >~ f32(0.001), f32(1.0), f32(0.0)));
+        let isWind = selectF(wStr >~ f32(0.001), f32(1.0), f32(0.0));
+        let isDrag = selectF(pAct >~ f32(0.5), f32(1.0), f32(0.0));
+        let isActive = kMaxF(isDrag, isWind);
         let idleRetain = f32(0.84) * (f32(1.0) - calm * f32(0.50));
-        let retain = idleRetain + (f32(0.955) - idleRetain) * isActive;
+        // Keep drag firmly overdamped (`0.84`) so pulling against taut warp/weft NEVER chatters or jumps!
+        let activeRetain = f32(0.84) * (f32(1.0) - isWind) + f32(0.955) * isWind;
+        let retain = idleRetain * (f32(1.0) - isActive) + activeRetain * isActive;
         let vx0 = kClampF((p.x - (hPrev @ (v3 + i32(0)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
         let vy0 = kClampF((p.y - (hPrev @ (v3 + i32(1)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
         let vz0 = kClampF((p.z - (hPrev @ (v3 + i32(2)))) * invDt, f32(-1.2), f32(1.2)) * freeW * retain;
