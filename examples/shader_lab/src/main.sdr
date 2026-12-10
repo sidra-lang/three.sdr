@@ -2,30 +2,34 @@
 //
 // Zero-copy GPU Compute-to-Render demonstration:
 //   - Pure-Sidra procedural (3,2) fluted torus-knot lofted via `three.geometry.meshParametric`.
-//   - Pure-Sidra `kernel.webgpu` compute kernel deforming vertices & normals directly in
+//   - Typed `three.compute.Kernel` + `MeshVertView` deforming vertices & normals directly in
 //     `three.sdr`'s shared vertex `GPUBuffer` with zero CPU readback.
-//   - Four custom WGSL render modes (Blueprint Wireframe, Matte Studio, Fresnel Optics, Normals)
-//     plus an architectural coordinate plane.
+//   - Zero-macro `std.generic` `LabUniforms` + single-source `BindSpec` + pure `OrbitState`.
 
 use std.option.{Option, Some, None}
-use std.control.{(|>)}
 use std.math.{sin, cos}
-use kernel.edsl.{f32, i32, threadId, kSin, kCos, kSqrt, (@), kWrite}
-use kernel.webgpu.{WgBuf, WgCompiledKernel, useWgBufF, compileWgslElements, wgSetScalarF32}
-use three.math.{Vec3, vec3, cross3, normalize3, clampF, pi}
+use kernel.edsl.{f32, threadId, kSin, kCos}
+use kernel.linalg.{normalize3 as kNormVec3}
+use kernel.webgpu.WgBuf
+use three.math.{Vec3, Vec4, Mat4, vec3, vec4, vec4From3, mat4Identity, cross3, normalize3, clampF, pi}
 use three.camera.{
-    OrbitCamera, orbitCameraNew, orbitSetAspect, orbitDrag, orbitZoom,
+    OrbitState, orbitStateNew, orbitSetAspect, orbitDrag, orbitZoom,
     orbitStep, cameraPosition, cameraViewProjMatrix
 }
 use three.geometry.{meshParametric, meshPlane}
 use three.gpu.{
-    RenderPipelineId, BindGroupId, GpuHost, GpuMesh, UniformBuf,
-    RenderPipelineDesc, renderPipelineDefaults, gpuUniformBuf,
-    uniformReset, putMat4, putVec4, putVec3, flushUniforms,
-    BindBuffer, BlendAlpha, CullBack, CullNone,
-    gpuUploadMesh, gpuCreateRenderPipeline, gpuBindGroup,
-    gpuCreateBufferF32, gpuBufferAsWgBuf, gpuDispatchKernel, bufStorage,
+    RenderPipelineId, BindGroupId, GpuHost, GpuMesh, Uniform,
+    WgslStruct, Std140Pack, gpuUniform, gpuWriteUniform, uniformBufId, wgslStructOf,
+    BindSpec, BindUniform, wgslBindings, gpuBindSpecs,
+    RenderPipelineDesc, renderPipelineDefaults, BlendAlpha, CullBack, CullNone,
+    gpuUploadMesh, gpuCreateRenderPipeline, gpuCreateBufferF32, gpuBufferAsWgBuf, bufStorage,
     gpuFrame, gpuRenderPass, gpuDraw
+}
+use three.shader.{wgslJoin, chunkStandardVsIn}
+use three.compute.{
+    Kernel, compileKernel, dispatchKernel, kParamF, setParamF,
+    useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal,
+    kVertUv, kVertTangent, kSetVertTangentW
 }
 use three.host.webGpuHost
 use three.app.{
@@ -33,6 +37,17 @@ use three.app.{
     dispatchInit, dispatchResize, dispatchStep,
     dispatchPointerDown, dispatchPointerMove, dispatchPointerUp,
     dispatchWheel, dispatchKeyDown, dispatchAction
+}
+
+data LabUniforms : WgslStruct, Std140Pack {
+    vp: Mat4,
+    eyeTime: Vec4,
+    params: Vec4,
+}
+
+data WaveArgs {
+    time: Float,
+    amp: Float,
 }
 
 // ============================================================================
@@ -50,85 +65,61 @@ def evalFlutedKnot(u: Float, v: Float): Vec3 = {
     let phi = v * tau;
     let eps = 0.002;
     let p0 = knotCenter(t);
-    let pP = knotCenter(t + eps);
-    let pM = knotCenter(t - eps);
-    let tang = normalize3(pP - pM);
+    let tang = normalize3(knotCenter(t + eps) - knotCenter(t - eps));
     let upRef = normalize3(vec3(-p0.x, 0.35, -p0.z));
     let nrm = normalize3(cross3(tang, upRef));
     let bin = normalize3(cross3(tang, nrm));
     let twist = phi + 3.0 * t;
     let rad = 0.235 + 0.028 * cos(5.0 * twist);
-    let off = (rad * cos(twist)) * nrm + (rad * sin(twist)) * bin;
-    p0 + off
+    p0 + (rad * cos(twist)) * nrm + (rad * sin(twist)) * bin
 }
 
 // ============================================================================
-// Pure-Sidra `kernel.webgpu` Zero-Copy Compute Kernel
+// Typed Zero-Copy Compute Kernel (`three.compute`)
 // ============================================================================
 
-/// Deforms vertex positions and writes wave-phase into `tan.w` directly inside
-/// `three.sdr`'s shared vertex `GPUBuffer` (`48` bytes / `12` f32 per vertex).
-/// Uniform slots: [0] time, [1] amp
-def buildWaveComputeKernel(vertCount: Int, liveBuf: WgBuf, restBuf: WgBuf): WgCompiledKernel =
-    compileWgslElements("shader_lab_wave", vertCount, () -> {
-        let hLive = useWgBufF(liveBuf);
-        let hRest = useWgBufF(restBuf);
-        let time  = f32(0.0);
-        let amp   = f32(1.0);
+def buildWaveComputeKernel(vertCount: Int, liveBuf: WgBuf, restBuf: WgBuf): Kernel WaveArgs =
+    compileKernel("shader_lab_wave", vertCount, () -> {
+        let live = useMeshVerts(liveBuf, 0);
+        let rest = useMeshVerts(restBuf, 0);
+        let (pTime, time) = kParamF(0.0);
+        let (pAmp,  amp)  = kParamF(1.0);
 
         let tid = threadId();
-        let b = tid * i32(12);
-        let px = hRest @ (b + i32(0));
-        let py = hRest @ (b + i32(1));
-        let pz = hRest @ (b + i32(2));
-        let nx = hRest @ (b + i32(3));
-        let ny = hRest @ (b + i32(4));
-        let nz = hRest @ (b + i32(5));
-        let u  = hRest @ (b + i32(6));
-        let v  = hRest @ (b + i32(7));
+        let p = kVertPos(rest, tid);
+        let n = kVertNormal(rest, tid);
+        let t = kVertTangent(rest, tid);
+        let (u, v) = kVertUv(rest, tid);
 
         let tau = f32(6.2831853);
         let w1 = kSin(u * tau * f32(6.0) - time * f32(2.3)) * kCos(v * tau * f32(3.0) + time * f32(1.4));
         let w2 = kSin(u * tau * f32(12.0) + v * tau * f32(2.0) - time * f32(3.6));
         let disp = amp * (f32(0.044) * w1 + f32(0.018) * w2);
-
-        let tx = hRest @ (b + i32(8));
-        let ty = hRest @ (b + i32(9));
-        let tz = hRest @ (b + i32(10));
         let slopeU = amp * f32(0.28) * kCos(u * tau * f32(6.0) - time * f32(2.3));
-        let rnx = nx - tx * slopeU;
-        let rny = ny - ty * slopeU;
-        let rnz = nz - tz * slopeU;
-        let invL = f32(1.0) / kSqrt(rnx * rnx + rny * rny + rnz * rnz + f32(1.0e-6));
 
-        kWrite(hLive, b + i32(0), px + nx * disp);
-        kWrite(hLive, b + i32(1), py + ny * disp);
-        kWrite(hLive, b + i32(2), pz + nz * disp);
-        kWrite(hLive, b + i32(3), rnx * invL);
-        kWrite(hLive, b + i32(4), rny * invL);
-        kWrite(hLive, b + i32(5), rnz * invL);
-        kWrite(hLive, b + i32(11), w1 * amp)
+        kSetVertPos(live, tid, p + n * disp);
+        kSetVertNormal(live, tid, kNormVec3(n - t * slopeU));
+        kSetVertTangentW(live, tid, w1 * amp);
+
+        (k, args: WaveArgs) -> {
+            setParamF(k, pTime, args.time);
+            setParamF(k, pAmp, args.amp)
+        }
     })
 
 // ============================================================================
-// Custom WGSL Shaders (Sharp Flat Architectural Aesthetic)
+// Custom WGSL Shaders (Derived `LabUniforms` + Shared `BindSpec`)
 // ============================================================================
 
-def knotWgsl(): String = "
-struct Uniforms {
-  vp: mat4x4<f32>,
-  eyeTime: vec4<f32>,
-  params: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> u: Uniforms;
+def labHeader(uSample: LabUniforms, specs: List BindSpec): String = wgslJoin([
+    wgslStructOf(uSample),
+    wgslBindings(0, specs),
+    chunkStandardVsIn(),
+])
 
-struct VsIn {
-  @location(0) pos: vec3<f32>,
-  @location(1) nrm: vec3<f32>,
-  @location(2) uv:  vec2<f32>,
-  @location(3) tan: vec4<f32>,
-};
-
+def knotWgsl(uSample: LabUniforms, specs: List BindSpec): String = wgslJoin([
+    labHeader(uSample, specs),
+    "
 struct VsOut {
   @builtin(position) clip: vec4<f32>,
   @location(0) wPos: vec3<f32>,
@@ -198,23 +189,12 @@ fn gridLine(coord: vec2<f32>, width: f32) -> f32 {
   }
   return vec4<f32>(col, 1.0);
 }
-"
+",
+])
 
-def floorWgsl(): String = "
-struct Uniforms {
-  vp: mat4x4<f32>,
-  eyeTime: vec4<f32>,
-  params: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> u: Uniforms;
-
-struct VsIn {
-  @location(0) pos: vec3<f32>,
-  @location(1) nrm: vec3<f32>,
-  @location(2) uv:  vec2<f32>,
-  @location(3) tan: vec4<f32>,
-};
-
+def floorWgsl(uSample: LabUniforms, specs: List BindSpec): String = wgslJoin([
+    labHeader(uSample, specs),
+    "
 struct VsOut {
   @builtin(position) clip: vec4<f32>,
   @location(0) wPos: vec3<f32>,
@@ -243,22 +223,23 @@ struct VsOut {
   if (alpha < 0.01) { discard; }
   return vec4<f32>(c, alpha);
 }
-"
+",
+])
 
 // ============================================================================
 // App State & Lifecycle
 // ============================================================================
 
 data LabState {
-    cam: OrbitCamera,
-    uniforms: UniformBuf,
+    cam: Cell OrbitState,
+    uniforms: Uniform LabUniforms,
     knotMesh: GpuMesh,
     floorMesh: GpuMesh,
     knotPipe: RenderPipelineId,
     floorPipe: RenderPipelineId,
     knotBg: BindGroupId,
     floorBg: BindGroupId,
-    waveKernel: WgCompiledKernel,
+    waveKernel: Kernel WaveArgs,
     time: Cell Float,
     mode: Cell Int,
     computeOn: Cell Bool,
@@ -286,8 +267,7 @@ def initLab(host: GpuHost, w: Float, h: Float): Void = {
     let floorData = meshPlane(8.0, 8.0, 1, 1);
     let fi = cell 0;
     while (@fi < floorData.vertexCount) {
-        let base = @fi * 12;
-        arraySet(floorData.verts, base + 1, floatToF32(-0.96));
+        arraySet(floorData.verts, @fi * 12 + 1, floatToF32(-0.96));
         fi <- @fi + 1
     };
 
@@ -298,25 +278,31 @@ def initLab(host: GpuHost, w: Float, h: Float): Void = {
     let wgRest = gpuBufferAsWgBuf(restBuf, knotData.vertexCount * 12);
     let waveKernel = buildWaveComputeKernel(knotData.vertexCount, wgLive, wgRest);
 
-    let uniforms = gpuUniformBuf(host, 24);
+    let initU = LabUniforms {
+        vp: mat4Identity(),
+        eyeTime: vec4(0.0, 0.0, 3.0, 0.0),
+        params: vec4(0.0, 1.0, 0.0, 0.0),
+    };
+    let uniforms = gpuUniform(host, initU);
+    let specs = [BindUniform(0, "u", "LabUniforms", uniformBufId(uniforms))];
     let knotPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineDefaults("knot", knotWgsl()),
+        ..renderPipelineDefaults("knot", knotWgsl(initU, specs)),
         cull: CullBack,
     });
     let floorPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineDefaults("floor", floorWgsl()),
+        ..renderPipelineDefaults("floor", floorWgsl(initU, specs)),
         blend: BlendAlpha,
         cull: CullNone,
         depthWrite: false,
     });
-    let knotBg = gpuBindGroup(host, knotPipe, 0, [BindBuffer(0, uniforms.buf)]);
-    let floorBg = gpuBindGroup(host, floorPipe, 0, [BindBuffer(0, uniforms.buf)]);
+    let knotBg = gpuBindSpecs(host, knotPipe, 0, specs);
+    let floorBg = gpuBindSpecs(host, floorPipe, 0, specs);
 
     let aspect = if (h > 1.0) w / h else 1.0;
-    let cam = orbitCameraNew(vec3(0.0, -0.06, 0.0), 0.58, 0.34, labCamDist(aspect), aspect);
+    let cam = orbitStateNew(vec3(0.0, -0.06, 0.0), 0.58, 0.34, labCamDist(aspect), aspect);
 
     let st = LabState {
-        cam: cam,
+        cam: cell cam,
         uniforms: uniforms,
         knotMesh: knotMesh,
         floorMesh: floorMesh,
@@ -342,26 +328,19 @@ def stepLab(host: GpuHost, dt: Float): Void = match @gLab {
         let clampedDt = clampF(dt, 0.001, 0.033);
         let tNow = @(st.time) + clampedDt;
         st.time <- tNow;
-        if (!@(st.dragging)) {
-            orbitDrag(st.cam, clampedDt * 22.0, 0.0)
-        } else ();
-        orbitStep(st.cam, clampedDt);
+        let c0 = if (!@(st.dragging)) orbitDrag(@(st.cam), clampedDt * 22.0, 0.0) else @(st.cam);
+        let camNow = orbitStep(c0, clampedDt);
+        st.cam <- camNow;
 
-        let eye = cameraPosition(st.cam);
-        let vp = cameraViewProjMatrix(st.cam);
         let amp = if (@(st.computeOn)) 1.0 else 0.0;
-
-        uniformReset(st.uniforms)
-            |> putMat4(vp)
-            |> putVec3(eye, tNow)
-            |> putVec4(intToFloat(@(st.mode)), amp, 0.0, 0.0)
-            |> flushUniforms(host);
-
-        wgSetScalarF32(st.waveKernel, 0, tNow);
-        wgSetScalarF32(st.waveKernel, 1, amp);
+        gpuWriteUniform(host, st.uniforms, LabUniforms {
+            vp: cameraViewProjMatrix(camNow),
+            eyeTime: vec4From3(cameraPosition(camNow), tNow),
+            params: vec4(intToFloat(@(st.mode)), amp, 0.0, 0.0),
+        });
 
         gpuFrame(host, () -> {
-            gpuDispatchKernel(host, st.waveKernel);
+            dispatchKernel(host, st.waveKernel, WaveArgs { time: tNow, amp: amp });
             gpuRenderPass(host, 0.055, 0.067, 0.082, 1.0, () -> {
                 gpuDraw(host, st.knotPipe, st.knotBg, st.knotMesh);
                 gpuDraw(host, st.floorPipe, st.floorBg, st.floorMesh)
@@ -377,8 +356,7 @@ def handleLabAction(host: GpuHost, act: String): Void = match @gLab {
         else if (act == "mode1") st.mode <- 1
         else if (act == "mode2") st.mode <- 2
         else if (act == "mode3") st.mode <- 3
-        else if (act == "compute") st.computeOn <- !@(st.computeOn)
-        else ();
+        else if (act == "compute") st.computeOn <- !@(st.computeOn);
         pushState(host, st)
     },
 }
@@ -388,7 +366,7 @@ pub def three_init(w: Float32, h: Float32): Void = {
     mountApp(host, AppCallbacks {
         onInit: (h0, width, height) -> initLab(h0, width, height),
         onResize: (width, height) -> match @gLab {
-            Some(st) -> orbitSetAspect(st.cam, width, height),
+            Some(st) -> st.cam <- orbitSetAspect(@(st.cam), width, height),
             None -> (),
         },
         onStep: (h0, dt) -> stepLab(h0, dt),
@@ -402,8 +380,8 @@ pub def three_init(w: Float32, h: Float32): Void = {
                 let dy = y - @(st.lastY);
                 st.lastX <- x;
                 st.lastY <- y;
-                orbitDrag(st.cam, dx, dy)
-            } else (),
+                st.cam <- orbitDrag(@(st.cam), dx, dy)
+            },
             None -> (),
         },
         onPointerUp: (_x, _y, _btn) -> match @gLab {
@@ -411,7 +389,7 @@ pub def three_init(w: Float32, h: Float32): Void = {
             None -> (),
         },
         onWheel: (dy) -> match @gLab {
-            Some(st) -> orbitZoom(st.cam, dy),
+            Some(st) -> st.cam <- orbitZoom(@(st.cam), dy),
             None -> (),
         },
         onKeyDown: (k) -> {
@@ -420,7 +398,6 @@ pub def three_init(w: Float32, h: Float32): Void = {
             else if (k == "3") handleLabAction(host, "mode2")
             else if (k == "4") handleLabAction(host, "mode3")
             else if (k == " ") handleLabAction(host, "compute")
-            else ()
         },
         onAction: (act) -> handleLabAction(host, act),
     });
@@ -429,9 +406,9 @@ pub def three_init(w: Float32, h: Float32): Void = {
 
 pub def three_resize(w: Float32, h: Float32): Void = dispatchResize(w, h)
 pub def three_step(dt: Float32): Void = dispatchStep(dt)
-pub def three_pointer_down(x: Float32, y: Float32, btn: Int32): Void = dispatchPointerDown(x, y, btn)
-pub def three_pointer_move(x: Float32, y: Float32, btns: Int32): Void = dispatchPointerMove(x, y, btns)
-pub def three_pointer_up(x: Float32, y: Float32, btn: Int32): Void = dispatchPointerUp(x, y, btn)
+pub def three_pointer_down(pid: Int32, x: Float32, y: Float32, btn: Int32): Void = dispatchPointerDown(pid, x, y, btn)
+pub def three_pointer_move(pid: Int32, x: Float32, y: Float32, btns: Int32): Void = dispatchPointerMove(pid, x, y, btns)
+pub def three_pointer_up(pid: Int32, x: Float32, y: Float32, btn: Int32): Void = dispatchPointerUp(pid, x, y, btn)
 pub def three_wheel(dy: Float32): Void = dispatchWheel(dy)
 pub def three_key_down(key: String): Void = dispatchKeyDown(key)
 pub def three_action(act: String): Void = dispatchAction(act)
