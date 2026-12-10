@@ -1,93 +1,179 @@
-// Orbit Camera, Smooth View Transitions & Screen-to-World Ray Picking (`three.camera`).
+// Pure-Value Orbit Camera, Optical Projection Helpers & Screen-to-World Ray Picking (`three.camera`).
+//
+// Zero hidden `Cell` mutation: every state transition returns a new `OrbitState`
+// composable with `|>`, while keeping framing aesthetics and interaction policy in the app.
 
+use std.option.{Option, Some, None}
 use std.math.{sin, cos, exp}
 use three.math.{
-    Vec3, Mat4, Ray, vec3, dot3, cross3, normalize3, lerp3, lerpF, clampF, degToRad, tanF,
+    Vec2, Vec3, Mat4, Aabb, Ray, vec2, vec3, cross3, normalize3, lerp3, lerpF,
+    clampF, maxF, degToRad, tanF, aabbCenter, aabbSize,
     mat4Perspective, mat4LookAt, mat4Mul
 }
 
-pub data OrbitCamera {
-    target: Cell Vec3,
-    yaw: Cell Float,
-    pitch: Cell Float,
-    distance: Cell Float,
-    goalTarget: Cell Vec3,
-    goalYaw: Cell Float,
-    goalPitch: Cell Float,
-    goalDistance: Cell Float,
-    fovYDeg: Cell Float,
-    near: Float,
-    far: Float,
-    aspect: Cell Float,
+pub data OrbitLimits {
     minDist: Float,
     maxDist: Float,
+    minPitch: Float,
+    maxPitch: Float,
+    minYaw: Option Float,
+    maxYaw: Option Float,
 }
 
-pub def orbitCameraNew(target: Vec3, yaw: Float, pitch: Float, distance: Float, aspect: Float): OrbitCamera =
-    OrbitCamera {
-        target: cell target,
-        yaw: cell yaw,
-        pitch: cell pitch,
-        distance: cell distance,
-        goalTarget: cell target,
-        goalYaw: cell yaw,
-        goalPitch: cell pitch,
-        goalDistance: cell distance,
-        fovYDeg: cell 34.0,
+pub def orbitLimitsDefault(): OrbitLimits = OrbitLimits {
+    minDist: 0.55,
+    maxDist: 6.0,
+    minPitch: -1.25,
+    maxPitch: 1.25,
+    minYaw: None,
+    maxYaw: None,
+}
+
+pub data OrbitState {
+    target: Vec3,
+    yaw: Float,
+    pitch: Float,
+    distance: Float,
+    goalTarget: Vec3,
+    goalYaw: Float,
+    goalPitch: Float,
+    goalDistance: Float,
+    fovYDeg: Float,
+    near: Float,
+    far: Float,
+    aspect: Float,
+    limits: OrbitLimits,
+    damping: Float,
+}
+
+pub def orbitStateNew(target: Vec3, yaw: Float, pitch: Float, distance: Float, aspect: Float): OrbitState =
+    OrbitState {
+        target: target,
+        yaw: yaw,
+        pitch: pitch,
+        distance: distance,
+        goalTarget: target,
+        goalYaw: yaw,
+        goalPitch: pitch,
+        goalDistance: distance,
+        fovYDeg: 34.0,
         near: 0.05,
         far: 100.0,
-        aspect: cell (if (aspect > 0.01) aspect else 1.6),
-        minDist: 0.55,
-        maxDist: 6.0,
+        aspect: if (aspect > 0.01) aspect else 1.6,
+        limits: orbitLimitsDefault(),
+        damping: 11.0,
     }
 
-pub def orbitSetAspect(cam: OrbitCamera, w: Float, h: Float): Void = {
-    if (w > 1.0 && h > 1.0) cam.aspect <- (w / h) else ()
+def clampYawOpt(yaw: Float, lo: Option Float, hi: Option Float): Float = {
+    let y1 = match lo { Some(mn) -> if (yaw < mn) mn else yaw, None -> yaw };
+    match hi { Some(mx) -> if (y1 > mx) mx else y1, None -> y1 }
 }
 
-pub def orbitSetPreset(cam: OrbitCamera, target: Vec3, yaw: Float, pitch: Float, distance: Float): Void = {
-    cam.goalTarget <- target;
-    cam.goalYaw <- yaw;
-    cam.goalPitch <- clampF(pitch, -1.25, 1.25);
-    cam.goalDistance <- clampF(distance, cam.minDist, cam.maxDist)
+/// Clamp `goalDistance`, `goalPitch`, and optional `goalYaw` against `cam.limits`.
+pub def orbitClamp(cam: OrbitState): OrbitState = OrbitState {
+    ..cam,
+    goalDistance: clampF(cam.goalDistance, cam.limits.minDist, cam.limits.maxDist),
+    goalPitch: clampF(cam.goalPitch, cam.limits.minPitch, cam.limits.maxPitch),
+    goalYaw: clampYawOpt(cam.goalYaw, cam.limits.minYaw, cam.limits.maxYaw),
 }
 
-pub def orbitDrag(cam: OrbitCamera, dx: Float, dy: Float): Void = {
-    cam.goalYaw <- @(cam.goalYaw) - dx * 0.0065;
-    cam.goalPitch <- clampF(@(cam.goalPitch) + dy * 0.0055, -1.25, 1.25)
+pub def orbitSetAspect(cam: OrbitState, w: Float, h: Float): OrbitState =
+    if (w > 1.0 && h > 1.0) OrbitState { ..cam, aspect: w / h } else cam
+
+pub def orbitSetFov(cam: OrbitState, fovYDeg: Float): OrbitState =
+    OrbitState { ..cam, fovYDeg: clampF(fovYDeg, 5.0, 140.0) }
+
+pub def orbitSetLimits(cam: OrbitState, limits: OrbitLimits): OrbitState =
+    orbitClamp(OrbitState { ..cam, limits: limits })
+
+pub def orbitSetTarget(cam: OrbitState, target: Vec3): OrbitState =
+    OrbitState { ..cam, goalTarget: target }
+
+pub def orbitSetPreset(cam: OrbitState, target: Vec3, yaw: Float, pitch: Float, distance: Float): OrbitState =
+    orbitClamp(OrbitState {
+        ..cam,
+        goalTarget: target,
+        goalYaw: yaw,
+        goalPitch: pitch,
+        goalDistance: distance,
+    })
+
+/// Immediately synchronize current camera coordinates to goal coordinates (no smoothing lag).
+pub def orbitSnapGoal(cam: OrbitState): OrbitState = OrbitState {
+    ..cam,
+    target: cam.goalTarget,
+    yaw: cam.goalYaw,
+    pitch: cam.goalPitch,
+    distance: cam.goalDistance,
 }
 
-pub def orbitZoom(cam: OrbitCamera, wheelDelta: Float): Void = {
-    let cur = @(cam.goalDistance);
+pub def orbitDrag(cam: OrbitState, dx: Float, dy: Float): OrbitState =
+    orbitClamp(OrbitState {
+        ..cam,
+        goalYaw: cam.goalYaw - dx * 0.0065,
+        goalPitch: cam.goalPitch + dy * 0.0055,
+    })
+
+pub def orbitZoom(cam: OrbitState, wheelDelta: Float): OrbitState = {
     let factor = 1.0 + clampF(wheelDelta * 0.0012, -0.25, 0.25);
-    cam.goalDistance <- clampF(cur * factor, cam.minDist, cam.maxDist)
+    orbitClamp(OrbitState { ..cam, goalDistance: cam.goalDistance * factor })
 }
 
-pub def orbitPan(cam: OrbitCamera, dx: Float, dy: Float): Void = {
-    let yaw = @(cam.yaw);
-    let pitch = @(cam.pitch);
-    let dist = @(cam.distance);
-    let fwd = vec3(-sin(yaw) * cos(pitch), -sin(pitch), -cos(yaw) * cos(pitch));
+pub def orbitPan(cam: OrbitState, dx: Float, dy: Float): OrbitState = {
+    let fwd = vec3(-sin(cam.yaw) * cos(cam.pitch), -sin(cam.pitch), -cos(cam.yaw) * cos(cam.pitch));
     let right = normalize3(cross3(fwd, vec3(0.0, 1.0, 0.0)));
     let up = cross3(right, fwd);
-    let scale = dist * 0.0014;
-    cam.goalTarget <- @(cam.goalTarget) - (dx * scale) * right + (dy * scale) * up
+    let scale = cam.distance * 0.0014;
+    OrbitState { ..cam, goalTarget: cam.goalTarget - (dx * scale) * right + (dy * scale) * up }
 }
 
 /// Frame-rate-independent exponential smoothing toward goal orbit state.
-pub def orbitStep(cam: OrbitCamera, dt: Float): Void = {
-    let alpha = 1.0 - exp(-clampF(dt, 0.0, 0.1) * 11.0);
-    cam.target <- lerp3(@(cam.target), @(cam.goalTarget), alpha);
-    cam.yaw <- lerpF(@(cam.yaw), @(cam.goalYaw), alpha);
-    cam.pitch <- lerpF(@(cam.pitch), @(cam.goalPitch), alpha);
-    cam.distance <- lerpF(@(cam.distance), @(cam.goalDistance), alpha)
+pub def orbitStep(cam: OrbitState, dt: Float): OrbitState = {
+    let alpha = 1.0 - exp(-clampF(dt, 0.0, 0.1) * cam.damping);
+    OrbitState {
+        ..cam,
+        target: lerp3(cam.target, cam.goalTarget, alpha),
+        yaw: lerpF(cam.yaw, cam.goalYaw, alpha),
+        pitch: lerpF(cam.pitch, cam.goalPitch, alpha),
+        distance: lerpF(cam.distance, cam.goalDistance, alpha),
+    }
 }
 
-pub def cameraPosition(cam: OrbitCamera): Vec3 = {
-    let y = @(cam.yaw);
-    let p = @(cam.pitch);
-    let d = @(cam.distance);
-    let t = @(cam.target);
+// ============================================================================
+// Pure Optical Projection & Frustum Geometry Helpers
+// ============================================================================
+
+/// Tangent of half vertical FOV (`tan(fovY / 2)`).
+pub def cameraTanHalfFovY(cam: OrbitState): Float =
+    tanF(degToRad(cam.fovYDeg) * 0.5)
+
+/// Half viewport `(width, height)` in world units at perpendicular distance `dist` from eye.
+pub def cameraHalfExtentAt(cam: OrbitState, dist: Float): Vec2 = {
+    let halfH = dist * cameraTanHalfFovY(cam);
+    vec2(halfH * cam.aspect, halfH)
+}
+
+/// Minimum camera distance to fit a `(width, height)` target rectangle with multiplier `pad >= 1.0`.
+pub def orbitFitDistance(cam: OrbitState, width: Float, height: Float, pad: Float): Float = {
+    let tanH = cameraTanHalfFovY(cam);
+    let tanW = tanH * cam.aspect;
+    let dH = (height * 0.5 * pad) / tanH;
+    let dW = (width * 0.5 * pad) / tanW;
+    maxF(dH, dW)
+}
+
+/// Aim goal target at `box` center and set goal distance to fit `box` comfortably in viewport.
+pub def orbitFitBox(cam: OrbitState, box: Aabb, pad: Float): OrbitState = {
+    let sz = aabbSize(box);
+    let d = orbitFitDistance(cam, maxF(sz.x, sz.z), sz.y, pad) + 0.5 * maxF(sz.x, sz.z);
+    orbitClamp(OrbitState { ..cam, goalTarget: aabbCenter(box), goalDistance: d })
+}
+
+pub def cameraPosition(cam: OrbitState): Vec3 = {
+    let y = cam.yaw;
+    let p = cam.pitch;
+    let d = cam.distance;
+    let t = cam.target;
     vec3(
         t.x + d * sin(y) * cos(p),
         t.y + d * sin(p),
@@ -95,28 +181,28 @@ pub def cameraPosition(cam: OrbitCamera): Vec3 = {
     )
 }
 
-pub def cameraForward(cam: OrbitCamera): Vec3 =
-    normalize3(@(cam.target) - cameraPosition(cam))
+pub def cameraForward(cam: OrbitState): Vec3 =
+    normalize3(cam.target - cameraPosition(cam))
 
-pub def cameraViewMatrix(cam: OrbitCamera): Mat4 =
-    mat4LookAt(cameraPosition(cam), @(cam.target), vec3(0.0, 1.0, 0.0))
+pub def cameraViewMatrix(cam: OrbitState): Mat4 =
+    mat4LookAt(cameraPosition(cam), cam.target, vec3(0.0, 1.0, 0.0))
 
-pub def cameraProjMatrix(cam: OrbitCamera): Mat4 =
-    mat4Perspective(degToRad(@(cam.fovYDeg)), @(cam.aspect), cam.near, cam.far)
+pub def cameraProjMatrix(cam: OrbitState): Mat4 =
+    mat4Perspective(degToRad(cam.fovYDeg), cam.aspect, cam.near, cam.far)
 
-pub def cameraViewProjMatrix(cam: OrbitCamera): Mat4 =
+pub def cameraViewProjMatrix(cam: OrbitState): Mat4 =
     mat4Mul(cameraProjMatrix(cam), cameraViewMatrix(cam))
 
 /// Unproject screen pixel `(px, py)` in a `(viewW, viewH)` viewport into a world-space ray.
-pub def cameraScreenRay(cam: OrbitCamera, px: Float, py: Float, viewW: Float, viewH: Float): Ray = {
+pub def cameraScreenRay(cam: OrbitState, px: Float, py: Float, viewW: Float, viewH: Float): Ray = {
     let ndcX = (px / viewW) * 2.0 - 1.0;
     let ndcY = 1.0 - (py / viewH) * 2.0;
     let eye = cameraPosition(cam);
-    let fwd = normalize3(@(cam.target) - eye);
+    let fwd = normalize3(cam.target - eye);
     let right = normalize3(cross3(fwd, vec3(0.0, 1.0, 0.0)));
     let up = cross3(right, fwd);
-    let halfH = tanF(degToRad(@(cam.fovYDeg)) * 0.5);
-    let halfW = halfH * @(cam.aspect);
+    let halfH = cameraTanHalfFovY(cam);
+    let halfW = halfH * cam.aspect;
     let dir = normalize3(fwd + (ndcX * halfW) * right + (ndcY * halfH) * up);
     Ray { origin: eye, dir: dir }
 }

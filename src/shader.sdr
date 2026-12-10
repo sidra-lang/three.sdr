@@ -1,0 +1,104 @@
+// Lightweight WGSL Constant Injection & Opt-In Shading Chunks (`three.shader`).
+//
+// Keeps custom WGSL shaders first-class and transparent — zero macro/template language,
+// only pure Sidra constant emitters and standard graphics building blocks.
+
+use std.str.{intToStr, floatToStr}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}
+use three.math.Vec3
+
+/// Emit a WGSL `const NAME: f32 = f32(...);` declaration synced from Sidra.
+pub def wgslConstF32(name: String, val: Float): String =
+    "const " + name + ": f32 = f32(" + floatToStr(val) + ");\n"
+
+/// Emit a WGSL `const NAME: i32 = ...i;` declaration synced from Sidra.
+pub def wgslConstI32(name: String, val: Int): String =
+    "const " + name + ": i32 = " + intToStr(val) + "i;\n"
+
+/// Emit a WGSL `const NAME: vec3<f32> = vec3<f32>(...);` declaration synced from Sidra.
+pub def wgslConstVec3(name: String, v: Vec3): String =
+    "const " + name + ": vec3<f32> = vec3<f32>(f32(" + floatToStr(v.x)
+    + "), f32(" + floatToStr(v.y) + "), f32(" + floatToStr(v.z) + "));\n"
+
+/// Concatenate WGSL source fragments linearly via `Bytes`.
+pub def wgslJoin(parts: List String): String = {
+    let sb: Bytes = bytesNew();
+    for p in parts { bytesPushStr(sb, p) };
+    bytesToString(sb)
+}
+
+/// Standard 48-byte `MeshData` vertex input struct matching `VertexLayout.StandardMesh`.
+pub def chunkStandardVsIn(): String = "
+struct VsIn {
+  @builtin(vertex_index) vid: u32,
+  @location(0) pos: vec3<f32>,
+  @location(1) nrm: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) tan: vec4<f32>,
+};
+"
+
+/// ACES filmic tone mapping (`acesToneMap(vec3<f32>) -> vec3<f32>`).
+pub def chunkAcesToneMap(): String = "
+fn acesToneMap(x: vec3<f32>) -> vec3<f32> {
+  let a = 2.51;
+  let b = 0.03;
+  let c = 2.43;
+  let d = 0.59;
+  let e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"
+
+/// Procedural 2D value noise & 3-octave fBM (`hash21`, `valueNoise`, `fbm2`).
+pub def chunkValueNoise(): String = "
+fn hash21(p: vec2<f32>) -> f32 {
+  var q = fract(p * vec2<f32>(127.1, 311.7));
+  q += dot(q, q + 34.53);
+  return fract(q.x * q.y);
+}
+
+fn valueNoise(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let s = f * f * (3.0 - 2.0 * f);
+  let a = hash21(i);
+  let b = hash21(i + vec2<f32>(1.0, 0.0));
+  let c = hash21(i + vec2<f32>(0.0, 1.0));
+  let d = hash21(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn fbm2(p: vec2<f32>) -> f32 {
+  var v = 0.0;
+  var amp = 0.55;
+  var q = p;
+  v += amp * valueNoise(q); q *= 2.07; amp *= 0.5;
+  v += amp * valueNoise(q + vec2<f32>(13.7, 7.1)); q *= 2.03; amp *= 0.5;
+  v += amp * valueNoise(q + vec2<f32>(29.3, 19.4));
+  return v;
+}
+"
+
+/// Rough-surface Oren-Nayar diffuse term (`orenNayarDiffuse(N, L, V) -> f32`).
+pub def chunkOrenNayar(): String = "
+fn orenNayarDiffuse(N: vec3<f32>, L: vec3<f32>, V: vec3<f32>) -> f32 {
+  let ndl = max(dot(N, L), 0.0);
+  let ndv = max(dot(N, V), 0.0);
+  let lProj = L - N * dot(N, L);
+  let vProj = V - N * dot(N, V);
+  let cosPhi = dot(lProj, vProj) / max(length(lProj) * length(vProj), 0.0001);
+  let sinAlpha = sqrt(max(1.0 - min(ndl, ndv) * min(ndl, ndv), 0.0));
+  let tanBeta = sqrt(max(1.0 - max(ndl, ndv) * max(ndl, ndv), 0.0)) / max(max(ndl, ndv), 0.12);
+  return ndl * (0.76 + 0.28 * max(cosPhi, 0.0) * sinAlpha * tanBeta);
+}
+"
+
+/// Trowbridge-Reitz GGX normal distribution (`ggxNdf(ndh, roughness) -> f32`).
+pub def chunkGgxNdf(): String = "
+fn ggxNdf(ndh: f32, rough: f32) -> f32 {
+  let a2 = rough * rough * rough * rough;
+  let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * denom * denom + 0.0001);
+}
+"

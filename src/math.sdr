@@ -3,13 +3,17 @@
 // Zero FFI: compiles identically on `native`, `wasm-gc`, and `js`.
 
 use std.option.{Option, Some, None}
-use std.math.{sin, cos, sqrt, abs, acos}
+use std.math.{sin, cos, sqrt, abs}
 
 pub def pi(): Float = 3.141592653589793
+pub def tau(): Float = 6.283185307179586
 pub def tanF(x: Float): Float = sin(x) / cos(x)
 
 pub def clampF(x: Float, lo: Float, hi: Float): Float =
     if (x < lo) lo else if (x > hi) hi else x
+
+pub def minF(a: Float, b: Float): Float = if (a < b) a else b
+pub def maxF(a: Float, b: Float): Float = if (a > b) a else b
 
 pub def lerpF(a: Float, b: Float, t: Float): Float =
     a + (b - a) * t
@@ -20,6 +24,22 @@ pub def smoothstep(edge0: Float, edge1: Float, x: Float): Float = {
 }
 
 pub def degToRad(deg: Float): Float = deg * (pi() / 180.0)
+
+/// Round non-negative integer `n` up to a multiple of `align`.
+pub verified def alignUp(n: Int, align: Int): Int
+    requires align > 0 && align <= 1048576
+    requires n >= 0 && n <= 1073741824
+    ensures r -> r >= n && r < n + align
+= {
+    let rem = n % align;
+    if (rem == 0) n else n + (align - rem)
+}
+
+/// Clamp integer `x` into `[lo, hi]`.
+pub verified def clampInt(x: Int, lo: Int, hi: Int): Int
+    requires lo <= hi
+    ensures r -> r >= lo && r <= hi
+= if (x < lo) lo else if (x > hi) hi else x
 
 // ============================================================================
 // Vec2 / Vec3 / Vec4
@@ -270,8 +290,33 @@ pub def mat4WriteF32(m: Mat4, out: MutArray Float32, offset: Int): Void = {
 }
 
 // ============================================================================
-// Raycasting Primitives (Möller–Trumbore Triangle, Sphere & Plane)
+// Axis-Aligned Bounding Box (`Aabb`) & Raycasting Primitives
 // ============================================================================
+
+pub data Aabb {
+    min: Vec3,
+    max: Vec3,
+}
+
+pub def aabbEmpty(): Aabb = Aabb {
+    min: vec3(1.0e30, 1.0e30, 1.0e30),
+    max: vec3(-1.0e30, -1.0e30, -1.0e30),
+}
+
+pub def aabbFromPoint(p: Vec3): Aabb = Aabb { min: p, max: p }
+
+pub def aabbExpand(b: Aabb, p: Vec3): Aabb = Aabb {
+    min: vec3(minF(b.min.x, p.x), minF(b.min.y, p.y), minF(b.min.z, p.z)),
+    max: vec3(maxF(b.max.x, p.x), maxF(b.max.y, p.y), maxF(b.max.z, p.z)),
+}
+
+pub def aabbUnion(a: Aabb, b: Aabb): Aabb = Aabb {
+    min: vec3(minF(a.min.x, b.min.x), minF(a.min.y, b.min.y), minF(a.min.z, b.min.z)),
+    max: vec3(maxF(a.max.x, b.max.x), maxF(a.max.y, b.max.y), maxF(a.max.z, b.max.z)),
+}
+
+pub def aabbCenter(b: Aabb): Vec3 = 0.5 * (b.min + b.max)
+pub def aabbSize(b: Aabb): Vec3 = b.max - b.min
 
 pub data Ray {
     origin: Vec3,
@@ -279,6 +324,26 @@ pub data Ray {
 }
 
 pub def rayAt(r: Ray, t: Float): Vec3 = r.origin + t * r.dir
+
+/// Slab ray-AABB intersection returning entry `t >= 0` (clipped against `maxT`).
+pub def rayAabbIntersect(r: Ray, b: Aabb, maxT: Float): Option Float = {
+    let slab = (o: Float, d: Float, lo: Float, hi: Float) -> {
+        if (abs(d) < 1.0e-12) {
+            if (o < lo || o > hi) (1.0e30, -1.0e30) else (-1.0e30, 1.0e30)
+        } else {
+            let inv = 1.0 / d;
+            let t0 = (lo - o) * inv;
+            let t1 = (hi - o) * inv;
+            if (t0 < t1) (t0, t1) else (t1, t0)
+        }
+    };
+    let (tx0, tx1) = slab(r.origin.x, r.dir.x, b.min.x, b.max.x);
+    let (ty0, ty1) = slab(r.origin.y, r.dir.y, b.min.y, b.max.y);
+    let (tz0, tz1) = slab(r.origin.z, r.dir.z, b.min.z, b.max.z);
+    let tMin = maxF(0.0, maxF(tx0, maxF(ty0, tz0)));
+    let tMax = minF(maxT, minF(tx1, minF(ty1, tz1)));
+    if (tMin <= tMax) Some(tMin) else None
+}
 
 pub data TriHit {
     t: Float,

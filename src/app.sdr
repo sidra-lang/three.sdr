@@ -1,6 +1,11 @@
-// Interactive 3D Application Lifecycle & WasmGC Event Dispatch (`three.app`).
+// Interactive 3D Application Lifecycle & Pure-Sidra Multi-Touch Event Dispatch (`three.app`).
+//
+// Keeps multi-touch pinch/two-finger gesture routing in pure Sidra instead of JS host code.
 
 use std.option.{Option, Some, None}
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapContains, mapLen, mapValues}
+use std.vec.{vecLen, vecGet}
+use std.math.{sqrt, abs}
 use three.gpu.GpuHost
 
 pub data AppCallbacks {
@@ -15,13 +20,51 @@ pub data AppCallbacks {
     onAction: (String) -> Void,
 }
 
+data PointerPoint {
+    px: Float,
+    py: Float,
+}
+
+data TouchRouter {
+    active: Map Int PointerPoint,
+    primaryId: Cell (Option Int),
+    twoFinger: Cell Bool,
+    lastPinchDist: Cell Float,
+    lastMidX: Cell Float,
+    lastMidY: Cell Float,
+}
+
+def touchRouterNew(): TouchRouter = TouchRouter {
+    active: mapNew(),
+    primaryId: cell None,
+    twoFinger: cell false,
+    lastPinchDist: cell 0.0,
+    lastMidX: cell 0.0,
+    lastMidY: cell 0.0,
+}
+
+def twoFingerMetrics(r: TouchRouter): Option (Float, Float, Float) = {
+    let pts = mapValues(r.active);
+    if (vecLen(pts) < 2) None
+    else match (vecGet(pts, 0), vecGet(pts, 1)) {
+        (Some(a), Some(b)) -> {
+            let dx = b.px - a.px;
+            let dy = b.py - a.py;
+            Some((sqrt(dx * dx + dy * dy), (a.px + b.px) * 0.5, (a.py + b.py) * 0.5))
+        },
+        _ -> None,
+    }
+}
+
 def gApp: Cell (Option AppCallbacks) = cell None
 def gHost: Cell (Option GpuHost) = cell None
+def gTouch: Cell TouchRouter = cell touchRouterNew()
 
 /// Register a `three.sdr` interactive 3D app to be driven by the WebGPU WasmGC host.
 pub def mountApp(host: GpuHost, app: AppCallbacks): Void = {
     gHost <- Some(host);
-    gApp <- Some(app)
+    gApp <- Some(app);
+    gTouch <- touchRouterNew()
 }
 
 pub def dispatchInit(width: Float32, height: Float32): Void =
@@ -42,22 +85,100 @@ pub def dispatchStep(dtSec: Float32): Void =
         _ -> (),
     }
 
-pub def dispatchPointerDown(x: Float32, y: Float32, button: Int32): Void =
+pub def dispatchPointerDown(pointerId: Int32, x: Float32, y: Float32, button: Int32): Void =
     match @gApp {
-        Some(a) -> a.onPointerDown(f32ToFloat(x), f32ToFloat(y), i32ToInt(button)),
         None -> (),
+        Some(a) -> {
+            let pid = i32ToInt(pointerId);
+            let fx = f32ToFloat(x);
+            let fy = f32ToFloat(y);
+            let btn = i32ToInt(button);
+            let tr = @gTouch;
+            mapInsert(tr.active, pid, PointerPoint { px: fx, py: fy });
+            let n = mapLen(tr.active);
+            if (n == 1) {
+                tr.primaryId <- Some(pid);
+                tr.twoFinger <- false;
+                a.onPointerDown(fx, fy, btn)
+            } else if (n == 2) {
+                match @(tr.primaryId) {
+                    Some(_) -> { a.onPointerUp(fx, fy, 0); tr.primaryId <- None },
+                    None -> (),
+                };
+                tr.twoFinger <- true;
+                match twoFingerMetrics(tr) {
+                    Some((dist, mx, my)) -> {
+                        tr.lastPinchDist <- dist;
+                        tr.lastMidX <- mx;
+                        tr.lastMidY <- my;
+                        a.onPointerDown(mx, my, 2)
+                    },
+                    None -> (),
+                }
+            }
+        },
     }
 
-pub def dispatchPointerMove(x: Float32, y: Float32, buttons: Int32): Void =
+pub def dispatchPointerMove(pointerId: Int32, x: Float32, y: Float32, buttons: Int32): Void =
     match @gApp {
-        Some(a) -> a.onPointerMove(f32ToFloat(x), f32ToFloat(y), i32ToInt(buttons)),
         None -> (),
+        Some(a) -> {
+            let pid = i32ToInt(pointerId);
+            let fx = f32ToFloat(x);
+            let fy = f32ToFloat(y);
+            let btns = i32ToInt(buttons);
+            let tr = @gTouch;
+            if (mapContains(tr.active, pid)) {
+                mapInsert(tr.active, pid, PointerPoint { px: fx, py: fy })
+            };
+            if (@(tr.twoFinger) && mapLen(tr.active) >= 2) {
+                match twoFingerMetrics(tr) {
+                    Some((dist, mx, my)) -> {
+                        let dd = dist - @(tr.lastPinchDist);
+                        tr.lastPinchDist <- dist;
+                        if (abs(dd) > 0.3) a.onWheel(-dd * 3.2);
+                        a.onPointerMove(mx, my, 2);
+                        tr.lastMidX <- mx;
+                        tr.lastMidY <- my
+                    },
+                    None -> (),
+                }
+            } else if (!@(tr.twoFinger)) {
+                let isPrimary = match @(tr.primaryId) {
+                    Some(p) -> p == pid,
+                    None -> mapLen(tr.active) == 0,
+                };
+                if (isPrimary) a.onPointerMove(fx, fy, btns)
+            }
+        },
     }
 
-pub def dispatchPointerUp(x: Float32, y: Float32, button: Int32): Void =
+pub def dispatchPointerUp(pointerId: Int32, x: Float32, y: Float32, button: Int32): Void =
     match @gApp {
-        Some(a) -> a.onPointerUp(f32ToFloat(x), f32ToFloat(y), i32ToInt(button)),
         None -> (),
+        Some(a) -> {
+            let pid = i32ToInt(pointerId);
+            let fx = f32ToFloat(x);
+            let fy = f32ToFloat(y);
+            let btn = i32ToInt(button);
+            let tr = @gTouch;
+            if (mapContains(tr.active, pid)) {
+                let _ = mapRemove(tr.active, pid);
+                if (@(tr.twoFinger)) {
+                    if (mapLen(tr.active) < 2) {
+                        a.onPointerUp(@(tr.lastMidX), @(tr.lastMidY), 2);
+                        tr.twoFinger <- false;
+                        tr.primaryId <- None
+                    }
+                } else match @(tr.primaryId) {
+                    Some(p) if (p == pid) -> {
+                        a.onPointerUp(fx, fy, btn);
+                        tr.primaryId <- None
+                    },
+                    _ -> (),
+                }
+            }
+        },
     }
 
 pub def dispatchWheel(deltaY: Float32): Void =

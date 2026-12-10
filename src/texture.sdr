@@ -1,12 +1,12 @@
-// Pure-Sidra Generic Seamless Procedural Texture Synthesis (`three.texture`).
+// Pure-Sidra Generic Seamless Procedural Texture Synthesis & Mipmap Generation (`three.texture`).
 //
 // Zero FFI: provides composable procedural RGBA8 texture synthesis primitives
-// (`TexImage`, `packRgba8`, higher-order `texGenerate`, seamless integer-periodic
-// `tileValueNoise` / `tileFbm`, and `gpuUploadTexImage`) for any `three.sdr` app.
+// (`TexImage`, `packRgba8`, `texGenerate`, `texDownsample2x`, seamless integer-periodic
+// `tileValueNoise` / `tileFbm`, and `gpuUploadTexImage`) with pure-Sidra mipmap generation.
 
 use std.math.{sin, floor}
 use three.math.{Vec4, clampF}
-use three.gpu.{GpuHost, TextureId, gpuCreateTextureRgba8}
+use three.gpu.{GpuHost, TextureId, gpuCreateTextureRgba8Mips, gpuWriteTextureRgba8Level}
 
 /// CPU RGBA8 image buffer (`0xAABBGGRR` packed little-endian per pixel).
 pub data TexImage {
@@ -54,9 +54,66 @@ pub def texGenerate(width: Int, height: Int, eval: (Float, Float) -> Vec4): TexI
     TexImage { width: w, height: h, pixels: pixels }
 }
 
-/// Upload a synthesized `TexImage` to `three.gpu` (with optional full mipmap chain).
-pub def gpuUploadTexImage(host: GpuHost, img: TexImage, mipmapped: Bool): TextureId =
-    gpuCreateTextureRgba8(host, img.width, img.height, img.pixels, mipmapped)
+/// Compute full mipmap chain level count for a `(w, h)` texture.
+pub def texMipCount(w: Int, h: Int): Int = {
+    let dim = cell (if (w > h) w else h);
+    let levels = cell 1;
+    while (@dim > 1) {
+        dim <- @dim / 2;
+        levels <- @levels + 1
+    };
+    @levels
+}
+
+/// Pure-Sidra 2x2 periodic box-filter downsample for seamless mipmap generation.
+pub def texDownsample2x(img: TexImage): TexImage = {
+    let w0 = img.width;
+    let h0 = img.height;
+    let nw = if (w0 / 2 < 1) 1 else w0 / 2;
+    let nh = if (h0 / 2 < 1) 1 else h0 / 2;
+    let out: MutArray Int32 = arrayNewZeroed(nw * nh);
+    let y = cell 0;
+    while (@y < nh) {
+        let sy0 = (@y * 2) % h0;
+        let sy1 = (sy0 + 1) % h0;
+        let x = cell 0;
+        while (@x < nw) {
+            let sx0 = (@x * 2) % w0;
+            let sx1 = (sx0 + 1) % w0;
+            let p00 = i32ToInt(arrayGet(img.pixels, sy0 * w0 + sx0));
+            let p10 = i32ToInt(arrayGet(img.pixels, sy0 * w0 + sx1));
+            let p01 = i32ToInt(arrayGet(img.pixels, sy1 * w0 + sx0));
+            let p11 = i32ToInt(arrayGet(img.pixels, sy1 * w0 + sx1));
+            let ch = (shift: Int) -> {
+                let b00 = (p00 >>> shift) & 255;
+                let b10 = (p10 >>> shift) & 255;
+                let b01 = (p01 >>> shift) & 255;
+                let b11 = (p11 >>> shift) & 255;
+                (b00 + b10 + b01 + b11 + 2) >>> 2
+            };
+            let word = ch(0) | (ch(8) << 8) | (ch(16) << 16) | (ch(24) << 24);
+            arraySet(out, @y * nw + @x, intToI32(word));
+            x <- @x + 1
+        };
+        y <- @y + 1
+    };
+    TexImage { width: nw, height: nh, pixels: out }
+}
+
+/// Upload a synthesized `TexImage` to `three.gpu` (generating full mipmap chain in pure Sidra when `mipmapped` is true).
+pub def gpuUploadTexImage(host: GpuHost, img: TexImage, mipmapped: Bool): TextureId = {
+    let levels = if (mipmapped) texMipCount(img.width, img.height) else 1;
+    let tid = gpuCreateTextureRgba8Mips(host, img.width, img.height, levels);
+    let cur = cell img;
+    let lv = cell 0;
+    while (@lv < levels) {
+        let c = @cur;
+        gpuWriteTextureRgba8Level(host, tid, @lv, c.width, c.height, c.pixels);
+        if (@lv + 1 < levels) { cur <- texDownsample2x(c) };
+        lv <- @lv + 1
+    };
+    tid
+}
 
 // ============================================================================
 // Seamless Integer-Periodic Noise Combinators (Zero Tile Seam Lines)

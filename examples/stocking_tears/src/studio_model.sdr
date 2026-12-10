@@ -1,23 +1,48 @@
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.math.{exp, sqrt, floor}
-use three.math.{Vec3, vec2, vec3, normalize3, lerp3, clampF}
-use three.geometry.{MeshData, meshVertPos, meshVertNormal,
-                    meshSetVert, meshRecomputeNormalsAndTangents, meshMerge}
+// Procedural Knife-Pleat Skirt, Waistband, Floor & Waist Cap Builder (`studio_model`).
+//
+// Uses `three.geometry` primitives (`meshGrid`, `meshSolidifyGrid`, `meshSlicePlaneCap`,
+// `meshMergeAtlas`) and exposes typed `SubMeshRange` slices so shaders and compute kernels
+// never rely on hardcoded vertex offsets or magic UV/Y material flags.
+
+use std.math.{sqrt, floor}
+use three.math.{Vec3, vec2, vec3, lerp3, clampF, smoothstep}
+use three.geometry.{
+    MeshData, SubMeshRange, MergedMesh,
+    meshGrid, meshSolidifyGrid, meshSlicePlaneCap, meshMergeAtlas, meshRangeAt
+}
+use scene_config.{sceneCenterZ, waistLevelY, skirtDropLen, bodyCropY}
 use surface_model.modelIntegers
 use model_coefficients.{skirtControlRows, waistbandControlRows}
 
 pub def skirtColumns(): Int = 216
 pub def skirtRows(): Int = 24
-pub def skirtLiningOffset(): Int = (skirtColumns() + 1) * (skirtRows() + 1)
-pub def skirtRimOffset(): Int = skirtLiningOffset() * 2
-def waistLevelY(): Float = 0.748
+pub def skirtLiningBaseThick(): Float = 0.0011
 
-def smoothstepF(e0: Float, e1: Float, x: Float): Float = {
-    let t = clampF((x - e0) / (e1 - e0), 0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+/// Shared radial pleat-depth envelope (tightly pressed at waistband `s=0`, full 3D below hip).
+pub def pleatRadScale(vFrac: Float): Float =
+    0.20 + 0.80 * smoothstep(0.0, 0.42, 1.0 - vFrac)
+
+/// Shared shell thickness profile (meters) used identically by initial mesh and GPU shell sync.
+pub def skirtThicknessAt(vFrac: Float): Float =
+    (skirtLiningBaseThick() + 0.0005 * (1.0 - smoothstep(0.0, 0.14, vFrac))) * pleatRadScale(vFrac)
+
+pub data StudioModel {
+    atlas: MergedMesh,
+    skirtOuter: SubMeshRange,
+    skirtInner: SubMeshRange,
+    skirtRim: SubMeshRange,
+    waistband: SubMeshRange,
+    floor: SubMeshRange,
+    waistCap: SubMeshRange,
+    skirtProxy: MeshData,
 }
 
-/// Sample the exact smooth waistband bottom ring (`knot row 7` = `row 24`) at continuous column `colFloat`.
+def rowPoint(values: MutArray Int, i: Int, j: Int): Vec3 = {
+    let at = (j * skirtColumns() + i) * 3;
+    vec3(intToFloat(arrayGet(values, at)), intToFloat(arrayGet(values, at + 1)),
+         intToFloat(arrayGet(values, at + 2))) * 0.00005
+}
+
 def waistRingPoint(values: MutArray Int, colFloat: Float): Vec3 = {
     let cols = skirtColumns();
     let colsF = intToFloat(cols);
@@ -27,233 +52,60 @@ def waistRingPoint(values: MutArray Int, colFloat: Float): Vec3 = {
     let c0Safe = if (c0 >= cols) 0 else if (c0 < 0) c0 + cols else c0;
     let c1Safe = if (c0Safe + 1 >= cols) 0 else c0Safe + 1;
     let frac = clampF(wf - intToFloat(c0Safe), 0.0, 1.0);
-    let p0: Vec3 = rowPoint(values, c0Safe, 7);
-    let p1: Vec3 = rowPoint(values, c1Safe, 7);
-    let p = lerp3(p0, p1, frac);
+    let p = lerp3(rowPoint(values, c0Safe, 7), rowPoint(values, c1Safe, 7), frac);
     vec3(p.x, waistLevelY(), p.z)
 }
 
-/// Ruled straight-line A-line frustum + straight-to-waistband deep 2.55x Z-folded knife pleats (matches IMG_3372):
-///   - `zAng(k)` stays 100% constant from waist (`row 24`) to mid-thigh hem (`row 0`) -> ruler-straight
-///     vertical pleat lines with ZERO horizontal bunching crinkles below the waistband!
-///   - Straight linear A-line silhouette (`~14.5 deg`) smoothly clearing hip/glutes down to mid-thigh (`y=0.525`).
-///   - Generous 3.0mm parallel 3-layer gaps accommodate real 1.3-2.0mm 3D volumetric cloth thickness without clipping.
-def zFoldSkirtPoint(values: MutArray Int, _rows: MutArray Int, col: Int, j: Int): Vec3 = {
-    let cz = 0.005;
+/// Shared ruled A-line frustum evaluator for both Z-folded pleats and the smooth picking envelope.
+def aLinePoint(values: MutArray Int, colFloat: Float, s: Float, radialOffset: Float): Vec3 = {
+    let cz = sceneCenterZ();
+    let wp = waistRingPoint(values, colFloat);
+    let wx = wp.x;
+    let wz = wp.z - cz;
+    let backMask = smoothstep(-0.01, 0.055, -wz);
+    let uBack = 1.0 - s;
+    let gluteCubic = 1.0 - uBack * uBack * uBack;
+    let sx = 1.0 + 0.56 * s;
+    let szFront = 1.0 + 0.58 * s;
+    let szBack  = 1.0 + 0.92 * gluteCubic + 0.20 * s;
+    let sz = szFront * (1.0 - backMask) + szBack * backMask;
+    let bx0 = wx * sx;
+    let frontCos = wz / sqrt(wx * wx + wz * wz + 1.0e-8);
+    let bellyMask = smoothstep(0.0, 0.030, wz) * (if (frontCos > 0.0) frontCos else 0.0);
+    let bz0 = wz * sz + 0.0155 * bellyMask * gluteCubic;
+    let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
+    let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
+    let diagBoost = 1.0 + 0.055 * diag * smoothstep(0.02, 0.45, s);
+    let bx = bx0 * diagBoost;
+    let bz = bz0 * diagBoost;
+    let r = sqrt(bx * bx + bz * bz + 1.0e-8);
+    let rSafe = if (r > 0.01) r else 0.01;
+    let rScale = (r + radialOffset) / rSafe;
+    vec3(bx * rScale, wp.y - skirtDropLen() * s, cz + bz * rScale)
+}
+
+def zFoldSkirtPoint(values: MutArray Int, col: Int, j: Int): Vec3 = {
     let vFrac = intToFloat(j) / intToFloat(skirtRows());
     let s = 1.0 - vFrac;
     let pIdx = col / 12;
     let k = col - pIdx * 12;
 
-    // 100% vertically constant `zAng(k)` from waist to hem (ZERO built-in chiral warp slant so gravity
-    // NEVER twists pleats sideways!), with natural airy 2.35x Z-fold overlap matching real heavy wool!
     let zAng =
-        if (k == 0) 0.0
-        else if (k == 1) -4.2
-        else if (k == 2) -8.7
-        else if (k == 3) -13.2
-        else if (k == 4) -9.2
-        else if (k == 5) -4.8
-        else if (k == 6) -0.4
-        else if (k == 7) 3.8
-        else if (k == 8) 8.0
-        else if (k == 9) 12.0
-        else if (k == 10) 15.8
-        else 18.2;
+        if (k == 0) 0.0 else if (k == 1) -4.2 else if (k == 2) -8.7
+        else if (k == 3) -13.2 else if (k == 4) -9.2 else if (k == 5) -4.8
+        else if (k == 6) -0.4 else if (k == 7) 3.8 else if (k == 8) 8.0
+        else if (k == 9) 12.0 else if (k == 10) 15.8 else 18.2;
 
     let zRad =
-        if (k == 0) 0.0074
-        else if (k == 1) 0.0018
-        else if (k == 2) 0.0000
-        else if (k == 3) -0.0026
-        else if (k == 4) -0.0046
-        else if (k == 5) -0.0036
-        else if (k == 6) -0.0016
-        else if (k == 7) 0.0028
-        else if (k == 8) 0.0040
-        else if (k == 9) 0.0052
-        else if (k == 10) 0.0062
-        else 0.0069;
+        if (k == 0) 0.0074 else if (k == 1) 0.0018 else if (k == 2) 0.0000
+        else if (k == 3) -0.0026 else if (k == 4) -0.0046 else if (k == 5) -0.0036
+        else if (k == 6) -0.0016 else if (k == 7) 0.0028 else if (k == 8) 0.0040
+        else if (k == 9) 0.0052 else if (k == 10) 0.0062 else 0.0069;
 
-    let wp = waistRingPoint(values, intToFloat(pIdx * 12) + (zAng / 20.0) * 12.0);
-    let wx = wp.x;
-    let wz = wp.z - cz;
-    let backMask = smoothstepF(-0.01, 0.055, -wz);
-    let uBack = 1.0 - s;
-    let gluteCubic = 1.0 - uBack * uBack * uBack;
-    let sx = 1.0 + 0.56 * s;
-    let szFront = 1.0 + 0.58 * s;
-    let szBack  = 1.0 + 0.92 * gluteCubic + 0.20 * s;
-    let sz = szFront * (1.0 - backMask) + szBack * backMask;
-    let bx0 = wx * sx;
-    // Natural 3D rounded lower-abdomen / pelvic front fullness clearing both front thighs smoothly
-    let frontCos = wz / sqrt(wx * wx + wz * wz + 1.0e-8);
-    let bellyMask = smoothstepF(0.0, 0.030, wz) * (if (frontCos > 0.0) frontCos else 0.0);
-    let bellyRound = 0.0155 * bellyMask * gluteCubic;
-    let bz0 = wz * sz + bellyRound;
-    let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
-    let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
-    let diagBoost = 1.0 + 0.055 * diag * smoothstepF(0.02, 0.45, s);
-    let bx = bx0 * diagBoost;
-    let bz = bz0 * diagBoost;
-    let r = sqrt(bx * bx + bz * bz + 1.0e-8);
-
-    // Tightly pressed flat into waistband seam at s=0, opening cleanly to dimensional 3D pleats below hip
-    let radScaleW = 0.20 + 0.80 * smoothstepF(0.0, 0.42, s);
-    let dr = zRad * radScaleW;
-    let rSafe = if (r > 0.01) r else 0.01;
-    let rScale = (r + dr) / rSafe;
-    vec3(bx * rScale, wp.y - 0.223 * s, cz + bz * rScale)
+    aLinePoint(values, intToFloat(pIdx * 12) + (zAng / 20.0) * 12.0, s, zRad * pleatRadScale(vFrac))
 }
 
-/// Smooth outer envelope point for raycasting proxy (1:1 ruled A-line silhouette match).
-def skirtProxyPoint(values: MutArray Int, _rows: MutArray Int, col: Int, j: Int): Vec3 = {
-    let cz = 0.005;
-    let vFrac = intToFloat(j) / intToFloat(skirtRows());
-    let s = 1.0 - vFrac;
-    let wp = waistRingPoint(values, intToFloat(col));
-    let wx = wp.x;
-    let wz = wp.z - cz;
-    let backMask = smoothstepF(-0.01, 0.055, -wz);
-    let uBack = 1.0 - s;
-    let gluteCubic = 1.0 - uBack * uBack * uBack;
-    let sx = 1.0 + 0.56 * s;
-    let szFront = 1.0 + 0.58 * s;
-    let szBack  = 1.0 + 0.92 * gluteCubic + 0.20 * s;
-    let sz = szFront * (1.0 - backMask) + szBack * backMask;
-    let bx0 = wx * sx;
-    let frontCos = wz / sqrt(wx * wx + wz * wz + 1.0e-8);
-    let bellyMask = smoothstepF(0.0, 0.030, wz) * (if (frontCos > 0.0) frontCos else 0.0);
-    let bellyRound = 0.0155 * bellyMask * gluteCubic;
-    let bz0 = wz * sz + bellyRound;
-    let r2 = bx0 * bx0 + bz0 * bz0 + 1.0e-8;
-    let diag = (4.0 * bx0 * bx0 * bz0 * bz0) / (r2 * r2);
-    let diagBoost = 1.0 + 0.055 * diag * smoothstepF(0.02, 0.45, s);
-    let bx = bx0 * diagBoost;
-    let bz = bz0 * diagBoost;
-    let r = sqrt(bx * bx + bz * bz + 1.0e-8);
-    let rSafe = if (r > 0.01) r else 0.01;
-    let rScale = (r + 0.0054 * (0.20 + 0.80 * smoothstepF(0.0, 0.42, s))) / rSafe;
-    vec3(bx * rScale, wp.y - 0.223 * s, cz + bz * rScale)
-}
-
-/// Build the solid inner lining surface (reversed winding, negative UV.y for back-face shading)
-/// and closed 2mm thick bottom hem rim cap strip connecting outer(row=0) <-> inner(row=0).
-def buildSkirtInnerAndRim(outer: MeshData): (MeshData, MeshData) = {
-    let cols = skirtColumns();
-    let rows = skirtRows();
-    let stride = cols + 1;
-    let count = stride * (rows + 1);
-    let inVerts: MutArray Float32 = arrayNewZeroed(count * 12);
-    let inFaces: MutArray Int32 = arrayNewZeroed(cols * rows * 6);
-    let inner = MeshData { verts: inVerts, indices: inFaces, vertexCount: count, indexCount: arrayLen(inFaces) };
-    let j = cell 0;
-    while (@j <= rows) {
-        let i = cell 0;
-        let v = intToFloat(@j) / intToFloat(rows);
-        let radScaleW = 0.20 + 0.80 * smoothstepF(0.0, 0.42, 1.0 - v);
-        let thick = (0.0011 + 0.0005 * (1.0 - smoothstepF(0.0, 0.14, v))) * radScaleW;
-        while (@i <= cols) {
-            let a = @j * stride + @i;
-            let u = intToFloat(@i) / intToFloat(cols);
-            let p = meshVertPos(outer, a);
-            let n = meshVertNormal(outer, a);
-            let pi = p - n * thick;
-            meshSetVert(inner, a, pi, vec3(-n.x, -n.y, -n.z), vec2(u, -(0.001 + v * 0.999)), 1.0, 0.0, 0.0, 1.0);
-            if (@j < rows && @i < cols) {
-                let k = (@j * cols + @i) * 6;
-                tri(inFaces, k, a, a + stride + 1, a + 1);
-                tri(inFaces, k + 3, a, a + stride, a + stride + 1)
-            };
-            i <- @i + 1
-        };
-        j <- @j + 1
-    };
-
-    // Closed 2.0mm thick bottom hem edge cap strip (2 rows: 0 = outer hem, 1 = inner hem)
-    let rimCount = stride * 2;
-    let rimVerts: MutArray Float32 = arrayNewZeroed(rimCount * 12);
-    let rimFaces: MutArray Int32 = arrayNewZeroed(cols * 6);
-    let rim = MeshData { verts: rimVerts, indices: rimFaces, vertexCount: rimCount, indexCount: arrayLen(rimFaces) };
-    let c = cell 0;
-    while (@c <= cols) {
-        let u = intToFloat(@c) / intToFloat(cols);
-        let po = meshVertPos(outer, @c);
-        let pi = meshVertPos(inner, @c);
-        let dn = vec3(0.0, -1.0, 0.0);
-        meshSetVert(rim, @c, po, dn, vec2(u, 0.002), 1.0, 0.0, 0.0, 1.0);
-        meshSetVert(rim, stride + @c, pi, dn, vec2(u, 0.002), 1.0, 0.0, 0.0, 1.0);
-        if (@c < cols) {
-            let k = @c * 6;
-            let a = @c;
-            let b = stride + @c;
-            tri(rimFaces, k, a, b, a + 1);
-            tri(rimFaces, k + 3, b, b + 1, a + 1)
-        };
-        c <- @c + 1
-    };
-    (inner, rim)
-}
-
-def tri(indices: MutArray Int32, i: Int, a: Int, b: Int, c: Int): Void = {
-    arraySet(indices, i, intToI32(a));
-    arraySet(indices, i + 1, intToI32(b));
-    arraySet(indices, i + 2, intToI32(c))
-}
-
-def grid(cols: Int, rows: Int, point: (Int, Int) -> Vec3,
-         uvStart: Float, uvEnd: Float, wrap: Bool): MeshData = {
-    let stride = cols + 1;
-    let count = stride * (rows + 1);
-    let verts: MutArray Float32 = arrayNewZeroed(count * 12);
-    let faces: MutArray Int32 = arrayNewZeroed(cols * rows * 6);
-    let surface = MeshData { verts: verts, indices: faces, vertexCount: count, indexCount: arrayLen(faces) };
-    let j = cell 0;
-    while (@j <= rows) {
-        let i = cell 0;
-        let v = intToFloat(@j) / intToFloat(rows);
-        while (@i <= cols) {
-            let a = @j * stride + @i;
-            let u = intToFloat(@i) / intToFloat(cols);
-            let p = point(if (wrap && @i == cols) 0 else @i, @j);
-            meshSetVert(surface, a, p, vec3(0.0, 1.0, 0.0), vec2(u, uvStart + (uvEnd - uvStart) * v),
-                        1.0, 0.0, 0.0, 1.0);
-            if (@j < rows && @i < cols) {
-                let k = (@j * cols + @i) * 6;
-                tri(faces, k, a, a + 1, a + stride + 1);
-                tri(faces, k + 3, a, a + stride + 1, a + stride)
-            };
-            i <- @i + 1
-        };
-        j <- @j + 1
-    };
-    meshRecomputeNormalsAndTangents(surface);
-    if (wrap) {
-        j <- 0;
-        while (@j <= rows) {
-            let a = @j * stride;
-            let b = a + cols;
-            let n = normalize3(meshVertNormal(surface, a) + meshVertNormal(surface, b));
-            arraySet(verts, a * 12 + 3, floatToF32(n.x));
-            arraySet(verts, a * 12 + 4, floatToF32(n.y));
-            arraySet(verts, a * 12 + 5, floatToF32(n.z));
-            arraySet(verts, b * 12 + 3, floatToF32(n.x));
-            arraySet(verts, b * 12 + 4, floatToF32(n.y));
-            arraySet(verts, b * 12 + 5, floatToF32(n.z));
-            j <- @j + 1
-        }
-    };
-    surface
-}
-
-def rowPoint(values: MutArray Int, i: Int, j: Int): Vec3 = {
-    let at = (j * skirtColumns() + i) * 3;
-    vec3(intToFloat(arrayGet(values, at)), intToFloat(arrayGet(values, at + 1)),
-         intToFloat(arrayGet(values, at + 2))) * 0.00005
-}
-
-/// Cubic interpolation along the length of each pleat. The original
-/// horizontal grid is held so the cloth solver keeps the same seam layout.
+/// Cubic Hermite interpolation along waistband knot rows.
 def drapePoint(values: MutArray Int, rows: MutArray Int, i: Int, j: Int): Vec3 = {
     let end = arrayLen(rows) - 1;
     let k = cell 0;
@@ -272,79 +124,43 @@ def drapePoint(values: MutArray Int, rows: MutArray Int, i: Int, j: Int): Vec3 =
         * (span / intToFloat(arrayGet(rows, after) - arrayGet(rows, a)));
     let t2 = t * t;
     let t3 = t2 * t;
-    p * (2.0*t3 - 3.0*t2 + 1.0) + dp * (t3 - 2.0*t2 + t)
-        + q * (3.0*t2 - 2.0*t3) + dq * (t3 - t2)
+    p * (2.0 * t3 - 3.0 * t2 + 1.0) + dp * (t3 - 2.0 * t2 + t)
+        + q * (3.0 * t2 - 2.0 * t3) + dq * (t3 - t2)
 }
 
-def cutBetween(a: Vec3, b: Vec3, height: Float): Vec3 =
-    lerp3(a, b, (height - a.y) / (b.y - a.y))
-
-def ringSegment(a: Vec3, b: Vec3, c: Vec3, height: Float): (Vec3, Vec3) = {
-    let first = cutBetween(a, b, height);
-    let second = cutBetween(b, c, height);
-    if (b.y < height) (first, second) else (second, first)
-}
-
-def waistCap(body: MeshData): MeshData = {
-    let height = 0.833;
-    let cuts: Vec (Vec3, Vec3) = vecNew();
-    let i = cell 0;
-    while (@i < body.indexCount) {
-        let a = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i)));
-        let b = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 1)));
-        let c = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 2)));
-        if ((a.y < height) != (b.y < height) && (b.y < height) != (c.y < height)) {
-            vecPush(cuts, ringSegment(a, b, c, height))
-        } else if ((b.y < height) != (c.y < height) && (c.y < height) != (a.y < height)) {
-            vecPush(cuts, ringSegment(b, c, a, height))
-        } else if ((c.y < height) != (a.y < height) && (a.y < height) != (b.y < height)) {
-            vecPush(cuts, ringSegment(c, a, b, height))
-        };
-        i <- @i + 3
-    };
-    let verts: MutArray Float32 = arrayNewZeroed((vecLen(cuts) * 2 + 1) * 12);
-    let ids: MutArray Int32 = arrayNewZeroed(vecLen(cuts) * 3);
-    let mesh = MeshData { verts: verts, indices: ids, vertexCount: vecLen(cuts) * 2 + 1, indexCount: arrayLen(ids) };
-    let axis = vec3(0.0, height, 0.022);
-    let normal = vec3(0.0, 1.0, 0.0);
-    let uv = vec2(0.0, 4.0);
-    meshSetVert(mesh, 0, axis, normal, uv, 1.0, 0.0, 0.0, 1.0);
-    i <- 0;
-    while (@i < vecLen(cuts)) {
-        let (a, b) = vecGetOr(cuts, @i, (axis, axis));
-        let j = @i * 2 + 1;
-        meshSetVert(mesh, j, a, normal, uv, 1.0, 0.0, 0.0, 1.0);
-        meshSetVert(mesh, j + 1, b, normal, uv, 1.0, 0.0, 0.0, 1.0);
-        tri(ids, @i * 3, 0, j, j + 1);
-        i <- @i + 1
-    };
-    mesh
-}
-
-pub def buildStudio(body: MeshData): (MeshData, MeshData) = {
-    let skirtKnots = modelIntegers("0 4 8 12 16 20 22 24", 8);
+pub def buildStudio(body: MeshData): StudioModel = {
     let beltKnots = modelIntegers("0 2 4 6 7 8", 6);
     let skirt = modelIntegers(skirtControlRows(), 8 * skirtColumns() * 3);
     let belt = modelIntegers(waistbandControlRows(), 6 * skirtColumns() * 3);
-    let outer = grid(skirtColumns(), skirtRows(),
-                     (i, j) -> zFoldSkirtPoint(skirt, skirtKnots, i, j), 0.0, 1.0, true);
-    let (inner, hemRim) = buildSkirtInnerAndRim(outer);
-    let band = grid(skirtColumns(), 8, (i, j) -> {
+
+    let outer = meshGrid(skirtColumns(), skirtRows(), 0.0, 1.0, true, true, (i, j) ->
+        zFoldSkirtPoint(skirt, i, j)
+    );
+    let (inner, hemRim) = meshSolidifyGrid(outer, skirtColumns(), skirtRows(), skirtThicknessAt);
+    let band = meshGrid(skirtColumns(), 8, 0.85, 0.99, true, true, (i, j) -> {
         let p = drapePoint(belt, beltKnots, i, j);
         let b0 = rowPoint(belt, i, 0);
         vec3(p.x, p.y + (waistLevelY() - b0.y), p.z)
-    }, 0.85, 0.99, true);
-    let floor = grid(1, 1, (i, j) -> vec3(intToFloat(i) * 7.0 - 3.5, 0.0, 3.5 - intToFloat(j) * 7.0),
-                     0.0, 1.0, false);
-    let parts: Vec MeshData = vecNew();
-    vecPush(parts, outer);
-    vecPush(parts, inner);
-    vecPush(parts, hemRim);
-    vecPush(parts, band);
-    vecPush(parts, floor);
-    vecPush(parts, waistCap(body));
-    let proxy = grid(skirtColumns() / 6, skirtRows() / 3,
-                     (i, j) -> skirtProxyPoint(skirt, skirtKnots, i * 6, j * 3),
-                     0.0, 1.0, true);
-    (meshMerge(parts), proxy)
+    });
+    let floor = meshGrid(1, 1, 0.0, 1.0, false, true, (i, j) ->
+        vec3(intToFloat(i) * 7.0 - 3.5, 0.0, 3.5 - intToFloat(j) * 7.0)
+    );
+    let cap = meshSlicePlaneCap(body, bodyCropY(), vec3(0.0, bodyCropY(), 0.022), vec2(0.0, 0.0));
+
+    let atlas = meshMergeAtlas([outer, inner, hemRim, band, floor, cap]);
+    let proxy = meshGrid(skirtColumns() / 6, skirtRows() / 3, 0.0, 1.0, true, true, (i, j) -> {
+        let vFrac = intToFloat(j * 3) / intToFloat(skirtRows());
+        aLinePoint(skirt, intToFloat(i * 6), 1.0 - vFrac, 0.0054 * pleatRadScale(vFrac))
+    });
+
+    StudioModel {
+        atlas: atlas,
+        skirtOuter: meshRangeAt(atlas, 0),
+        skirtInner: meshRangeAt(atlas, 1),
+        skirtRim:   meshRangeAt(atlas, 2),
+        waistband:  meshRangeAt(atlas, 3),
+        floor:      meshRangeAt(atlas, 4),
+        waistCap:   meshRangeAt(atlas, 5),
+        skirtProxy: proxy,
+    }
 }

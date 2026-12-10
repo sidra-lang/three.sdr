@@ -1,18 +1,21 @@
-// Pure-Sidra 3D Mesh Builder, Procedural Lofting, Wavefront OBJ Parser & Raycasting (`three.geometry`).
+// Pure-Sidra 3D Mesh Builder, Procedural Lofting, Loop Subdivision, Shell Solidification,
+// Spatial Matching, Wavefront OBJ Parser & BVH-Accelerated Raycasting (`three.geometry`).
 //
 // Standard interleaved vertex layout (`VERTEX_STRIDE_FLOATS = 12`, 48 bytes/vertex):
 //   [0..2]  position (vec3<f32>)
 //   [3..5]  normal   (vec3<f32>)
 //   [6..7]  uv       (vec2<f32>)
-//   [8..11] tangent  (vec4<f32>: xyz tangent, w handedness)
+//   [8..11] tangent  (vec4<f32>: xyz tangent, w handedness / custom attribute)
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
+use std.map.{Map, mapGet, mapInsert, mapWithCapacity}
 use std.str.{strSplitChar, strTrim, strStartsWith, parseFloat, parseInt}
-use std.math.{sin, cos, sqrt}
+use std.math.{sin, cos, sqrt, floor, atan2}
 use three.math.{
-    Vec2, Vec3, Ray, TriHit, vec2, vec3, vec3Zero, dot3, cross3, normalize3, len3, pi,
-    rayTriangleIntersect, rayAt
+    Vec2, Vec3, Aabb, Ray, TriHit, vec2, vec3, vec3Zero, dot3, cross3, normalize3,
+    len3, len3Sq, lerp3, pi, aabbEmpty, aabbExpand, aabbUnion, aabbCenter, aabbSize,
+    rayAabbIntersect, rayTriangleIntersect, rayAt
 }
 
 pub def vertexStrideFloats(): Int = 12
@@ -24,6 +27,23 @@ pub data MeshData {
     vertexCount: Int,
     indexCount: Int,
 }
+
+/// Vertex and index slice of a sub-part inside a merged `MeshData`.
+pub data SubMeshRange {
+    vertOffset: Int,
+    vertCount: Int,
+    indexOffset: Int,
+    indexCount: Int,
+}
+
+/// Merged mesh paired with per-part `SubMeshRange` descriptors for separate draw calls or compute slices.
+pub data MergedMesh {
+    mesh: MeshData,
+    ranges: Vec SubMeshRange,
+}
+
+pub def meshRangeAt(m: MergedMesh, idx: Int): SubMeshRange =
+    vecGetOr(m.ranges, idx, SubMeshRange { vertOffset: 0, vertCount: 0, indexOffset: 0, indexCount: 0 })
 
 pub def meshVertPos(m: MeshData, vi: Int): Vec3 = {
     let base = vi * 12;
@@ -65,6 +85,34 @@ pub def meshSetVert(m: MeshData, vi: Int, p: Vec3, n: Vec3, uv: Vec2, tanX: Floa
     arraySet(m.verts, base + 9, floatToF32(tanY));
     arraySet(m.verts, base + 10, floatToF32(tanZ));
     arraySet(m.verts, base + 11, floatToF32(tanW))
+}
+
+def writeTri(indices: MutArray Int32, at: Int, a: Int, b: Int, c: Int): Void = {
+    arraySet(indices, at + 0, intToI32(a));
+    arraySet(indices, at + 1, intToI32(b));
+    arraySet(indices, at + 2, intToI32(c))
+}
+
+/// Compute exact axis-aligned bounding box of all vertices in `m`.
+pub def meshBounds(m: MeshData): Aabb = {
+    let b = cell aabbEmpty();
+    let i = cell 0;
+    while (@i < m.vertexCount) {
+        b <- aabbExpand(@b, meshVertPos(m, @i));
+        i <- @i + 1
+    };
+    @b
+}
+
+/// Compute exact axis-aligned bounding box of a `SubMeshRange` vertex slice inside `m`.
+pub def meshSubBounds(m: MeshData, range: SubMeshRange): Aabb = {
+    let b = cell aabbEmpty();
+    let i = cell 0;
+    while (@i < range.vertCount) {
+        b <- aabbExpand(@b, meshVertPos(m, range.vertOffset + @i));
+        i <- @i + 1
+    };
+    @b
 }
 
 /// Recompute smooth area-weighted vertex normals and UV-aligned tangents in place.
@@ -138,75 +186,75 @@ pub def meshRecomputeNormalsAndTangents(m: MeshData): Void = {
     }
 }
 
-/// Build a parametric 2D surface grid `(u in [0,1], v in [0,1]) -> Vec3` with seamless U-wrap option.
-pub def meshParametric(segU: Int, segV: Int, wrapU: Bool, evalFn: (Float, Float) -> Vec3): MeshData = {
-    let cols = segU + 1;
-    let rows = segV + 1;
-    let nv = cols * rows;
-    let ni = segU * segV * 6;
+/// Build an integer-indexed `(cols+1) x (rows+1)` structured grid mesh with custom V range,
+/// optional U-wrapping (with seamless averaged seam normals), and selectable winding.
+pub def meshGrid(
+    cols: Int,
+    rows: Int,
+    uvVStart: Float,
+    uvVEnd: Float,
+    wrapU: Bool,
+    ccwUp: Bool,
+    evalFn: (Int, Int) -> Vec3
+): MeshData = {
+    let stride = cols + 1;
+    let nv = stride * (rows + 1);
+    let ni = cols * rows * 6;
     let verts: MutArray Float32 = arrayNewZeroed(nv * 12);
     let indices: MutArray Int32 = arrayNewZeroed(ni);
     let mesh = MeshData { verts: verts, indices: indices, vertexCount: nv, indexCount: ni };
 
-    let r = cell 0;
-    while (@r < rows) {
-        let v = intToFloat(@r) / intToFloat(segV);
-        let c = cell 0;
-        while (@c < cols) {
-            let u = intToFloat(@c) / intToFloat(segU);
-            let uEval = if (wrapU && @c == segU) 0.0 else u;
-            let p = evalFn(uEval, v);
-            let idx = @r * cols + @c;
-            meshSetVert(mesh, idx, p, vec3(0.0, 1.0, 0.0), vec2(u, v), 1.0, 0.0, 0.0, 1.0);
-            c <- @c + 1
+    let j = cell 0;
+    while (@j <= rows) {
+        let v = intToFloat(@j) / intToFloat(rows);
+        let uvV = uvVStart + (uvVEnd - uvVStart) * v;
+        let i = cell 0;
+        while (@i <= cols) {
+            let a = @j * stride + @i;
+            let u = intToFloat(@i) / intToFloat(cols);
+            let colEval = if (wrapU && @i == cols) 0 else @i;
+            meshSetVert(mesh, a, evalFn(colEval, @j), vec3(0.0, 1.0, 0.0), vec2(u, uvV), 1.0, 0.0, 0.0, 1.0);
+            if (@j < rows && @i < cols) {
+                let k = (@j * cols + @i) * 6;
+                if (ccwUp) {
+                    writeTri(indices, k, a, a + 1, a + stride + 1);
+                    writeTri(indices, k + 3, a, a + stride + 1, a + stride)
+                } else {
+                    writeTri(indices, k, a, a + stride, a + 1);
+                    writeTri(indices, k + 3, a + 1, a + stride, a + stride + 1)
+                }
+            };
+            i <- @i + 1
         };
-        r <- @r + 1
-    };
-
-    let outI = cell 0;
-    let r2 = cell 0;
-    while (@r2 < segV) {
-        let c2 = cell 0;
-        while (@c2 < segU) {
-            let a = @r2 * cols + @c2;
-            let b = a + 1;
-            let d = (@r2 + 1) * cols + @c2;
-            let e = d + 1;
-            let k = @outI;
-            arraySet(indices, k + 0, intToI32(a));
-            arraySet(indices, k + 1, intToI32(d));
-            arraySet(indices, k + 2, intToI32(b));
-            arraySet(indices, k + 3, intToI32(b));
-            arraySet(indices, k + 4, intToI32(d));
-            arraySet(indices, k + 5, intToI32(e));
-            outI <- k + 6;
-            c2 <- @c2 + 1
-        };
-        r2 <- @r2 + 1
+        j <- @j + 1
     };
 
     meshRecomputeNormalsAndTangents(mesh);
-
-    // If wrapped along U, average seam normals across c=0 and c=segU for invisible UV seam!
     if (wrapU) {
         let rs = cell 0;
-        while (@rs < rows) {
-            let i0 = @rs * cols;
-            let i1 = i0 + segU;
+        while (@rs <= rows) {
+            let i0 = @rs * stride;
+            let i1 = i0 + cols;
             let nAvg = normalize3(meshVertNormal(mesh, i0) + meshVertNormal(mesh, i1));
             let b0 = i0 * 12;
             let b1 = i1 * 12;
-            arraySet(mesh.verts, b0 + 3, floatToF32(nAvg.x));
-            arraySet(mesh.verts, b0 + 4, floatToF32(nAvg.y));
-            arraySet(mesh.verts, b0 + 5, floatToF32(nAvg.z));
-            arraySet(mesh.verts, b1 + 3, floatToF32(nAvg.x));
-            arraySet(mesh.verts, b1 + 4, floatToF32(nAvg.y));
-            arraySet(mesh.verts, b1 + 5, floatToF32(nAvg.z));
+            arraySet(verts, b0 + 3, floatToF32(nAvg.x));
+            arraySet(verts, b0 + 4, floatToF32(nAvg.y));
+            arraySet(verts, b0 + 5, floatToF32(nAvg.z));
+            arraySet(verts, b1 + 3, floatToF32(nAvg.x));
+            arraySet(verts, b1 + 4, floatToF32(nAvg.y));
+            arraySet(verts, b1 + 5, floatToF32(nAvg.z));
             rs <- @rs + 1
         }
-    } else ();
+    };
     mesh
 }
+
+/// Build a parametric 2D surface grid `(u in [0,1], v in [0,1]) -> Vec3` with seamless U-wrap option.
+pub def meshParametric(segU: Int, segV: Int, wrapU: Bool, evalFn: (Float, Float) -> Vec3): MeshData =
+    meshGrid(segU, segV, 0.0, 1.0, wrapU, false, (c, r) ->
+        evalFn(intToFloat(c) / intToFloat(segU), intToFloat(r) / intToFloat(segV))
+    )
 
 pub def meshSphere(radius: Float, segU: Int, segV: Int): MeshData =
     meshParametric(segU, segV, true, (u, v) -> {
@@ -221,17 +269,156 @@ pub def meshPlane(width: Float, depth: Float, segX: Int, segZ: Int): MeshData =
         vec3((u - 0.5) * width, 0.0, (v - 0.5) * depth)
     )
 
-/// Merge a list of `MeshData` chunks into one combined vertex/index buffer.
+/// Solidify a structured `(cols+1) x (rows+1)` outer shell into a reversed-winding inner lining
+/// (offset along `-normal` by `thicknessAt(vFrac)` with negative `uv.y`) plus a closed bottom edge rim cap.
+pub def meshSolidifyGrid(
+    outer: MeshData,
+    cols: Int,
+    rows: Int,
+    thicknessAt: (Float) -> Float
+): (MeshData, MeshData) = {
+    let stride = cols + 1;
+    let count = stride * (rows + 1);
+    let inVerts: MutArray Float32 = arrayNewZeroed(count * 12);
+    let inFaces: MutArray Int32 = arrayNewZeroed(cols * rows * 6);
+    let inner = MeshData { verts: inVerts, indices: inFaces, vertexCount: count, indexCount: arrayLen(inFaces) };
+    let j = cell 0;
+    while (@j <= rows) {
+        let v = intToFloat(@j) / intToFloat(rows);
+        let thick = thicknessAt(v);
+        let i = cell 0;
+        while (@i <= cols) {
+            let a = @j * stride + @i;
+            let u = intToFloat(@i) / intToFloat(cols);
+            let p = meshVertPos(outer, a);
+            let n = meshVertNormal(outer, a);
+            meshSetVert(inner, a, p - n * thick, -n, vec2(u, -(0.001 + v * 0.999)), 1.0, 0.0, 0.0, 1.0);
+            if (@j < rows && @i < cols) {
+                let k = (@j * cols + @i) * 6;
+                writeTri(inFaces, k, a, a + stride + 1, a + 1);
+                writeTri(inFaces, k + 3, a, a + stride, a + stride + 1)
+            };
+            i <- @i + 1
+        };
+        j <- @j + 1
+    };
+
+    let rimCount = stride * 2;
+    let rimVerts: MutArray Float32 = arrayNewZeroed(rimCount * 12);
+    let rimFaces: MutArray Int32 = arrayNewZeroed(cols * 6);
+    let rim = MeshData { verts: rimVerts, indices: rimFaces, vertexCount: rimCount, indexCount: arrayLen(rimFaces) };
+    let c = cell 0;
+    while (@c <= cols) {
+        let u = intToFloat(@c) / intToFloat(cols);
+        let po = meshVertPos(outer, @c);
+        let pi = meshVertPos(inner, @c);
+        let dn = vec3(0.0, -1.0, 0.0);
+        meshSetVert(rim, @c, po, dn, vec2(u, 0.002), 1.0, 0.0, 0.0, 1.0);
+        meshSetVert(rim, stride + @c, pi, dn, vec2(u, 0.002), 1.0, 0.0, 0.0, 1.0);
+        if (@c < cols) {
+            let k = @c * 6;
+            let a = @c;
+            let b = stride + @c;
+            writeTri(rimFaces, k, a, b, a + 1);
+            writeTri(rimFaces, k + 3, b, b + 1, a + 1)
+        };
+        c <- @c + 1
+    };
+    (inner, rim)
+}
+
+/// Slice `body` with a horizontal plane at `height` and fan-triangulate the resulting cross-section cap.
+pub def meshSlicePlaneCap(body: MeshData, height: Float, center: Vec3, capUv: Vec2): MeshData = {
+    let cutBetween = (a: Vec3, b: Vec3) -> lerp3(a, b, (height - a.y) / (b.y - a.y));
+    let ringSegment = (a: Vec3, b: Vec3, c: Vec3) -> {
+        let first = cutBetween(a, b);
+        let second = cutBetween(b, c);
+        if (b.y < height) (first, second) else (second, first)
+    };
+    let cuts: Vec (Vec3, Vec3) = vecNew();
+    let i = cell 0;
+    while (@i + 2 < body.indexCount) {
+        let a = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i)));
+        let b = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 1)));
+        let c = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 2)));
+        if ((a.y < height) != (b.y < height) && (b.y < height) != (c.y < height)) {
+            vecPush(cuts, ringSegment(a, b, c))
+        } else if ((b.y < height) != (c.y < height) && (c.y < height) != (a.y < height)) {
+            vecPush(cuts, ringSegment(b, c, a))
+        } else if ((c.y < height) != (a.y < height) && (a.y < height) != (b.y < height)) {
+            vecPush(cuts, ringSegment(c, a, b))
+        };
+        i <- @i + 3
+    };
+    let nCuts = vecLen(cuts);
+    let verts: MutArray Float32 = arrayNewZeroed((nCuts * 2 + 1) * 12);
+    let ids: MutArray Int32 = arrayNewZeroed(if (nCuts > 0) nCuts * 3 else 3);
+    let mesh = MeshData { verts: verts, indices: ids, vertexCount: nCuts * 2 + 1, indexCount: nCuts * 3 };
+    let normal = vec3(0.0, 1.0, 0.0);
+    meshSetVert(mesh, 0, center, normal, capUv, 1.0, 0.0, 0.0, 1.0);
+    let k = cell 0;
+    while (@k < nCuts) {
+        let (a, b) = vecGetOr(cuts, @k, (center, center));
+        let j = @k * 2 + 1;
+        meshSetVert(mesh, j, a, normal, capUv, 1.0, 0.0, 0.0, 1.0);
+        meshSetVert(mesh, j + 1, b, normal, capUv, 1.0, 0.0, 0.0, 1.0);
+        writeTri(ids, @k * 3, 0, j, j + 1);
+        k <- @k + 1
+    };
+    mesh
+}
+
+/// Merge a list of `MeshData` parts into one combined buffer while preserving each part's `SubMeshRange`.
+pub def meshMergeAtlas(parts: List MeshData): MergedMesh = {
+    let totalV = cell 0;
+    let totalI = cell 0;
+    for m in parts {
+        totalV <- @totalV + m.vertexCount;
+        totalI <- @totalI + m.indexCount
+    };
+    let verts: MutArray Float32 = arrayNewZeroed(if (@totalV > 0) @totalV * 12 else 12);
+    let indices: MutArray Int32 = arrayNewZeroed(if (@totalI > 0) @totalI else 3);
+    let ranges: Vec SubMeshRange = vecNew();
+    let vOff = cell 0;
+    let iOff = cell 0;
+    for m in parts {
+        let baseV = @vOff;
+        let baseI = @iOff;
+        let vf = m.vertexCount * 12;
+        let vo = baseV * 12;
+        let a = cell 0;
+        while (@a < vf) {
+            arraySet(verts, vo + @a, arrayGet(m.verts, @a));
+            a <- @a + 1
+        };
+        let b = cell 0;
+        while (@b < m.indexCount) {
+            arraySet(indices, baseI + @b, intToI32(i32ToInt(arrayGet(m.indices, @b)) + baseV));
+            b <- @b + 1
+        };
+        vecPush(ranges, SubMeshRange {
+            vertOffset: baseV,
+            vertCount: m.vertexCount,
+            indexOffset: baseI,
+            indexCount: m.indexCount,
+        });
+        vOff <- baseV + m.vertexCount;
+        iOff <- baseI + m.indexCount
+    };
+    MergedMesh {
+        mesh: MeshData { verts: verts, indices: indices, vertexCount: @totalV, indexCount: @totalI },
+        ranges: ranges,
+    }
+}
+
+/// Merge a `Vec MeshData` into one combined vertex/index buffer.
 pub def meshMerge(meshes: Vec MeshData): MeshData = {
     let totalV = cell 0;
     let totalI = cell 0;
     let mi = cell 0;
     while (@mi < vecLen(meshes)) {
         match vecGet(meshes, @mi) {
-            Some(m) -> {
-                totalV <- @totalV + m.vertexCount;
-                totalI <- @totalI + m.indexCount
-            },
+            Some(m) -> { totalV <- @totalV + m.vertexCount; totalI <- @totalI + m.indexCount },
             None -> (),
         };
         mi <- @mi + 1
@@ -269,7 +456,338 @@ pub def meshMerge(meshes: Vec MeshData): MeshData = {
 }
 
 // ============================================================================
-// Pure-Sidra Wavefront `.obj` Parser (vertices, UVs, normals, n-gon fan triangulation)
+// Pure-Sidra Loop Subdivision, Periodic-U Seam Unwrapping & Topology Helpers
+// ============================================================================
+
+pub data LoopPlan {
+    points: Int,
+    edgeCount: Int,
+    edges: MutArray Int,
+    faces: MutArray Int32,
+}
+
+def loopEdgePoint(points: Int, table: Map Int Int, edges: MutArray Int, used: Cell Int,
+                  a: Int, b: Int, opposite: Int): Int = {
+    let start = if (a < b) a else b;
+    let end = if (a < b) b else a;
+    let key = start * points + end;
+    match mapGet(table, key) {
+        Some(id) -> {
+            arraySet(edges, id * 4 + 3, opposite);
+            points + id
+        },
+        None -> {
+            let id = @used;
+            let d = id * 4;
+            arraySet(edges, d, start);
+            arraySet(edges, d + 1, end);
+            arraySet(edges, d + 2, opposite);
+            arraySet(edges, d + 3, -1);
+            mapInsert(table, key, id);
+            used <- id + 1;
+            points + id
+        },
+    }
+}
+
+/// Precompute edge-split stencil for 1 step of Loop triangle subdivision.
+pub def loopPlanBuild(points: Int, coarseIndices: MutArray Int): LoopPlan = {
+    let indices = arrayLen(coarseIndices);
+    let edges: MutArray Int = arrayNewZeroed(indices * 4);
+    let faces: MutArray Int32 = arrayNewZeroed(indices * 4);
+    let lookup: Map Int Int = mapWithCapacity(indices);
+    let used = cell 0;
+    let i = cell 0;
+    while (@i + 2 < indices) {
+        let a = arrayGet(coarseIndices, @i);
+        let b = arrayGet(coarseIndices, @i + 1);
+        let c = arrayGet(coarseIndices, @i + 2);
+        let ab = loopEdgePoint(points, lookup, edges, used, a, b, c);
+        let bc = loopEdgePoint(points, lookup, edges, used, b, c, a);
+        let ca = loopEdgePoint(points, lookup, edges, used, c, a, b);
+        writeTri(faces, @i * 4, a, ab, ca);
+        writeTri(faces, @i * 4 + 3, b, bc, ab);
+        writeTri(faces, @i * 4 + 6, c, ca, bc);
+        writeTri(faces, @i * 4 + 9, ab, bc, ca);
+        i <- @i + 3
+    };
+    LoopPlan { points: points, edgeCount: @used, edges: edges, faces: faces }
+}
+
+/// Apply 1 Loop subdivision step to an interleaved `channels`-float-per-vertex attribute array.
+pub def loopSubdivideChannels(plan: LoopPlan, values: MutArray Float, channels: Int): MutArray Float = {
+    let degree: MutArray Int = arrayNewZeroed(plan.points);
+    let border: MutArray Int = arrayNewZeroed(plan.points);
+    let across: MutArray Float = arrayNewZeroed(plan.points * channels);
+    let boundary: MutArray Float = arrayNewZeroed(plan.points * channels);
+    let sampled: MutArray Float = arrayNewZeroed((plan.points + plan.edgeCount) * channels);
+    let addF = (arr: MutArray Float, idx: Int, v: Float) -> arraySet(arr, idx, arrayGet(arr, idx) + v);
+
+    let i = cell 0;
+    while (@i < plan.edgeCount) {
+        let e = @i * 4;
+        let a = arrayGet(plan.edges, e);
+        let b = arrayGet(plan.edges, e + 1);
+        let p = arrayGet(plan.edges, e + 2);
+        let q = arrayGet(plan.edges, e + 3);
+        let openEdge = q < 0;
+        arraySet(degree, a, arrayGet(degree, a) + 1);
+        arraySet(degree, b, arrayGet(degree, b) + 1);
+        if (openEdge) {
+            arraySet(border, a, arrayGet(border, a) + 1);
+            arraySet(border, b, arrayGet(border, b) + 1)
+        };
+        let k = cell 0;
+        while (@k < channels) {
+            let ai = a * channels + @k;
+            let bi = b * channels + @k;
+            let u = arrayGet(values, ai);
+            let v = arrayGet(values, bi);
+            addF(across, ai, v);
+            addF(across, bi, u);
+            let mid = if (openEdge) {
+                addF(boundary, ai, v);
+                addF(boundary, bi, u);
+                (u + v) * 0.5
+            } else {
+                let outer = arrayGet(values, p * channels + @k) + arrayGet(values, q * channels + @k);
+                (u + v) * 0.375 + outer * 0.125
+            };
+            arraySet(sampled, (plan.points + @i) * channels + @k, mid);
+            k <- @k + 1
+        };
+        i <- @i + 1
+    };
+
+    let v = cell 0;
+    while (@v < plan.points) {
+        let n = arrayGet(degree, @v);
+        let b = arrayGet(border, @v);
+        let beta = if (n == 3) 0.1875 else if (n == 0) 0.0 else 0.375 / intToFloat(n);
+        let k = cell 0;
+        while (@k < channels) {
+            let idx = @v * channels + @k;
+            let a = arrayGet(values, idx);
+            let fitted = if (b > 0)
+                a * 0.75 + arrayGet(boundary, idx) * (0.25 / intToFloat(b))
+            else
+                a * (1.0 - intToFloat(n) * beta) + arrayGet(across, idx) * beta;
+            arraySet(sampled, idx, fitted);
+            k <- @k + 1
+        };
+        v <- @v + 1
+    };
+    sampled
+}
+
+/// Precomputed UV-seam vertex duplication plan for periodic-U (`cos(u), sin(u)`) surfaces.
+pub data SeamUnwrapPlan {
+    sources: MutArray Int,
+    corners: Int,
+    indices: MutArray Int32,
+    count: Int,
+}
+
+def sampleCircleU(values: MutArray Float, vertex: Int): Float = {
+    let u = atan2(arrayGet(values, vertex * 6 + 4), arrayGet(values, vertex * 6 + 3)) / (2.0 * pi());
+    if (u < 0.0) u + 1.0 else u
+}
+
+/// Split triangles that straddle the periodic `u = 0 / 1` seam by duplicating seam vertices.
+pub def seamUnwrapPlanBuild(corners: Int, triangles: MutArray Int32, values: MutArray Float): SeamUnwrapPlan = {
+    let u: MutArray Float = arrayNewZeroed(corners);
+    let copies: MutArray Int = arrayNew(corners, -1);
+    let source: MutArray Int = arrayNewZeroed(corners * 2);
+    let i = cell 0;
+    while (@i < corners) {
+        arraySet(u, @i, sampleCircleU(values, @i));
+        arraySet(source, @i, @i);
+        i <- @i + 1
+    };
+    let indices: MutArray Int32 = arrayNewZeroed(arrayLen(triangles));
+    let next = cell corners;
+    i <- 0;
+    while (@i + 2 < arrayLen(triangles)) {
+        let a = i32ToInt(arrayGet(triangles, @i));
+        let b = i32ToInt(arrayGet(triangles, @i + 1));
+        let c = i32ToInt(arrayGet(triangles, @i + 2));
+        let ua = arrayGet(u, a);
+        let ub = arrayGet(u, b);
+        let uc = arrayGet(u, c);
+        let wrap = (ua - ub) * (ua - ub) > 0.25 || (ub - uc) * (ub - uc) > 0.25 || (uc - ua) * (uc - ua) > 0.25;
+        let k = cell 0;
+        while (@k < 3) {
+            let point = i32ToInt(arrayGet(triangles, @i + @k));
+            let index = if (wrap && arrayGet(u, point) < 0.5) {
+                if (arrayGet(copies, point) < 0) {
+                    arraySet(copies, point, @next);
+                    arraySet(source, @next, point);
+                    next <- @next + 1
+                };
+                arrayGet(copies, point)
+            } else point;
+            arraySet(indices, @i + @k, intToI32(index));
+            k <- @k + 1
+        };
+        i <- @i + 3
+    };
+    SeamUnwrapPlan { sources: source, corners: corners, indices: indices, count: @next }
+}
+
+/// Materialize a `MeshData` from 6-channel `[x, y, z, cos(u), sin(u), v]` samples and a `SeamUnwrapPlan`,
+/// averaging normals across duplicated UV-seam vertices.
+pub def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float): MeshData = {
+    let verts: MutArray Float32 = arrayNewZeroed(plan.count * 12);
+    let mesh = MeshData {
+        verts: verts, indices: plan.indices, vertexCount: plan.count, indexCount: arrayLen(plan.indices),
+    };
+    let i = cell 0;
+    while (@i < plan.count) {
+        let src = arrayGet(plan.sources, @i);
+        let u = sampleCircleU(values, src) + (if (@i >= plan.corners) 1.0 else 0.0);
+        let v = arrayGet(values, src * 6 + 5);
+        let p = vec3(arrayGet(values, src * 6), arrayGet(values, src * 6 + 1), arrayGet(values, src * 6 + 2));
+        meshSetVert(mesh, @i, p, vec3(0.0, 1.0, 0.0), vec2(u, v), 1.0, 0.0, 0.0, 1.0);
+        i <- @i + 1
+    };
+    meshRecomputeNormalsAndTangents(mesh);
+    i <- plan.corners;
+    while (@i < plan.count) {
+        let src = arrayGet(plan.sources, @i);
+        let n = normalize3(meshVertNormal(mesh, src) + meshVertNormal(mesh, @i));
+        let a = src * 12 + 3;
+        let b = @i * 12 + 3;
+        arraySet(verts, a + 0, floatToF32(n.x));
+        arraySet(verts, a + 1, floatToF32(n.y));
+        arraySet(verts, a + 2, floatToF32(n.z));
+        arraySet(verts, b + 0, floatToF32(n.x));
+        arraySet(verts, b + 1, floatToF32(n.y));
+        arraySet(verts, b + 2, floatToF32(n.z));
+        i <- @i + 1
+    };
+    mesh
+}
+
+/// Build a 4-neighbor `(u-, u+, v-, v+)` adjacency table per vertex across periodic UV seams.
+pub def meshBuildUvNeighbors(mesh: MeshData, seamSources: MutArray Int, capacity: Int, uScale: Float): MutArray Int32 = {
+    let score: MutArray Float = arrayNewZeroed(mesh.vertexCount * 4);
+    let nearest: MutArray Int32 = arrayNewZeroed(capacity * 4);
+    let i = cell 0;
+    while (@i < mesh.vertexCount) {
+        let k = cell 0;
+        while (@k < 4) {
+            arraySet(nearest, @i * 4 + @k, intToI32(@i));
+            k <- @k + 1
+        };
+        i <- @i + 1
+    };
+    let consider = (i0: Int, j0: Int) -> {
+        let a = arrayGet(seamSources, i0);
+        let b = arrayGet(seamSources, j0);
+        let u = meshVertUv(mesh, a);
+        let v = meshVertUv(mesh, b);
+        let du = v.x - u.x;
+        let along = uScale * (du - floor(du + 0.5));
+        let down = v.y - u.y;
+        let span = along * along + down * down;
+        if (span > 1.0e-10) {
+            let mag = sqrt(span);
+            let choose = (slot: Int, quality: Float) -> {
+                let at = a * 4 + slot;
+                if (quality > arrayGet(score, at)) {
+                    arraySet(score, at, quality);
+                    arraySet(nearest, at, intToI32(b))
+                }
+            };
+            choose(0, -along / mag);
+            choose(1, along / mag);
+            choose(2, -down / mag);
+            choose(3, down / mag)
+        }
+    };
+    i <- 0;
+    while (@i + 2 < mesh.indexCount) {
+        let a = i32ToInt(arrayGet(mesh.indices, @i));
+        let b = i32ToInt(arrayGet(mesh.indices, @i + 1));
+        let c = i32ToInt(arrayGet(mesh.indices, @i + 2));
+        consider(a, b); consider(b, a); consider(a, c);
+        consider(c, a); consider(b, c); consider(c, b);
+        i <- @i + 3
+    };
+    i <- 0;
+    while (@i < mesh.vertexCount) {
+        let src = arrayGet(seamSources, @i);
+        if (src != @i) {
+            let k = cell 0;
+            while (@k < 4) {
+                arraySet(nearest, @i * 4 + @k, arrayGet(nearest, src * 4 + @k));
+                k <- @k + 1
+            }
+        };
+        i <- @i + 1
+    };
+    nearest
+}
+
+/// Map each vertex in `src` to the nearest vertex index in `dst` using a 3D spatial hash grid.
+pub def meshSpatialNearest(src: MeshData, dst: MeshData, invCellSize: Float): MutArray Int32 = {
+    let binOf = (v: Vec3) ->
+        (floatToInt(floor(v.x * invCellSize)), floatToInt(floor(v.y * invCellSize)), floatToInt(floor(v.z * invCellSize)));
+    let keyOf = (x: Int, y: Int, z: Int) -> x + 1024 * y + 1048576 * z;
+    let table: Map Int Int = mapWithCapacity(dst.vertexCount);
+    let next: MutArray Int = arrayNew(dst.vertexCount, -1);
+    let i = cell 0;
+    while (@i < dst.vertexCount) {
+        let (x, y, z) = binOf(meshVertPos(dst, @i));
+        let key = keyOf(x, y, z);
+        match mapGet(table, key) {
+            Some(p) -> arraySet(next, @i, p),
+            None -> (),
+        };
+        mapInsert(table, key, @i);
+        i <- @i + 1
+    };
+    let mapping: MutArray Int32 = arrayNewZeroed(src.vertexCount);
+    i <- 0;
+    while (@i < src.vertexCount) {
+        let pos = meshVertPos(src, @i);
+        let (x, y, z) = binOf(pos);
+        let best = cell 0;
+        let bestD2 = cell 1.0e30;
+        let bx = cell -1;
+        while (@bx <= 1) {
+            let by = cell -1;
+            while (@by <= 1) {
+                let bz = cell -1;
+                while (@bz <= 1) {
+                    match mapGet(table, keyOf(x + @bx, y + @by, z + @bz)) {
+                        None -> (),
+                        Some(start) -> {
+                            let j = cell start;
+                            while (@j >= 0) {
+                                let gap = len3Sq(pos - meshVertPos(dst, @j));
+                                if (gap < @bestD2) {
+                                    best <- @j;
+                                    bestD2 <- gap
+                                };
+                                j <- arrayGet(next, @j)
+                            }
+                        },
+                    };
+                    bz <- @bz + 1
+                };
+                by <- @by + 1
+            };
+            bx <- @bx + 1
+        };
+        arraySet(mapping, @i, intToI32(@best));
+        i <- @i + 1
+    };
+    mapping
+}
+
+// ============================================================================
+// Pure-Sidra Wavefront `.obj` Parser
 // ============================================================================
 
 def parseFOrZero(s: String): Float = match parseFloat(s) {
@@ -284,17 +802,7 @@ def parseIOrZero(s: String): Int = match parseInt(s) {
 
 def listToVec(xs: List String): Vec String = {
     let out: Vec String = vecNew();
-    let cur = cell xs;
-    let done = cell false;
-    while (!@done) {
-        match @cur {
-            Nil -> done <- true,
-            Cons(h, t) -> {
-                vecPush(out, h);
-                cur <- t
-            },
-        }
-    };
+    for h in xs { vecPush(out, h) };
     out
 }
 
@@ -420,7 +928,7 @@ pub def meshParseObj(source: String): MeshData = {
 }
 
 // ============================================================================
-// Exact Mesh Raycasting
+// Exact Mesh Raycasting, Lightweight AABB BVH & Pure Multi-Target Picking
 // ============================================================================
 
 pub data MeshHit {
@@ -431,41 +939,214 @@ pub data MeshHit {
     triIndex: Int,
 }
 
+def evalTriHit(m: MeshData, r: Ray, triIdx: Int, bestT: Float): Option MeshHit = {
+    let base = triIdx * 3;
+    let i0 = i32ToInt(arrayGet(m.indices, base));
+    let i1 = i32ToInt(arrayGet(m.indices, base + 1));
+    let i2 = i32ToInt(arrayGet(m.indices, base + 2));
+    match rayTriangleIntersect(r, meshVertPos(m, i0), meshVertPos(m, i1), meshVertPos(m, i2)) {
+        Some(h) if (h.t < bestT) -> {
+            let w = 1.0 - h.u - h.v;
+            let n = normalize3(w * meshVertNormal(m, i0) + h.u * meshVertNormal(m, i1) + h.v * meshVertNormal(m, i2));
+            let uv0 = meshVertUv(m, i0);
+            let uv1 = meshVertUv(m, i1);
+            let uv2 = meshVertUv(m, i2);
+            let uv = vec2(w * uv0.x + h.u * uv1.x + h.v * uv2.x, w * uv0.y + h.u * uv1.y + h.v * uv2.y);
+            Some(MeshHit { t: h.t, point: rayAt(r, h.t), normal: n, uv: uv, triIndex: triIdx })
+        },
+        _ -> None,
+    }
+}
+
 /// Find the closest ray-mesh intersection against all triangles of `m`.
 pub def meshRaycast(m: MeshData, r: Ray): Option MeshHit = {
     let bestT = cell 1.0e30;
     let bestHit: Cell (Option MeshHit) = cell None;
-    let i = cell 0;
-    while (@i + 2 < m.indexCount) {
-        let i0 = i32ToInt(arrayGet(m.indices, @i));
-        let i1 = i32ToInt(arrayGet(m.indices, @i + 1));
-        let i2 = i32ToInt(arrayGet(m.indices, @i + 2));
-        let p0 = meshVertPos(m, i0);
-        let p1 = meshVertPos(m, i1);
-        let p2 = meshVertPos(m, i2);
-        match rayTriangleIntersect(r, p0, p1, p2) {
-            Some(h) -> if (h.t < @bestT) {
-                bestT <- h.t;
-                let w = 1.0 - h.u - h.v;
-                let n0 = meshVertNormal(m, i0);
-                let n1 = meshVertNormal(m, i1);
-                let n2 = meshVertNormal(m, i2);
-                let uv0 = meshVertUv(m, i0);
-                let uv1 = meshVertUv(m, i1);
-                let uv2 = meshVertUv(m, i2);
-                let n = normalize3(w * n0 + h.u * n1 + h.v * n2);
-                let uv = vec2(w * uv0.x + h.u * uv1.x + h.v * uv2.x, w * uv0.y + h.u * uv1.y + h.v * uv2.y);
-                bestHit <- Some(MeshHit {
-                    t: h.t,
-                    point: rayAt(r, h.t),
-                    normal: n,
-                    uv: uv,
-                    triIndex: @i / 3,
-                })
-            } else (),
+    let nTris = m.indexCount / 3;
+    let t = cell 0;
+    while (@t < nTris) {
+        match evalTriHit(m, r, @t, @bestT) {
+            Some(hit) -> { bestT <- hit.t; bestHit <- Some(hit) },
             None -> (),
         };
-        i <- @i + 3
+        t <- @t + 1
     };
     @bestHit
+}
+
+data BvhNode {
+    bounds: Aabb,
+    // Internal node: `count == 0`, `left` and `right` are child node indices.
+    // Leaf node:     `count > 0`, `left` is start offset in `triOrder`.
+    left: Int,
+    right: Int,
+    count: Int,
+}
+
+/// Pure-Sidra AABB bounding volume hierarchy for sub-millisecond raycasting on large meshes.
+pub opaque data MeshBvh {
+    nodes: Vec BvhNode,
+    triOrder: MutArray Int,
+}
+
+def triCentroid(m: MeshData, triIdx: Int): Vec3 = {
+    let b = triIdx * 3;
+    let p0 = meshVertPos(m, i32ToInt(arrayGet(m.indices, b)));
+    let p1 = meshVertPos(m, i32ToInt(arrayGet(m.indices, b + 1)));
+    let p2 = meshVertPos(m, i32ToInt(arrayGet(m.indices, b + 2)));
+    (1.0 / 3.0) * (p0 + p1 + p2)
+}
+
+def triBounds(m: MeshData, triIdx: Int): Aabb = {
+    let b = triIdx * 3;
+    let p0 = meshVertPos(m, i32ToInt(arrayGet(m.indices, b)));
+    let p1 = meshVertPos(m, i32ToInt(arrayGet(m.indices, b + 1)));
+    let p2 = meshVertPos(m, i32ToInt(arrayGet(m.indices, b + 2)));
+    aabbExpand(aabbExpand(aabbExpand(aabbEmpty(), p0), p1), p2)
+}
+
+def bvhBuildRange(
+    nodes: Vec BvhNode,
+    triOrder: MutArray Int,
+    triBoxes: MutArray Aabb,
+    centroids: MutArray Vec3,
+    start: Int,
+    count: Int,
+    depth: Int
+): Int = {
+    let nodeIdx = vecLen(nodes);
+    let box = cell aabbEmpty();
+    let cBox = cell aabbEmpty();
+    let i = cell start;
+    while (@i < start + count) {
+        let tid = arrayGet(triOrder, @i);
+        box <- aabbUnion(@box, arrayGet(triBoxes, tid));
+        cBox <- aabbExpand(@cBox, arrayGet(centroids, tid));
+        i <- @i + 1
+    };
+    let bounds = @box;
+    if (count <= 8 || depth >= 22) {
+        vecPush(nodes, BvhNode { bounds: bounds, left: start, right: -1, count: count });
+        nodeIdx
+    } else {
+        let ext = aabbSize(@cBox);
+        let axis = if (ext.y >= ext.x && ext.y >= ext.z) 1 else if (ext.z >= ext.x) 2 else 0;
+        let midVal = if (axis == 0) 0.5 * ((@cBox).min.x + (@cBox).max.x)
+                     else if (axis == 1) 0.5 * ((@cBox).min.y + (@cBox).max.y)
+                     else 0.5 * ((@cBox).min.z + (@cBox).max.z);
+        // In-place Hoare partition around centroid midpoint
+        let lo = cell start;
+        let hi = cell (start + count - 1);
+        while (@lo <= @hi) {
+            let c = arrayGet(centroids, arrayGet(triOrder, @lo));
+            let cv = if (axis == 0) c.x else if (axis == 1) c.y else c.z;
+            if (cv < midVal) {
+                lo <- @lo + 1
+            } else {
+                let tmp = arrayGet(triOrder, @lo);
+                arraySet(triOrder, @lo, arrayGet(triOrder, @hi));
+                arraySet(triOrder, @hi, tmp);
+                hi <- @hi - 1
+            }
+        };
+        let leftCount = @lo - start;
+        let split = if (leftCount <= 0 || leftCount >= count) count / 2 else leftCount;
+        vecPush(nodes, BvhNode { bounds: bounds, left: -1, right: -1, count: 0 });
+        let lIdx = bvhBuildRange(nodes, triOrder, triBoxes, centroids, start, split, depth + 1);
+        let rIdx = bvhBuildRange(nodes, triOrder, triBoxes, centroids, start + split, count - split, depth + 1);
+        let _ = std.vec.vecSet(nodes, nodeIdx, BvhNode { bounds: bounds, left: lIdx, right: rIdx, count: 0 });
+        nodeIdx
+    }
+}
+
+/// Build an AABB BVH over all triangles of `m`.
+pub def bvhBuild(m: MeshData): MeshBvh = {
+    let nTris = m.indexCount / 3;
+    let nodes: Vec BvhNode = vecNew();
+    let triOrder: MutArray Int = arrayNewZeroed(if (nTris > 0) nTris else 1);
+    if (nTris > 0) {
+        let triBoxes: MutArray Aabb = arrayNew(nTris, aabbEmpty());
+        let centroids: MutArray Vec3 = arrayNew(nTris, vec3Zero());
+        let i = cell 0;
+        while (@i < nTris) {
+            arraySet(triOrder, @i, @i);
+            arraySet(triBoxes, @i, triBounds(m, @i));
+            arraySet(centroids, @i, triCentroid(m, @i));
+            i <- @i + 1
+        };
+        let _ = bvhBuildRange(nodes, triOrder, triBoxes, centroids, 0, nTris, 0);
+        ()
+    };
+    MeshBvh { nodes: nodes, triOrder: triOrder }
+}
+
+/// Accelerated iterative ray-mesh intersection using `bvh`.
+pub def bvhRaycast(MeshBvh { nodes, triOrder }: MeshBvh, m: MeshData, r: Ray): Option MeshHit = {
+    if (vecLen(nodes) == 0) None
+    else {
+        let stack: MutArray Int = arrayNewZeroed(64);
+        let sp = cell 0;
+        let bestT = cell 1.0e30;
+        let bestHit: Cell (Option MeshHit) = cell None;
+        arraySet(stack, 0, 0);
+        sp <- 1;
+        while (@sp > 0) {
+            sp <- @sp - 1;
+            let idx = arrayGet(stack, @sp);
+            match vecGet(nodes, idx) {
+                None -> (),
+                Some(node) -> match rayAabbIntersect(r, node.bounds, @bestT) {
+                    None -> (),
+                    Some(_) -> if (node.count > 0) {
+                        let k = cell 0;
+                        while (@k < node.count) {
+                            let tid = arrayGet(triOrder, node.left + @k);
+                            match evalTriHit(m, r, tid, @bestT) {
+                                Some(hit) -> { bestT <- hit.t; bestHit <- Some(hit) },
+                                None -> (),
+                            };
+                            k <- @k + 1
+                        }
+                    } else if (@sp + 2 <= 64) {
+                        arraySet(stack, @sp, node.right);
+                        arraySet(stack, @sp + 1, node.left);
+                        sp <- @sp + 2
+                    },
+                },
+            }
+        };
+        @bestHit
+    }
+}
+
+/// Candidate mesh tagged with an application-defined ADT `a` for stateless multi-target picking.
+pub data PickCandidate a {
+    tag: a,
+    mesh: MeshData,
+    bvh: Option MeshBvh,
+    depthBias: Float,
+}
+
+/// Pure multi-target ray pick combinator: returns the closest candidate `(tag, MeshHit)`
+/// ordered by `hit.t - depthBias`.
+pub def pickNearest(r: Ray, candidates: List (PickCandidate a)): Option (a, MeshHit) = {
+    let bestScore = cell 1.0e30;
+    let best: Cell (Option (a, MeshHit)) = cell None;
+    for cand in candidates {
+        let hitOpt = match cand.bvh {
+            Some(b) -> bvhRaycast(b, cand.mesh, r),
+            None    -> meshRaycast(cand.mesh, r),
+        };
+        match hitOpt {
+            Some(hit) -> {
+                let score = hit.t - cand.depthBias;
+                if (score < @bestScore) {
+                    bestScore <- score;
+                    best <- Some((cand.tag, hit))
+                }
+            },
+            None -> (),
+        }
+    };
+    @best
 }

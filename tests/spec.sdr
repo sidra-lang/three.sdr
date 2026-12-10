@@ -1,33 +1,57 @@
-// Pure-Sidra Verification Suite for `three.sdr` (math, camera, geometry, OBJ, raycast, GPU & kernel.webgpu interop).
+// Pure-Sidra Verification Suite for `three.sdr`
+// (math, AABB/BVH, pure OrbitState, geometry, generic Uniforms, BindSpec, shader, texture, typed Kernel, XPBD).
 
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
-use std.vec.{Vec, vecNew, vecPush}
 use std.math.abs
 use std.str.{intToStr, strContains}
-use kernel.edsl.{threadId, f32, (@), kWrite}
-use kernel.webgpu.{useWgBufF, compileWgslElements}
+use kernel.edsl.{threadId, f32, i32, selectF, (<~)}
 use three.math.{
-    Vec2, Vec3, Vec4, Ray, vec2, vec3, vec4, dot3, cross3, len3, normalize3, lerp,
-    mat4Identity, mat4Translate, mat4Perspective, mat4LookAt, mat4Mul, mat4MulVec4,
-    rayTriangleIntersect, degToRad
+    Vec2, Vec3, Vec4, Mat4, Aabb, Ray, vec2, vec3, vec4, dot3, cross3, len3, normalize3, lerp,
+    alignUp, clampInt, mat4Identity, mat4Perspective, mat4LookAt, mat4Mul, mat4MulVec4,
+    aabbEmpty, aabbExpand, rayAabbIntersect, degToRad, tanF
 }
-use three.camera.{orbitCameraNew, orbitStep, orbitSetPreset, cameraPosition, cameraScreenRay}
-use three.geometry.{meshSphere, meshPlane, meshParseObj, meshRaycast, meshVertNormal}
+use three.camera.{
+    OrbitLimits, orbitLimitsDefault, orbitStateNew, orbitStep, orbitSetPreset, orbitSetLimits,
+    orbitSetFov, orbitDrag, orbitZoom, cameraHalfExtentAt, orbitFitBox, cameraPosition, cameraScreenRay
+}
+use three.geometry.{
+    MeshData, PickCandidate, meshSphere, meshPlane, meshGrid, meshSolidifyGrid, meshMergeAtlas,
+    meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest, meshSpatialNearest
+}
 use three.gpu.{
-    RenderPipelineDesc, renderPipelineDefaults, gpuUniformBuf,
-    uniformReset, putMat4, putVec3, putVec4, flushUniforms,
-    BindEntry, BindBuffer, BindTexture, BindSampler,
+    RenderPipelineDesc, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
+    WgslStruct, Std140Pack, gpuUniform, gpuWriteUniform, uniformBufId, wgslStructOf,
+    BindUniform, BindTexture2D, BindSampler2D, wgslBindings, gpuBindSpecs,
     FilterLinear, WrapRepeat, SamplerDesc,
-    BlendAlpha, CullBack, TriangleList,
-    bufUniform, bufStorage, headlessGpuHost, gpuCreateBuffer, gpuUploadMesh,
-    gpuCreateSamplerDesc, textureRawId, samplerRawId,
-    gpuCreateRenderPipeline, gpuCreateRenderBindGroup, gpuBindGroup,
-    gpuBufferAsWgBuf, gpuDispatchKernel,
-    gpuBeginRenderPassClear, gpuSetPipeline, gpuSetBindGroup, gpuDrawMesh,
-    gpuFrame, gpuRenderPass, gpuDraw
+    bufStorage, headlessGpuHost, gpuUploadMesh, gpuCreateSamplerDesc,
+    gpuCreateRenderPipeline, gpuBufferAsWgBuf, gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange,
+    textureRawId, samplerRawId
 }
-use three.texture.{packRgba8, texGenerate, tileValueNoise, tileFbm, gpuUploadTexImage}
+use three.shader.{wgslConstF32, wgslConstVec3, wgslJoin, chunkAcesToneMap, chunkStandardVsIn}
+use three.texture.{packRgba8, texGenerate, texMipCount, texDownsample2x, tileValueNoise, tileFbm, gpuUploadTexImage}
+use three.compute.{
+    compileKernel, dispatchKernel, kernelWgsl, kParamF, kParamVec3, setParamF, setParamVec3,
+    useMeshVerts, kVertPos, kSetVertPos
+}
+use three.xpbd.{GridTopo, EdgeStepArgs, xpbdFixedSubsteps, xpbdEdgePairsKernel}
+
+data TestUniforms : WgslStruct, Std140Pack {
+    viewProj: Mat4,
+    eye: Vec4,
+    tint: Vec3,
+    time: Float,
+}
+
+data PickTag : Eq {
+    TagFront,
+    TagBack,
+}
+
+data PushArgs {
+    offset: Vec3,
+    scale: Float,
+}
 
 def gFailed: Cell Int = cell 0
 
@@ -43,37 +67,78 @@ def check(name: String, cond: Bool): Void =
 def main(): Void = {
     printLn("=== three.sdr Pure-Sidra Test Suite ===");
 
-    // 1. Math & WebGPU [0, 1] Perspective Matrix
+    // 1. Math, Alignment & WebGPU [0, 1] Perspective
     let c = cross3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
     check("Vec3 cross3 right-handed basis", approx(c.z, 1.0, 1.0e-6));
+    check("Verified alignUp & clampInt", alignUp(17, 4) == 20 && alignUp(16, 4) == 16 && clampInt(12, 2, 10) == 10);
 
     let proj = mat4Perspective(degToRad(60.0), 1.5, 0.1, 100.0);
     let view = mat4LookAt(vec3(0.0, 0.0, 2.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
-    let vp = mat4Mul(proj, view);
-    let clipOrigin = mat4MulVec4(vp, vec4(0.0, 0.0, 0.0, 1.0));
+    let clipOrigin = mat4MulVec4(mat4Mul(proj, view), vec4(0.0, 0.0, 0.0, 1.0));
     let ndcZ = clipOrigin.z / clipOrigin.w;
     check("WebGPU perspective [0, 1] depth clip space", ndcZ > 0.0 && ndcZ < 1.0 && approx(clipOrigin.x, 0.0, 1.0e-5));
 
-    // 2. OrbitCamera & Unprojection Ray
-    let cam = orbitCameraNew(vec3(0.0, 0.5, 0.0), 0.0, 0.0, 2.0, 1.6);
-    let rayCenter = cameraScreenRay(cam, 400.0, 250.0, 800.0, 500.0);
+    // 2. Pure-Value OrbitState, Limits & Optical Projection Helpers
+    let cam0 = orbitStateNew(vec3(0.0, 0.5, 0.0), 0.0, 0.0, 2.0, 1.6)
+        |> (cm -> orbitSetFov(cm, 32.0));
+    let rayCenter = cameraScreenRay(cam0, 400.0, 250.0, 800.0, 500.0);
     check("Camera center ray points directly along -Z", approx(rayCenter.dir.z, -1.0, 1.0e-5));
 
-    orbitSetPreset(cam, vec3(0.0, 1.0, 0.0), 0.5, 0.2, 1.5);
-    orbitStep(cam, 0.05);
-    let posAfter = cameraPosition(cam);
-    check("OrbitCamera smooth preset interpolation advances toward goal", posAfter.x > 0.05 && posAfter.y > 0.55);
+    let ext = cameraHalfExtentAt(cam0, 1.0);
+    check("Optical cameraHalfExtentAt matches exact tan(fovY/2)", approx(ext.y, tanF(degToRad(16.0)), 1.0e-6) && approx(ext.x, ext.y * 1.6, 1.0e-6));
 
-    // 3. Procedural Mesh & Möller–Trumbore Raycasting
+    let cam1 = cam0
+        |> (cm -> orbitSetLimits(cm, OrbitLimits { ..orbitLimitsDefault(), minPitch: -0.1, maxPitch: 0.1, minYaw: Some(-1.0), maxYaw: Some(1.0) }))
+        |> (cm -> orbitSetPreset(cm, vec3(0.0, 1.0, 0.0), 2.5, 0.5, 1.5))
+        |> (cm -> orbitStep(cm, 0.05));
+    let posAfter = cameraPosition(cam1);
+    check("Pure OrbitState clamps limits and smooth-steps toward goal",
+        approx(cam1.goalYaw, 1.0, 1.0e-6) && approx(cam1.goalPitch, 0.1, 1.0e-6) && posAfter.x > 0.05 && posAfter.y > 0.55);
+
+    let box = aabbExpand(aabbExpand(aabbEmpty(), vec3(-0.2, 0.0, -0.2)), vec3(0.2, 0.8, 0.2));
+    let camFit = orbitFitBox(cam0, box, 1.1);
+    check("orbitFitBox centers target and computes positive framing distance",
+        approx(camFit.goalTarget.y, 0.4, 1.0e-6) && camFit.goalDistance > 1.2);
+
+    // 3. Procedural Mesh, Solidify, Atlas SubMeshRange, BVH Raycast & Stateless pickNearest
     let sp = meshSphere(0.5, 24, 16);
-    let hitOpt = meshRaycast(sp, Ray { origin: vec3(0.0, 0.0, 2.0), dir: vec3(0.0, 0.0, -1.0) });
-    let rayOk = match hitOpt {
-        Some(h) -> approx(h.t, 1.5, 0.03) && h.normal.z > 0.9,
-        None -> false,
+    let spBvh = bvhBuild(sp);
+    let rSp = Ray { origin: vec3(0.0, 0.0, 2.0), dir: vec3(0.0, 0.0, -1.0) };
+    let bruteHit = meshRaycast(sp, rSp);
+    let bvhHit = bvhRaycast(spBvh, sp, rSp);
+    let bvhOk = match (bruteHit, bvhHit) {
+        (Some(a), Some(b)) -> approx(a.t, b.t, 1.0e-5) && approx(b.t, 1.5, 0.03) && b.normal.z > 0.9,
+        _ -> false,
     };
-    check("MeshSphere generation + Möller–Trumbore raycast hit", rayOk);
+    check("MeshSphere BVH raycast matches brute-force Möller–Trumbore", bvhOk);
 
-    // 4. Pure-Sidra Wavefront OBJ Parser
+    let plNear = meshGrid(4, 4, 0.0, 1.0, false, false, (c, r) ->
+        vec3((intToFloat(c) / 4.0 - 0.5) * 1.0, (intToFloat(r) / 4.0 - 0.5) * 1.0, 0.2)
+    );
+    let (innerShell, rimShell) = meshSolidifyGrid(plNear, 4, 4, _v -> 0.01);
+    let atlas = meshMergeAtlas([plNear, innerShell, rimShell]);
+    let r0 = meshRangeAt(atlas, 0);
+    let r1 = meshRangeAt(atlas, 1);
+    let r2 = meshRangeAt(atlas, 2);
+    check("meshSolidifyGrid + meshMergeAtlas preserve exact SubMeshRange slices",
+        r0.vertOffset == 0 && r1.vertOffset == plNear.vertexCount
+        && r2.vertOffset == plNear.vertexCount + innerShell.vertexCount
+        && r0.indexCount + r1.indexCount + r2.indexCount == atlas.mesh.indexCount);
+
+    let pickRes = pickNearest(rSp, [
+        PickCandidate { tag: TagBack,  mesh: sp,     bvh: Some(spBvh), depthBias: 0.0 },
+        PickCandidate { tag: TagFront, mesh: plNear, bvh: None,        depthBias: 0.0 },
+    ]);
+    let pickOk = match pickRes {
+        Some((TagBack, h)) -> approx(h.t, 1.5, 0.03),
+        _ -> false,
+    };
+    check("Stateless pickNearest selects closest tagged ADT candidate", pickOk);
+
+    let nearest = meshSpatialNearest(plNear, innerShell, 32.0);
+    check("meshSpatialNearest maps matching vertices across shells", arrayLen(nearest) == plNear.vertexCount);
+
+    // 4. Wavefront OBJ Parser
     let objSrc = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
     let objMesh = meshParseObj(objSrc);
     let objHit = meshRaycast(objMesh, Ray { origin: vec3(0.4, 0.4, 1.0), dir: vec3(0.0, 0.0, -1.0) });
@@ -83,98 +148,102 @@ def main(): Void = {
     };
     check("Wavefront OBJ quad fan triangulation + UV barycentric raycast", objOk);
 
-    // 5. L0+L1 GpuHost + Zero-Copy `kernel.webgpu` Compute Integration
+    // 5. Generic `WgslStruct` + `Std140Pack` Uniforms, `BindSpec`, `three.shader`, Opaque Handles & `gpuDrawRange`
     let (host, stats) = headlessGpuHost();
-    let gpuMesh = gpuUploadMesh(host, sp, true);
-    let uniBuf = gpuCreateBuffer(host, 256, bufUniform());
-    let pipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        label: "stocking_test",
-        wgsl: "// wgsl",
-        vsEntry: "vs_main",
-        fsEntry: "fs_main",
-        blend: BlendAlpha,
-        cull: CullBack,
-        depthTest: true,
-        depthWrite: false,
-        topology: TriangleList,
-        vertexLayoutKind: 0,
-    });
-    let entries: Vec BindEntry = vecNew();
-    vecPush(entries, BindBuffer(0, uniBuf));
-    let bg = gpuCreateRenderBindGroup(host, pipe, 0, entries);
+    let gpuMesh = gpuUploadMesh(host, atlas.mesh, true);
+    let initU = TestUniforms {
+        viewProj: mat4Identity(),
+        eye: vec4(0.0, 1.0, 2.0, 0.0),
+        tint: vec3(0.9, 0.8, 0.7),
+        time: 1.5,
+    };
+    let uDecl = wgslStructOf(initU);
+    let uBuf = gpuUniform(host, initU);
+    gpuWriteUniform(host, uBuf, TestUniforms { ..initU, time: 2.5 });
+    check("std.generic WgslStruct derives exact WGSL struct declaration",
+        strContains(uDecl, "struct TestUniforms {")
+        && strContains(uDecl, "viewProj: mat4x4<f32>,")
+        && strContains(uDecl, "tint: vec3<f32>,")
+        && strContains(uDecl, "time: f32,"));
 
-    // Zero-copy view of three.sdr's vertex GPU buffer as a kernel.webgpu WgBuf!
-    let wgVerts = gpuBufferAsWgBuf(gpuMesh.vertexBuf, gpuMesh.vertexCount * 12);
-    let kCloth = compileWgslElements("cloth_pull", gpuMesh.vertexCount, () -> {
-        let hv = useWgBufF(wgVerts);
-        let tid = threadId();
-        let base = tid * 12;
-        kWrite(hv, base + 2, (hv @ (base + 2)) + f32(0.01))
-    });
-
-    host.beginFrame();
-    gpuDispatchKernel(host, kCloth);
-    gpuBeginRenderPassClear(host, 0.08, 0.11, 0.14, 1.0);
-    gpuSetPipeline(host, pipe);
-    gpuSetBindGroup(host, 0, bg);
-    gpuDrawMesh(host, gpuMesh);
-    host.endRenderPass();
-    host.submitFrame();
-
-    let interopOk = @(stats.buffers) == 3
-        && @(stats.kernelDispatches) == 1
-        && @(stats.drawCalls) == 1
-        && @(stats.framesSubmitted) == 1
-        && strContains(kCloth.wgsl, "@compute @workgroup_size(64, 1, 1)");
-    check("L0+L1 GpuHost + zero-copy kernel.webgpu Compute-to-Render pipeline", interopOk);
-
-    // 6. Generic Pure-Sidra Procedural Texture Combinators (`three.texture`) + SamplerDesc Upload
     let procImg = texGenerate(32, 32, (u, v) -> {
         let f = tileFbm(u, v, 4, 4, 17);
         let n = tileValueNoise(u, v, 8, 8, 53);
         vec4(f, n, 0.5, 1.0)
     });
-    let packed = packRgba8(1.0, 0.5, 0.0, 1.0);
-    // Verify exact integer-periodic continuity across tile boundary u=0 vs u=1 and v=0 vs v=1
+    let downImg = texDownsample2x(procImg);
     let seamU = approx(tileFbm(0.0, 0.37, 4, 4, 17), tileFbm(1.0, 0.37, 4, 4, 17), 1.0e-6);
-    let seamV = approx(tileFbm(0.61, 0.0, 4, 4, 17), tileFbm(0.61, 1.0, 4, 4, 17), 1.0e-6);
-    let texOk = procImg.width == 32 && procImg.height == 32 && arrayLen(procImg.pixels) == 1024
-        && packed != 0i32 && seamU && seamV;
-    check("three.texture generic texGenerate & integer-periodic tileFbm seam continuity", texOk);
+    check("three.texture mipmap chain & periodic seam continuity",
+        texMipCount(32, 32) == 6 && downImg.width == 16 && downImg.height == 16 && seamU && packRgba8(1.0, 0.5, 0.0, 1.0) != 0i32);
 
     let tid = gpuUploadTexImage(host, procImg, true);
-    let sampId = gpuCreateSamplerDesc(host, SamplerDesc {
-        filter: FilterLinear,
-        wrap: WrapRepeat,
-        anisotropy: 8,
-    });
-    let texBindOk = textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32 && @(stats.textures) == 1;
-    check("gpuUploadTexImage & SamplerDesc register mipmapped texture and aniso sampler", texBindOk);
+    let sampId = gpuCreateSamplerDesc(host, SamplerDesc { filter: FilterLinear, wrap: WrapRepeat, anisotropy: 8 });
+    let specs = [
+        BindUniform(0, "u", "TestUniforms", uniformBufId(uBuf)),
+        BindTexture2D(1, "tex", tid),
+        BindSampler2D(2, "smp", sampId),
+    ];
+    let wgslSrc = wgslJoin([
+        uDecl,
+        wgslConstF32("TEST_K", 0.5),
+        wgslConstVec3("TEST_V", vec3(1.0, 2.0, 3.0)),
+        wgslBindings(0, specs),
+        chunkStandardVsIn(),
+        chunkAcesToneMap(),
+    ]);
+    check("BindSpec + three.shader emit matching WGSL headers and constants",
+        strContains(wgslSrc, "@group(0) @binding(0) var<uniform> u: TestUniforms;")
+        && strContains(wgslSrc, "@group(0) @binding(1) var tex: texture_2d<f32>;")
+        && strContains(wgslSrc, "const TEST_K: f32 = f32("));
 
-    // 7. Idiomatic Sidra API: `Lerp` concept, Vec2/Vec4 operators, `UniformBuf` |> pipeline, list `gpuBindGroup`, `gpuFrame`/`gpuRenderPass`
-    let v2 = lerp(vec2(0.0, 2.0), vec2(4.0, 6.0), 0.25) + vec2(1.0, 0.0);
-    let v4 = lerp(vec4(0.0, 0.0, 0.0, 0.0), vec4(2.0, 4.0, 6.0, 8.0), 0.5);
-    let ubuf = gpuUniformBuf(host, 24);
-    uniformReset(ubuf)
-        |> putMat4(mat4Identity())
-        |> putVec3(vec3(1.0, 2.0, 3.0), 4.0)
-        |> putVec4(5.0, 6.0, 7.0, 8.0)
-        |> flushUniforms(host);
-    let p2 = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineDefaults("declarative_pipe", "// wgsl"),
+    let pipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineDefaults("test_pipe", wgslSrc),
         blend: BlendAlpha,
-        depthWrite: false,
+        cull: CullBack,
+        vertexLayout: StandardMesh,
     });
-    let bg2 = gpuBindGroup(host, p2, 0, [BindBuffer(0, ubuf.buf), BindTexture(1, tid), BindSampler(2, sampId)]);
+    let bg = gpuBindSpecs(host, pipe, 0, specs);
+
+    // 6. Typed `Kernel a` with Leading Constants + `MeshVertView` + `three.xpbd`
+    let wgVerts = gpuBufferAsWgBuf(gpuMesh.vertexBuf, gpuMesh.vertexCount * 12);
+    let kPush = compileKernel("typed_push", gpuMesh.vertexCount, () -> {
+        let verts = useMeshVerts(wgVerts, 0);
+        // Deliberate leading constant before dynamic params to prove slot capture is shift-proof!
+        let bias = f32(0.25);
+        let (pOff, offV) = kParamVec3(vec3(0.0, 0.0, 0.0));
+        let (pSc, sc)    = kParamF(1.0);
+        let tid = threadId();
+        let p = kVertPos(verts, tid);
+        kSetVertPos(verts, tid, p + offV * (sc + bias));
+        (k, args: PushArgs) -> {
+            setParamVec3(k, pOff, args.offset);
+            setParamF(k, pSc, args.scale)
+        }
+    });
+
+    let kEdge = xpbdEdgePairsKernel(
+        GridTopo { cols: 4, rows: 4, vertOffset: 0, periodicU: false },
+        wgVerts, wgVerts,
+        row -> selectF(row <~ i32(4), f32(1.0), f32(0.0)),
+        0.0, 6.5e-6
+    );
+    let (nSub, hSub) = xpbdFixedSubsteps(0.016, 360.0, 2, 10);
+
     gpuFrame(host, () -> {
+        dispatchKernel(host, kPush, PushArgs { offset: vec3(0.0, 0.01, 0.0), scale: 2.0 });
+        dispatchKernel(host, kEdge, EdgeStepArgs { mode: 0, invH2: 1.0 / (hSub * hSub) });
         gpuRenderPass(host, 0.1, 0.1, 0.1, 1.0, () -> {
-            gpuDraw(host, p2, bg2, gpuMesh)
+            gpuDrawRange(host, pipe, bg, gpuMesh, r0);
+            gpuDraw(host, pipe, bg, gpuMesh)
         })
     });
-    let sidraApiOk = approx(v2.x, 2.0, 1.0e-6) && approx(v2.y, 3.0, 1.0e-6)
-        && approx(v4.z, 3.0, 1.0e-6) && @(ubuf.cursor) == 24
-        && @(stats.framesSubmitted) == 2 && @(stats.drawCalls) == 2;
-    check("Lerp concept, UniformBuf |> pipeline, list gpuBindGroup & scoped gpuFrame/gpuRenderPass", sidraApiOk);
+
+    check("Typed Kernel, MeshVertView, XPBD combinator & gpuDrawRange execute headlessly",
+        nSub == 6 && approx(hSub, 1.0 / 360.0, 1.0e-6)
+        && textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32
+        && @(stats.kernelDispatches) == 2 && @(stats.drawCalls) == 2
+        && @(stats.framesSubmitted) == 1
+        && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)"));
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

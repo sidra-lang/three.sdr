@@ -1,28 +1,36 @@
-// Fine WGSL Render Shaders for the Stocking Tears WebGPU Showcase (v3 Material & Cloth Physics).
+// Fine WGSL Render Shaders for the Stocking Tears WebGPU Showcase (`shaders`).
 //
-// Consumes zero-copy GPU buffers updated every frame by `kernel.sdr` & `three.cloth` Compute kernels:
-//   - `tearBuf`       (256x512 per-leg UV state: [hole, run] pairs)
-//   - `liftBuf`       (per-vertex [liftHeight, geometricStretchStrain] from stocking cloth + normal kernels)
-//   - `hemBuf`        (192-bin azimuthal live skirt hem [hemY, hemRadius] from `three.cloth`)
-//   - `woolTex`       (mipmapped 8x-aniso brushed wool flannel from `three.texture.texWoolFlannel`)
-//   - `knitTex`       (mipmapped 8x-aniso 20D interlock knit from `three.texture.texNylonKnit`)
-//   - `skinTex`       (mipmapped 8x-aniso dermal micro-grain from `three.texture.texSkinMicroGrain`)
+// Zero CPU/WGSL drift:
+//   - `struct FrameUniforms` is derived automatically via `std.generic` (`wgslStructOf`).
+//   - `@group(0) @binding(n)` headers are emitted directly from the same `List BindSpec` bound at runtime.
+//   - Shared scene constants (`ENV_CENTER_Z`, `HEM_BINS`, `BG_STUDIO`, `PELVIS_DROP`, ...) are injected from `scene_config`.
+//   - Skirt, Floor, and Waist Cap use dedicated shaders drawn via `SubMeshRange` (zero `uv.y > 3.5` / `y < 0.04` hacks!).
 
-pub def commonWgsl(): String = "
-struct FrameUniforms {
-  viewProj: mat4x4<f32>,
-  camPos: vec4<f32>,      // xyz = eye, w = time
-  lightKey: vec4<f32>,    // xyz = key dir, w = appearance (0=black, 1=white, 2=clay)
-  pullInfo: vec4<f32>,    // xyz = grab target pos, w = pull active (0/1)
-  extra: vec4<f32>,       // x = tearW, y = tearH, w = legId
-  footPos: vec4<f32>,     // xy = left foot (x, z), zw = right foot (x, z)
-};
+use three.gpu.{BindSpec, wgslStructOf, wgslBindings}
+use three.shader.{
+    wgslConstF32, wgslConstI32, wgslConstVec3, wgslJoin,
+    chunkStandardVsIn, chunkAcesToneMap, chunkValueNoise, chunkOrenNayar, chunkGgxNdf
+}
+use scene_config.{
+    FrameUniforms, sceneCenterZ, pelvisDrop, bodyCropY, stockingTopY,
+    bgStudioColor, bgClayColor, hemProfileBins
+}
 
+def commonHeader(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
+    wgslStructOf(uSample),
+    wgslConstF32("PELVIS_DROP", pelvisDrop()),
+    wgslConstF32("BODY_CROP_Y", bodyCropY()),
+    wgslConstF32("STOCKING_TOP_Y", stockingTopY()),
+    wgslConstF32("ENV_CENTER_Z", sceneCenterZ()),
+    wgslConstI32("HEM_BINS", hemProfileBins()),
+    wgslConstVec3("BG_STUDIO", bgStudioColor()),
+    wgslConstVec3("BG_CLAY", bgClayColor()),
+    wgslBindings(0, specs),
+    chunkStandardVsIn(),
+    chunkAcesToneMap(),
+    chunkValueNoise(),
+    "
 fn sq(x: f32) -> f32 { return x * x; }
-
-const PELVIS_DROP: f32 = 0.079;
-const BODY_CROP_Y: f32 = 0.912 - PELVIS_DROP;
-const STOCKING_TOP_Y: f32 = 0.752;
 
 fn navelOcclusion(p: vec3<f32>, normal: vec3<f32>) -> f32 {
   let dy = p.y - (0.857 - PELVIS_DROP);
@@ -39,43 +47,8 @@ fn clayColor(N: vec3<f32>, camera: vec3<f32>, waist: f32) -> vec4<f32> {
   let light = mix(directional, 0.82 + (directional - 0.82) * 0.55, waist);
   return vec4<f32>(vec3<f32>(light, light, light * 0.995), 1.0);
 }
-
-fn acesToneMap(x: vec3<f32>) -> vec3<f32> {
-  let a = 2.51;
-  let b = 0.03;
-  let c = 2.43;
-  let d = 0.59;
-  let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn hash21(p: vec2<f32>) -> f32 {
-  var q = fract(p * vec2<f32>(127.1, 311.7));
-  q += dot(q, q + 34.53);
-  return fract(q.x * q.y);
-}
-
-fn valueNoise(p: vec2<f32>) -> f32 {
-  let i = floor(p);
-  let f = fract(p);
-  let s = f * f * (3.0 - 2.0 * f);
-  let a = hash21(i);
-  let b = hash21(i + vec2<f32>(1.0, 0.0));
-  let c = hash21(i + vec2<f32>(0.0, 1.0));
-  let d = hash21(i + vec2<f32>(1.0, 1.0));
-  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
-}
-
-fn fbm2(p: vec2<f32>) -> f32 {
-  var v = 0.0;
-  var amp = 0.55;
-  var q = p;
-  v += amp * valueNoise(q); q *= 2.07; amp *= 0.5;
-  v += amp * valueNoise(q + vec2<f32>(13.7, 7.1)); q *= 2.03; amp *= 0.5;
-  v += amp * valueNoise(q + vec2<f32>(29.3, 19.4));
-  return v;
-}
-"
+",
+])
 
 def tearSamplerWgsl(): String = "
 fn sampleTearField(uv: vec2<f32>, legId: f32, tw: f32, th: f32) -> vec2<f32> {
@@ -108,15 +81,14 @@ fn sampleTearField(uv: vec2<f32>, legId: f32, tw: f32, th: f32) -> vec2<f32> {
 }
 "
 
-/// Real-time GPU azimuthal skirt-hem contact shadow sampler (reads `hemBuf` from `three.cloth`).
 def hemShadowWgsl(): String = "
 fn sampleSkirtHemLight(p: vec3<f32>) -> f32 {
-  let radial = vec2<f32>(p.x, p.z - 0.005);
+  let radial = vec2<f32>(p.x, p.z - ENV_CENTER_Z);
   let az = atan2(radial.x, radial.y);
   let u = fract(az / 6.2831853);
-  let fBin = u * 192.0 - 0.5;
-  let b0 = ((i32(floor(fBin)) % 192) + 192) % 192;
-  let b1 = (b0 + 1) % 192;
+  let fBin = u * f32(HEM_BINS) - 0.5;
+  let b0 = ((i32(floor(fBin)) % HEM_BINS) + HEM_BINS) % HEM_BINS;
+  let b1 = (b0 + 1) % HEM_BINS;
   let t = fBin - floor(fBin);
   let h0 = vec2<f32>(hemBuf[u32(b0 * 2)], hemBuf[u32(b0 * 2 + 1)]);
   let h1 = vec2<f32>(hemBuf[u32(b1 * 2)], hemBuf[u32(b1 * 2 + 1)]);
@@ -130,26 +102,12 @@ fn sampleSkirtHemLight(p: vec3<f32>) -> f32 {
 }
 "
 
-/// Pass 1: Skin Shader — Dermal Micro-Grain + Soft Peach SSS + Raised Tear Bulge +
-/// Live Moving Skirt-Hem Shadow + Lifted Nylon Tent Shadow.
-pub def skinWgsl(): String = commonWgsl() + "
-@group(0) @binding(0) var<uniform> u: FrameUniforms;
-@group(0) @binding(1) var<storage, read> tearBuf: array<f32>;
-@group(0) @binding(2) var<storage, read> liftBuf: array<f32>;
-@group(0) @binding(3) var<storage, read> hemBuf: array<f32>;
-@group(0) @binding(4) var skinTex: texture_2d<f32>;
-@group(0) @binding(5) var texSampler: sampler;
-@group(0) @binding(6) var<storage, read> clothContacts: array<u32>;
-" + tearSamplerWgsl() + hemShadowWgsl() + "
-
-struct VsIn {
-  @builtin(vertex_index) vid: u32,
-  @location(0) pos: vec3<f32>,
-  @location(1) nrm: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) tan: vec4<f32>,
-};
-
+/// Pass 1: Skin Shader — Dermal Micro-Grain + Soft Peach SSS + Raised Tear Bulge + Live Skirt-Hem Shadow.
+pub def skinWgsl(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
+    commonHeader(uSample, specs),
+    tearSamplerWgsl(),
+    hemShadowWgsl(),
+    "
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) worldPos: vec3<f32>,
@@ -177,7 +135,6 @@ fn vs_main(inp: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
-  // Sample mipmapped dermal micro-grain in uniform control flow before clay branch!
   let grainUv = inp.uv * vec2<f32>(14.0, 28.0);
   let skinMicro = textureSample(skinTex, texSampler, grainUv);
   let skinBroad = textureSample(skinTex, texSampler, inp.uv * vec2<f32>(4.5, 9.0));
@@ -189,7 +146,6 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     let normal = normalize(inp.worldNrm);
     let color = clayColor(normal, u.camPos.xyz, waist);
 
-    // Accent the seams on the clay reference shorts and the shallow navel.
     let outer = smoothstep(0.004, 0.125, abs(p.x));
     let anterior = smoothstep(-0.065, 0.081, p.z);
     let cuffY = mix(0.682 + 0.010 * outer, 0.691 + 0.016 * outer, anterior);
@@ -222,7 +178,6 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let T = normalize(inp.worldTan - dot(inp.worldTan, N0) * N0);
   let B = normalize(cross(N0, T));
   let dermalSlope = (skinMicro.rg - vec2<f32>(0.5)) * 0.065;
-  // Subtle realistic skin bulge pillowing out of resting tear rim (fades smoothly when stocking lifts!)
   let bulgeSlope = vec2<f32>(hL - hR, hD - hU) * (0.34 * restFactor * smoothstep(0.18, 0.45, hole));
   let N = normalize(N0 - T * (dermalSlope.x + bulgeSlope.x) - B * (dermalSlope.y + bulgeSlope.y));
 
@@ -231,7 +186,6 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let Lfill = normalize(vec3<f32>(-0.72, 0.30, 0.62));
   let Lrim = normalize(vec3<f32>(0.88, 0.22, -0.58));
 
-  // Attach the joint shading to the mesh so it follows the pose morph.
   let sideSign = select(-1.0, 1.0, legId > 0.5);
   let angle = (inp.uv.x - 0.5) * 6.2831853;
   let medial = -sin(angle) * sideSign;
@@ -246,7 +200,6 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   var albedo = vec3<f32>(0.99, 0.745, 0.675) + vec3<f32>(perf, -perf * 0.65, -perf * 0.45);
   albedo = mix(albedo, vec3<f32>(0.95, 0.49, 0.44), kneeCap * 0.48 + thighWarm * 0.07 + ankleWarm * 0.11 + toeBlush * 0.18);
 
-  // Subtle anatomical knee-flank hollow AO (patellar dimples + below-knee & suprapatellar soft shadow!)
   let kneeHollow = (
     exp(-sq((dyK + 0.026) / 0.022)) * exp(-sq((medial + 0.48) / 0.28))
     + 0.78 * exp(-sq((dyK + 0.016) / 0.025)) * exp(-sq((medial - 0.55) / 0.25))
@@ -257,11 +210,8 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 
   let edgeShadow = exp(-sq((hole - 0.34) * 14.0)) * restFactor * clothContact;
   let bulgeHighlight = smoothstep(0.38, 0.72, hole) * restFactor * clothContact;
-
-  // Soft distance-feathered shadow cast onto bare skin when the stocking tent is lifted away!
   let tentShadow = 1.0 - 0.22 * smoothstep(0.005, 0.024, lift) * (1.0 - smoothstep(0.055, 0.12, lift)) * (1.0 - smoothstep(0.28, 0.58, hole));
 
-  // Wrapped diffuse + warm reddish-peach SSS along light terminator
   let ndl = dot(N, L);
   let diffWrap = clamp((ndl + 0.40) / 1.40, 0.0, 1.0);
   let sssBand = exp(-pow((ndl + 0.04) * 2.4, 2.0)) * 0.28;
@@ -274,7 +224,6 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.4);
   let rimLight = fresnel * pow(max(dot(N, Lrim), 0.0), 2.0) * vec3<f32>(0.80, 0.83, 0.88) * 0.13;
 
-  // Live GPU-tracked skirt hem penumbra shadow + inner thigh AO + knee hollow AO + lifted tent shadow!
   let skirtAO = sampleSkirtHemLight(inp.worldPos);
   let innerAO = 1.0 - 0.24 * (1.0 - smoothstep(0.008, 0.085, abs(inp.worldPos.x))) * (1.0 - smoothstep(0.62, 0.715, inp.worldPos.y));
   let navelAO = 1.0 - 0.30 * navelOcclusion(inp.worldPos, N0);
@@ -289,30 +238,15 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 
   return vec4<f32>(acesToneMap(col), 1.0);
 }
-"
+",
+])
 
-/// Pass 2: High-Realism 20D Optical Sheer Stocking Shader
-/// - Hardware-mipmapped 8x-aniso interlock knit tile (`knitTex`) — zero moiré, crisp yarn loops up close!
-/// - Physically-based `fiberRetention(strain)` optical thinning on stretched tents (gossamer airy web!)
-/// - 3D lit rolled tear rims (`litLip`), crisp horizontal bridging fibers & translucent vertical ladders
-/// - Real-time moving skirt-hem shadow from `three.cloth` `hemBuf`
-pub def stockingWgsl(): String = commonWgsl() + "
-@group(0) @binding(0) var<uniform> u: FrameUniforms;
-@group(0) @binding(1) var<storage, read> tearBuf: array<f32>;
-@group(0) @binding(2) var<storage, read> liftBuf: array<f32>;
-@group(0) @binding(3) var<storage, read> hemBuf: array<f32>;
-@group(0) @binding(4) var knitTex: texture_2d<f32>;
-@group(0) @binding(5) var texSampler: sampler;
-" + tearSamplerWgsl() + hemShadowWgsl() + "
-
-struct VsIn {
-  @builtin(vertex_index) vid: u32,
-  @location(0) pos: vec3<f32>,
-  @location(1) nrm: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) tan: vec4<f32>,
-};
-
+/// Pass 2: 20D Optical Sheer Stocking Shader.
+pub def stockingWgsl(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
+    commonHeader(uSample, specs),
+    tearSamplerWgsl(),
+    hemShadowWgsl(),
+    "
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) worldPos: vec3<f32>,
@@ -341,7 +275,6 @@ fn vs_main(inp: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
-  // All mipmapped texture samples & screen-space derivatives in uniform control flow!
   let duv = fwidth(inp.uv);
   let fw = max(duv.x, duv.y);
   let knitUv = inp.uv * vec2<f32>(36.0, 62.0);
@@ -355,21 +288,15 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let strain = clamp(inp.liftStrain.y, 0.0, 2.2);
   let isWhite = u.lightKey.w > 0.5;
 
-  // Back-face only draws where fabric is lifted off the leg (translucent tent interior, zero edge halo!)
-  if (!isFront && lift < 0.0022) {
-    discard;
-  }
+  if (!isFront && lift < 0.0022) { discard; }
 
-  // Sample dynamic UV tear & ladder field with organic fiber-aligned distortion
   let nWarp = fbm2(vec2<f32>(inp.uv.x * 34.0, inp.uv.y * 58.0));
   let nFine = valueNoise(vec2<f32>(inp.uv.x * 165.0, inp.uv.y * 28.0));
-  let uvWarp = vec2<f32>((nWarp - 0.5) * 0.0042, (nFine - 0.5) * 0.0055);
-  let uvSampled = inp.uv + uvWarp;
+  let uvSampled = inp.uv + vec2<f32>((nWarp - 0.5) * 0.0042, (nFine - 0.5) * 0.0055);
   let tr = sampleTearField(uvSampled, inp.legId, tw, th);
   let rawHole = tr.x;
   let runVal = tr.y;
 
-  // 4-tap tear edge gradient for 3D lit rolled fabric lip (`litLip`!)
   let txStep = vec2<f32>(2.2 / tw, 0.0);
   let tyStep = vec2<f32>(0.0, 2.2 / th);
   let cutL = sampleTearField(uvSampled - txStep, inp.legId, tw, th).x;
@@ -377,12 +304,9 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let cutD = sampleTearField(uvSampled - tyStep, inp.legId, tw, th).x;
   let cutU = sampleTearField(uvSampled + tyStep, inp.legId, tw, th).x;
 
-  // Organic jagged tear profile along vertical knit wales
   let edgeNoise = (nWarp - 0.5) * 0.12 + (nFine - 0.5) * 0.07;
   let hole = clamp(rawHole + edgeNoise * smoothstep(0.06, 0.42, rawHole), 0.0, 1.0);
 
-  // Authentic mipmapped 20D interlock knit + fiber retention under stretch:
-  // `knitSample.r` = yarn loop coverage, `.g` = vertical wale rib, `.b` = course height, `.a` = organic slub
   let loopCover = mix(knitSample.r, knitFine.r, 0.25);
   let waleRib = knitSample.g;
   let loopHeight = knitSample.b;
@@ -390,11 +314,9 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   let liftedTent = smoothstep(0.004, 0.036, lift);
   let stretchVis = clamp(liftedTent * 0.78 + strain * (0.45 + 0.55 * liftedTent), 0.0, 1.0);
-  // Fiber retention: projected yarn mass per unit area drops as loops open under stretch!
   let pullLoad = clamp(strain * 1.15 + liftedTent * 0.85, 0.0, 3.5);
   let retained = 1.0 / (1.0 + 1.45 * pullLoad);
 
-  // Use stocking coordinates for creases that travel with the ankle and knee.
   let legAngle = (inp.uv.x - 0.5) * 6.2831853;
   let frontFace = smoothstep(0.16, 0.76, cos(legAngle));
   let kneeZone = exp(-pow((inp.uv.y - 0.48) / 0.038, 2.0)) * frontFace;
@@ -405,18 +327,15 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let ankleFold = pow(0.5 + 0.5 * sin(ankleFoldV * 638.0 + nWarp * 3.5), 6.0);
   let jointWrinkle = kneeZone * 0.28 * (wrA * 0.65 + wrB * 0.35) + ankleZone * 0.36 * ankleFold;
 
-  // Fine taut pull-tension rays & micro-creases on the lifted tent
   let pullCrease = liftedTent * smoothstep(0.04, 0.50, strain + liftedTent * 0.3)
                  * (0.5 + 0.5 * sin(inp.uv.y * 340.0 + inp.uv.x * 90.0 + nWarp * 4.5));
   let wrinkleHighlight = clamp(jointWrinkle * 0.92 + pullCrease * 0.42, 0.0, 1.0);
 
-  // Tear opening, organic frayed/rolled border, delicate horizontal bridging threads & vertical ladders
   let cutoff = 0.35;
   let insideHole = smoothstep(cutoff - 0.025, cutoff + 0.028, hole);
   let rimFace = select(0.28, 1.0, isFront);
   let rolledRim = exp(-pow((hole - cutoff) * 24.0, 2.0)) * smoothstep(0.10, 0.30, rawHole) * rimFace;
 
-  // Fine delicate stretched horizontal weft filaments bridging across tear openings
   let tWave1 = abs(sin(inp.uv.y * 540.0 + nWarp * 10.0));
   let tWave2 = abs(sin(inp.uv.y * 980.0 + valueNoise(inp.uv * vec2<f32>(18.0, 140.0)) * 8.0));
   let tWave3 = abs(sin(inp.uv.y * 310.0 - nWarp * 6.0));
@@ -428,7 +347,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     smoothstep(0.92, 0.990, tWave3) * 0.68
   ) * midBreak * (0.36 + 0.64 * strandCluster);
 
-  // Crisp vertical ladder/run streaks (抽丝): translucent vertical tracks + delicate horizontal micro-rungs
   let aaLad = clamp(1.0 - smoothstep(0.0005, 0.0028, fw), 0.34, 1.0);
   let waleLine = smoothstep(0.22, 0.85, mix(waleRib, 0.5 + 0.5 * sin(inp.uv.x * 840.0 + nFine * 3.0), 0.55));
   let rungLine = smoothstep(0.32, 0.88, 0.5 + 0.5 * sin(inp.uv.y * 1580.0 + nWarp * 3.0));
@@ -439,11 +357,8 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   let baseKeep = 1.0 - insideHole;
   let fabricMask = max(baseKeep, clamp(threads, 0.0, 0.86) * insideHole);
-  if (fabricMask < 0.02 && rolledRim < 0.03) {
-    discard;
-  }
+  if (fabricMask < 0.02 && rolledRim < 0.03) { discard; }
 
-  // Real-time deformed 3D normal & anisotropic nylon tangent frame
   var N = normalize(inp.worldNrm);
   if (!isFront) { N = -N; }
   let T = normalize(inp.worldTan - dot(inp.worldTan, N) * N);
@@ -455,8 +370,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let Lrim = normalize(vec3<f32>(0.88, 0.22, -0.58));
 
   let ndv = clamp(dot(N, V), 0.0, 1.0);
-  // True 20D Beer-Lambert cylindrical optical path: rich warm-peach skin glow at center (~44% smoke),
-  // curving smoothly into velvety deep charcoal at grazing contour (ZERO cartoon ink outline!)
   let toePad = smoothstep(0.895, 0.992, inp.uv.y);
   let baseDenier = select(0.425, 0.34, isWhite);
   let opticalPath = 1.0 / sqrt(ndv * ndv + 0.19);
@@ -464,7 +377,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let beerDensity = mix(sheerDensity, select(0.66, 0.68, isWhite), toePad * 0.35);
   let edgeSoft = pow(1.0 - ndv, 1.45);
 
-  // Crisp anisotropic vertical nylon silk sheen (photographic cylindrical roundness, zero milky haze!)
   let H = normalize(L + V);
   let hT = dot(H, T) / 0.22;
   let hB = dot(H, B) / 0.72;
@@ -477,7 +389,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let rim = pow(1.0 - ndv, 2.8) * pow(max(dot(N, Lrim), 0.0), 1.8);
   let tentRim = pow(1.0 - ndv, 2.0) * liftedTent;
 
-  // Physically-based stretched nylon optical thinning (`1 - (1 - d)^retained`)
   var density = 1.0 - pow(1.0 - clamp(beerDensity, 0.01, 0.88), retained);
   let stretchedKnit = mix(loopCover, waleRib, 0.45 * smoothstep(0.28, 1.30, pullLoad));
   density += 0.044 * (loopCover - 0.5) + 0.032 * slub + 0.095 * stretchedKnit * (1.0 - retained) * sqrt(retained);
@@ -487,9 +398,7 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   let faceWeight = select(0.42, 1.0, isFront);
   alpha = clamp((alpha * fabricMask + rolledRim * 0.20 + wrinkleHighlight * 0.08) * faceWeight, 0.0, 0.90);
-  if (alpha < 0.018) {
-    discard;
-  }
+  if (alpha < 0.018) { discard; }
 
   let ndl = clamp((dot(N, L) + 0.28) / 1.28, 0.0, 1.0);
   let fillLit = clamp((dot(N, Lfill) + 0.34) / 1.34, 0.0, 1.0) * 0.22;
@@ -500,7 +409,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   var col: vec3<f32>;
   if (isWhite) {
-    // Translucent warm-ivory 20D sheer white nylon with delicate pearlescent silk sheen
     let cCenter = vec3<f32>(0.95, 0.91, 0.89);
     let cEdge = vec3<f32>(0.99, 0.99, 1.0);
     col = mix(cCenter, cEdge, edgeSoft) * (0.58 + 0.42 * ndl + fillLit * 0.35) * skirtAO;
@@ -508,18 +416,15 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     col += vec3<f32>(0.15, 0.15, 0.16) * rolledRim * litLip;
     col = mix(col, vec3<f32>(0.72, 0.68, 0.68), rolledRim * 0.28);
   } else {
-    // True 20D velvety sheer charcoal-black nylon: deep black yarns, warm skin glow-through, crisp silk sheen!
     let cCenter = vec3<f32>(0.014, 0.013, 0.016);
     let cEdge = vec3<f32>(0.008, 0.008, 0.011);
     col = mix(cCenter, cEdge, edgeSoft) * (0.48 + 0.52 * ndl + fillLit * 0.28) * skirtAO;
     col += vec3<f32>(0.048, 0.046, 0.050) * stripSoft * glints * skirtAO;
     col += vec3<f32>(0.105, 0.100, 0.106) * stripSilk * glints * skirtAO;
     col += vec3<f32>(0.036, 0.034, 0.038) * (loopCover - 0.45) * (0.45 + 0.55 * ndl) * skirtAO;
-    // Subtle velvety microfiber contour sheen (softly defines silhouette without turning grey or cartoon-ink!)
     col += vec3<f32>(0.032, 0.032, 0.038) * pow(1.0 - ndv, 2.2) * (0.40 + 0.60 * ndl) * skirtAO;
     col += vec3<f32>(0.48, 0.54, 0.62) * rim * 0.14 * skirtAO;
     col += vec3<f32>(0.18, 0.16, 0.17) * wrinkleHighlight * (0.34 + 0.42 * stretchVis) * skirtAO;
-    // Gossamer stretched nylon web lighting on pulled tent
     col += vec3<f32>(0.22, 0.23, 0.25) * liftedSheerGlow * (0.36 + 0.64 * stretchedKnit);
     col += vec3<f32>(0.10, 0.105, 0.115) * stretchedKnit * (1.0 - retained);
     col += vec3<f32>(0.055, 0.058, 0.062) * stripSoft * toePad;
@@ -532,21 +437,15 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   return vec4<f32>(acesToneMap(col), alpha);
 }
-"
+",
+])
 
-/// Pass 3: Wool skirt, studio floor and the cut plane of the shared body mesh.
-pub def studioWgsl(): String = commonWgsl() + "
-@group(0) @binding(0) var<uniform> u: FrameUniforms;
-@group(0) @binding(1) var woolTex: texture_2d<f32>;
-@group(0) @binding(2) var texSampler: sampler;
-
-struct VsIn {
-  @location(0) pos: vec3<f32>,
-  @location(1) nrm: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) tan: vec4<f32>,
-};
-
+/// Pass 3a: Dedicated Worsted Tartan Skirt + Waistband Shader (no floor/waistCap hacks).
+pub def skirtWgsl(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
+    commonHeader(uSample, specs),
+    chunkOrenNayar(),
+    chunkGgxNdf(),
+    "
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) worldPos: vec3<f32>,
@@ -571,7 +470,6 @@ fn bandMask(t: f32, a: f32, b: f32, fw: f32) -> f32 {
   return smoothstep(a - e, a + e, t) - smoothstep(b - e, b + e, t);
 }
 
-// Tailored dark navy / charcoal / muted slate-indigo JK tartan yarn palette (matches IMG_3372 heavy suiting)
 fn tartanYarn(coord: f32, fw: f32) -> vec3<f32> {
   let t = fract(coord);
   var col = vec3<f32>(0.032, 0.038, 0.052);
@@ -592,21 +490,17 @@ fn tartanYarn(coord: f32, fw: f32) -> vec3<f32> {
 
 @fragment
 fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
-  // All texture samples & derivatives in uniform control flow at top of fs_main!
   let uvY = abs(inp.uv.y);
   let d = uvY * 1.76;
   let pu = inp.uv.x * 12.5;
   let pv = uvY * 2.72;
   let fwU = fwidth(pu);
   let fwV = fwidth(pv);
-  // Heavy 420gsm high-twist dense 2/2 worsted TR/wool suiting twill
   let woolUv = vec2<f32>(inp.uv.x, uvY) * vec2<f32>(56.0, 18.8);
   let twillFw = max(length(fwidth(woolUv)), 0.001);
-  let woolStep = vec2<f32>(1.0 / 128.0, 0.0);
-  let woolStepV = vec2<f32>(0.0, 1.0 / 128.0);
   let woolC = textureSample(woolTex, texSampler, woolUv);
-  let woolR = textureSample(woolTex, texSampler, woolUv + woolStep);
-  let woolU = textureSample(woolTex, texSampler, woolUv + woolStepV);
+  let woolR = textureSample(woolTex, texSampler, woolUv + vec2<f32>(1.0 / 128.0, 0.0));
+  let woolU = textureSample(woolTex, texSampler, woolUv + vec2<f32>(0.0, 1.0 / 128.0));
   let woolMacro = textureSample(woolTex, texSampler, woolUv * 0.34 + vec2<f32>(0.17, 0.41));
   let woolFine = textureSample(woolTex, texSampler, woolUv * 2.10 + vec2<f32>(0.63, 0.29));
 
@@ -617,37 +511,9 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let Lfill = normalize(vec3<f32>(-0.72, 0.30, 0.62));
   let Lrim = normalize(vec3<f32>(0.88, 0.22, -0.58));
 
-  let isFloor = inp.worldPos.y < 0.04;
-  if (inp.uv.y > 3.5) {
-    if (u.lightKey.w > 1.5) { return clayColor(N, u.camPos.xyz, 0.62); }
-    let diffuse = 0.49 + 0.35 * max(dot(N, L), 0.0);
-    return vec4<f32>(acesToneMap(vec3<f32>(0.975, 0.705, 0.642) * diffuse), 1.0);
-  }
-  if (u.lightKey.w > 1.5) {
-    if (!isFloor) { discard; }
-    let footL = (inp.worldPos.xz - u.footPos.xy + vec2<f32>(0.0, 0.059)) / vec2<f32>(0.044, 0.100);
-    let footR = (inp.worldPos.xz - u.footPos.zw + vec2<f32>(0.0, 0.059)) / vec2<f32>(0.044, 0.100);
-    let contact = max(exp(-dot(footL, footL) * 1.7), exp(-dot(footR, footR) * 1.7));
-    return vec4<f32>(vec3<f32>(0.565 - 0.193 * contact), 1.0);
-  }
-  if (isFloor) {
-    let bgCol = vec3<f32>(0.088, 0.132, 0.160);
-    let fL = vec2<f32>((inp.worldPos.x - u.footPos.x) / 0.046, (inp.worldPos.z - u.footPos.y) / 0.105);
-    let fR = vec2<f32>((inp.worldPos.x - u.footPos.z) / 0.046, (inp.worldPos.z - u.footPos.w) / 0.105);
-    let footShadow = (1.0 - 0.68 * exp(-dot(fL, fL) * 1.85)) * (1.0 - 0.68 * exp(-dot(fR, fR) * 1.85));
-    let midFoot = 0.5 * (u.footPos.xy + u.footPos.zw);
-    let spotPool = exp(-dot(inp.worldPos.xz - midFoot, inp.worldPos.xz - midFoot) * 0.85);
-    let grain = 0.93 + 0.09 * fbm2(inp.worldPos.xz * 22.0);
-    let floorLit = vec3<f32>(0.54, 0.56, 0.59) * grain * footShadow;
-    let col = mix(bgCol, floorLit, spotPool * 0.90);
-    return vec4<f32>(col, 1.0);
-  }
-
-  // Solid 3D Heavyweight Pressed Knife-Pleat TR/Worsted Suiting Skirt (outer + inner + 2mm hem rim!):
   let isLining = (inp.uv.y < 0.0) || !isFront;
   let isWaistband = inp.uv.y > 0.845 && !isLining;
 
-  // Dynamic knife-pleat fold AO: deep tucked shadow inside the 2.55x Z-underfold (k=1..6) all the way up to waistband!
   let unfold = clamp(inp.unfold, 0.0, 1.0);
   let pleatPhase = fract(inp.uv.x * 18.0);
   let underfoldMask = smoothstep(0.04, 0.10, pleatPhase) * (1.0 - smoothstep(0.46, 0.56, pleatPhase));
@@ -656,13 +522,11 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let groove = clamp(underfoldMask * 0.85 + valleyCore * 0.62, 0.0, 1.25);
   let grooveAO = select(1.0 - 0.68 * groove * pleatFade * (1.0 - 0.80 * unfold), 0.56, isLining);
 
-  // Tangent-space substantial 420gsm 2/2 worsted twill micro-normal relief + thick hem bevel
   let across = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), N) + vec3<f32>(0.0001, 0.0, 0.0));
   let along = normalize(cross(N, across));
   let slopeU = (woolR.g - woolC.g) + (woolFine.g - 0.5) * 0.14;
   let slopeV = (woolU.g - woolC.g) + (woolMacro.g - 0.5) * 0.08;
   let weaveDepth = select(1.0 - 0.12 * groove, 0.65, isLining);
-  // Subtle rounded bevel on the very bottom 2.5mm turned hem edge so it reads as thick folded cloth, never paper!
   let hemEdgeBevel = select(1.0 - smoothstep(0.0, 0.016, d), 0.0, isLining || isWaistband);
   let Nwool = normalize(N - weaveDepth * 0.62 * (slopeU * across + slopeV * along) - along * (hemEdgeBevel * 0.34));
 
@@ -670,7 +534,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let yarnSlub = (woolC.r - 0.50) * 0.22 + (woolMacro.r - 0.50) * 0.12;
   let pressedCrest = clamp(woolC.b * 0.65 + woolFine.b * 0.35, 0.0, 1.0);
 
-  // True woven 2/2 twill tartan (warp & weft yarns physically interleave at close range, AA at distance!)
   let warpCol = tartanYarn(pu, fwU);
   let weftCol = tartanYarn(select(pv, (inp.uv.y - 0.845) * 2.65 + 0.12, isWaistband), fwV);
   let twillAA = 1.0 - smoothstep(0.18, 0.75, twillFw);
@@ -681,36 +544,22 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
 
   var woolCol = dye * (1.0 + weaveDepth * (yarnSlub * 0.22 + (twill - 0.50) * 0.18));
 
-  // Crisp dry worsted suiting BRDF: Oren-Nayar rough diffuse + planar GGX micro-sheen (reads stiff & ironed!)
   let ndlRaw = max(dot(Nwool, L), 0.0);
-  let ndvRaw = max(dot(Nwool, V), 0.0);
-  let lProj = L - Nwool * dot(Nwool, L);
-  let vProj = V - Nwool * dot(Nwool, V);
-  let cosPhi = dot(lProj, vProj) / max(length(lProj) * length(vProj), 0.0001);
-  let sinAlpha = sqrt(max(1.0 - min(ndlRaw, ndvRaw) * min(ndlRaw, ndvRaw), 0.0));
-  let tanBeta = sqrt(max(1.0 - max(ndlRaw, ndvRaw) * max(ndlRaw, ndvRaw), 0.0)) / max(max(ndlRaw, ndvRaw), 0.12);
-  let orenNayar = ndlRaw * (0.76 + 0.28 * max(cosPhi, 0.0) * sinAlpha * tanBeta);
+  let orenNayar = orenNayarDiffuse(Nwool, L, V);
   let wrapLit = max((dot(Nwool, L) + 0.18) / 1.18, 0.0);
   let clothDiff = mix(wrapLit, orenNayar, 0.84);
   let fillLit = max((dot(Nwool, Lfill) + 0.24) / 1.24, 0.0) * 0.28;
   let backFill = max((dot(Nwool, normalize(vec3<f32>(0.25, 0.35, -0.90))) + 0.22) / 1.22, 0.0) * 0.30;
 
-  // Planar dry-worsted TR suiting specular highlight (highlights crisp flat pressed pleat boards!)
   let H = normalize(L + V);
-  let ndh = max(dot(Nwool, H), 0.0);
-  let rough = 0.50;
-  let a2 = rough * rough * rough * rough;
-  let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-  let ggxD = a2 / (3.14159265 * denom * denom + 0.0001);
+  let ggxD = ggxNdf(max(dot(Nwool, H), 0.0), 0.50);
   let fres = 0.036 + 0.065 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
   let suitingSpec = ggxD * fres * ndlRaw * (0.65 + 0.55 * pressedCrest) * 0.36;
 
-  // Minimal restrained grazing edge scatter (dry tailored cloth, zero fuzzy flannel blur)
   let facing = clamp(abs(dot(Nwool, V)), 0.0, 1.0);
   let sinTheta = sqrt(max(1.0 - facing * facing, 0.0));
   let edgeSheen = pow(sinTheta, 3.2) * (0.24 + 0.76 * max(wrapLit, backFill)) * 0.048;
 
-  // Substantial pressed knife-pleat fold ridge catchlight (reads like thick ~1.8mm folded worsted wool, not 0mm paper!)
   let crestDist = min(pleatPhase, 1.0 - pleatPhase);
   let ironedEdge = exp(-sq(crestDist / 0.048)) * pleatFade * (1.0 - 0.45 * unfold);
   let foldBounce = vec3<f32>(0.010, 0.014, 0.022) * (1.0 - grooveAO);
@@ -721,7 +570,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
           + vec3<f32>(0.036, 0.043, 0.056) * ironedEdge * (0.40 + 0.60 * max(wrapLit, backFill))) * grooveAO
           + foldBounce;
 
-  // Substantial double-turned weighted hem cuff + blind stitch + crisp bottom thickness rim
   if (!isLining && !isWaistband) {
     let hemTurn = exp(-sq((d - 0.034) / 0.0040));
     let hemShadow = exp(-sq((d - 0.042) / 0.0055));
@@ -730,7 +578,6 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     col += vec3<f32>(0.018, 0.021, 0.026) * hemTurn * stitchDash;
     col += vec3<f32>(0.026, 0.031, 0.040) * hemLipLight * (0.45 + 0.55 * ndlRaw);
     col *= (1.0 - 0.18 * hemShadow);
-    // Crisp horizontal yoke seam right below waistband
     let yokeSeam = exp(-sq((inp.uv.y - 0.843) / 0.0038));
     col *= (1.0 - 0.32 * yokeSeam);
   }
@@ -740,25 +587,83 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
     col += vec3<f32>(0.018, 0.020, 0.024) * wbStitch;
   }
 
-  // Crisp studio rim along silhouette
   let rim = pow(1.0 - facing, 3.0) * pow(max(dot(Nwool, Lrim), 0.0), 2.0);
   col += vec3<f32>(0.38, 0.46, 0.58) * rim * 0.14 * grooveAO;
 
   return vec4<f32>(acesToneMap(col), 1.0);
 }
-"
+",
+])
 
-/// Pass 4: Refined Minimal Pinch-Point Ring Gizmo (subtle matte anchor, never obscures fabric!).
-pub def gizmoWgsl(): String = commonWgsl() + "
-@group(0) @binding(0) var<uniform> u: FrameUniforms;
-
-struct VsIn {
-  @location(0) pos: vec3<f32>,
-  @location(1) nrm: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) tan: vec4<f32>,
+/// Pass 3b: Dedicated Studio / Clay Floor Shader (`SubMeshRange` floor slice).
+pub def floorWgsl(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
+    commonHeader(uSample, specs),
+    "
+struct VsOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) worldPos: vec3<f32>,
 };
 
+@vertex
+fn vs_main(inp: VsIn) -> VsOut {
+  var out: VsOut;
+  out.clipPos = u.viewProj * vec4<f32>(inp.pos, 1.0);
+  out.worldPos = inp.pos;
+  return out;
+}
+
+@fragment
+fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
+  if (u.lightKey.w > 1.5) {
+    let footL = (inp.worldPos.xz - u.footPos.xy + vec2<f32>(0.0, 0.059)) / vec2<f32>(0.044, 0.100);
+    let footR = (inp.worldPos.xz - u.footPos.zw + vec2<f32>(0.0, 0.059)) / vec2<f32>(0.044, 0.100);
+    let contact = max(exp(-dot(footL, footL) * 1.7), exp(-dot(footR, footR) * 1.7));
+    return vec4<f32>(BG_CLAY - vec3<f32>(0.193 * contact), 1.0);
+  }
+  let fL = vec2<f32>((inp.worldPos.x - u.footPos.x) / 0.046, (inp.worldPos.z - u.footPos.y) / 0.105);
+  let fR = vec2<f32>((inp.worldPos.x - u.footPos.z) / 0.046, (inp.worldPos.z - u.footPos.w) / 0.105);
+  let footShadow = (1.0 - 0.68 * exp(-dot(fL, fL) * 1.85)) * (1.0 - 0.68 * exp(-dot(fR, fR) * 1.85));
+  let midFoot = 0.5 * (u.footPos.xy + u.footPos.zw);
+  let spotPool = exp(-dot(inp.worldPos.xz - midFoot, inp.worldPos.xz - midFoot) * 0.85);
+  let grain = 0.93 + 0.09 * fbm2(inp.worldPos.xz * 22.0);
+  let floorLit = vec3<f32>(0.54, 0.56, 0.59) * grain * footShadow;
+  return vec4<f32>(mix(BG_STUDIO, floorLit, spotPool * 0.90), 1.0);
+}
+",
+])
+
+/// Pass 3c: Dedicated Waist Cross-Section Cap Shader (`SubMeshRange` waistCap slice).
+pub def waistCapWgsl(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
+    commonHeader(uSample, specs),
+    "
+struct VsOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) worldNrm: vec3<f32>,
+};
+
+@vertex
+fn vs_main(inp: VsIn) -> VsOut {
+  var out: VsOut;
+  out.clipPos = u.viewProj * vec4<f32>(inp.pos, 1.0);
+  out.worldNrm = inp.nrm;
+  return out;
+}
+
+@fragment
+fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
+  let N = normalize(inp.worldNrm);
+  if (u.lightKey.w > 1.5) { return clayColor(N, u.camPos.xyz, 0.62); }
+  let L = normalize(u.lightKey.xyz);
+  let diffuse = 0.49 + 0.35 * max(dot(N, L), 0.0);
+  return vec4<f32>(acesToneMap(vec3<f32>(0.975, 0.705, 0.642) * diffuse), 1.0);
+}
+",
+])
+
+/// Pass 4: Minimal Pinch-Point Ring Gizmo.
+pub def gizmoWgsl(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
+    commonHeader(uSample, specs),
+    "
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) worldNrm: vec3<f32>,
@@ -768,8 +673,7 @@ struct VsOut {
 @vertex
 fn vs_main(inp: VsIn) -> VsOut {
   var out: VsOut;
-  let isActive = u.pullInfo.w;
-  let scale = select(0.0, 1.0, isActive > 0.5);
+  let scale = select(0.0, 1.0, u.pullInfo.w > 0.5);
   let wp = u.pullInfo.xyz + inp.pos * scale;
   out.clipPos = u.viewProj * vec4<f32>(wp, 1.0);
   out.worldNrm = inp.nrm;
@@ -788,4 +692,5 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let col = mix(vec3<f32>(0.18, 0.24, 0.29), vec3<f32>(0.90, 0.94, 0.97), edge) * (0.55 + 0.45 * ndl);
   return vec4<f32>(acesToneMap(col), 0.92);
 }
-"
+",
+])
