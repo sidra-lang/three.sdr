@@ -11,7 +11,7 @@
 use std.option.Some
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kSin, kCos,
-    kMaxF, kMinF, kClampF, kAbs, i2f,
+    kMaxF, kMinF, kClampF, kAbs, i2f, f2i,
     selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen
 }
 use kernel.linalg.{vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
@@ -36,8 +36,8 @@ use three.xpbd.{
 }
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
 
-pub def tearW(): Int = 256
-pub def tearH(): Int = 512
+pub def tearW(): Int = 384
+pub def tearH(): Int = 640
 
 pub data StockingPoseArgs {
     poseFrom: Int,
@@ -76,12 +76,17 @@ pub data StockingSim {
 }
 
 // ============================================================================
-// Kernel 0: GPU Organic Tear & Vertical Ladder Seeding
+// Kernel 0: GPU Weft-Knit Organic Tear & Narrow Vertical Ladder Seeding
 // ============================================================================
 
-def kStampEllip(
+/// Stamps an authentic hoop-tensioned weft-knit tear:
+///   - Concave catenary side walls + asymmetric curved spine + stepped wale-column top/bottom tips
+///   - Secondary snagged loop notch for organic hand-torn silhouette (never a smooth oval sticker!)
+///   - Multiple crisp, razor-narrow super-Gaussian vertical ladder tracks (抽丝) shooting up & down
+def kStampKnitTear(
     leg: ExprI, u: ExprF, v: ExprF,
-    tLeg: Int, uC: Float, vC: Float, radU: Float, radV: Float, runUp: Float, runDown: Float
+    tLeg: Int, uC: Float, vC: Float, radU: Float, radV: Float,
+    runUp: Float, runDown: Float, seed: Float
 ): (ExprF, ExprF) = {
     let legOk = selectF(leg ==~ i32(tLeg), f32(1.0), f32(0.0));
     let du0 = u - f32(uC);
@@ -89,17 +94,58 @@ def kStampEllip(
     let du  = selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1);
     let dv  = v - f32(vC);
 
-    let tipPinch = f32(1.0) - f32(0.35) * kClampF(kAbs(dv) / f32(radV * 1.4), f32(0.0), f32(1.0));
-    let effRadU = f32(radU) * (f32(0.55) + f32(0.45) * tipPinch);
-    let ellip = (du / effRadU) * (du / effRadU) + (dv / f32(radV)) * (dv / f32(radV));
-    let hole = selectF(ellip <~ f32(2.1), kExp(-ellip * f32(1.42)) * f32(0.98), f32(0.0)) * legOk;
+    let yNorm = dv / f32(radV);
+    let ay = kAbs(yNorm);
 
-    let runBand = kExp(-((du / f32(radU * 0.88)) * (du / f32(radU * 0.88))) * f32(1.55));
+    // Asymmetric curved tension spine + stepped vertical wale teeth at top/bottom ends
+    let spineShift = f32(radU) * (f32(0.22) * kSin(yNorm * f32(2.3) + f32(seed)) + f32(0.11) * kCos(yNorm * f32(4.7) - f32(seed * 1.7)));
+    let duS = du - spineShift;
+
+    // Stepped vertical wale jaggedness (adjacent wales snap at staggered vertical heights!)
+    let walePhase = u * f32(260.0) + f32(seed * 5.3);
+    let waleStep = f32(0.55) * kSin(walePhase) + f32(0.30) * kSin(walePhase * f32(2.17) + f32(1.3)) + f32(0.15) * kCos(walePhase * f32(3.8) - f32(0.7));
+    let jaggedLen = f32(1.0) + f32(0.22) * waleStep;
+
+    // Concave catenary-pinched side walls under hoop tension (sharp tapered tips, NOT round oval caps!)
+    let vFrac = kClampF(ay / jaggedLen, f32(0.0), f32(1.0));
+    let oneMinusV = f32(1.0) - vFrac;
+    let catenaryProfile = oneMinusV * kSqrt(oneMinusV + f32(0.02));
+    // Subtle asymmetric belly offset + side snag modulation
+    let sideRip = f32(1.0) + f32(0.18) * kSin(yNorm * f32(5.4) + f32(seed * 2.1)) + f32(0.10) * kCos(yNorm * f32(11.2) - f32(seed));
+    let effRadU = kMaxF(f32(radU) * (f32(0.10) + f32(0.95) * catenaryProfile) * sideRip, f32(0.0022));
+
+    let uFrac = kAbs(duS) / effRadU;
+    // Sharp-walled opening: high interior value, steep drop at snapped wale rim
+    let dMain = uFrac * uFrac + vFrac * vFrac * f32(0.88);
+    let mainHole = selectF(dMain <~ f32(2.4), kExp(-dMain * f32(1.65)) * f32(0.98), f32(0.0));
+
+    // Organic secondary snagged loop notch slightly off-center (breaks up single-blob symmetry)
+    let notchDu = (du - f32(radU * 0.42 * (if (seed > 2.0) -1.0 else 1.0))) / f32(radU * 0.56);
+    let notchDv = (dv - f32(radV * 0.34 * (if (seed > 3.0) -1.0 else 1.0))) / f32(radV * 0.48);
+    let dNotch = notchDu * notchDu + notchDv * notchDv;
+    let notchHole = selectF(dNotch <~ f32(1.9), kExp(-dNotch * f32(1.85)) * f32(0.82), f32(0.0));
+    let hole = kMaxF(mainHole, notchHole) * legOk;
+
+    // 2 delicate, tapering razor-narrow vertical ladder tracks (抽丝) — narrow hairlines that taper cleanly
+    // to a fine needle tip as they travel away from the tear (never wide Venetian-blind stripes!)
     let upT = kClampF(f32(1.0) - (-dv / f32(runUp)), f32(0.0), f32(1.0));
     let dnT = kClampF(f32(1.0) - (dv / f32(runDown)), f32(0.0), f32(1.0));
-    let runUpV = selectF(dv <~ f32(0.0), selectF(dv >~ f32(-runUp), kSqrt(upT) * f32(0.94), f32(0.0)), f32(0.0));
-    let runDnV = selectF(dv >=~ f32(0.0), selectF(dv <~ f32(runDown), kSqrt(dnT) * f32(0.94), f32(0.0)), f32(0.0));
-    let run = runBand * (runUpV + runDnV) * legOk;
+    let envMainV = selectF(dv <~ f32(0.0), selectF(dv >~ f32(-runUp), upT * kSqrt(upT + f32(0.01)), f32(0.0)),
+                   selectF(dv <~ f32(runDown), dnT * kSqrt(dnT + f32(0.01)), f32(0.0)));
+    let upT2 = kClampF(f32(1.0) - (-dv / f32(runUp * 0.58)), f32(0.0), f32(1.0));
+    let dnT2 = kClampF(f32(1.0) - (dv / f32(runDown * 0.66)), f32(0.0), f32(1.0));
+    let envSideV = selectF(dv <~ f32(0.0), selectF(dv >~ f32(-runUp * 0.58), upT2 * upT2, f32(0.0)),
+                   selectF(dv <~ f32(runDown * 0.66), dnT2 * dnT2, f32(0.0)));
+
+    // Width narrows organically toward the ladder tip (1.5-2.5 mm near tear -> <0.8 mm hairline at tip)
+    let w0 = f32(0.0018) + f32(0.0028) * envMainV;
+    let w1 = f32(0.0014) + f32(0.0020) * envSideV;
+    let drift0 = f32(0.0012) * kSin(dv * f32(28.0) + f32(seed));
+    let t0x = (du - f32(radU * 0.08) - drift0) / w0;
+    let t1x = (du + f32(radU * 0.36) + drift0 * f32(0.6)) / w1;
+    let track0 = kExp(-(t0x * t0x) * (t0x * t0x)) * (f32(0.25) + f32(0.75) * envMainV) * selectF(envMainV >~ f32(0.01), f32(0.92), f32(0.0));
+    let track1 = kExp(-(t1x * t1x) * (t1x * t1x)) * (f32(0.20) + f32(0.80) * envSideV) * selectF(envSideV >~ f32(0.01), f32(0.78), f32(0.0));
+    let run = kMaxF(track0, track1) * legOk;
     (hole, run)
 }
 
@@ -119,13 +165,15 @@ def buildTearSeedKernel(tearBuf: WgBuf): Kernel Bool = {
         let u = (i2f(tx) + f32(0.5)) / f32(intToFloat(tw));
         let v = (i2f(ty) + f32(0.5)) / f32(intToFloat(th));
 
-        let (h0, r0) = kStampEllip(leg, u, v, 1, 0.592, 0.462, 0.052, 0.048, 0.13, 0.18);
-        let (h1, r1) = kStampEllip(leg, u, v, 1, 0.600, 0.305, 0.064, 0.045, 0.11, 0.18);
-        let (h2, r2) = kStampEllip(leg, u, v, 1, 0.585, 0.405, 0.042, 0.036, 0.10, 0.13);
-        let (h3, r3) = kStampEllip(leg, u, v, 1, 0.595, 0.625, 0.044, 0.050, 0.15, 0.17);
-        let (h4, r4) = kStampEllip(leg, u, v, 0, 0.408, 0.335, 0.056, 0.048, 0.13, 0.17);
-        let (h5, r5) = kStampEllip(leg, u, v, 0, 0.415, 0.455, 0.042, 0.036, 0.11, 0.15);
-        let (h6, r6) = kStampEllip(leg, u, v, 0, 0.410, 0.655, 0.043, 0.048, 0.14, 0.17);
+        // Starter tear on right outer knee/upper shin (slightly wider hoop-stretched tear + crisp ladders)
+        let (h0, r0) = kStampKnitTear(leg, u, v, 1, 0.590, 0.462, 0.044, 0.050, 0.14, 0.19, 1.2);
+        // Rich sample tears across both legs with varied aspect ratios & staggered ladder runs
+        let (h1, r1) = kStampKnitTear(leg, u, v, 1, 0.598, 0.305, 0.056, 0.042, 0.12, 0.18, 2.7);
+        let (h2, r2) = kStampKnitTear(leg, u, v, 1, 0.576, 0.398, 0.036, 0.034, 0.10, 0.14, 4.1);
+        let (h3, r3) = kStampKnitTear(leg, u, v, 1, 0.595, 0.625, 0.038, 0.048, 0.16, 0.18, 0.6);
+        let (h4, r4) = kStampKnitTear(leg, u, v, 0, 0.408, 0.335, 0.050, 0.046, 0.14, 0.18, 3.4);
+        let (h5, r5) = kStampKnitTear(leg, u, v, 0, 0.420, 0.455, 0.034, 0.032, 0.11, 0.16, 1.9);
+        let (h6, r6) = kStampKnitTear(leg, u, v, 0, 0.410, 0.655, 0.038, 0.045, 0.15, 0.17, 4.8);
 
         let extraH = kMaxF(kMaxF(kMaxF(h1, h2), kMaxF(h3, h4)), kMaxF(h5, h6)) * rich;
         let extraR = kMaxF(kMaxF(kMaxF(r1, r2), kMaxF(r3, r4)), kMaxF(r5, r6)) * rich;
@@ -481,29 +529,37 @@ def buildTearEvolveKernel(tearBuf: WgBuf): Kernel StockingPullParams = {
             let hR = hTear @ ((legOff + ty * i32(tw) + xp) * i32(2));
             let hU = hTear @ ((legOff + ym * i32(tw) + tx) * i32(2));
             let hD = hTear @ ((legOff + yp * i32(tw) + tx) * i32(2));
-            let nbMaxH = kMaxF(kMaxF(hL * f32(0.86), hR * f32(0.86)), kMaxF(hU, hD));
+            // Anisotropic weft-knit fracture: jumps across vertical wales in jagged stepped teeth
+            // while feeding razor-narrow vertical ladder tracks straight up & down individual columns!
+            let waleCols = f32(0.55) + f32(0.45) * kSin(u * f32(290.0) + f32(0.4) * kSin(u * f32(95.0)));
+            let courseBand = f32(0.70) + f32(0.30) * kCos(v * f32(170.0) + kSin(u * f32(130.0)) * f32(2.4));
+            let fiberVar = waleCols * courseBand;
 
-            let rU = hTear @ ((legOff + ym * i32(tw) + tx) * i32(2) + i32(1));
-            let rD = hTear @ ((legOff + yp * i32(tw) + tx) * i32(2) + i32(1));
-            let vertRunFeed = kMaxF(rU, rD);
+            // Mode-I local crack-tip propagation: gentle, strictly localized near the pulling hand
+            // (physical hole gaping comes from 2D FEM stiffness drop inside the open tear, NOT acid erosion!)
+            let nbMaxH = kMaxF(kMaxF(hL * f32(0.86), hR * f32(0.86)), kMaxF(hU * f32(0.95), hD * f32(0.95)));
+            let rimDist2 = (du / f32(0.068)) * (du / f32(0.068)) + (dv / f32(0.088)) * (dv / f32(0.088));
+            let rimStress = kExp(-rimDist2 * f32(2.2)) * kMaxF(f32(0.0), pullMag - f32(0.044)) * fiberVar;
+            let rimEdge = kSmoothstep(f32(0.18), f32(0.46), nbMaxH) * (f32(1.0) - kSmoothstep(f32(0.75), f32(0.96), curH));
+            let rimRate = f32(34.0) + forceCut * f32(95.0);
+            let spreadDelta = rimEdge * rimStress * rimRate * dt;
 
-            let fiberVar = f32(0.68) + f32(0.32) * kSin(u * f32(210.0) + kCos(v * f32(85.0)) * f32(3.0));
-            let stressDist2 = (du / f32(0.068)) * (du / f32(0.068)) + (dv / f32(0.115)) * (dv / f32(0.115));
-            let stress = kExp(-stressDist2 * f32(1.9)) * pullMag * fiberVar;
-
-            let rimBoost = kClampF(nbMaxH * f32(2.4), f32(0.0), f32(1.0));
-            let spreadDelta = rimBoost * stress * f32(5.4) * dt;
-
-            let cutDist2 = (du / f32(0.022)) * (du / f32(0.022)) + (dv / f32(0.036)) * (dv / f32(0.036));
-            let nucMask = kExp(-cutDist2 * f32(2.4)) * fiberVar;
-            let overTension = kMaxF(f32(0.0), pullMag - f32(0.054)) * f32(8.5) + forceCut * pullMag * f32(9.0);
+            // New tear nucleation strictly under fingertips past breaking stretch (or in cut mode)
+            let cutDist2 = (du / f32(0.016)) * (du / f32(0.016)) + (dv / f32(0.028)) * (dv / f32(0.028));
+            let nucMask = kExp(-cutDist2 * f32(2.8)) * fiberVar;
+            let overTension = kMaxF(f32(0.0), pullMag - f32(0.062)) * f32(10.0) + forceCut * pullMag * f32(42.0);
             let nucDelta = nucMask * overTension * dt;
 
             let nextH = kClampF(curH + spreadDelta + nucDelta, f32(0.0), f32(1.0));
 
-            let runSeed = kMaxF(vertRunFeed * f32(0.995), nextH * f32(0.96));
-            let runZone = kExp(-((du / f32(0.050)) * (du / f32(0.050))) * f32(1.6)) * kExp(-((dv / f32(0.26)) * (dv / f32(0.26))) * f32(1.15));
-            let runDelta = kMaxF(f32(0.0), runSeed - curR) * runZone * (f32(0.70) + pullMag * f32(9.5)) * dt;
+            // Strictly vertical narrow ladder propagation (controlled hairline extension, never melts whole leg)
+            let rU = hTear @ ((legOff + ym * i32(tw) + tx) * i32(2) + i32(1));
+            let rD = hTear @ ((legOff + yp * i32(tw) + tx) * i32(2) + i32(1));
+            let vertRunFeed = kMaxF(rU, rD);
+            let ladderColMask = kSmoothstep(f32(0.76), f32(0.93), waleCols);
+            let runSeed = kMaxF(vertRunFeed * f32(0.992), nextH * ladderColMask * f32(0.94));
+            let runZone = kExp(-((du / f32(0.055)) * (du / f32(0.055))) * f32(2.2)) * kExp(-((dv / f32(0.20)) * (dv / f32(0.20))) * f32(1.35));
+            let runDelta = kMaxF(f32(0.0), runSeed - curR) * runZone * (f32(0.85) + pullMag * f32(14.0)) * dt;
             let nextR = kClampF(curR + runDelta, f32(0.0), f32(1.0));
 
             kWrite(hTear, baseIdx + i32(0), nextH);
@@ -585,8 +641,29 @@ pub def stockingSimCreate(
         tearSeedKernel: buildTearSeedKernel(wgTear),
         poseKernel: buildPoseMorphKernel(vertCount, wgSkin, wgRest, wgLive, wgVel, wgLift, wgPoseSkin, wgPoseStock),
         predictKernel: buildStockingPredictKernel(vertCount, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem),
-        // 50D elastic nylon-spandex Lame parameters: mu = 115 (isotropic shear/stretch), lambda = 195 (signed-area anti-inversion + Poisson necking)
-        femTriKernel: xpbdMeshNeoHookean2DKernel(triColoring.maxBucketSize, wgTris, wgLive, wgRest, wgInvMass, 115.0, 195.0, 0.012),
+        // 50D elastic nylon-spandex 2D Neo-Hookean FEM coupled directly to tear damage:
+        // open tears lose 97% stiffness so pulling beside a tear physically gapes the hole wide open
+        // and snaps elastically back on release (zero ghost fabric holding holes shut!).
+        femTriKernel: xpbdMeshNeoHookean2DKernel(
+            triColoring.maxBucketSize, wgTris, wgLive, wgRest, wgInvMass, 115.0, 195.0, 0.012,
+            (i0, i1, i2, restV) -> {
+                let hTear = useWgBufF(wgTear);
+                let tw = tearW();
+                let th = tearH();
+                let (u0, v0) = kVertUv(restV, i0);
+                let (u1, v1) = kVertUv(restV, i1);
+                let (u2, v2) = kVertUv(restV, i2);
+                let uC = (u0 + u1 + u2) * f32(0.33333334);
+                let vC = kClampF((v0 + v1 + v2) * f32(0.33333334), f32(0.0), f32(0.999));
+                let cx = (kVertPos(restV, i0).x + kVertPos(restV, i1).x + kVertPos(restV, i2).x);
+                let legIdx = selectI(cx >~ f32(0.0), i32(1), i32(0));
+                let tx = kWrapInt(f2i(uC * f32(intToFloat(tw))), tw);
+                let ty = selectI(f2i(vC * f32(intToFloat(th))) <~ i32(th - 1), f2i(vC * f32(intToFloat(th))), i32(th - 1));
+                let holeVal = hTear @ ((legIdx * i32(tw * th) + ty * i32(tw) + tx) * i32(2));
+                let intact = f32(1.0) - kSmoothstep(f32(0.28), f32(0.52), holeVal);
+                f32(0.03) + f32(0.97) * intact
+            }
+        ),
         collideKernel: buildStockingCollideKernel(vertCount, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound),
         velSeamKernel: xpbdMeshVelSeamKernel(vertCount, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 3.5),
         normalKernel: buildRecomputeNormalsKernel(vertCount, wgRest, wgLive, wgNbrs, wgLift),

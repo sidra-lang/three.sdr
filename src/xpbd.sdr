@@ -15,7 +15,7 @@ use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
 use three.math.{clampInt, tau}
 use three.gpu.gpuBufferAsWgBuf
 use three.compute.{
-    Kernel, PolarGridSpec, PosePolarCollider,
+    Kernel, MeshVertView, PolarGridSpec, PosePolarCollider,
     compileKernel, compileKernelUnit, kParamF, kParamI, kParamBool, setParamF, setParamI, setParamBool,
     useMeshVerts, meshVertSlice, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kSetVertTangent, kSetVertTangentW,
     useVec3Buf, kReadVec3, kWriteVec3,
@@ -941,7 +941,8 @@ pub def xpbdMeshNeoHookean2DKernel(
     invMassBuf: WgBuf,
     mu: Float,
     lambda: Float,
-    maxStep: Float
+    maxStep: Float,
+    stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
 ): Kernel MeshTriStepArgs = {
     let gamma = 1.0 + mu / lambda;
     compileKernel("xpbd_mesh_neohookean_2d", maxBucketSize, () -> {
@@ -1027,9 +1028,11 @@ pub def xpbdMeshNeoHookean2DKernel(
                     let gH2 = hH2 * b11;
                     let gH0 = (gH1 + gH2) * f32(-1.0);
 
-                    // Exact coupled 2x2 XPBD Schur complement (zero residual at rest!)
-                    let aD = invH2 / (f32(mu) * areaR);
-                    let aH = invH2 / (f32(lambda) * areaR);
+                    // Exact coupled 2x2 XPBD Schur complement scaled by per-element damage/stiffness
+                    // (both mu and lambda scale together so gamma = 1 + mu/lambda keeps exact zero rest error!)
+                    let stiffScale = kMaxF(stiffnessFn(i0, i1, i2, rest), f32(1.0e-4));
+                    let aD = invH2 / (f32(mu) * stiffScale * areaR);
+                    let aH = invH2 / (f32(lambda) * stiffScale * areaR);
                     let mDD = w0 * kDot3(gD0, gD0) + w1 * kDot3(gD1, gD1) + w2 * kDot3(gD2, gD2) + aD;
                     let mHH = w0 * kDot3(gH0, gH0) + w1 * kDot3(gH1, gH1) + w2 * kDot3(gH2, gH2) + aH;
                     let mDH = w0 * kDot3(gD0, gH0) + w1 * kDot3(gD1, gH1) + w2 * kDot3(gD2, gH2);
