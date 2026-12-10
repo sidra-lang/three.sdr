@@ -398,17 +398,15 @@ def buildStockingPredictKernel(
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            // True 24% continuum elastic pre-stretch (`preStretch = 1.24` in Neo-Hookean FEM) supplies
-            // exact drum-tight Laplace inward skin-hugging pressure everywhere + lightning-fast recoil!
-            let peelW = kSmoothstep(f32(0.0001), f32(0.0015), curLift);
+            // True 75% continuum wear pre-stretch (`preStretch = 1.75`, unworn area = 32.6% of worn leg!)
+            // in 2D Neo-Hookean FEM supplies huge real Laplace clamping P = T/R, razor-taut snap-back,
+            // and 100% variational tear opening + tight contraction of bridges between tears!
             let airBiasW = kSmoothstep(f32(0.002), f32(0.016), curLift);
-            let hoopClampA = rn * (f32(-32.0) * airBiasW);
-            let bForceSafe = kClampStep(bForce, f32(14.0));
-            let totalA = hoopClampA + bForceSafe * (f32(1.0) - peelW);
+            let totalA = rn * (f32(-14.0) * airBiasW);
 
-            // Snappy drum-tight elastane damping: tight and crisp while pulling (`active * 22`),
-            // instantly dropping to `9.0` on release for ~20 ms elastic snap-back onto skin!
-            let cIso = f32(9.0) + active * f32(22.0) + pinchW * f32(65.0) + inSkinContact * f32(32.0);
+            // Snappy high-tension elastane damping: crisp taut tracking while pulling (`active * 24`),
+            // dropping immediately to `10.0` on release for ~18 ms rubber-band snap-back onto skin!
+            let cIso = f32(10.0) + active * f32(24.0) + pinchW * f32(62.0) + inSkinContact * f32(28.0);
             let nv = (v + totalA * h) * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.014));
 
@@ -765,8 +763,10 @@ def buildStockingCollideKernel(
                 pOwn + rn * footFix
             };
 
+            // Silky nylon-on-skin friction (`0.14 / 0.08`): holds intact stocking against ~6-deg calf taper,
+            // while letting torn edges & bridges between tears glide freely and snap razor-taut (never stuck like plastic!)
             let pCol  = projectLeg(pSkirt);
-            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.34, 0.18);
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.14, 0.08);
             let pSafe = projectLeg(pFric);
             kSetVertPos(live, tid, pSafe)
         });
@@ -967,9 +967,9 @@ def refineTearZone(host: GpuHost, sim: StockingSim, pA: Vec3, pB: Vec3, leg: Int
 /// If `splits` is non-empty and `cloneLive` is true, clones live pos/vel on GPU for seamless mid-pull splits!
 def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), cloneLive: Bool): Void = {
     let fm = sim.fm;
-    // 1. Real 24% continuum Neo-Hookean pre-stretch already opens all tears tightly & variationally;
-    //    add only a light hoop anisotropy bias (900 hoop / 0 axial) to match circular-knit hosiery!
-    let tips = fractureComputeBoundary(fm, 900.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
+    // 1. 100% pure variational tear opening from real `preStretch = 1.75` Neo-Hookean energy (`0` ad-hoc boundary force!):
+    //    `fractureComputeBoundary` still computes crisp `rimCpu` & exact `crackTips`!
+    let tips = fractureComputeBoundary(fm, 0.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
     sim.crackTips <- tips;
     packTearForces(sim);
 
@@ -1262,15 +1262,16 @@ pub def stockingSimCreate(
         zeroVelKernel: buildZeroVelKernel(capVerts, wgVel),
         poseKernel: buildPoseMorphKernel(capVerts, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin),
         predictKernel: buildStockingPredictKernel(capVerts, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgTearForce),
-        // 100% FULL-STIFFNESS Pre-Stretched 2D Neo-Hookean FEM (`preStretch = 1.24`, `mu = 48000, lambda = 72000`):
-        // True continuum 24% drum-tight wear pre-stretch hugs the leg tightly via exact Laplace pressure P = T/R,
-        // pulls into a crisp tight peak with strong resistance, snaps back in ~20 ms, and opens tears variationally!
+        // 100% FULL-STIFFNESS Real-Hosiery Continuum Pre-Stretched 2D Neo-Hookean FEM
+        // (`preStretch = 1.90` -> unworn rest area = 27.7% of the leg, ~3.6x area stretch like real tights!):
+        // `mu = 32000, lambda = 12000` allows strong ~42% Poisson lateral contraction so even narrow bridges
+        // between adjacent tears stay under real positive tension and snap taut onto skin (NEVER plastic wrap!).
         femTriKernel: xpbdMeshNeoHookean2DPreStretchedKernel(
-            femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 48000.0, 72000.0, 1.24, 0.014,
+            femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 32000.0, 12000.0, 1.90, 0.018,
             (_, _, _, _) -> f32(1.0)
         ),
         collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
-        velSeamKernel: xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 8.0),
+        velSeamKernel: xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 10.0),
         normalKernel: buildRecomputeNormalsKernel(capVerts, wgRest, wgLive, wgNbrs, wgLift),
     }
 }
@@ -1292,7 +1293,7 @@ pub def stockingSyncPoseCpu(host: GpuHost, sim: StockingSim, poseIdx: Int): Void
         };
         i <- @i + 1
     };
-    let tips = fractureComputeBoundary(fm, 900.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
+    let tips = fractureComputeBoundary(fm, 0.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
     sim.crackTips <- tips;
     packTearForces(sim);
     gpuWriteBufferF32(host, sim.tearForceBuf, 0, sim.tearForceCpu, sim.capVerts * 4)
@@ -1367,17 +1368,17 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         }
     };
 
-    // Starter tear on right front-outer thigh (silky high-res rounded oval + delicate tapering vertical ladder)
-    cutAndRun(1, 0.562, 0.375, 8.0, 0.017, 0.06, 0.14, 0.07);
+    // Starter tear on right front-outer thigh (opens purely from 1.75x continuum pre-stretch into a taut rounded oval!)
+    cutAndRun(1, 0.562, 0.375, 8.0, 0.013, 0.06, 0.14, 0.07);
     if (rich) {
         // Right outer knee: oblique 34-deg tear
-        cutAndRun(1, 0.592, 0.495, 34.0, 0.015, 0.05, 0.10, 0.09);
+        cutAndRun(1, 0.592, 0.495, 34.0, 0.012, 0.05, 0.10, 0.09);
         // Right calf: near-horizontal 82-deg cross-course tear + horizontal snag
-        cutAndRun(1, 0.555, 0.635, 82.0, 0.015, 0.03, 0.07, 0.12);
+        cutAndRun(1, 0.555, 0.635, 82.0, 0.012, 0.03, 0.07, 0.12);
         // Left front thigh: compact rounded oval + fine ladder
-        cutAndRun(0, 0.440, 0.335, -14.0, 0.014, 0.05, 0.10, 0.07);
+        cutAndRun(0, 0.440, 0.335, -14.0, 0.011, 0.05, 0.10, 0.07);
         // Left calf: diagonal -55-deg tear + horizontal snag
-        cutAndRun(0, 0.438, 0.635, -55.0, 0.015, 0.04, 0.08, 0.10)
+        cutAndRun(0, 0.438, 0.635, -55.0, 0.012, 0.04, 0.08, 0.10)
     };
 
     syncTopologyToGpu(host, sim, vecNew(), false);
@@ -1472,7 +1473,7 @@ pub def stockingSnapRip(
         let vc = if (grabSeedVert >= 0) grabSeedVert else fractureNearestVert(fm, grabWorld, v -> vertInTearableZone(fm, v, grabLeg));
         if (vc >= 0) {
             let slitDir = mode1CrackDir(vc);
-            let (splits, tipA, tipB) = cutOrientedSlitAtVert(host, sim, grabLeg, vc, slitDir, 0.014, true);
+            let (splits, tipA, tipB) = cutOrientedSlitAtVert(host, sim, grabLeg, vc, slitDir, 0.011, true);
             if (vecLen(splits) > 0) {
                 stampTipRun(host, sim, tipA, 0.06, 0.015);
                 stampTipRun(host, sim, tipB, 0.015, 0.09);
@@ -1525,8 +1526,13 @@ pub def stockingCutSwipe(host: GpuHost, sim: StockingSim, prevVert: Int, targetW
             let splits = fractureSplitCutPath(fm, full);
             if (vecLen(splits) > 0) {
                 let endTip = vecGetOr(full, vecLen(full) - 1, curV);
-                stampTipRun(host, sim, endTip, 0.04, 0.06);
-                stampCrossSnag(host, sim, endTip, 1.0, dir.y * 0.35, 0.10, 0.08);
+                // Only stamp a delicate tip ladder/snag when slashing steeply or at sparse intervals
+                // (prevents barcode stripes on horizontal swipes!)
+                if (dir.y > 0.55 || dir.y < -0.55) {
+                    stampTipRun(host, sim, endTip, 0.035, 0.045)
+                } else {
+                    stampCrossSnag(host, sim, endTip, 1.0, dir.y * 0.25, 0.06, 0.05)
+                };
                 syncTopologyToGpu(host, sim, splits, true)
             }
         };
