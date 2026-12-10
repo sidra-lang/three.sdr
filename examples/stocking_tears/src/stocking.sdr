@@ -56,16 +56,16 @@ def stressPeakChunks(): Int = 256
 /// Single-source-of-truth orthotropic knitted elastane + nylon J-curve constitutive spec
 /// shared identically by the 360 Hz XPBD FEM solver AND the GPU Cauchy stress-peak fracture kernel.
 def knitElastaneConfig(): KnitElastaneSpec = KnitElastaneSpec {
-    preHoop: 2.65,
-    preVert: 1.72,
-    kHoop: 15800.0,
-    kVert: 21000.0,
+    preHoop: 2.15,
+    preVert: 1.38,
+    kHoop: 17500.0,
+    kVert: 23000.0,
     lockFactor: 1.02,
-    kLockHoop: 160000.0,
-    kLockVert: 140000.0,
-    kShear: 850.0,
-    kAreaMin: 18000.0,
-    detMinFrac: 0.10,
+    kLockHoop: 175000.0,
+    kLockVert: 155000.0,
+    kShear: 3200.0,
+    kAreaMin: 24000.0,
+    detMinFrac: 0.14,
     rayleigh: 0.38,
     maxStep: 0.014,
 }
@@ -446,9 +446,9 @@ def buildStockingPredictKernel(
             let airBiasW = kSmoothstep(f32(0.002), f32(0.016), curLift);
             let totalA = rn * (f32(-26.0) * airBiasW);
 
-            // Light skin viscous drag (`6.0`) so free cut corners retract completely into smooth convex equilibrium
-            // without viscous glue freezing them mid-way; Rayleigh constraint damping (`0.38`) guarantees zero jitter!
-            let cIso = f32(10.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(6.0);
+            // Light skin viscous drag (`10.0`) paired with realistic skin-on-nylon static Coulomb friction:
+            // holds far-field stocking anchored so small tears stay realistically compact while sharp corners retract!
+            let cIso = f32(10.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(10.0);
             let nv = (v + totalA * h) * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.014));
 
@@ -804,10 +804,11 @@ def buildStockingCollideKernel(
                 pOwn + rn * footFix
             };
 
-            // Silky nylon-on-skin Coulomb friction (`0.05 / 0.02`): lets cut corners & T/+ junctions retract
-            // smoothly all the way into taut convex equilibrium instead of sticking mid-hole!
+            // True dry human-skin Coulomb cling (`0.65 / 0.35`): locks far-field fabric firmly on skin so
+            // small cuts stay realistically sleek & compact, while sharp 90-deg corners of T/+ cuts still
+            // overcome static friction via local 2-sided tension and retract cleanly into convex ovals!
             let pCol  = projectLeg(pSkirt);
-            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.05, 0.02);
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.65, 0.35);
             let pSafe = projectLeg(pFric);
             kSetVertPos(live, tid, pSafe)
         });
@@ -1666,12 +1667,12 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         }
     };
 
-    cutAndRun(1, 0.562, 0.375, 8.0, 0.013, 0.06, 0.14, 0.07);
+    cutAndRun(1, 0.562, 0.375, 8.0, 0.011, 0.06, 0.14, 0.07);
     if (rich) {
-        cutAndRun(1, 0.592, 0.495, 34.0, 0.012, 0.05, 0.10, 0.09);
-        cutAndRun(1, 0.555, 0.635, 82.0, 0.012, 0.03, 0.07, 0.12);
-        cutAndRun(0, 0.440, 0.425, -14.0, 0.012, 0.05, 0.10, 0.07);
-        cutAndRun(0, 0.438, 0.635, -55.0, 0.012, 0.04, 0.08, 0.10)
+        cutAndRun(1, 0.592, 0.495, 34.0, 0.010, 0.05, 0.10, 0.09);
+        cutAndRun(1, 0.555, 0.635, 82.0, 0.010, 0.03, 0.07, 0.12);
+        cutAndRun(0, 0.440, 0.425, -14.0, 0.010, 0.05, 0.10, 0.07);
+        cutAndRun(0, 0.438, 0.635, -55.0, 0.010, 0.04, 0.08, 0.10)
     };
 
     syncTopologyToGpu(host, sim, vecNew(), false);
@@ -1710,9 +1711,10 @@ pub def stockingApplyReadyStressFracture(
     else {
         let fm0 = @(sim.fm);
         let actT = @(fm0.activeTriCount);
-        // Real knit-loop fracture toughness calibrated to crisp (0.020, 0.011) pinch + conditioned GPU sigma1
-        let sigmaTip = 720000.0;
-        let sigmaIntact = 920000.0;
+        // Tough, resilient nylon-elastane breaking stress calibrated to (preHoop=2.15, preVert=1.38):
+        // resists gentle/moderate pulls cleanly, pops a single compact tear only under deliberate hard yank!
+        let sigmaTip = 740000.0;
+        let sigmaIntact = 860000.0;
         let tips = @(sim.crackTips);
         let nTips = vecLen(tips);
 
@@ -1817,7 +1819,7 @@ pub def stockingApplyReadyStressFracture(
                 let fm = @(sim.fm);
                 let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg);
                 let intactFilt = (v: Int) -> filt(v) && arrayGet(fm.isTornRim, v) == 0;
-                let extPath = fractureWalkArcPath(fm, vTip, crackDir, 0.0055, 2, intactFilt);
+                let extPath = fractureWalkArcPath(fm, vTip, crackDir, 0.0042, 2, intactFilt);
                 if (vecLen(extPath) >= 2) {
                     fractureSmoothPathRest(fm, extPath, 2);
                     let splits = fractureSplitCutPath(fm, extPath);
@@ -1828,12 +1830,12 @@ pub def stockingApplyReadyStressFracture(
                         stampCrossSnag(host, sim, newTip, 1.0, crackDir.y * 0.20, 0.07, 0.05);
                         syncTopologyToGpu(host, sim, splits, true);
                         let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-                        sim.fractureCooldownSec <- 0.24;
+                        sim.fractureCooldownSec <- 0.32;
                         true
                     } else false
                 } else false
             } else {
-                // Case 2: Intact knit nucleation -> smooth faired ~9 mm almond slit strictly perpendicular to GPU e1!
+                // Case 2: Intact knit nucleation -> smooth faired compact ~8 mm almond slit strictly perpendicular to GPU e1!
                 let ib = @bestTri * 3;
                 let vc = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
                 let pc = vec3(
@@ -1842,11 +1844,11 @@ pub def stockingApplyReadyStressFracture(
                     f32ToFloat(arrayGet(fm0.mesh.verts, vc * 12 + 2))
                 );
                 let crackDir = calcCrackDir(fm0, vc);
-                refineTearZone(host, sim, pc - 0.007 * crackDir, pc + 0.007 * crackDir, grabLeg, true);
+                refineTearZone(host, sim, pc - 0.006 * crackDir, pc + 0.006 * crackDir, grabLeg, true);
                 let fm = @(sim.fm);
                 let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg) && arrayGet(fm.isTornRim, v) == 0;
-                let pPos = fractureWalkArcPath(fm, vc, crackDir, 0.0055, 2, filt);
-                let pNeg = fractureWalkArcPath(fm, vc, -1.0 * crackDir, 0.0055, 2, filt);
+                let pPos = fractureWalkArcPath(fm, vc, crackDir, 0.0045, 2, filt);
+                let pNeg = fractureWalkArcPath(fm, vc, -1.0 * crackDir, 0.0045, 2, filt);
                 if (vecLen(pPos) >= 2 && vecLen(pNeg) >= 2) {
                     let full: Vec Int = vecNew();
                     let k = cell (vecLen(pPos) - 1);
@@ -1869,7 +1871,7 @@ pub def stockingApplyReadyStressFracture(
                         stampCrossSnag(host, sim, vc, 1.0, crackDir.y * 0.18, 0.08, 0.06);
                         syncTopologyToGpu(host, sim, splits, true);
                         let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-                        sim.fractureCooldownSec <- 0.24;
+                        sim.fractureCooldownSec <- 0.32;
                         true
                     } else false
                 } else false
@@ -1907,7 +1909,7 @@ pub def stockingCutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Ve
             f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 1)),
             f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 2))
         );
-        len3(pt - p0) <= 0.0085
+        len3(pt - p0) <= 0.015
     } else false;
     let pStart = if (usePrev) vec3(
         f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 0)),
