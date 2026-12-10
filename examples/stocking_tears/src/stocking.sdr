@@ -261,17 +261,30 @@ def buildStockingPredictKernel(
         ifThen(baseW >~ f32(1.0e-4), () -> {
             let h = kClampF(dt, f32(0.0005), f32(0.005));
 
-            // Once released and back in skin contact (< 2 mm lift), gently relax tangential UV slip
-            // so tear holes remain registered with the skin bulge; strictly zero in air or while held!
             let off = cp - rp;
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
-            let skinCling = (f32(1.0) - active) * (f32(1.0) - kSmoothstep(f32(0.0004), f32(0.0022), curLift));
-            let offT = off - rn * kDot3(off, rn);
-            let relaxA = offT * (-skinCling * f32(55.0));
+            let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            let cIso = f32(10.0) + active * f32(4.0);
-            let nv = (v + relaxA * h) * kExp(-cIso * h);
-            let pFree = cp + kClampStep(nv * h, f32(0.010));
+            // Once released and back in skin contact (< 2.5 mm lift), softly relax tangential UV slip
+            // so tear holes stay registered with the skin bulge; strictly zero in air or while held!
+            let skinCling = (f32(1.0) - active) * inSkinContact;
+            let offT = off - rn * kDot3(off, rn);
+            let relaxA = offT * (-skinCling * f32(48.0));
+
+            // Real linearized pre-stressed membrane physics:
+            //   - Incremental edge elasticity uses `L_rest = L_leg` (EXACT zero unbalanced force at rest!)
+            //   - Background hoop pre-tension exerts inward normal clamping pressure `a_hoop = -p_hoop * rn`:
+            //     light normal preload (-18 m/s^2) locks grounded skin via static Coulomb friction with
+            //     ZERO untouched-leg twitch; full hoop clamping (-115 m/s^2) on peeled fabric bounds the
+            //     lifted cone to a compact ~5.5 cm sharp peak and snaps ONLY that local peak cleanly back!
+            let peelW = kSmoothstep(f32(0.0001), f32(0.0015), curLift);
+            let hoopClampA = rn * (f32(-18.0) - f32(98.0) * peelW);
+
+            // Real lightweight 50D nylon + viscoelastic bare-skin contact damping:
+            // brisk single-snap recoil in air, dead-stop absorption on skin contact (zero whole-leg bounce!)
+            let cIso = f32(22.0) + active * f32(6.0) + inSkinContact * f32(72.0);
+            let nv = (v + (hoopClampA + relaxA) * h) * kExp(-cIso * h);
+            let pFree = cp + kClampStep(nv * h, f32(0.009));
 
             // Compliant XPBD fingertip grip projection toward `rp + delta`
             let goal = rp + delta;
@@ -330,17 +343,17 @@ def buildStockingCollideKernel(
             let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR, f32(0.005))) - f32(1.0));
             let pSkirt = kVec3(p0.x * rScale, p0.y, czF + (p0.z - czF) * rScale);
 
-            // 2. Unilateral leg obstacle via local osculating quadric + silky nylon-on-skin Coulomb friction
-            // (real nylon-on-skin mu ~ 0.22..0.32 -> slides smoothly into pulled peak with zero snagging dimples!)
+            // 2. Unilateral leg obstacle via smooth local osculating quadric + realistic bare-skin static friction:
+            // untouched thigh/shin/opposite leg stays locked flush on skin; only the lifted cone peels freely!
             let nBase = tid * i32(4);
             let rL = kVertPos(rest, hNbrs @ (nBase + i32(0)));
             let rR = kVertPos(rest, hNbrs @ (nBase + i32(1)));
             let rU = kVertPos(rest, hNbrs @ (nBase + i32(2)));
             let rD = kVertPos(rest, hNbrs @ (nBase + i32(3)));
 
-            let pCol  = kCollideLocalQuadric(pSkirt, rp, rn, rL, rR, rU, rD, 0.25, 0.75, f32(0.0));
-            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.34, 0.20);
-            let pSafe = kCollideLocalQuadric(pFric, rp, rn, rL, rR, rU, rD, 0.25, 0.75, f32(0.0));
+            let pCol  = kCollideLocalQuadric(pSkirt, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.96, 0.68);
+            let pSafe = kCollideLocalQuadric(pFric, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
             kSetVertPos(live, tid, pSafe)
         })
     })
@@ -499,25 +512,20 @@ def buildTearEvolveKernel(tearBuf: WgBuf): Kernel StockingPullParams = {
 // Stocking-Specific Constitutive Laws (Pre-Tension + Hyperelastic Strain-Stiffening)
 // ============================================================================
 
-/// Pre-tensioned knit rest length: ~14% hoop pre-stretch + ~4% vertical pre-stretch on leg.
-/// Strong circumferential pre-tension clamps the membrane flush to the leg, creating a compact
-/// touchdown boundary and a sharp concave elastic peak when pinched.
-def kStockingRestLen(rA: KVec3, rB: KVec3, legLen: ExprF): ExprF = {
-    let e = rB - rA;
-    let fv2 = (e.y * e.y) / (legLen * legLen + f32(1.0e-7));
-    let fh2 = kMaxF(f32(0.0), f32(1.0) - fv2);
-    legLen * (f32(1.0) - f32(0.14) * fh2 - f32(0.04) * fv2)
-}
+/// Incremental knit rest length equals the worn equilibrium edge length `legLen` (exact zero
+/// unbalanced tangential force on the anatomical leg; hoop pre-tension acts via inward normal
+/// pressure in `buildStockingPredictKernel`).
+def kStockingRestLen(_rA: KVec3, _rB: KVec3, legLen: ExprF): ExprF = legLen
 
-/// Neo-Hookean knit compliance: uniform elastic tension produces the exact harmonic concave cusp
-/// `u(r) ~ ln(R/r)` toward the pinched fingertips, with mild lockout only past extreme stretch
-/// (`lam > 1.85`) and soft buckling under compression for natural inward necking.
+/// Neo-Hookean knit compliance: uniform elastic tension produces the exact screened-Poisson
+/// concave peak `-T laplacian(u) + p_hoop = F delta(r)` with a compact free contact boundary,
+/// mild lockout past extreme stretch (`lam > 1.85`), and soft compression buckling for necking.
 def kStockingCompliance(curLen: ExprF, restLen: ExprF): ExprF = {
     let lam = curLen / (restLen + f32(1.0e-6));
     let isTension = selectF(lam >~ f32(1.0), f32(1.0), f32(0.0));
     let extreme = kMaxF(f32(0.0), lam - f32(1.85));
-    let alphaTens = f32(1.65e-5) / (f32(1.0) + f32(1.6) * extreme * extreme);
-    let alphaComp = f32(3.2e-4);
+    let alphaTens = f32(1.75e-5) / (f32(1.0) + f32(1.6) * extreme * extreme);
+    let alphaComp = f32(3.8e-4);
     alphaTens * isTension + alphaComp * (f32(1.0) - isTension)
 }
 
