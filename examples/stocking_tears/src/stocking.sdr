@@ -254,6 +254,16 @@ def buildPoseMorphKernel(
 // Kernel 2a: Pre-Tensioned Membrane Prediction & Localized Fingertip Pinch
 // ============================================================================
 
+// Helper: sample tear hole mask at `(legIdx, u, v)` (wraps u periodically, clamps v)
+def kSampleHoleAt(hTear: kernel.webgpu.WgHandleF, legIdx: ExprI, u: ExprF, v: ExprF): ExprF = {
+    let tw = tearW();
+    let th = tearH();
+    let tx = kWrapInt(f2i(u * f32(intToFloat(tw))), tw);
+    let ty0 = f2i(kClampF(v, f32(0.0), f32(0.999)) * f32(intToFloat(th)));
+    let ty = selectI(ty0 <~ i32(th - 1), selectI(ty0 >~ i32(0), ty0, i32(0)), i32(th - 1));
+    hTear @ ((legIdx * i32(tw * th) + ty * i32(tw) + tx) * i32(2))
+}
+
 def buildStockingPredictKernel(
     vertCount: Int,
     restBuf: WgBuf,
@@ -261,7 +271,8 @@ def buildStockingPredictKernel(
     prevPosBuf: WgBuf,
     velBuf: WgBuf,
     invMassBuf: WgBuf,
-    hemBuf: WgBuf
+    hemBuf: WgBuf,
+    tearBuf: WgBuf
 ): Kernel StockingPullParams =
     compileKernel("stocking_xpbd_predict", vertCount, () -> {
         let rest     = useMeshVerts(restBuf, 0);
@@ -270,11 +281,14 @@ def buildStockingPredictKernel(
         let vel      = useVec3Buf(velBuf);
         let hInvMass = useWgBufF(invMassBuf);
         let hHem     = useWgBufF(hemBuf);
+        let hTear    = useWgBufF(tearBuf);
 
         let (pGrab, grab)   = kParamVec3(vec3(0.0, 0.5, 0.0));
         let (pDelta, delta) = kParamVec3(vec3(0.0, 0.0, 0.0));
         let (pAct, active)  = kParamBool(false);
         let (pLeg, legSign) = kParamF(1.0);
+        let (pGu, grabU)    = kParamF(0.5);
+        let (pGv, grabV)    = kParamF(0.5);
         let (pDt, dt)       = kParamF(0.0028);
 
         let tid = threadId();
@@ -285,7 +299,7 @@ def buildStockingPredictKernel(
         kWriteVec3(prev, tid, cp);
 
         let hasNorm = selectF(kNorm3(rn) >~ f32(0.5), f32(1.0), f32(0.0));
-        let (_, uvY) = kVertUv(rest, tid);
+        let (uvX, uvY) = kVertUv(rest, tid);
 
         let cz = sceneCenterZ();
         let hemY = kSampleRingPair0(hHem, hemProfileBins(), kAzimuthU(rp.x, rp.z, cz));
@@ -294,13 +308,27 @@ def buildStockingPredictKernel(
         let topAnchor  = kSmoothstep(f32(0.64), f32(0.68), rp.y);
         let baseW = (f32(1.0) - underSkirt) * (f32(1.0) - toeAnchor) * (f32(1.0) - topAnchor) * hasNorm;
 
-        // Fingertip pinch holds a smooth ~1.7 cm thumb-and-index contact cap strictly on the grabbed leg
-        // (uses immutable neutral leg sign in `tan.w`, invariant across crossed poses and cross-midline drags!).
+        // Fingertip pinch holds a smooth ~1.35 cm contact cap strictly on the grabbed leg AND on the SAME
+        // side of any open tear (chord visibility in tearBuf prevents grabbing across empty air!).
         let vertLegSign = kVertTangentW(rest, tid);
+        let legIdx = selectI(vertLegSign >~ f32(0.0), i32(1), i32(0));
         let sameLeg = selectF((vertLegSign * legSign) >~ f32(0.0), f32(1.0), f32(0.0));
+        let du0 = uvX - grabU;
+        let du1 = selectF(du0 >~ f32(0.5), du0 - f32(1.0), du0);
+        let du  = selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1);
+        let dv  = uvY - grabV;
+        let hGrab = kSampleHoleAt(hTear, legIdx, grabU, grabV);
+        let hSelf = kSampleHoleAt(hTear, legIdx, uvX, uvY);
+        let hMid  = kSampleHoleAt(hTear, legIdx, grabU + du * f32(0.50), grabV + dv * f32(0.50));
+        let hQ3   = kSampleHoleAt(hTear, legIdx, grabU + du * f32(0.75), grabV + dv * f32(0.75));
+        let crossLimit = kMaxF(f32(0.34), hGrab + f32(0.06));
+        let selfOk = f32(1.0) - kSmoothstep(f32(0.32), f32(0.42), hSelf);
+        let midOk  = f32(1.0) - kSmoothstep(crossLimit - f32(0.04), crossLimit + f32(0.06), kMaxF(hMid, hQ3));
+        let sameSideOfTear = selfOk * midOk;
+
         let dGrab = rp - grab;
         let dGrab2 = kDot3(dGrab, dGrab);
-        let pinchW = active * sameLeg * baseW * kExp(-(dGrab2 / f32(0.017 * 0.017)));
+        let pinchW = active * sameLeg * sameSideOfTear * baseW * kExp(-(dGrab2 / f32(0.0135 * 0.0135)));
 
         // Pinched fingertips have near-zero inverse mass so fingers firmly hold the apex against taut nylon
         let effInvMass = baseW * (f32(1.0) - f32(0.992) * pinchW);
@@ -337,6 +365,8 @@ def buildStockingPredictKernel(
             setParamVec3(k, pDelta, p.delta);
             setParamBool(k, pAct, p.active);
             setParamF(k, pLeg, if (p.grabLeg == 1) 1.0 else -1.0);
+            setParamF(k, pGu, p.grabUv.x);
+            setParamF(k, pGv, p.grabUv.y);
             setParamF(k, pDt, p.dt)
         }
     })
@@ -352,7 +382,8 @@ def buildStockingCollideKernel(
     prevPosBuf: WgBuf,
     nbrsBuf: WgBuf,
     invMassBuf: WgBuf,
-    skirtBoundBuf: WgBuf
+    skirtBoundBuf: WgBuf,
+    tearBuf: WgBuf
 ): Kernel Void =
     compileKernelUnit("stocking_xpbd_collide", vertCount, () -> {
         let rest     = useMeshVerts(restBuf, 0);
@@ -361,6 +392,7 @@ def buildStockingCollideKernel(
         let hNbrs    = useWgBufI(nbrsBuf);
         let hInvMass = useWgBufF(invMassBuf);
         let hBound   = useWgBufF(skirtBoundBuf);
+        let hTear    = useWgBufF(tearBuf);
 
         let tid = threadId();
         let w = hInvMass @ tid;
@@ -380,15 +412,30 @@ def buildStockingCollideKernel(
             let rU = kVertPos(rest, iU);
             let rD = kVertPos(rest, iD);
 
-            // 1. Thin-shell mean-curvature bending smoothness (`L_prev - L_rest`, identically zero at rest!):
-            // eliminates C0 polyhedral membrane creases along the pulled peak while preserving exact rest shape.
+            // 1. Tear-aware thin-shell mean-curvature bending (`L_prev - L_rest`, identically zero at rest!):
+            // neighbors across an open tear get ZERO bending weight so bending NEVER pulls the far side of a hole!
+            let legIdx = selectI(kVertTangentW(rest, tid) >~ f32(0.0), i32(1), i32(0));
+            let (uP, vP) = kVertUv(rest, tid);
+            let (uL, vL) = kVertUv(rest, iL);
+            let (uR, vR) = kVertUv(rest, iR);
+            let (uU, vU) = kVertUv(rest, iU);
+            let (uD, vD) = kVertUv(rest, iD);
+            let okP = f32(1.0) - kSmoothstep(f32(0.30), f32(0.40), kSampleHoleAt(hTear, legIdx, uP, vP));
+            let okL = okP * (f32(1.0) - kSmoothstep(f32(0.30), f32(0.40), kSampleHoleAt(hTear, legIdx, uL, vL)));
+            let okR = okP * (f32(1.0) - kSmoothstep(f32(0.30), f32(0.40), kSampleHoleAt(hTear, legIdx, uR, vR)));
+            let okU = okP * (f32(1.0) - kSmoothstep(f32(0.30), f32(0.40), kSampleHoleAt(hTear, legIdx, uU, vU)));
+            let okD = okP * (f32(1.0) - kSmoothstep(f32(0.30), f32(0.40), kSampleHoleAt(hTear, legIdx, uD, vD)));
+            let okSum = okL + okR + okU + okD;
+            let invOk = selectF(okSum >~ f32(0.5), f32(1.0) / okSum, f32(0.0));
+            let hasOk = selectF(okSum >~ f32(0.5), f32(1.0), f32(0.0));
+
             let qL = kReadVec3(prev, iL);
             let qR = kReadVec3(prev, iR);
             let qU = kReadVec3(prev, iU);
             let qD = kReadVec3(prev, iD);
-            let lapRest = (rL + rR + rU + rD) * f32(0.25) - rp;
-            let lapLive = (qL + qR + qU + qD) * f32(0.25) - pRaw;
-            let bendCorr = kClampStep((lapLive - lapRest) * (w * f32(0.095)), f32(0.0020));
+            let lapRest = (rL * okL + rR * okR + rU * okU + rD * okD) * invOk - rp * hasOk;
+            let lapLive = (qL * okL + qR * okR + qU * okU + qD * okD) * invOk - pRaw * hasOk;
+            let bendCorr = kClampStep((lapLive - lapRest) * (w * hasOk * f32(0.095)), f32(0.0020));
             let p0 = pRaw + bendCorr;
 
             // 2. Live skirt inner containment (skirtBoundBuf is 1.0 m below the live skirt hem)
@@ -767,30 +814,30 @@ pub def stockingSimCreate(
         triColoring: triColoring,
         tearSeedKernel: buildTearSeedKernel(wgTear),
         poseKernel: buildPoseMorphKernel(vertCount, wgSkin, wgRest, wgLive, wgVel, wgLift, wgPoseSkin, wgPoseStock),
-        predictKernel: buildStockingPredictKernel(vertCount, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem),
+        predictKernel: buildStockingPredictKernel(vertCount, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgTear),
         // High-tension 50D nylon-spandex 2D Neo-Hookean FEM (`mu = 24000, lambda = 42000` in unit-mass
         // coordinates -> true ~2 m/s elastic membrane wave speed, snappy taut tent & ~0.12 s recoil!).
-        // Open tears drop to 2% stiffness so pulling beside a tear physically gapes it wide open in 3D.
+        // Any triangle spanning an open tear (`hole >= 0.34`) returns `0.0` stiffness (completely severed!)
+        // so pulling one lip of a hole NEVER drags the opposite lip across empty air!
         femTriKernel: xpbdMeshNeoHookean2DKernel(
             triColoring.maxBucketSize, wgTris, wgLive, wgRest, wgInvMass, 24000.0, 42000.0, 0.010,
             (i0, i1, i2, restV) -> {
                 let hTear = useWgBufF(wgTear);
-                let tw = tearW();
-                let th = tearH();
                 let (u0, v0) = kVertUv(restV, i0);
                 let (u1, v1) = kVertUv(restV, i1);
                 let (u2, v2) = kVertUv(restV, i2);
                 let uC = (u0 + u1 + u2) * f32(0.33333334);
-                let vC = kClampF((v0 + v1 + v2) * f32(0.33333334), f32(0.0), f32(0.999));
+                let vC = (v0 + v1 + v2) * f32(0.33333334);
                 let legIdx = selectI(kVertTangentW(restV, i0) >~ f32(0.0), i32(1), i32(0));
-                let tx = kWrapInt(f2i(uC * f32(intToFloat(tw))), tw);
-                let ty = selectI(f2i(vC * f32(intToFloat(th))) <~ i32(th - 1), f2i(vC * f32(intToFloat(th))), i32(th - 1));
-                let holeVal = hTear @ ((legIdx * i32(tw * th) + ty * i32(tw) + tx) * i32(2));
-                let intact = f32(1.0) - kSmoothstep(f32(0.28), f32(0.52), holeVal);
-                f32(0.02) + f32(0.98) * intact
+                let hC  = kSampleHoleAt(hTear, legIdx, uC, vC);
+                let h01 = kSampleHoleAt(hTear, legIdx, (u0 + u1) * f32(0.5), (v0 + v1) * f32(0.5));
+                let h12 = kSampleHoleAt(hTear, legIdx, (u1 + u2) * f32(0.5), (v1 + v2) * f32(0.5));
+                let h20 = kSampleHoleAt(hTear, legIdx, (u2 + u0) * f32(0.5), (v2 + v0) * f32(0.5));
+                let maxH = kMaxF(kMaxF(hC, h01), kMaxF(h12, h20));
+                selectF(maxH >~ f32(0.34), f32(0.0), f32(1.0) - kSmoothstep(f32(0.24), f32(0.34), maxH) * f32(0.65))
             }
         ),
-        collideKernel: buildStockingCollideKernel(vertCount, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound),
+        collideKernel: buildStockingCollideKernel(vertCount, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound, wgTear),
         velSeamKernel: xpbdMeshVelSeamKernel(vertCount, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 6.0),
         normalKernel: buildRecomputeNormalsKernel(vertCount, wgRest, wgLive, wgNbrs, wgLift),
         tearSnapKernel: buildTearSnapKernel(wgTear, wgTearScratch),

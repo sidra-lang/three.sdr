@@ -1029,29 +1029,32 @@ pub def xpbdMeshNeoHookean2DKernel(
                     let gH0 = (gH1 + gH2) * f32(-1.0);
 
                     // Exact coupled 2x2 XPBD Schur complement scaled by per-element damage/stiffness
-                    // (both mu and lambda scale together so gamma = 1 + mu/lambda keeps exact zero rest error!)
-                    let stiffScale = kMaxF(stiffnessFn(i0, i1, i2, rest), f32(1.0e-4));
-                    let aD = invH2 / (f32(mu) * stiffScale * areaR);
-                    let aH = invH2 / (f32(lambda) * stiffScale * areaR);
-                    let mDD = w0 * kDot3(gD0, gD0) + w1 * kDot3(gD1, gD1) + w2 * kDot3(gD2, gD2) + aD;
-                    let mHH = w0 * kDot3(gH0, gH0) + w1 * kDot3(gH1, gH1) + w2 * kDot3(gH2, gH2) + aH;
-                    let mDH = w0 * kDot3(gD0, gH0) + w1 * kDot3(gD1, gH1) + w2 * kDot3(gD2, gH2);
+                    // (both mu and lambda scale together so gamma = 1 + mu/lambda keeps exact zero rest error;
+                    // severed/torn elements with stiffScale <= 1e-4 are skipped completely -> zero ghost tension!)
+                    let stiffScale = stiffnessFn(i0, i1, i2, rest);
+                    ifThen(stiffScale >~ f32(1.0e-4), () -> {
+                        let aD = invH2 / (f32(mu) * stiffScale * areaR);
+                        let aH = invH2 / (f32(lambda) * stiffScale * areaR);
+                        let mDD = w0 * kDot3(gD0, gD0) + w1 * kDot3(gD1, gD1) + w2 * kDot3(gD2, gD2) + aD;
+                        let mHH = w0 * kDot3(gH0, gH0) + w1 * kDot3(gH1, gH1) + w2 * kDot3(gH2, gH2) + aH;
+                        let mDH = w0 * kDot3(gD0, gH0) + w1 * kDot3(gD1, gH1) + w2 * kDot3(gD2, gH2);
 
-                    let detM = kMaxF(mDD * mHH - mDH * mDH, f32(1.0e-12));
-                    let invDet = f32(1.0) / detM;
-                    let dLamD = (-mHH * cD + mDH * cH) * invDet;
-                    let dLamH = ( mDH * cD - mDD * cH) * invDet;
+                        let detM = kMaxF(mDD * mHH - mDH * mDH, f32(1.0e-12));
+                        let invDet = f32(1.0) / detM;
+                        let dLamD = (-mHH * cD + mDH * cH) * invDet;
+                        let dLamH = ( mDH * cD - mDD * cH) * invDet;
 
-                    let dx0 = (gD0 * dLamD + gH0 * dLamH) * w0;
-                    let dx1 = (gD1 * dLamD + gH1 * dLamH) * w1;
-                    let dx2 = (gD2 * dLamD + gH2 * dLamH) * w2;
+                        let dx0 = (gD0 * dLamD + gH0 * dLamH) * w0;
+                        let dx1 = (gD1 * dLamD + gH1 * dLamH) * w1;
+                        let dx2 = (gD2 * dLamD + gH2 * dLamH) * w2;
 
-                    let mStep = kMaxF(kNorm3(dx0), kMaxF(kNorm3(dx1), kNorm3(dx2))) + f32(1.0e-8);
-                    let sLim = kMinF(f32(1.0), f32(maxStep) / mStep);
+                        let mStep = kMaxF(kNorm3(dx0), kMaxF(kNorm3(dx1), kNorm3(dx2))) + f32(1.0e-8);
+                        let sLim = kMinF(f32(1.0), f32(maxStep) / mStep);
 
-                    kSetVertPos(live, i0, p0 + dx0 * sLim);
-                    kSetVertPos(live, i1, p1 + dx1 * sLim);
-                    kSetVertPos(live, i2, p2 + dx2 * sLim)
+                        kSetVertPos(live, i0, p0 + dx0 * sLim);
+                        kSetVertPos(live, i1, p1 + dx1 * sLim);
+                        kSetVertPos(live, i2, p2 + dx2 * sLim)
+                    })
                 })
             })
         });
