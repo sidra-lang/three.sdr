@@ -55,7 +55,7 @@ use stocking.{
     stockingSimCreate, stockingFlushRetiredBuffers, stockingSeedTears,
     stockingSetPinch, stockingClearPinch,
     stockingApplyReadyStressFracture, stockingSampleStressPeaks,
-    stockingCutSwipe, stockingSyncPoseCpu, stockingStepPoseMorph, stockingStepCloth
+    stockingCutSegment, stockingSyncPoseCpu, stockingStepPoseMorph, stockingStepCloth
 }
 use shaders.{skinShader, stockingShader, skirtShader, floorShader, waistCapShader, gizmoShader}
 
@@ -236,10 +236,11 @@ data DemoState {
     collidersReady: Cell Bool,
     pendingTearSeed: Cell TearSeed,
     grabSeedVert: Cell Int,
-    lastCutVert: Cell Int,
+    cutStrokeActive: Cell Bool,
+    lastCutWorld: Cell (Option (Vec3, Int)),
     pinchDirty: Cell Bool,
     pinchNeedClear: Cell Bool,
-    pendingCutTarget: Cell (Option (Vec3, Int)),
+    pendingCutSeg: Cell (Option (Vec3, Vec3, Int)),
     pendingPoseSync: Cell Int,
     smoothStockDelta: Cell Vec3,
 
@@ -614,10 +615,11 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         collidersReady: cell false,
         pendingTearSeed: cell SeedStarter,
         grabSeedVert: cell -1,
-        lastCutVert: cell -1,
+        cutStrokeActive: cell false,
+        lastCutWorld: cell None,
         pinchDirty: cell false,
         pinchNeedClear: cell false,
-        pendingCutTarget: cell None,
+        pendingCutSeg: cell None,
         pendingPoseSync: cell -1,
         smoothStockDelta: cell vec3(0.0, 0.0, 0.0),
         rayProxyMesh: model.nylonProxy,
@@ -834,13 +836,15 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                     st.stockingIdleTime <- 0.0
                 };
                 if (!clay) {
-                    match @(st.pendingCutTarget) {
+                    match @(st.pendingCutSeg) {
                         None -> (),
-                        Some((pt, cLeg)) -> {
-                            st.pendingCutTarget <- None;
-                            let nextV = stockingCutSwipe(host, st.stockingSim, @(st.lastCutVert), pt, cLeg);
-                            st.lastCutVert <- nextV;
-                            st.stockingIdleTime <- 0.0
+                        Some((p0, p1, cLeg)) -> {
+                            st.pendingCutSeg <- None;
+                            let cont = @(st.cutStrokeActive);
+                            if (stockingCutSegment(host, st.stockingSim, p0, p1, cLeg, cont)) {
+                                st.cutStrokeActive <- true;
+                                st.stockingIdleTime <- 0.0
+                            }
                         },
                     };
                     // Strictly causal WebGPU execution order:
@@ -934,8 +938,9 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
         st.lastPointer <- vec2(px, py);
         st.smoothStockDelta <- vec3(0.0, 0.0, 0.0);
         st.grabSeedVert <- -1;
-        st.lastCutVert <- -1;
-        st.pendingCutTarget <- None;
+        st.cutStrokeActive <- false;
+        st.lastCutWorld <- None;
+        st.pendingCutSeg <- None;
         if (button == 2 || (button == 0 && @(st.appearance) == Clay)) {
             st.grab <- GrabOrbit
         } else if (button == 0) {
@@ -948,7 +953,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                     GrabSkirt { world: sh.point, target: sh.point + 0.012 * sh.normal, pinned: false },
                 Some((PickLeg, lh)) -> {
                     let legId = hitLegId(st, lh.triIndex);
-                    if (@(st.dragMode) == ModeCut) { st.pendingCutTarget <- Some((lh.point, legId)) }
+                    if (@(st.dragMode) == ModeCut) { st.lastCutWorld <- Some((lh.point, legId)) }
                     else { st.pinchDirty <- true };
                     GrabStocking {
                         leg: legId,
@@ -964,7 +969,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                 ]) {
                     Some((_, lh)) -> {
                         let legId = hitLegId(st, lh.triIndex);
-                        if (@(st.dragMode) == ModeCut) { st.pendingCutTarget <- Some((lh.point, legId)) }
+                        if (@(st.dragMode) == ModeCut) { st.lastCutWorld <- Some((lh.point, legId)) }
                         else { st.pinchDirty <- true };
                         GrabStocking {
                             leg: legId,
@@ -1007,7 +1012,19 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
                         Some((_, lh)) -> {
                             let n = normalize3(lh.normal);
                             let legId = hitLegId(st, lh.triIndex);
-                            st.pendingCutTarget <- Some((lh.point, legId));
+                            match @(st.lastCutWorld) {
+                                Some((pPrev, prevLeg)) if (prevLeg == legId) -> {
+                                    if (len3(lh.point - pPrev) >= 0.0085) {
+                                        let segStart = match @(st.pendingCutSeg) {
+                                            Some((s0, _, sLeg)) if (sLeg == legId) -> s0,
+                                            _ -> pPrev,
+                                        };
+                                        st.pendingCutSeg <- Some((segStart, lh.point, legId));
+                                        st.lastCutWorld <- Some((lh.point, legId))
+                                    }
+                                },
+                                _ -> st.lastCutWorld <- Some((lh.point, legId)),
+                            };
                             st.grab <- GrabStocking {
                                 leg: legId,
                                 world: lh.point,
@@ -1033,8 +1050,22 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
 def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
     None -> (),
     Some(st) -> {
-        st.lastCutVert <- -1;
-        st.pendingCutTarget <- None;
+        match @(st.grab) {
+            GrabStocking { leg, world, normal: _, uv: _, target: _, pinned: false } if (@(st.dragMode) == ModeCut) ->
+                match @(st.lastCutWorld) {
+                    Some((pPrev, prevLeg)) if (prevLeg == leg && len3(world - pPrev) >= 0.0040) -> {
+                        let segStart = match @(st.pendingCutSeg) {
+                            Some((s0, _, sLeg)) if (sLeg == leg) -> s0,
+                            _ -> pPrev,
+                        };
+                        st.pendingCutSeg <- Some((segStart, world, leg))
+                    },
+                    _ -> (),
+                },
+            _ -> (),
+        };
+        st.lastCutWorld <- None;
+        match @(st.pendingCutSeg) { None -> st.cutStrokeActive <- false, Some(_) -> () };
         match @(st.grab) {
             GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> (),
             GrabSkirt { world: _, target: _, pinned: true }                              -> (),

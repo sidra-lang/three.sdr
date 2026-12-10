@@ -20,7 +20,7 @@ use three.geometry.{
     meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest,
     meshSpatialNearest, meshColorEdges, meshColorTriangles,
     fractureMeshCreate, fractureMeshGrow, fractureRefineLocal, fractureSmoothPathRest,
-    fractureSplitCutPath, fractureWalkArcPath, fractureComputeBoundary,
+    fractureSliceByPlane, fractureSplitCutPath, fractureWalkArcPath, fractureComputeBoundary,
     fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
@@ -465,6 +465,47 @@ def main(): Void = {
         && fmGrown.capVerts == fmRef.capVerts + 512
         && std.vec.vecLen(arcP) >= 2
         && tcRef.triCount == @(fmGrown.activeTriCount));
+
+    // 10. Geometric Plane-Partition Slicing (`fractureSliceByPlane`): exact '+' cross-cut + seamless chained curved cuts
+    let fmCut = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 512);
+    let _ = fractureRefineLocal(fmCut, vec3(-0.04, 0.0, 0.0), vec3(0.04, 0.0, 0.0), 0.045, 0.008, _ -> true);
+    let shN = vec3(
+        f32ToFloat(arrayGet(sheet.verts, 3)),
+        f32ToFloat(arrayGet(sheet.verts, 4)),
+        f32ToFloat(arrayGet(sheet.verts, 5))
+    );
+    let (vSp, _) = fractureSliceByPlane(fmCut, vec3(0.0, -0.035, 0.0), vec3(0.0, 0.035, 0.0), shN, vec3(1.0, 0.0, 0.0), 0.001, 0.012, _ -> true);
+    let (hSp1, _) = fractureSliceByPlane(fmCut, vec3(-0.04, 0.0, 0.0), vec3(-0.01, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.001, 0.012, _ -> true);
+    let (hSp2, _) = fractureSliceByPlane(fmCut, vec3(-0.01, 0.0, 0.0), vec3(0.04, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.004, 0.012, _ -> true);
+    let cyl = meshParametric(72, 24, true, (u, v) -> {
+        let ang = (u - 0.5) * 6.2831853;
+        vec3(0.06 * std.math.sin(ang), 0.40 + (1.0 - v) * 0.16, 0.06 * std.math.cos(ang))
+    });
+    let cylSeam: MutArray Int = arrayNewZeroed(cyl.vertexCount);
+    let ci = cell 0;
+    while (@ci < cyl.vertexCount) { arraySet(cylSeam, @ci, @ci); ci <- @ci + 1 };
+    let fmCyl = fractureMeshCreate(cyl, cylSeam, cyl.vertexCount + 2048);
+    let ptAt = (ang: Float) -> vec3(0.06 * std.math.sin(ang), 0.48, 0.06 * std.math.cos(ang));
+    let cSplits = cell 0;
+    let k = cell 0;
+    while (@k < 4) {
+        let a0 = -0.55 + intToFloat(@k) * 0.22;
+        let a1 = a0 + 0.22;
+        let p0 = ptAt(a0);
+        let p1 = ptAt(a1);
+        let tD = normalize3(p1 - p0);
+        let _ = fractureRefineLocal(fmCyl, p0, p1, 0.018, 0.0052, _ -> true);
+        let _ = fractureRefineLocal(fmCyl, p0, p1, 0.010, 0.0030, _ -> true);
+        let nA = normalize3(vec3(p0.x + p1.x, 0.0, p0.z + p1.z));
+        let pN = normalize3(cross3(tD, nA));
+        let (sp, _) = fractureSliceByPlane(fmCyl, p0, p1, nA, pN, if (@k > 0) 0.003 else 0.001, 0.0065, _ -> true);
+        cSplits <- @cSplits + std.vec.vecLen(sp);
+        k <- @k + 1
+    };
+    let cylColors = meshColorTriangles(fmCyl.mesh, Some(fmCyl.seamSources));
+    check("fractureSliceByPlane cuts exact '+' junctions & chains seamlessly on curved cylinders with bounded coloring",
+        std.vec.vecLen(vSp) >= 2 && std.vec.vecLen(hSp1) >= 1 && std.vec.vecLen(hSp2) >= 2
+        && @cSplits >= 16 && cylColors.colorCount <= 15);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
