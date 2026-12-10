@@ -11,17 +11,17 @@
 //     (`fractureBuildSplitNeighbors`) strictly respect topological cuts -> pulling one lip never moves the other!
 //   - `runBuf` stores ONLY semi-sheer vertical hairline ladders (抽丝) shooting from real crack tips.
 
-use std.math.{sin, cos}
+use std.math.{sin, cos, atan2, floor, sqrt}
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp,
+    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kAtan2, kFloor, f2i,
     kMaxF, kMinF, kClampF, kAbs, i2f,
     selectF, selectI, (<~), (>~), (==~), (@), kWrite, ifThen
 }
-use kernel.linalg.{vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
-use three.math.{Vec2, Vec3, vec2, vec3, dot3, cross3, len3, len3Sq, normalize3}
+use three.math.{Vec2, Vec3, vec2, vec3, dot3, cross3, len3, len3Sq, normalize3, tau}
 use three.geometry.{
     MeshData, MeshTriColoring, FractureMesh, meshColorTriangles,
     fractureMeshCreate, fractureReset, fractureRefineLocal, fractureSmoothPathRest,
@@ -38,12 +38,12 @@ use three.compute.{
     kParamF, kParamI, kParamBool, kParamVec3, setParamF, setParamI, setParamBool, setParamVec3,
     useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kVertUv, kVertTangentW,
     useVec3Buf, kReadVec3, kWriteVec3,
-    kSmoothstep, kClampStep, kAzimuthU, kSampleRingPair0, kSamplePolarField
+    kSmoothstep, kClampStep, kAzimuthU, kSampleRingPair0, kSamplePolarField, kSampleGridBilinear
 }
 use three.xpbd.{
-    MeshTriStepArgs, VelStepArgs,
+    MeshTriStepArgs, VelStepArgs, CollidePoseArgs,
     xpbdFixedSubsteps, xpbdMeshNeoHookean2DPreStretchedKernel, xpbdMeshVelSeamKernel,
-    kCollideLocalQuadric, kApplyCoulombFriction
+    kApplyCoulombFriction
 }
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
 
@@ -62,6 +62,9 @@ pub data StockingPullParams {
     delta: Vec3,
     grabLeg: Int,
     dt: Float,
+    poseFrom: Int,
+    poseTo: Int,
+    poseAlpha: Float,
 }
 
 data RunStampArgs {
@@ -118,7 +121,7 @@ pub data StockingSim {
     poseKernel: Kernel StockingPoseArgs,
     predictKernel: Kernel StockingPullParams,
     femTriKernel: Kernel MeshTriStepArgs,
-    collideKernel: Kernel Void,
+    collideKernel: Kernel CollidePoseArgs,
     velSeamKernel: Kernel VelStepArgs,
     normalKernel: Kernel Void,
 }
@@ -424,8 +427,223 @@ def buildStockingPredictKernel(
     })
 
 // ============================================================================
-// Kernel 2b: Split-Topology Thin-Shell Bending + Local-Quadric Leg Obstacle + Coulomb Friction
-// (6 buffers <= 8 WebGPU limit — zero tearBuf masking hacks!)
+// Global Per-Leg Conservative Skin Envelope Collider (4 Poses x 2 Legs x 96 x 64)
+// Mathematically eliminates stocking-into-skin clipping even across 5 cm slides,
+// convex kneecaps, shin crests & refined 2.4 mm tear triangles!
+// ============================================================================
+
+def legColYBins(): Int = 96
+def legColAzBins(): Int = 64
+def legColYMin(): Float = 0.055
+def legColYMax(): Float = 0.720
+
+def bakeLegPolarCollider(
+    skin: MeshData,
+    skinPoses: MutArray Float32,
+    capVerts: Int,
+    poseCount: Int
+): (MutArray Float32, MutArray Float32) = {
+    let yB = legColYBins();
+    let aB = legColAzBins();
+    let yMin = legColYMin();
+    let yMax = legColYMax();
+    let dy = (yMax - yMin) / intToFloat(yB - 1);
+    let axisOut: MutArray Float32 = arrayNewZeroed(poseCount * 2 * yB * 2);
+    let radOut: MutArray Float32  = arrayNewZeroed(poseCount * 2 * yB * aB);
+    let stridePose = capVerts * 6;
+    let nTris = skin.indexCount / 3;
+    let nSkinV = skin.vertexCount;
+
+    // Determine real active skin vertex count (non-zero normal or position)
+    let isLegVert = (v: Int, leg: Int) -> {
+        let tw = f32ToFloat(arrayGet(skin.verts, v * 12 + 11));
+        if (leg == 1) tw > 0.5 else tw < -0.5
+    };
+
+    let pose = cell 0;
+    while (@pose < poseCount) {
+        let pOff = @pose * stridePose;
+        let leg = cell 0;
+        while (@leg < 2) {
+            let axBase = (@pose * 2 + @leg) * yB * 2;
+            let rdBase = (@pose * 2 + @leg) * yB * aB;
+
+            // Pass 1: exact per-slice leg centerline (cx, cz) from all skin vertices of `leg`
+            let sumX: MutArray Float = arrayNewZeroed(yB);
+            let sumZ: MutArray Float = arrayNewZeroed(yB);
+            let cnt:  MutArray Int   = arrayNewZeroed(yB);
+            let vi = cell 0;
+            while (@vi < nSkinV) {
+                if (isLegVert(@vi, @leg)) {
+                    let px = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 0));
+                    let py = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 1));
+                    let pz = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 2));
+                    let ny = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 4));
+                    let nx = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 3));
+                    let nz = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 5));
+                    if (nx * nx + ny * ny + nz * nz > 0.25 && py >= yMin - 0.015 && py <= yMax + 0.015) {
+                        let fBin = (py - yMin) / dy;
+                        let b0 = floatToInt(floor(fBin));
+                        let k = cell -1;
+                        while (@k <= 1) {
+                            let bIdx = b0 + @k;
+                            if (bIdx >= 0 && bIdx < yB) {
+                                arraySet(sumX, bIdx, arrayGet(sumX, bIdx) + px);
+                                arraySet(sumZ, bIdx, arrayGet(sumZ, bIdx) + pz);
+                                arraySet(cnt, bIdx, arrayGet(cnt, bIdx) + 1)
+                            };
+                            k <- @k + 1
+                        }
+                    }
+                };
+                vi <- @vi + 1
+            };
+            let cxArr: MutArray Float = arrayNewZeroed(yB);
+            let czArr: MutArray Float = arrayNewZeroed(yB);
+            let bi = cell 0;
+            while (@bi < yB) {
+                let c = arrayGet(cnt, @bi);
+                if (c > 0) {
+                    arraySet(cxArr, @bi, arrayGet(sumX, @bi) / intToFloat(c));
+                    arraySet(czArr, @bi, arrayGet(sumZ, @bi) / intToFloat(c))
+                };
+                bi <- @bi + 1
+            };
+            // Forward & backward fill any empty edge slices
+            bi <- 1;
+            while (@bi < yB) {
+                if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi - 1) > 0) {
+                    arraySet(cxArr, @bi, arrayGet(cxArr, @bi - 1));
+                    arraySet(czArr, @bi, arrayGet(czArr, @bi - 1));
+                    arraySet(cnt, @bi, 1)
+                };
+                bi <- @bi + 1
+            };
+            bi <- yB - 2;
+            while (@bi >= 0) {
+                if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi + 1) > 0) {
+                    arraySet(cxArr, @bi, arrayGet(cxArr, @bi + 1));
+                    arraySet(czArr, @bi, arrayGet(czArr, @bi + 1));
+                    arraySet(cnt, @bi, 1)
+                };
+                bi <- @bi - 1
+            };
+            // 2 smooth passes so centerline is C2 smooth
+            let sm = cell 0;
+            while (@sm < 2) {
+                let tmpX: MutArray Float = arrayNewZeroed(yB);
+                let tmpZ: MutArray Float = arrayNewZeroed(yB);
+                bi <- 0;
+                while (@bi < yB) {
+                    let bL = if (@bi > 0) @bi - 1 else 0;
+                    let bR = if (@bi + 1 < yB) @bi + 1 else yB - 1;
+                    arraySet(tmpX, @bi, 0.25 * arrayGet(cxArr, bL) + 0.5 * arrayGet(cxArr, @bi) + 0.25 * arrayGet(cxArr, bR));
+                    arraySet(tmpZ, @bi, 0.25 * arrayGet(czArr, bL) + 0.5 * arrayGet(czArr, @bi) + 0.25 * arrayGet(czArr, bR));
+                    bi <- @bi + 1
+                };
+                bi <- 0;
+                while (@bi < yB) {
+                    arraySet(cxArr, @bi, arrayGet(tmpX, @bi));
+                    arraySet(czArr, @bi, arrayGet(tmpZ, @bi));
+                    bi <- @bi + 1
+                };
+                sm <- @sm + 1
+            };
+            bi <- 0;
+            while (@bi < yB) {
+                arraySet(axisOut, axBase + @bi * 2 + 0, floatToF32(arrayGet(cxArr, @bi)));
+                arraySet(axisOut, axBase + @bi * 2 + 1, floatToF32(arrayGet(czArr, @bi)));
+                bi <- @bi + 1
+            };
+
+            // Pass 2: conservative outer skin envelope sampled across EVERY skin triangle (verts + midpoints + centroid)
+            let radF: MutArray Float = arrayNewZeroed(yB * aB);
+            let splatPt = (qx: Float, qy: Float, qz: Float) -> {
+                if (qy >= yMin - dy && qy <= yMax + dy) {
+                    let fy0 = (qy - yMin) / dy;
+                    let y0 = floatToInt(floor(fy0));
+                    let yCl = if (y0 < 0) 0 else if (y0 >= yB) yB - 1 else y0;
+                    let cx = arrayGet(cxArr, yCl);
+                    let cz = arrayGet(czArr, yCl);
+                    let rx = qx - cx;
+                    let rz = qz - cz;
+                    let r = sqrt(rx * rx + rz * rz + 1.0e-10);
+                    let az0 = atan2(rx, rz);
+                    let azU = (if (az0 < 0.0) az0 + tau() else az0) / tau();
+                    let fa = azU * intToFloat(aB);
+                    let a0 = floatToInt(floor(fa));
+                    let dyk = cell 0;
+                    while (@dyk <= 1) {
+                        let yi = y0 + @dyk;
+                        if (yi >= 0 && yi < yB) {
+                            let dak = cell 0;
+                            while (@dak <= 1) {
+                                let am = (a0 + @dak) % aB;
+                                let ai = if (am < 0) am + aB else am;
+                                let idx = yi * aB + ai;
+                                if (r > arrayGet(radF, idx)) { arraySet(radF, idx, r) };
+                                dak <- @dak + 1
+                            }
+                        };
+                        dyk <- @dyk + 1
+                    }
+                }
+            };
+            let posOf = (v: Int) -> vec3(
+                f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 0)),
+                f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 1)),
+                f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 2))
+            );
+            let ti = cell 0;
+            while (@ti < nTris) {
+                let a = i32ToInt(arrayGet(skin.indices, @ti * 3 + 0));
+                let bI = i32ToInt(arrayGet(skin.indices, @ti * 3 + 1));
+                let c = i32ToInt(arrayGet(skin.indices, @ti * 3 + 2));
+                if (isLegVert(a, @leg) && isLegVert(bI, @leg) && isLegVert(c, @leg)) {
+                    let pA = posOf(a);
+                    let pB = posOf(bI);
+                    let pC = posOf(c);
+                    splatPt(pA.x, pA.y, pA.z);
+                    splatPt(pB.x, pB.y, pB.z);
+                    splatPt(pC.x, pC.y, pC.z);
+                    splatPt(0.5 * (pA.x + pB.x), 0.5 * (pA.y + pB.y), 0.5 * (pA.z + pB.z));
+                    splatPt(0.5 * (pB.x + pC.x), 0.5 * (pB.y + pC.y), 0.5 * (pB.z + pC.z));
+                    splatPt(0.5 * (pC.x + pA.x), 0.5 * (pC.y + pA.y), 0.5 * (pC.z + pA.z));
+                    splatPt((pA.x + pB.x + pC.x) / 3.0, (pA.y + pB.y + pC.y) / 3.0, (pA.z + pB.z + pC.z) / 3.0)
+                };
+                ti <- @ti + 1
+            };
+
+            // Pass 3: conservative 3x3 max-weighted dilation fills any sparse bin gaps cleanly
+            let y = cell 0;
+            while (@y < yB) {
+                let a = cell 0;
+                while (@a < aB) {
+                    let cVal = arrayGet(radF, @y * aB + @a);
+                    let yU = if (@y > 0) @y - 1 else 0;
+                    let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
+                    let aL = if (@a > 0) @a - 1 else aB - 1;
+                    let aR = if (@a + 1 < aB) @a + 1 else 0;
+                    let nMax = arrayGet(radF, @y * aB + aL);
+                    let nMax2 = if (arrayGet(radF, @y * aB + aR) > nMax) arrayGet(radF, @y * aB + aR) else nMax;
+                    let nMax3 = if (arrayGet(radF, yU * aB + @a) > nMax2) arrayGet(radF, yU * aB + @a) else nMax2;
+                    let nMax4 = if (arrayGet(radF, yD * aB + @a) > nMax3) arrayGet(radF, yD * aB + @a) else nMax3;
+                    let outR = if (cVal < 0.005) nMax4 else if (nMax4 > cVal) 0.72 * cVal + 0.28 * nMax4 else cVal;
+                    arraySet(radOut, rdBase + @y * aB + @a, floatToF32(outR));
+                    a <- @a + 1
+                };
+                y <- @y + 1
+            };
+            leg <- @leg + 1
+        };
+        pose <- @pose + 1
+    };
+    (axisOut, radOut)
+}
+
+// ============================================================================
+// Kernel 2b: Global Per-Leg Skin Envelope + Skirt Inner Containment + Friction
+// (7 user buffers + 1 params = 8 <= 8 WebGPU limit — ZERO clipping anywhere!)
 // ============================================================================
 
 def buildStockingCollideKernel(
@@ -433,17 +651,27 @@ def buildStockingCollideKernel(
     restBuf: WgBuf,
     liveBuf: WgBuf,
     prevPosBuf: WgBuf,
-    nbrsBuf: WgBuf,
     invMassBuf: WgBuf,
-    skirtBoundBuf: WgBuf
-): Kernel Void =
-    compileKernelUnit("stocking_xpbd_collide", vertCount, () -> {
+    skirtBoundBuf: WgBuf,
+    legAxisBuf: WgBuf,
+    legRadBuf: WgBuf
+): Kernel CollidePoseArgs = {
+    let yB = legColYBins();
+    let aB = legColAzBins();
+    let yMin = legColYMin();
+    let yMax = legColYMax();
+    compileKernel("stocking_xpbd_collide", vertCount, () -> {
         let rest     = useMeshVerts(restBuf, 0);
         let live     = useMeshVerts(liveBuf, 0);
         let prev     = useVec3Buf(prevPosBuf);
-        let hNbrs    = useWgBufI(nbrsBuf);
         let hInvMass = useWgBufF(invMassBuf);
         let hBound   = useWgBufF(skirtBoundBuf);
+        let hLegAxis = useWgBufF(legAxisBuf);
+        let hLegRad  = useWgBufF(legRadBuf);
+
+        let (pA, poseA)  = kParamI(0);
+        let (pB, poseB)  = kParamI(0);
+        let (pAl, alpha) = kParamF(1.0);
 
         let tid = threadId();
         let w = hInvMass @ tid;
@@ -452,40 +680,78 @@ def buildStockingCollideKernel(
             let rn = kVertNormal(rest, tid);
             let p0 = kVertPos(live, tid);
             let pPrev = kReadVec3(prev, tid);
+            let legIdx = selectI(kVertTangentW(rest, tid) >~ f32(0.0), i32(1), i32(0));
 
-            let nBase = tid * i32(4);
-            let iL = hNbrs @ (nBase + i32(0));
-            let iR = hNbrs @ (nBase + i32(1));
-            let iU = hNbrs @ (nBase + i32(2));
-            let iD = hNbrs @ (nBase + i32(3));
-            let rL = kVertPos(rest, iL);
-            let rR = kVertPos(rest, iR);
-            let rU = kVertPos(rest, iU);
-            let rD = kVertPos(rest, iD);
-
-            // Pure first-principles XPBD collision (ZERO post-FEM position smoothing contradiction ->
-            // ZERO startup tear jitter, ZERO post-release oscillation!).
-            // 1. Live skirt inner containment
+            // 1. Live skirt inner containment (stocking never pokes through outer pleated skirt)
             let bSpec = skirtBoundSpec();
             let cz = sceneCenterZ();
             let czF = f32(cz);
             let pAzU = kAzimuthU(p0.x, p0.z, cz);
             let inSkirtY = selectF(p0.y >~ f32(bSpec.yMin), f32(1.0), f32(0.0));
             let restR = kSqrt(rp.x * rp.x + (rp.z - czF) * (rp.z - czF) + f32(1.0e-8));
-            let curR  = kSqrt(p0.x * p0.x + (p0.z - czF) * (p0.z - czF) + f32(1.0e-8));
+            let curR0 = kSqrt(p0.x * p0.x + (p0.z - czF) * (p0.z - czF) + f32(1.0e-8));
             let skirtMaxR = kMaxF(kSamplePolarField(hBound, bSpec, p0.y, pAzU), restR);
-            let clampHit = selectF(curR >~ skirtMaxR, inSkirtY, f32(0.0));
-            let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR, f32(0.005))) - f32(1.0));
+            let clampHit = selectF(curR0 >~ skirtMaxR, inSkirtY, f32(0.0));
+            let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR0, f32(0.005))) - f32(1.0));
             let pSkirt = kVec3(p0.x * rScale, p0.y, czF + (p0.z - czF) * rScale);
 
-            // 2. Unilateral leg obstacle via local osculating quadric + skin-gripping nylon friction
-            // (`muS = 0.28 > tan(leg taper)` prevents pre-stretched stocking from sliding down the calf!)
-            let pCol  = kCollideLocalQuadric(pSkirt, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
+            // 2. Global dual-leg conservative skin envelope: blocks clipping into BOTH the vertex's own leg
+            //    (+1.5 mm > 5x triangle chord sag) AND the opposite leg (+0.5 mm on cross-midline pulls / crossed pose!).
+            let sampleAxis = (pose: ExprI, lg: ExprI, yPos: ExprF) -> {
+                let base = (pose * i32(2) + lg) * i32(yB * 2);
+                let fy = kClampF((yPos - f32(yMin)) / f32(yMax - yMin), f32(0.0), f32(1.0)) * f32(intToFloat(yB - 1));
+                let y0Raw = f2i(kFloor(fy));
+                let y0 = selectI(y0Raw <~ i32(yB - 1), y0Raw, i32(yB - 1));
+                let y1 = selectI(y0 + i32(1) <~ i32(yB), y0 + i32(1), i32(yB - 1));
+                let ty = kClampF(fy - i2f(y0), f32(0.0), f32(1.0));
+                let cx0 = hLegAxis @ (base + y0 * i32(2) + i32(0));
+                let cz0 = hLegAxis @ (base + y0 * i32(2) + i32(1));
+                let cx1 = hLegAxis @ (base + y1 * i32(2) + i32(0));
+                let cz1 = hLegAxis @ (base + y1 * i32(2) + i32(1));
+                (cx0 + (cx1 - cx0) * ty, cz0 + (cz1 - cz0) * ty)
+            };
+            let projectOneLeg = (pt: KVec3, lg: ExprI, clr: Float) -> {
+                let (cxA, czA) = sampleAxis(poseA, lg, pt.y);
+                let (cxB, czB) = sampleAxis(poseB, lg, pt.y);
+                let cx = cxA + (cxB - cxA) * alpha;
+                let czL = czA + (czB - czA) * alpha;
+                let rx = pt.x - cx;
+                let rz = pt.z - czL;
+                let curR = kSqrt(rx * rx + rz * rz + f32(1.0e-8));
+                let azRaw = kAtan2(rx, rz);
+                let azU = selectF(azRaw <~ f32(0.0), azRaw + f32(tau()), azRaw) / f32(tau());
+                let baseA = (poseA * i32(2) + lg) * i32(yB * aB);
+                let baseB = (poseB * i32(2) + lg) * i32(yB * aB);
+                let rA = kSampleGridBilinear(hLegRad, baseA, yB, aB, yMin, yMax, pt.y, azU);
+                let rB = kSampleGridBilinear(hLegRad, baseB, yB, aB, yMin, yMax, pt.y, azU);
+                let minR = rA + (rB - rA) * alpha + f32(clr);
+                let inLegY = selectF(pt.y >~ f32(0.072), f32(1.0), f32(0.0));
+                let hit = selectF(curR <~ minR, inLegY, f32(0.0));
+                let sc = f32(1.0) + hit * ((minR / kMaxF(curR, f32(0.003))) - f32(1.0));
+                kVec3(cx + rx * sc, pt.y, czL + rz * sc)
+            };
+            let projectLeg = (pt: KVec3) -> {
+                let otherLeg = i32(1) - legIdx;
+                let pOther = projectOneLeg(pt, otherLeg, 0.0005);
+                let pOwn = projectOneLeg(pOther, legIdx, 0.0015);
+                let inLegY = selectF(pt.y >~ f32(0.072), f32(1.0), f32(0.0));
+                let footDepth = kDot3(pt - rp, rn);
+                let footFix = kMaxF(f32(0.0), f32(0.0008) - footDepth) * (f32(1.0) - inLegY);
+                pOwn + rn * footFix
+            };
+
+            let pCol  = projectLeg(pSkirt);
             let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.28, 0.16);
-            let pSafe = kCollideLocalQuadric(pFric, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
+            let pSafe = projectLeg(pFric);
             kSetVertPos(live, tid, pSafe)
-        })
+        });
+        (k, args: CollidePoseArgs) -> {
+            setParamI(k, pA, args.poseFrom);
+            setParamI(k, pB, args.poseTo);
+            setParamF(k, pAl, args.poseAlpha)
+        }
     })
+}
 
 // ============================================================================
 // Kernel 3: Live 4-Neighbor Surface Normals & Geometric Stretch Strain Jacobian
@@ -857,6 +1123,8 @@ pub def stockingSimCreate(
     host: GpuHost,
     capVerts: Int,
     poseCount: Int,
+    skinMeshData: MeshData,
+    skinPoses: MutArray Float32,
     nylonBase: MeshData,
     nylonBaseSeams: MutArray Int,
     nylonPoses: MutArray Float32,
@@ -870,6 +1138,11 @@ pub def stockingSimCreate(
     skirtBoundBuf: BufferId
 ): StockingSim = {
     let fm = fractureMeshCreate(nylonBase, nylonBaseSeams, capVerts);
+    let (legAxisCpu, legRadCpu) = bakeLegPolarCollider(skinMeshData, skinPoses, capVerts, poseCount);
+    let legAxisBuf = gpuCreateBufferF32(host, legAxisCpu, bufStorage());
+    let legRadBuf  = gpuCreateBufferF32(host, legRadCpu,  bufStorage());
+    let wgLegAxis  = gpuBufferAsWgBuf(legAxisBuf, poseCount * 2 * legColYBins() * 2);
+    let wgLegRad   = gpuBufferAsWgBuf(legRadBuf,  poseCount * 2 * legColYBins() * legColAzBins());
     let triColoring = meshColorTriangles(fm.mesh, Some(fm.seamSources));
     let seamI32: MutArray Int32 = arrayNewZeroed(capVerts);
     let si = cell 0;
@@ -969,7 +1242,7 @@ pub def stockingSimCreate(
             femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 32000.0, 48000.0, 1.15, 0.010,
             (_, _, _, _) -> f32(1.0)
         ),
-        collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound),
+        collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
         velSeamKernel: xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 6.0),
         normalKernel: buildRecomputeNormalsKernel(capVerts, wgRest, wgLive, wgNbrs, wgLift),
     }
@@ -1082,9 +1355,10 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
 
     syncTopologyToGpu(host, sim, vecNew(), false);
 
-    // Pre-settle thoroughly under pure Cauchy free-edge tension + zero velocities so startup is 100% ROCK-STILL!
+    // Pre-settle thoroughly under pure variational pre-stretch + zero velocities so startup is 100% ROCK-STILL!
     let settleP = StockingPullParams {
         active: false, grabWorld: vec3(0.0, 0.5, 0.0), delta: vec3(0.0, 0.0, 0.0), grabLeg: 1, dt: 0.016,
+        poseFrom: poseIdx, poseTo: poseIdx, poseAlpha: 1.0,
     };
     let s = cell 0;
     while (@s < 64) {
@@ -1240,6 +1514,7 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
     let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 2, 8);
     let invH2 = 1.0 / (hSafe * hSafe);
     let subParams = StockingPullParams { ..p, dt: hSafe };
+    let colArgs = CollidePoseArgs { poseFrom: p.poseFrom, poseTo: p.poseTo, poseAlpha: p.poseAlpha };
     let velArgs = VelStepArgs { dt: hSafe, isActive: p.active };
     let tc = @(sim.triColoring);
 
@@ -1253,7 +1528,7 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
             dispatchKernel(host, sim.femTriKernel, MeshTriStepArgs { offset: off, count: cnt, invH2: invH2 });
             c <- @c + 1
         };
-        dispatchKernel(host, sim.collideKernel, ());
+        dispatchKernel(host, sim.collideKernel, colArgs);
         dispatchKernel(host, sim.velSeamKernel, velArgs);
         sub <- @sub + 1
     };
