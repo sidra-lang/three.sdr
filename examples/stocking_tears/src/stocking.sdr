@@ -65,7 +65,7 @@ pub data StockingSim {
     poseKernel: Kernel StockingPoseArgs,
     predictKernel: Kernel StockingPullParams,
     edgeColorKernel: Kernel MeshEdgeStepArgs,
-    collideKernel: Kernel Void,
+    collideKernel: Kernel Bool,
     velSeamKernel: Kernel VelStepArgs,
     normalKernel: Kernel Void,
     tearKernel: Kernel StockingPullParams,
@@ -265,12 +265,6 @@ def buildStockingPredictKernel(
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            // Once released and back in skin contact (< 2.5 mm lift), softly relax tangential UV slip
-            // so tear holes stay registered with the skin bulge; strictly zero in air or while held!
-            let skinCling = (f32(1.0) - active) * inSkinContact;
-            let offT = off - rn * kDot3(off, rn);
-            let relaxA = offT * (-skinCling * f32(48.0));
-
             // Real linearized pre-stressed membrane physics:
             //   - Incremental edge elasticity uses `L_rest = L_leg` (EXACT zero unbalanced force at rest!)
             //   - Background hoop pre-tension exerts inward normal clamping pressure `a_hoop = -p_hoop * rn`:
@@ -283,7 +277,7 @@ def buildStockingPredictKernel(
             // Real lightweight 50D nylon + viscoelastic bare-skin contact damping:
             // brisk single-snap recoil in air, dead-stop absorption on skin contact (zero whole-leg bounce!)
             let cIso = f32(22.0) + active * f32(6.0) + inSkinContact * f32(72.0);
-            let nv = (v + (hoopClampA + relaxA) * h) * kExp(-cIso * h);
+            let nv = (v + hoopClampA * h) * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.009));
 
             // Compliant XPBD fingertip grip projection toward `rp + delta`
@@ -313,14 +307,15 @@ def buildStockingCollideKernel(
     nbrsBuf: WgBuf,
     invMassBuf: WgBuf,
     skirtBoundBuf: WgBuf
-): Kernel Void =
-    compileKernelUnit("stocking_xpbd_collide", vertCount, () -> {
+): Kernel Bool =
+    compileKernel("stocking_xpbd_collide", vertCount, () -> {
         let rest     = useMeshVerts(restBuf, 0);
         let live     = useMeshVerts(liveBuf, 0);
         let prev     = useVec3Buf(prevPosBuf);
         let hNbrs    = useWgBufI(nbrsBuf);
         let hInvMass = useWgBufF(invMassBuf);
         let hBound   = useWgBufF(skirtBoundBuf);
+        let (pAct, active) = kParamBool(false);
 
         let tid = threadId();
         let w = hInvMass @ tid;
@@ -353,9 +348,22 @@ def buildStockingCollideKernel(
 
             let pCol  = kCollideLocalQuadric(pSkirt, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
             let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.96, 0.68);
-            let pSafe = kCollideLocalQuadric(pFric, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
+
+            // 3. Anti-fold & post-release skin-contact relaxation (AFTER friction so static friction
+            // never glues an inverted fold or stretched patch permanently onto the skin!):
+            let offF = pFric - rp;
+            let dNF = kDot3(offF, rn);
+            let offTF = offF - rn * dNF;
+            let onSkin = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0030), kMaxF(f32(0.0), dNF));
+            // On release, smoothly relax grounded tangential slip back to exact wrinkle-free rest;
+            // while dragging, softly bound excessive tangential pile-up on skin contact.
+            let tanRelax = (f32(1.0) - active) * onSkin * f32(0.085) + active * onSkin * f32(0.015);
+            let pSmooth = pFric - offTF * tanRelax;
+
+            let pSafe = kCollideLocalQuadric(pSmooth, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
             kSetVertPos(live, tid, pSafe)
-        })
+        });
+        (k, isActive: Bool) -> setParamBool(k, pAct, isActive)
     })
 
 // ============================================================================
@@ -519,13 +527,14 @@ def kStockingRestLen(_rA: KVec3, _rB: KVec3, legLen: ExprF): ExprF = legLen
 
 /// Neo-Hookean knit compliance: uniform elastic tension produces the exact screened-Poisson
 /// concave peak `-T laplacian(u) + p_hoop = F delta(r)` with a compact free contact boundary,
-/// mild lockout past extreme stretch (`lam > 1.85`), and soft compression buckling for necking.
+/// while moderate compression resistance (~2.6x softer than tension) permits smooth circumferential
+/// necking without ever allowing edges to collapse to zero and fold/invert over neighboring vertices.
 def kStockingCompliance(curLen: ExprF, restLen: ExprF): ExprF = {
     let lam = curLen / (restLen + f32(1.0e-6));
     let isTension = selectF(lam >~ f32(1.0), f32(1.0), f32(0.0));
     let extreme = kMaxF(f32(0.0), lam - f32(1.85));
     let alphaTens = f32(1.75e-5) / (f32(1.0) + f32(1.6) * extreme * extreme);
-    let alphaComp = f32(3.8e-4);
+    let alphaComp = f32(4.6e-5);
     alphaTens * isTension + alphaComp * (f32(1.0) - isTension)
 }
 
@@ -624,7 +633,7 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
             dispatchKernel(host, sim.edgeColorKernel, MeshEdgeStepArgs { offset: off, count: cnt, invH2: invH2 });
             c <- @c + 1
         };
-        dispatchKernel(host, sim.collideKernel, ());
+        dispatchKernel(host, sim.collideKernel, p.active);
         dispatchKernel(host, sim.velSeamKernel, velArgs);
         sub <- @sub + 1
     };
