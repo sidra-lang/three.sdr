@@ -11,6 +11,8 @@ use studio_model.{StudioModel, buildStudio}
 pub data GeneratedModel {
     skin: MeshData,
     nylon: MeshData,
+    nylonBase: MeshData,
+    nylonBaseSeamSources: MutArray Int,
     studio: StudioModel,
     nylonNeighbors: MutArray Int32,
     nylonSeamSources: MutArray Int,
@@ -75,8 +77,10 @@ def stampLegSign(mesh: MeshData): MeshData = {
 pub def generateModel(): GeneratedModel = {
     let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
     let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
-    let capacity = if (body.neutral.vertexCount > cloth.neutral.vertexCount)
-        body.neutral.vertexCount else cloth.neutral.vertexCount;
+    let needNylonCap = cloth.neutral.vertexCount + 2500;
+    let capacity = if (body.neutral.vertexCount > needNylonCap)
+        body.neutral.vertexCount else needNylonCap;
+    let clothStamped = stampLegSign(cloth.neutral);
     let studio = buildStudio(body.neutral);
     let raw = modelIntegers(poseLandmarks(), modelPoseCount() * 8);
     let landmarks: MutArray Float32 = arrayNewZeroed(modelPoseCount() * 8);
@@ -87,11 +91,13 @@ pub def generateModel(): GeneratedModel = {
     };
     GeneratedModel {
         skin: stampLegSign(padMesh(body.neutral, capacity)),
-        nylon: stampLegSign(padMesh(cloth.neutral, capacity)),
+        nylon: padMesh(clothStamped, capacity),
+        nylonBase: clothStamped,
+        nylonBaseSeamSources: cloth.seamSources,
         studio: studio,
-        nylonNeighbors: meshBuildUvNeighbors(cloth.neutral, cloth.seamSources, capacity, 0.54),
+        nylonNeighbors: meshBuildUvNeighbors(clothStamped, cloth.seamSources, capacity, 0.54),
         nylonSeamSources: padSeamSources(cloth.seamSources, capacity),
-        skinContacts: meshSpatialNearest(body.neutral, cloth.neutral, 64.0),
+        skinContacts: meshSpatialNearest(body.neutral, clothStamped, 64.0),
         skinPoses: padPoses(body, capacity),
         nylonPoses: padPoses(cloth, capacity),
         poseMeta: landmarks,

@@ -16,9 +16,11 @@ use three.camera.{
     orbitSetFov, orbitDrag, orbitZoom, cameraHalfExtentAt, orbitFitBox, cameraPosition, cameraScreenRay
 }
 use three.geometry.{
-    MeshData, PickCandidate, meshSphere, meshPlane, meshGrid, meshSolidifyGrid, meshMergeAtlas,
+    MeshData, PickCandidate, meshSphere, meshPlane, meshParametric, meshGrid, meshSolidifyGrid, meshMergeAtlas,
     meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest,
-    meshSpatialNearest, meshColorEdges, meshColorTriangles
+    meshSpatialNearest, meshColorEdges, meshColorTriangles,
+    fractureMeshCreate, fractureSplitCutPath, fractureComputeBoundary,
+    fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
     RenderPipelineDesc, renderPipelineIr, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
@@ -388,6 +390,39 @@ def main(): Void = {
         && arrayLen(spvFs) > 30 && arrayGet(spvFs, 0) == 119734787i32 && arrayGet(spvFs, 1) == 66304i32
         && arrayLen(spvCp) > 30 && arrayGet(spvCp, 0) == 119734787i32 && arrayGet(spvCp, 1) == 66304i32
         && std.bytes.bytesLen(spvBytes) == arrayLen(spvFs) * 4);
+
+    // 8. First-Principles Topological Mesh Fracture (Vertex Splitting + Geodesic Isolation + Cauchy Boundary)
+    let sheet = meshParametric(6, 6, false, (u, v) -> vec3((u - 0.5) * 0.12, (v - 0.5) * 0.12, 0.0));
+    let idSeam: MutArray Int = arrayNewZeroed(sheet.vertexCount);
+    let fi = cell 0;
+    while (@fi < sheet.vertexCount) { arraySet(idSeam, @fi, @fi); fi <- @fi + 1 };
+    let fm = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 32);
+    // Vertical cut along center column x=3 from row 1 to row 4 (vertices 10, 17, 24, 31)
+    let cutPath: std.vec.Vec Int = std.vec.vecNew();
+    std.vec.vecPush(cutPath, 1 * 7 + 3);
+    std.vec.vecPush(cutPath, 2 * 7 + 3);
+    std.vec.vecPush(cutPath, 3 * 7 + 3);
+    std.vec.vecPush(cutPath, 4 * 7 + 3);
+    let splits = fractureSplitCutPath(fm, cutPath);
+    let (vMidParent, vMidChild) = match std.vec.vecGet(splits, 0) { Some(p) -> p, None -> (0, 0) };
+    let rimArr: MutArray Float32 = arrayNewZeroed(fm.capVerts);
+    let forceArr: MutArray Float32 = arrayNewZeroed(fm.capVerts * 3);
+    let tips = fractureComputeBoundary(fm, 3000.0, 200.0, rimArr, forceArr);
+    let geoW: MutArray Float32 = arrayNewZeroed(fm.capVerts);
+    let _ = fractureGeodesicWeights(fm, vMidParent, 0.025, 0.015, geoW);
+    let splitNbrs = fractureBuildSplitNeighbors(fm);
+    let _ = splitNbrs;
+    let fxParent = f32ToFloat(arrayGet(forceArr, vMidParent * 3));
+    let fxChild  = f32ToFloat(arrayGet(forceArr, vMidChild * 3));
+    check("FractureMesh splits interior cut vertices, isolates geodesic grab across seam & emits opposite Cauchy hoop forces",
+        std.vec.vecLen(splits) == 2
+        && @(fm.activeVertCount) == sheet.vertexCount + 2
+        && std.vec.vecLen(tips) == 2
+        && f32ToFloat(arrayGet(geoW, vMidParent)) > 0.99
+        && f32ToFloat(arrayGet(geoW, vMidChild)) == 0.0
+        && f32ToFloat(arrayGet(rimArr, vMidParent)) > 0.99
+        && f32ToFloat(arrayGet(rimArr, vMidChild)) > 0.99
+        && fxParent * fxChild < -1.0);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

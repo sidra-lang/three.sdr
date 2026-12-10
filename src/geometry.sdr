@@ -11,7 +11,7 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
 use std.map.{Map, mapGet, mapInsert, mapWithCapacity}
 use std.str.{strSplitChar, strTrim, strStartsWith, parseFloat, parseInt}
-use std.math.{sin, cos, sqrt, floor, atan2}
+use std.math.{sin, cos, sqrt, exp, floor, atan2}
 use three.math.{
     Vec2, Vec3, Aabb, Ray, TriHit, vec2, vec3, vec3Zero, dot3, cross3, normalize3,
     len3, len3Sq, lerp3, pi, aabbEmpty, aabbExpand, aabbUnion, aabbCenter, aabbSize,
@@ -1384,5 +1384,682 @@ pub def meshColorTriangles(mesh: MeshData, seamSources: Option (MutArray Int)): 
         colorCounts: colorCounts,
         colorCount: cCount,
         maxBucketSize: @maxBucket,
+    }
+}
+
+// ============================================================================
+// First-Principles Topological Mesh Fracture (Dynamic Vertex Splitting)
+// ============================================================================
+// Real cloth/membrane fracture on an arbitrary triangle mesh with pre-allocated GPU vertex headroom:
+//   - Cutting along a vertex path splits interior vertices (and existing-boundary intersections)
+//     by computing connected components of their incident triangle fans across severed edges.
+//   - Every remaining triangle stays 100% intact (zero zero-stiffness ghost triangles, zero orphan
+//     vertices, zero stretched straddling shards!).
+//   - Cauchy free-edge traction `t = sigma_0 * n_boundary` acts strictly along split tear rims so
+//     2D Neo-Hookean elasticity opens slits into smooth, physically convex 3D openings.
+//   - Geodesic Dijkstra pinch weights and split 4-neighbor bending tables strictly respect cuts.
+
+pub data FractureMesh {
+    mesh: MeshData,
+    baseVerts: MutArray Float32,
+    baseIndices: MutArray Int32,
+    baseSeamSources: MutArray Int,
+    baseVertCount: Int,
+    activeVertCount: Cell Int,
+    capVerts: Int,
+    triCount: Int,
+    originVert: MutArray Int32,
+    seamSources: MutArray Int,
+    isTornRim: MutArray Int,
+}
+
+def fEdgeKey(cap: Int, a: Int, b: Int): Int =
+    if (a < b) a * cap + b else b * cap + a
+
+def fCopyVert(verts: MutArray Float32, src: Int, dst: Int): Void = {
+    let k = cell 0;
+    while (@k < 12) {
+        arraySet(verts, dst * 12 + @k, arrayGet(verts, src * 12 + @k));
+        k <- @k + 1
+    }
+}
+
+/// Create a pre-allocated dynamic `FractureMesh` with `capVerts >= baseMesh.vertexCount`.
+pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, capVerts: Int): FractureMesh = {
+    let baseV = baseMesh.vertexCount;
+    let cap = if (capVerts > baseV) capVerts else baseV;
+    let triCount = baseMesh.indexCount / 3;
+
+    let verts: MutArray Float32 = arrayNewZeroed(cap * 12);
+    let baseVerts: MutArray Float32 = arrayNewZeroed(baseV * 12);
+    let i = cell 0;
+    while (@i < baseV * 12) {
+        let val = arrayGet(baseMesh.verts, @i);
+        arraySet(verts, @i, val);
+        arraySet(baseVerts, @i, val);
+        i <- @i + 1
+    };
+
+    let indices: MutArray Int32 = arrayNewZeroed(triCount * 3);
+    let baseIndices: MutArray Int32 = arrayNewZeroed(triCount * 3);
+    i <- 0;
+    while (@i < triCount * 3) {
+        let idx = arrayGet(baseMesh.indices, @i);
+        arraySet(indices, @i, idx);
+        arraySet(baseIndices, @i, idx);
+        i <- @i + 1
+    };
+
+    let originVert: MutArray Int32 = arrayNewZeroed(cap);
+    let seamSources: MutArray Int = arrayNewZeroed(cap);
+    let baseSeam: MutArray Int = arrayNewZeroed(baseV);
+    let isTornRim: MutArray Int = arrayNewZeroed(cap);
+    i <- 0;
+    while (@i < cap) {
+        arraySet(originVert, @i, intToI32(if (@i < baseV) @i else 0));
+        let s = if (@i < arrayLen(baseSeamSources)) arrayGet(baseSeamSources, @i) else @i;
+        arraySet(seamSources, @i, if (@i < baseV) s else @i);
+        if (@i < baseV) { arraySet(baseSeam, @i, s) };
+        i <- @i + 1
+    };
+
+    FractureMesh {
+        mesh: MeshData { verts: verts, indices: indices, vertexCount: cap, indexCount: triCount * 3 },
+        baseVerts: baseVerts,
+        baseIndices: baseIndices,
+        baseSeamSources: baseSeam,
+        baseVertCount: baseV,
+        activeVertCount: cell baseV,
+        capVerts: cap,
+        triCount: triCount,
+        originVert: originVert,
+        seamSources: seamSources,
+        isTornRim: isTornRim,
+    }
+}
+
+/// Reset a `FractureMesh` back to its clean unsplit base topology.
+pub def fractureReset(fm: FractureMesh): Void = {
+    let i = cell 0;
+    while (@i < fm.baseVertCount * 12) {
+        arraySet(fm.mesh.verts, @i, arrayGet(fm.baseVerts, @i));
+        i <- @i + 1
+    };
+    while (@i < fm.capVerts * 12) {
+        arraySet(fm.mesh.verts, @i, floatToF32(0.0));
+        i <- @i + 1
+    };
+    i <- 0;
+    while (@i < fm.triCount * 3) {
+        arraySet(fm.mesh.indices, @i, arrayGet(fm.baseIndices, @i));
+        i <- @i + 1
+    };
+    i <- 0;
+    while (@i < fm.capVerts) {
+        arraySet(fm.originVert, @i, intToI32(if (@i < fm.baseVertCount) @i else 0));
+        arraySet(fm.seamSources, @i, if (@i < fm.baseVertCount) arrayGet(fm.baseSeamSources, @i) else @i);
+        arraySet(fm.isTornRim, @i, 0);
+        i <- @i + 1
+    };
+    fm.activeVertCount <- fm.baseVertCount
+}
+
+def fBuildVertTris(fm: FractureMesh): (MutArray Int, MutArray Int) = {
+    let nV = @(fm.activeVertCount);
+    let counts: MutArray Int = arrayNewZeroed(nV);
+    let t = cell 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        if (a < nV) { arraySet(counts, a, arrayGet(counts, a) + 1) };
+        if (bI < nV) { arraySet(counts, bI, arrayGet(counts, bI) + 1) };
+        if (c < nV) { arraySet(counts, c, arrayGet(counts, c) + 1) };
+        t <- @t + 1
+    };
+    let offs: MutArray Int = arrayNewZeroed(nV + 1);
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < nV) {
+        arraySet(offs, @i, @acc);
+        acc <- @acc + arrayGet(counts, @i);
+        i <- @i + 1
+    };
+    arraySet(offs, nV, @acc);
+    let cursor: MutArray Int = arrayNewZeroed(nV);
+    i <- 0;
+    while (@i < nV) {
+        arraySet(cursor, @i, arrayGet(offs, @i));
+        i <- @i + 1
+    };
+    let list: MutArray Int = arrayNewZeroed(if (@acc > 0) @acc else 1);
+    t <- 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let k = cell 0;
+        while (@k < 3) {
+            let v = i32ToInt(arrayGet(fm.mesh.indices, b + @k));
+            if (v < nV) {
+                let pos = arrayGet(cursor, v);
+                arraySet(list, pos, @t);
+                arraySet(cursor, v, pos + 1)
+            };
+            k <- @k + 1
+        };
+        t <- @t + 1
+    };
+    (offs, list)
+}
+
+def fTriOtherVerts(indices: MutArray Int32, tri: Int, v: Int): (Int, Int) = {
+    let b = tri * 3;
+    let a = i32ToInt(arrayGet(indices, b + 0));
+    let bI = i32ToInt(arrayGet(indices, b + 1));
+    let c = i32ToInt(arrayGet(indices, b + 2));
+    if (a == v) (bI, c) else if (bI == v) (c, a) else (a, bI)
+}
+
+/// Topologically split all vertices along an ordered connected vertex path `[v_0, v_1, ..., v_k]`
+/// (`k >= 2`) by partitioning each vertex's incident triangle fan into connected components across
+/// the severed cut edges. Returns the list of `(parentVert, newChildVert)` pairs allocated.
+pub def fractureSplitCutPath(fm: FractureMesh, path: Vec Int): Vec (Int, Int) = {
+    let splits: Vec (Int, Int) = vecNew();
+    let pLen = vecLen(path);
+    if (pLen < 2) splits else {
+        let cutEdges: Map Int Int = mapWithCapacity(pLen * 4);
+        let ei = cell 0;
+        while (@ei + 1 < pLen) {
+            let u = vecGetOr(path, @ei, 0);
+            let w = vecGetOr(path, @ei + 1, 0);
+            if (u != w) {
+                let _ = mapInsert(cutEdges, fEdgeKey(fm.capVerts, u, w), 1);
+                ()
+            };
+            ei <- @ei + 1
+        };
+
+        // Process each vertex along the cut path sequentially; rebuilding CSR only for touched vertices
+        // is unnecessary because each split updates only triangles incident to `v`.
+        let pi = cell 0;
+        while (@pi < pLen) {
+            let v = vecGetOr(path, @pi, 0);
+            // Collect current triangles incident to `v`
+            let incTris: Vec Int = vecNew();
+            let t = cell 0;
+            while (@t < fm.triCount) {
+                let b = @t * 3;
+                let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+                let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+                let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+                if (a == v || bI == v || c == v) { vecPush(incTris, @t) };
+                t <- @t + 1
+            };
+            let m = vecLen(incTris);
+            if (m >= 2) {
+                let comp: MutArray Int = arrayNew(m, -1);
+                let queue: MutArray Int = arrayNewZeroed(m);
+                let numComp = cell 0;
+                let seed = cell 0;
+                while (@seed < m) {
+                    if (arrayGet(comp, @seed) < 0) {
+                        let cid = @numComp;
+                        numComp <- cid + 1;
+                        arraySet(comp, @seed, cid);
+                        arraySet(queue, 0, @seed);
+                        let qh = cell 0;
+                        let qt = cell 1;
+                        while (@qh < @qt) {
+                            let cur = arrayGet(queue, @qh);
+                            qh <- @qh + 1;
+                            let tCur = vecGetOr(incTris, cur, 0);
+                            let (o1, o2) = fTriOtherVerts(fm.mesh.indices, tCur, v);
+                            let e1Cut = match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o1)) { Some(_) -> true, None -> false };
+                            let e2Cut = match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o2)) { Some(_) -> true, None -> false };
+                            let j = cell 0;
+                            while (@j < m) {
+                                if (arrayGet(comp, @j) < 0) {
+                                    let tNbr = vecGetOr(incTris, @j, 0);
+                                    let (n1, n2) = fTriOtherVerts(fm.mesh.indices, tNbr, v);
+                                    let share1 = !e1Cut && (n1 == o1 || n2 == o1);
+                                    let share2 = !e2Cut && (n1 == o2 || n2 == o2);
+                                    if (share1 || share2) {
+                                        arraySet(comp, @j, cid);
+                                        arraySet(queue, @qt, @j);
+                                        qt <- @qt + 1
+                                    }
+                                };
+                                j <- @j + 1
+                            }
+                        }
+                    };
+                    seed <- @seed + 1
+                };
+
+                if (@numComp >= 2) {
+                    arraySet(fm.isTornRim, v, 1);
+                    // Detach UV seam link on split vertex so left/right lips stay independent
+                    arraySet(fm.seamSources, v, v);
+                    let cid = cell 1;
+                    while (@cid < @numComp && @(fm.activeVertCount) < fm.capVerts) {
+                        let vNew = @(fm.activeVertCount);
+                        fm.activeVertCount <- vNew + 1;
+                        fCopyVert(fm.mesh.verts, v, vNew);
+                        arraySet(fm.originVert, vNew, arrayGet(fm.originVert, v));
+                        arraySet(fm.seamSources, vNew, vNew);
+                        arraySet(fm.isTornRim, vNew, 1);
+                        if (@pi + 1 < pLen) {
+                            let vNext = vecGetOr(path, @pi + 1, 0);
+                            let _ = mapInsert(cutEdges, fEdgeKey(fm.capVerts, vNew, vNext), 1);
+                            ()
+                        };
+                        let j = cell 0;
+                        while (@j < m) {
+                            if (arrayGet(comp, @j) == @cid) {
+                                let triIdx = vecGetOr(incTris, @j, 0);
+                                let b = triIdx * 3;
+                                let k = cell 0;
+                                while (@k < 3) {
+                                    if (i32ToInt(arrayGet(fm.mesh.indices, b + @k)) == v) {
+                                        arraySet(fm.mesh.indices, b + @k, intToI32(vNew))
+                                    };
+                                    k <- @k + 1
+                                }
+                            };
+                            j <- @j + 1
+                        };
+                        vecPush(splits, (v, vNew));
+                        cid <- @cid + 1
+                    }
+                }
+            };
+            pi <- @pi + 1
+        };
+        splits
+    }
+}
+
+/// Find the nearest active vertex in `fm` to world point `p` satisfying `filterFn(v)`.
+pub def fractureNearestVert(fm: FractureMesh, p: Vec3, filterFn: (Int) -> Bool): Int = {
+    let nV = @(fm.activeVertCount);
+    let bestV = cell -1;
+    let bestD2 = cell 1.0e30;
+    let i = cell 0;
+    while (@i < nV) {
+        if (filterFn(@i)) {
+            let vp = meshVertPos(fm.mesh, @i);
+            let d2 = len3Sq(vp - p);
+            if (d2 < @bestD2) {
+                bestD2 <- d2;
+                bestV <- @i
+            }
+        };
+        i <- @i + 1
+    };
+    @bestV
+}
+
+/// Greedily walk up to `steps` connected edges along the current split mesh starting at `startV`,
+/// choosing the edge most aligned with `dir` and satisfying `filterFn(nextV)`.
+pub def fractureWalkEdgePath(
+    fm: FractureMesh, startV: Int, dir: Vec3, steps: Int, filterFn: (Int) -> Bool
+): Vec Int = {
+    let path: Vec Int = vecNew();
+    if (startV < 0 || startV >= @(fm.activeVertCount)) path else {
+        let (offs, tris) = fBuildVertTris(fm);
+        let dNorm = normalize3(dir);
+        let visited: Map Int Int = mapWithCapacity(steps * 4 + 8);
+        vecPush(path, startV);
+        let _ = mapInsert(visited, startV, 1);
+        let cur = cell startV;
+        let step = cell 0;
+        while (@step < steps) {
+            let v = @cur;
+            let pCur = meshVertPos(fm.mesh, v);
+            let s0 = arrayGet(offs, v);
+            let s1 = arrayGet(offs, v + 1);
+            let bestNbr = cell -1;
+            let bestScore = cell 0.35;
+            let ti = cell s0;
+            while (@ti < s1) {
+                let (n1, n2) = fTriOtherVerts(fm.mesh.indices, arrayGet(tris, @ti), v);
+                let checkNbr = (cand: Int) -> {
+                    let already = match mapGet(visited, cand) { Some(_) -> true, None -> false };
+                    if (!already && filterFn(cand)) {
+                        let e = meshVertPos(fm.mesh, cand) - pCur;
+                        let el = len3(e);
+                        if (el > 1.0e-5) {
+                            let align = dot3(e, dNorm) / el;
+                            if (align > @bestScore) {
+                                bestScore <- align;
+                                bestNbr <- cand
+                            }
+                        }
+                    }
+                };
+                checkNbr(n1);
+                checkNbr(n2);
+                ti <- @ti + 1
+            };
+            if (@bestNbr < 0) {
+                step <- steps
+            } else {
+                vecPush(path, @bestNbr);
+                let _ = mapInsert(visited, @bestNbr, 1);
+                cur <- @bestNbr;
+                step <- @step + 1
+            }
+        };
+        path
+    }
+}
+
+/// Shortest edge path from `startV` to `endV` on the current split mesh (bounded BFS up to `maxHops`).
+pub def fractureShortestPath(fm: FractureMesh, startV: Int, endV: Int, maxHops: Int): Vec Int = {
+    let out: Vec Int = vecNew();
+    let nV = @(fm.activeVertCount);
+    if (startV < 0 || endV < 0 || startV >= nV || endV >= nV || startV == endV) out else {
+        let (offs, tris) = fBuildVertTris(fm);
+        let parent: MutArray Int = arrayNew(nV, -1);
+        let depth: MutArray Int = arrayNew(nV, -1);
+        let queue: MutArray Int = arrayNewZeroed(nV);
+        arraySet(parent, startV, startV);
+        arraySet(depth, startV, 0);
+        arraySet(queue, 0, startV);
+        let qh = cell 0;
+        let qt = cell 1;
+        let found = cell false;
+        while (@qh < @qt && !@found) {
+            let v = arrayGet(queue, @qh);
+            qh <- @qh + 1;
+            let dv = arrayGet(depth, v);
+            if (dv < maxHops) {
+                let s0 = arrayGet(offs, v);
+                let s1 = arrayGet(offs, v + 1);
+                let ti = cell s0;
+                while (@ti < s1 && !@found) {
+                    let (n1, n2) = fTriOtherVerts(fm.mesh.indices, arrayGet(tris, @ti), v);
+                    let visit = (cand: Int) -> {
+                        if (arrayGet(parent, cand) < 0) {
+                            arraySet(parent, cand, v);
+                            arraySet(depth, cand, dv + 1);
+                            arraySet(queue, @qt, cand);
+                            qt <- @qt + 1;
+                            if (cand == endV) { found <- true }
+                        }
+                    };
+                    visit(n1);
+                    if (!@found) visit(n2);
+                    ti <- @ti + 1
+                }
+            }
+        };
+        if (@found) {
+            let rev: Vec Int = vecNew();
+            let cur = cell endV;
+            while (@cur != startV) {
+                vecPush(rev, @cur);
+                cur <- arrayGet(parent, @cur)
+            };
+            vecPush(rev, startV);
+            let k = cell (vecLen(rev) - 1);
+            while (@k >= 0) {
+                vecPush(out, vecGetOr(rev, @k, startV));
+                k <- @k - 1
+            }
+        };
+        out
+    }
+}
+
+/// Compute Cauchy free-boundary traction `t = sigma_0 * n_in` along all topological tear rim edges,
+/// smooth `rimOut` (1.0 on torn rim, 0.30 on 1-ring intact neighbors), and return active crack-tip
+/// hinge vertices (where `isTornRim == 0` meets a torn boundary edge).
+pub def fractureComputeBoundary(
+    fm: FractureMesh,
+    hoopTension: Float,
+    vertTension: Float,
+    rimOut: MutArray Float32,
+    forceOut: MutArray Float32
+): Vec Int = {
+    let nV = @(fm.activeVertCount);
+    let i = cell 0;
+    while (@i < fm.capVerts) {
+        arraySet(rimOut, @i, floatToF32(0.0));
+        arraySet(forceOut, @i * 3 + 0, floatToF32(0.0));
+        arraySet(forceOut, @i * 3 + 1, floatToF32(0.0));
+        arraySet(forceOut, @i * 3 + 2, floatToF32(0.0));
+        i <- @i + 1
+    };
+
+    // Count incident triangles per undirected edge (respecting welded UV seamSources!)
+    let edgeCount: Map Int Int = mapWithCapacity(fm.triCount * 4);
+    let t = cell 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let a = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 0)));
+        let bI = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 1)));
+        let c = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 2)));
+        let inc = (u: Int, w: Int) -> {
+            let key = fEdgeKey(fm.capVerts, u, w);
+            let prev = match mapGet(edgeCount, key) { Some(n) -> n, None -> 0 };
+            let _ = mapInsert(edgeCount, key, prev + 1);
+            ()
+        };
+        inc(a, bI); inc(bI, c); inc(c, a);
+        t <- @t + 1
+    };
+
+    let crackTips: Vec Int = vecNew();
+    let tipSeen: Map Int Int = mapWithCapacity(64);
+    let rimMark: MutArray Int = arrayNewZeroed(nV);
+
+    let addEdgeTraction = (a: Int, b: Int, c: Int) -> {
+        let ca = arrayGet(fm.seamSources, a);
+        let cb = arrayGet(fm.seamSources, b);
+        let cnt = match mapGet(edgeCount, fEdgeKey(fm.capVerts, ca, cb)) { Some(n) -> n, None -> 0 };
+        let rimA = arrayGet(fm.isTornRim, a) > 0;
+        let rimB = arrayGet(fm.isTornRim, b) > 0;
+        if (cnt == 1 && (rimA || rimB)) {
+            let pA = meshVertPos(fm.mesh, a);
+            let pB = meshVertPos(fm.mesh, b);
+            let pC = meshVertPos(fm.mesh, c);
+            let e = pB - pA;
+            let eLen = len3(e);
+            if (eLen > 1.0e-5) {
+                let eDir = (1.0 / eLen) * e;
+                let toC = pC - pA;
+                let inRaw = toC - dot3(toC, eDir) * eDir;
+                let inLen = len3(inRaw);
+                if (inLen > 1.0e-5) {
+                    let nIn = (1.0 / inLen) * inRaw;
+                    // Decompose inward boundary normal into circumferential hoop tangent uHat & vertical vHat
+                    let nSurf = normalize3(cross3(e, toC));
+                    let uRaw = cross3(vec3(0.0, 1.0, 0.0), nSurf);
+                    let uLen = len3(uRaw);
+                    let uHat = if (uLen > 1.0e-4) (1.0 / uLen) * uRaw else vec3(1.0, 0.0, 0.0);
+                    let vHat = normalize3(cross3(nSurf, uHat));
+                    let fVec = (0.5 * eLen) * (
+                        (hoopTension * dot3(nIn, uHat)) * uHat
+                        + (vertTension * dot3(nIn, vHat)) * vHat
+                    );
+                    let addF = (idx: Int) -> {
+                        arraySet(forceOut, idx * 3 + 0, floatToF32(f32ToFloat(arrayGet(forceOut, idx * 3 + 0)) + fVec.x));
+                        arraySet(forceOut, idx * 3 + 1, floatToF32(f32ToFloat(arrayGet(forceOut, idx * 3 + 1)) + fVec.y));
+                        arraySet(forceOut, idx * 3 + 2, floatToF32(f32ToFloat(arrayGet(forceOut, idx * 3 + 2)) + fVec.z));
+                        arraySet(rimMark, idx, 1)
+                    };
+                    if (rimA) addF(a);
+                    if (rimB) addF(b);
+                    if (rimA && !rimB) {
+                        match mapGet(tipSeen, b) {
+                            Some(_) -> (),
+                            None -> { let _ = mapInsert(tipSeen, b, 1); vecPush(crackTips, b) },
+                        }
+                    };
+                    if (rimB && !rimA) {
+                        match mapGet(tipSeen, a) {
+                            Some(_) -> (),
+                            None -> { let _ = mapInsert(tipSeen, a, 1); vecPush(crackTips, a) },
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    t <- 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        addEdgeTraction(a, bI, c);
+        addEdgeTraction(bI, c, a);
+        addEdgeTraction(c, a, bI);
+        t <- @t + 1
+    };
+
+    // Smooth rim cuff attribute: 1.0 on torn boundary vertices, 0.30 on 1-ring intact neighbors
+    i <- 0;
+    while (@i < nV) {
+        if (arrayGet(rimMark, @i) > 0) { arraySet(rimOut, @i, floatToF32(1.0)) };
+        i <- @i + 1
+    };
+    t <- 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        if (arrayGet(rimMark, a) > 0 || arrayGet(rimMark, bI) > 0 || arrayGet(rimMark, c) > 0) {
+            if (arrayGet(rimMark, a) == 0)  { arraySet(rimOut, a,  floatToF32(0.30)) };
+            if (arrayGet(rimMark, bI) == 0) { arraySet(rimOut, bI, floatToF32(0.30)) };
+            if (arrayGet(rimMark, c) == 0)  { arraySet(rimOut, c,  floatToF32(0.30)) }
+        };
+        t <- @t + 1
+    };
+    crackTips
+}
+
+/// Build the 4-neighbor `(iL, iR, iU, iD)` table strictly from the current split triangle edges
+/// (zero edges cross any topological cut; missing sides on a tear boundary fall back to self).
+pub def fractureBuildSplitNeighbors(fm: FractureMesh): MutArray Int32 = {
+    let nV = @(fm.activeVertCount);
+    let nbrs: MutArray Int32 = arrayNewZeroed(fm.capVerts * 4);
+    let bestScore: MutArray Float = arrayNew(fm.capVerts * 4, 1.0e30);
+    let i = cell 0;
+    while (@i < fm.capVerts) {
+        let b = @i * 4;
+        arraySet(nbrs, b + 0, intToI32(@i));
+        arraySet(nbrs, b + 1, intToI32(@i));
+        arraySet(nbrs, b + 2, intToI32(@i));
+        arraySet(nbrs, b + 3, intToI32(@i));
+        i <- @i + 1
+    };
+
+    let consider = (v: Int, nbr: Int) -> {
+        if (v < nV && nbr < nV && v != nbr) {
+            let u0 = f32ToFloat(arrayGet(fm.mesh.verts, v * 12 + 6));
+            let v0 = f32ToFloat(arrayGet(fm.mesh.verts, v * 12 + 7));
+            let u1 = f32ToFloat(arrayGet(fm.mesh.verts, nbr * 12 + 6));
+            let v1 = f32ToFloat(arrayGet(fm.mesh.verts, nbr * 12 + 7));
+            let du0 = u1 - u0;
+            let du = if (du0 > 0.5) du0 - 1.0 else if (du0 < -0.5) du0 + 1.0 else du0;
+            let dv = v1 - v0;
+            let au = if (du < 0.0) -du else du;
+            let av = if (dv < 0.0) -dv else dv;
+            let slot = if (au >= av) (if (du < 0.0) 0 else 1) else (if (dv < 0.0) 2 else 3);
+            let perp = if (au >= av) av else au;
+            let main = if (au >= av) au else av;
+            let score = main + perp * 2.2;
+            let idx = v * 4 + slot;
+            if (score < arrayGet(bestScore, idx)) {
+                arraySet(bestScore, idx, score);
+                arraySet(nbrs, idx, intToI32(nbr))
+            }
+        }
+    };
+
+    let t = cell 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        consider(a, bI); consider(bI, a);
+        consider(bI, c); consider(c, bI);
+        consider(c, a);  consider(a, c);
+        t <- @t + 1
+    };
+    nbrs
+}
+
+/// Bounded geodesic Dijkstra on the current split mesh from `seedVert` up to `radius`.
+/// Writes smooth `exp(-(d / sigma)^2)` weights into `outWeights` strictly along intact edges
+/// (mathematically impossible to cross a topological tear!) and returns touched vertex indices.
+pub def fractureGeodesicWeights(
+    fm: FractureMesh, seedVert: Int, radius: Float, sigma: Float, outWeights: MutArray Float32
+): Vec Int = {
+    let touched: Vec Int = vecNew();
+    let nV = @(fm.activeVertCount);
+    if (seedVert < 0 || seedVert >= nV) touched else {
+        let (offs, tris) = fBuildVertTris(fm);
+        let dist: Map Int Float = mapWithCapacity(64);
+        let frontier: Vec Int = vecNew();
+        let _ = mapInsert(dist, seedVert, 0.0);
+        vecPush(frontier, seedVert);
+        let done: Map Int Int = mapWithCapacity(64);
+
+        let keepGoing = cell true;
+        while (@keepGoing) {
+            // Pick unvisited vertex in small frontier (~25 verts) with minimum geodesic distance
+            let bestV = cell -1;
+            let bestD = cell radius;
+            let fi = cell 0;
+            while (@fi < vecLen(frontier)) {
+                let cand = vecGetOr(frontier, @fi, -1);
+                let isDone = match mapGet(done, cand) { Some(_) -> true, None -> false };
+                if (!isDone) {
+                    let dc = match mapGet(dist, cand) { Some(x) -> x, None -> 1.0e30 };
+                    if (dc < @bestD) {
+                        bestD <- dc;
+                        bestV <- cand
+                    }
+                };
+                fi <- @fi + 1
+            };
+            if (@bestV < 0) {
+                keepGoing <- false
+            } else {
+                let v = @bestV;
+                let dv = @bestD;
+                let _ = mapInsert(done, v, 1);
+                let r = dv / sigma;
+                arraySet(outWeights, v, floatToF32(exp(-(r * r))));
+                vecPush(touched, v);
+                let pV = meshVertPos(fm.mesh, v);
+                let s0 = arrayGet(offs, v);
+                let s1 = arrayGet(offs, v + 1);
+                let ti = cell s0;
+                while (@ti < s1) {
+                    let (n1, n2) = fTriOtherVerts(fm.mesh.indices, arrayGet(tris, @ti), v);
+                    let relax = (u: Int) -> {
+                        let nd = dv + len3(meshVertPos(fm.mesh, u) - pV);
+                        if (nd < radius) {
+                            let prev = match mapGet(dist, u) { Some(x) -> x, None -> 1.0e30 };
+                            if (nd < prev) {
+                                let _ = mapInsert(dist, u, nd);
+                                if (prev > 1.0e20) { vecPush(frontier, u) }
+                            }
+                        }
+                    };
+                    relax(n1);
+                    relax(n2);
+                    ti <- @ti + 1
+                }
+            }
+        };
+        touched
     }
 }

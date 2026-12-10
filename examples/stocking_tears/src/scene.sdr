@@ -30,7 +30,7 @@ use three.gpu.{
     FilterLinear, WrapRepeat, SamplerDesc,
     BlendAlpha, CullNone, CullBack, CullFront,
     gpuUploadMesh, gpuCreateSamplerDesc, gpuCreateRenderPipeline,
-    gpuCreateBufferF32, gpuCreateBufferI32, bufStorage,
+    gpuCreateBufferF32, gpuCreateBufferI32, bufStorage, bufCopyDst,
     gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange
 }
 use three.texture.gpuUploadTexImage
@@ -49,8 +49,10 @@ use cloth.{
     clothPinchNone, skirtClothCreate, skirtClothStep, skirtClothReset
 }
 use stocking.{
-    StockingSim, StockingPullParams, StockingSnapArgs, tearW, tearH,
-    stockingSimCreate, stockingSeedTears, stockingSnapTear, stockingStepPoseMorph, stockingStepCloth
+    StockingSim, StockingPullParams, tearW, tearH,
+    stockingSimCreate, stockingSeedTears, stockingSetPinch, stockingClearPinch,
+    stockingSnapRip, stockingCutSwipe, stockingSyncPoseCpu,
+    stockingStepPoseMorph, stockingStepCloth
 }
 use shaders.{skinShader, stockingShader, skirtShader, floorShader, waistCapShader, gizmoShader}
 
@@ -231,8 +233,12 @@ data DemoState {
     collidersReady: Cell Bool,
     pendingTearSeed: Cell TearSeed,
     lastRipPull: Cell Float,
-    lastCutUv: Cell Vec2,
-    hasCutStart: Cell Bool,
+    grabSeedVert: Cell Int,
+    lastCutVert: Cell Int,
+    pinchDirty: Cell Bool,
+    pinchNeedClear: Cell Bool,
+    pendingCutTarget: Cell (Option (Vec3, Int)),
+    pendingPoseSync: Cell Int,
 
     // BVH-accelerated picking meshes
     rayProxyMesh: MeshData,
@@ -437,8 +443,8 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let skinMesh = gpuUploadMesh(host, model.skin, true);
     let stockingMesh = gpuUploadMesh(host, model.nylon, true);
     let studioMesh = gpuUploadMesh(host, studio.atlas.mesh, true);
-    let restBuf = gpuCreateBufferF32(host, model.nylon.verts, bufStorage());
-    let nbrsBuf = gpuCreateBufferI32(host, model.nylonNeighbors, bufStorage());
+    let restBuf = gpuCreateBufferF32(host, model.nylon.verts, bufStorage() | bufCopyDst());
+    let nbrsBuf = gpuCreateBufferI32(host, model.nylonNeighbors, bufStorage() | bufCopyDst());
     let studioRestBuf = gpuCreateBufferF32(host, studio.atlas.mesh.verts, bufStorage());
     let contacts = gpuCreateBufferI32(host, model.skinContacts, bufStorage());
     let poseCount = modelPoseCount();
@@ -491,8 +497,8 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
 
     let stockingSim = stockingSimCreate(
         host, stockingMesh.vertexCount, poseCount,
-        model.nylon, model.nylonSeamSources,
-        skinMesh.vertexBuf, restBuf, stockingMesh.vertexBuf, nbrsBuf,
+        model.nylonBase, model.nylonBaseSeamSources, model.nylonPoses,
+        skinMesh.vertexBuf, restBuf, stockingMesh, nbrsBuf,
         poseSkinBuf, poseStockBuf,
         skirtCloth.hemProfileBuf, skirtCloth.skirtBoundBuf
     );
@@ -500,7 +506,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     // Single-Source-of-Truth BindSpecs -> WGSL Headers & WebGPU BindGroups
     let skinSpecs = [
         BindUniform(0, "u", "FrameUniforms", uBuf),
-        BindStorageRead(1, "tearBuf", "array<f32>", stockingSim.tearBuf),
+        BindStorageRead(1, "rimBuf", "array<f32>", stockingSim.rimBuf),
         BindStorageRead(2, "liftBuf", "array<f32>", stockingSim.liftBuf),
         BindStorageRead(3, "hemBuf", "array<f32>", skirtCloth.hemProfileBuf),
         BindTexture2D(4, "skinTex", skinTex),
@@ -512,11 +518,12 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
 
     let stockSpecs = [
         BindUniform(0, "u", "FrameUniforms", uBuf),
-        BindStorageRead(1, "tearBuf", "array<f32>", stockingSim.tearBuf),
+        BindStorageRead(1, "runBuf", "array<f32>", stockingSim.runBuf),
         BindStorageRead(2, "liftBuf", "array<f32>", stockingSim.liftBuf),
         BindStorageRead(3, "hemBuf", "array<f32>", skirtCloth.hemProfileBuf),
         BindTexture2D(4, "knitTex", knitTex),
         BindSampler2D(5, "texSampler", texSampler),
+        BindStorageRead(6, "rimBuf", "array<f32>", stockingSim.rimBuf),
     ];
     let stockBase = RenderPipelineDesc {
         ..renderPipelineIr("stocking_sheer", stockingShader(initFrame)),
@@ -592,8 +599,12 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         collidersReady: cell false,
         pendingTearSeed: cell SeedStarter,
         lastRipPull: cell 0.0,
-        lastCutUv: cell vec2(0.0, 0.0),
-        hasCutStart: cell false,
+        grabSeedVert: cell -1,
+        lastCutVert: cell -1,
+        pinchDirty: cell false,
+        pinchNeedClear: cell false,
+        pendingCutTarget: cell None,
+        pendingPoseSync: cell -1,
         rayProxyMesh: model.nylonProxy,
         rayProxyBvh: cell bvhBuild(model.nylonProxy),
         skirtProxyMesh: studio.skirtProxy,
@@ -645,6 +656,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let morphing = @(st.poseBlend) < 1.0;
         let nextB = if (morphing) clampF(@(st.poseBlend) + clampedDt * 3.2, 0.0, 1.0) else 1.0;
         st.poseBlend <- nextB;
+        if (morphing && nextB >= 1.0) { st.pendingPoseSync <- @(st.poseTo) };
         let easeT = nextB * nextB * (3.0 - 2.0 * nextB);
 
         let pFrom = @(st.poseFrom);
@@ -710,45 +722,23 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         };
 
         let pullParams = StockingPullParams {
-            active: stockActive,
+            active: stockActive && @(st.dragMode) == ModePull,
             grabWorld: grabWorld,
             delta: stockDelta,
-            grabUv: grabUv,
             grabLeg: grabLeg,
-            pullMag: pullMag,
-            cutMode: @(st.dragMode) == ModeCut,
             dt: clampedDt,
         };
 
-        // Discrete brittle snap-rip event detection (ZERO continuous per-frame acid erosion!):
-        //   - ModeCut: snaps a razor-narrow slit ONLY when the cursor actually moves >= 0.008 UV
-        //   - ModePull: snaps ONLY when increasing pull crosses discrete breaking steps (5.6, 6.9, 8.2 cm)
-        let snapEvent: Option StockingSnapArgs = if (stockActive && !clay && !morphing) {
-            if (@(st.dragMode) == ModeCut) {
-                let prevUv = @(st.lastCutUv);
-                let du0 = grabUv.x - prevUv.x;
-                let du = if (du0 > 0.5) du0 - 1.0 else if (du0 < -0.5) du0 + 1.0 else du0;
-                let dv = grabUv.y - prevUv.y;
-                let moved = !@(st.hasCutStart) || (du * du + dv * dv) >= (0.008 * 0.008);
-                if (moved) {
-                    st.lastCutUv <- grabUv;
-                    st.hasCutStart <- true;
-                    Some(StockingSnapArgs { grabUv: grabUv, grabLeg: grabLeg, isCut: true, allowNew: true })
-                } else None
-            } else {
-                let prevPull = @(st.lastRipPull);
-                let nextThresh = if (prevPull < 0.01) 0.056 else prevPull + 0.013;
-                if (pullMag >= nextThresh) {
-                    st.lastRipPull <- pullMag;
-                    Some(StockingSnapArgs {
-                        grabUv: grabUv,
-                        grabLeg: grabLeg,
-                        isCut: false,
-                        allowNew: pullMag >= 0.068,
-                    })
-                } else None
-            }
-        } else None;
+        // Discrete 1-frame brittle topological snap-rip trigger (ZERO continuous UV erosion!)
+        let doSnapRip = if (stockActive && !clay && !morphing && @(st.dragMode) == ModePull) {
+            let prevPull = @(st.lastRipPull);
+            let nextThresh = if (prevPull < 0.01) 0.056 else prevPull + 0.014;
+            if (pullMag >= nextThresh) {
+                st.lastRipPull <- pullMag;
+                true
+            } else false
+        } else false;
+        let allowNewRip = pullMag >= 0.068;
 
         // Pre-settle skirt into dead-still gravity equilibrium on first paint.
         if (!@(st.skirtInited)) {
@@ -783,8 +773,26 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             };
             match @(st.pendingTearSeed) {
                 SeedNone    -> (),
-                SeedStarter -> { stockingSeedTears(host, st.stockingSim, false); st.pendingTearSeed <- SeedNone },
-                SeedRich    -> { stockingSeedTears(host, st.stockingSim, true);  st.pendingTearSeed <- SeedNone },
+                SeedStarter -> {
+                    stockingSeedTears(host, st.stockingSim, false, @(st.poseTo));
+                    st.pendingTearSeed <- SeedNone;
+                    st.stockingIdleTime <- 0.0
+                },
+                SeedRich    -> {
+                    stockingSeedTears(host, st.stockingSim, true, @(st.poseTo));
+                    st.pendingTearSeed <- SeedNone;
+                    st.stockingIdleTime <- 0.0
+                },
+            };
+
+            if (@(st.pinchNeedClear)) {
+                stockingClearPinch(host, st.stockingSim);
+                st.pinchNeedClear <- false
+            };
+            if (@(st.pinchDirty) && stockActive && @(st.dragMode) == ModePull) {
+                let sv = stockingSetPinch(host, st.stockingSim, grabWorld, grabLeg);
+                st.grabSeedVert <- sv;
+                st.pinchDirty <- false
             };
 
             if (clay) {
@@ -795,12 +803,31 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 
             if (morphing) {
                 stockingStepPoseMorph(host, st.stockingSim, pFrom, pTo, easeT)
-            } else if (!clay && !stockingSleeping) {
-                match snapEvent {
-                    None     -> (),
-                    Some(ev) -> stockingSnapTear(host, st.stockingSim, ev),
+            } else {
+                let ps = @(st.pendingPoseSync);
+                if (ps >= 0) {
+                    stockingSyncPoseCpu(host, st.stockingSim, ps);
+                    st.pendingPoseSync <- -1;
+                    st.stockingIdleTime <- 0.0
                 };
-                stockingStepCloth(host, st.stockingSim, pullParams)
+                if (!clay) {
+                    match @(st.pendingCutTarget) {
+                        None -> (),
+                        Some((pt, cLeg)) -> {
+                            st.pendingCutTarget <- None;
+                            let nextV = stockingCutSwipe(host, st.stockingSim, @(st.lastCutVert), pt, cLeg);
+                            st.lastCutVert <- nextV;
+                            st.stockingIdleTime <- 0.0
+                        },
+                    };
+                    if (doSnapRip) {
+                        stockingSnapRip(host, st.stockingSim, grabWorld, grabLeg, @(st.grabSeedVert), allowNewRip);
+                        st.stockingIdleTime <- 0.0
+                    };
+                    if (!stockingSleeping || @(st.stockingIdleTime) < 2.50) {
+                        stockingStepCloth(host, st.stockingSim, pullParams)
+                    }
+                }
             };
 
             let bg = if (clay) bgClayColor() else bgStudioColor();
@@ -836,7 +863,9 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
     Some(st) -> {
         st.lastPointer <- vec2(px, py);
         st.lastRipPull <- 0.0;
-        st.hasCutStart <- false;
+        st.grabSeedVert <- -1;
+        st.lastCutVert <- -1;
+        st.pendingCutTarget <- None;
         if (button == 2 || (button == 0 && @(st.appearance) == Clay)) {
             st.grab <- GrabOrbit
         } else if (button == 0) {
@@ -847,25 +876,34 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
             ]) {
                 Some((PickSkirt, sh)) if (sh.uv.y < 0.80) ->
                     GrabSkirt { world: sh.point, target: sh.point + 0.012 * sh.normal, pinned: false },
-                Some((PickLeg, lh)) ->
+                Some((PickLeg, lh)) -> {
+                    let legId = hitLegId(st, lh.triIndex);
+                    if (@(st.dragMode) == ModeCut) { st.pendingCutTarget <- Some((lh.point, legId)) }
+                    else { st.pinchDirty <- true };
                     GrabStocking {
-                        leg: hitLegId(st, lh.triIndex),
+                        leg: legId,
                         world: lh.point,
                         normal: normalize3(lh.normal),
                         uv: lh.uv,
                         target: lh.point + 0.014 * lh.normal,
                         pinned: false,
-                    },
+                    }
+                },
                 Some((PickSkirt, _)) -> match pickNearest(ray, [
                     PickCandidate { tag: PickLeg, mesh: st.rayProxyMesh, bvh: Some(@(st.rayProxyBvh)), depthBias: 0.0 },
                 ]) {
-                    Some((_, lh)) -> GrabStocking {
-                        leg: hitLegId(st, lh.triIndex),
-                        world: lh.point,
-                        normal: normalize3(lh.normal),
-                        uv: lh.uv,
-                        target: lh.point + 0.014 * lh.normal,
-                        pinned: false,
+                    Some((_, lh)) -> {
+                        let legId = hitLegId(st, lh.triIndex);
+                        if (@(st.dragMode) == ModeCut) { st.pendingCutTarget <- Some((lh.point, legId)) }
+                        else { st.pinchDirty <- true };
+                        GrabStocking {
+                            leg: legId,
+                            world: lh.point,
+                            normal: normalize3(lh.normal),
+                            uv: lh.uv,
+                            target: lh.point + 0.014 * lh.normal,
+                            pinned: false,
+                        }
                     },
                     None -> GrabOrbit,
                 },
@@ -898,8 +936,10 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
                     ]) {
                         Some((_, lh)) -> {
                             let n = normalize3(lh.normal);
+                            let legId = hitLegId(st, lh.triIndex);
+                            st.pendingCutTarget <- Some((lh.point, legId));
                             st.grab <- GrabStocking {
-                                leg: hitLegId(st, lh.triIndex),
+                                leg: legId,
                                 world: lh.point,
                                 normal: n,
                                 uv: lh.uv,
@@ -924,11 +964,15 @@ def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
     None -> (),
     Some(st) -> {
         st.lastRipPull <- 0.0;
-        st.hasCutStart <- false;
+        st.lastCutVert <- -1;
+        st.pendingCutTarget <- None;
         match @(st.grab) {
             GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> (),
             GrabSkirt { world: _, target: _, pinned: true }                              -> (),
-            _                                                                            -> st.grab <- GrabIdle,
+            _                                                                            -> {
+                st.grab <- GrabIdle;
+                st.pinchNeedClear <- true
+            },
         }
     },
 }
@@ -945,10 +989,14 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
         ActRepairTears    -> if (notClay) { st.pendingTearSeed <- SeedStarter; st.grab <- GrabIdle },
         ActTogglePin      -> if (notClay) {
             st.grab <- match @(st.grab) {
-                GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> GrabIdle,
+                GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> {
+                    st.pinchNeedClear <- true;
+                    GrabIdle
+                },
                 GrabStocking { leg, world, normal, uv, target, pinned: _ } ->
                     GrabStocking { leg: leg, world: world, normal: normal, uv: uv, target: target, pinned: true },
                 _ -> {
+                    st.pinchDirty <- true;
                     // Raycast onto the live outer thigh surface so the pinned peak grabs real intact fabric in every pose!
                     let rk = @(st.rightKnee);
                     let aim = vec3(-rk.x * 0.65, rk.y + 0.085, rk.z);
