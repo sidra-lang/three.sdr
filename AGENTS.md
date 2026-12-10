@@ -13,14 +13,22 @@ For API usage patterns and examples, see [`docs/usage-guide.md`](docs/usage-guid
 | `src/math.sdr` | L0 | `Vec2`/`Vec3`/`Vec4`, column-major `Mat4` (WebGPU `[0, 1]` depth), `Aabb`, `Ray`, analytic intersections, Z3-verified `alignUp`/`clampInt` |
 | `src/camera.sdr` | L1 | Pure-value `OrbitState` + `OrbitLimits`, optical framing helpers (`cameraHalfExtentAt`, `orbitFitDistance`, `orbitFitBox`), `cameraScreenRay` |
 | `src/geometry.sdr` | L1 | 48-byte `MeshData`, `SubMeshRange`/`meshMergeAtlas`, `meshGrid`/`meshParametric`/`meshSolidifyGrid`/`meshSlicePlaneCap`, Loop subdivision & periodic-U seam unwrap, `MeshBvh`, stateless `pickNearest`, `.obj` parser |
-| `src/gpu.sdr` | L0 | `pub opaque data` GPU handles, `VertexLayout` ADT, `std.generic` `WgslStruct`/`Std140Pack` typed `Uniform a`, single-source `BindSpec`, `gpuDrawRange`, `headlessGpuHost()`, `kernel.webgpu` buffer/host interop |
-| `src/shader.sdr` | L1 | WGSL constant emitters (`wgslConstF32`/`I32`/`Vec3`, `wgslJoin`) and opt-in shading chunks |
+| `src/gpu.sdr` | L0 | `pub opaque data` GPU handles, `GpuBackend`, `ShaderSource` (`ShaderIr`/`ShaderWgsl`/`ShaderMsl`), `VertexLayout` ADT, `std.generic` `WgslStruct`/`Std140Pack` typed `Uniform a`, single-source `BindSpec`, `gpuDrawRange`, `headlessGpuHost()`, `kernel.webgpu` buffer/host interop |
+| `src/shader_ir.sdr` | L1 | Pure-Sidra typed render shader eDSL & structured SSA IR (`compileShader`, `ShaderStruct`, Open-Concept `SF`/`S2`/`S3`/`S4`/`SM4`/`SI` ops, lexically-scoped `SVary1..4`, `sSample2D`/`sFwidth`/`sDiscard`, pure shading helpers) |
+| `src/codegen_wgsl.sdr` | L1 | Lowers `ShaderProgram` IR -> WebGPU WGSL (`vs_main` + `fs_main`) |
+| `src/codegen_msl.sdr` | L1 | Lowers `ShaderProgram` IR -> Apple Metal MSL 2.4+ with std140-exact `packed_float3` layout |
+| `src/codegen_spirv.sdr` | L1 | Zero-dependency binary SPIR-V 1.3 emitter for `ShaderProgram` (Vertex/Fragment) and `KernelIR` (Compute) |
+| `src/shader.sdr` | L1 | Raw WGSL escape-hatch constant emitters (`wgslConstF32`/`I32`/`Vec3`, `wgslJoin`) |
 | `src/texture.sdr` | L1 | Seamless periodic procedural textures (`texGenerate`, `tileValueNoise`, `tileFbm`) and pure-Sidra 2×2 mipmap generation (`texDownsample2x`) |
-| `src/compute.sdr` | L1 | Typed `Kernel a`, opaque shift-proof `ParamF`/`ParamI`/`ParamBool`/`ParamVec3`, `MeshVertView`/`meshVertSlice`/`Vec3BufView`, periodic grid samplers, `PosePolarCollider` |
+| `src/compute.sdr` | L1 | Multi-backend typed `Kernel a` (`KernelIR` -> WGSL / MSL / SPIR-V), opaque shift-proof `Param*` handles, `MeshVertView`/`meshVertSlice`/`Vec3BufView`, `PosePolarCollider` |
 | `src/xpbd.sdr` | L1 | Composable staged variational conservative XPBD grid cloth kernels (`GridTopo`, `xpbdFixedSubsteps`, 2-color edges, 3-color dihedral, warp sweep, polar collision, shell sync) |
 | `src/app.sdr` | L1 | `AppCallbacks`, `mountApp`, pure-Sidra multi-touch pinch/orbit pointer router |
-| `src/host.sdr` | Bridge | Thin `extern "three_host_*"` WasmGC host FFI (`webGpuHost()`) |
-| `src/three.sdr` | Umbrella | Public re-exports |
+| `src/host.sdr` | Bridge | Thin `extern "three_host_*"` WasmGC WebGPU host FFI (`webGpuHost()`, opt-in) |
+| `src/host_metal.sdr` | Bridge | Zero-C ARM64 `objc_msgSend` Apple Metal GPU host shared by macOS & iOS (`metalOffscreenHost`, `metalLayerHost`, `metalSavePpm`, opt-in) |
+| `src/host_macos.sdr` | Bridge | Zero-C AppKit `NSWindow` + `CAMetalLayer` 60 FPS runner (`runMacosWindow`, opt-in) |
+| `src/host_ios.sdr` | Bridge | Zero-C UIKit `CAMetalLayer` touch/display adapter (`attachIosMetalLayer`, opt-in) |
+| `src/host_vulkan.sdr` | Bridge | Dynamic `dlOpen` Vulkan 1.1+ GPU host for Linux/Windows/Android consuming binary SPIR-V (`vulkanHost`, opt-in) |
+| `src/three.sdr` | Umbrella | Public pure-Sidra re-exports (never imports `host*` modules) |
 | `host/web/three.js` | Bridge | Minimal WebGPU + DOM browser adapter |
 
 ### Strictly Out of Scope for the Library (Keep in App Code)
@@ -35,14 +43,17 @@ Do **not** add engine bloat or app-specific orchestration into `src/`:
 
 ## 2. Core Architectural Invariants
 
-1. **Zero Host FFI Outside `src/host.sdr`**:
-   - Every module except `src/host.sdr` (`math`, `camera`, `geometry`, `gpu`, `shader`, `texture`, `compute`, `xpbd`, `app`) must stay 100% pure Sidra so `sidra check`, `sidra verify`, and `sidra test` run headlessly on every OS without a browser.
+1. **Zero Host FFI in Core Modules (`src/three.sdr` Umbrella)**:
+   - Every core module (`math`, `camera`, `geometry`, `gpu`, `shader_ir`, `codegen_wgsl`, `codegen_msl`, `codegen_spirv`, `shader`, `texture`, `compute`, `xpbd`, `app`) must stay 100% pure Sidra with zero FFI.
+   - All platform hosts (`host`, `host_metal`, `host_macos`, `host_ios`, `host_vulkan`) are **opt-in modules never imported by `src/three.sdr`**, so `wasm-gc` never sees `objc_msgSend`/`dlOpen`, Linux never links Metal, and `sidra check`/`verify`/`test` run headlessly on every OS.
+   - Multi-platform apps keep shared logic in `src/` (importing zero `three.host*`) and place thin platform entrypoints in `web/main.sdr` and `native/main_macos.sdr`.
 2. **Opaque GPU Resource Handles**:
    - GPU resources (`BufferId`, `TextureId`, `SamplerId`, `RenderPipelineId`, `ComputePipelineId`, `BindGroupId`) are `pub opaque data` in `src/gpu.sdr`. Never expose or pass raw `Int32` IDs across modules.
-3. **Single Source of Truth for Uniforms & Bindings**:
-   - Uniform blocks **must** derive `WgslStruct` and `Std140Pack` via `std.generic` (`gpuUniform`, `gpuWriteUniform`, `wgslStructOf`). Never hand-pack `bytesWriteF32` / `MutArray Float32` std140 buffers or maintain duplicate WGSL struct strings.
-   - Bindings **must** be declared once as `List BindSpec` and fed to both `wgslBindings(group, specs)` and `gpuBindSpecs` / `gpuComputeBindSpecs`. Never hand-number `@binding(N)` separately in WGSL and Sidra.
-   - Shared numeric shader constants should be emitted from Sidra via `three.shader.wgslConstF32`/`I32`/`Vec3` instead of copy-pasted literals.
+3. **Cross-Platform Typed Shader IR First (Single Source of Truth)**:
+   - Write render shaders in `three.shader_ir` (`compileShader`, `ShaderStruct`, `renderPipelineIr`) so one pure-Sidra program typechecks under `sidra check` and compiles identically to WGSL (WebGPU), MSL (Apple Metal with std140-exact `packed_float3`), and binary SPIR-V 1.3 (Vulkan).
+   - Keep `ShaderWgsl`/`ShaderMsl` strictly as opt-in raw escape hatches.
+   - Uniform blocks **must** derive `ShaderStruct`, `WgslStruct`, and `Std140Pack` via `std.generic` (`gpuUniform`, `gpuWriteUniform`). Never hand-pack std140 buffers.
+   - Bindings must match `List BindSpec` (`gpuBindSpecs` / `gpuComputeBindSpecs`) — and MSL/Metal maps vertex buffer to `buffer(0)` and uniform/storage binding `b` to `buffer(b + 1)`.
 4. **Typed, Shift-Proof Compute Kernels (`three.compute`)**:
    - Define compute kernels with `compileKernel` / `compileKernelUnit` returning typed `Kernel a`, and declare dynamic uniforms with `kParamF`/`kParamI`/`kParamBool`/`kParamVec3`. Never hardcode raw scalar slot offsets (`paramSlot` indices break whenever a leading constant is inserted).
    - Compute-to-render interop goes through shared opaque handles (`gpuBufferAsWgBuf`, `gpuAsKernelHost`) with zero CPU readback.

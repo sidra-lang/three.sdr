@@ -1,7 +1,10 @@
-.PHONY: check test showcase shader_lab site serve serve-site
+.PHONY: check verify test showcase shader_lab shader_lab-metal stocking-metal site serve serve-site
 
 check:
 	MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
+
+verify:
+	MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
 
 test:
 	MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
@@ -12,6 +15,12 @@ showcase:
 
 shader_lab:
 	cd examples/shader_lab && sidra build --target wasm-gc -o build/web/shader_lab.wasm
+
+shader_lab-metal:
+	cd examples/shader_lab/native && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target native -o ../build/shader_lab_metal
+
+stocking-metal:
+	cd examples/stocking_tears/native && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target native -o ../build/stocking_tears_metal
 
 site: showcase shader_lab
 	rm -rf dist

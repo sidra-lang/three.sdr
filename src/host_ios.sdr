@@ -1,0 +1,83 @@
+// Zero-C Pure-Sidra iOS UIKit / CAMetalLayer Adapter (`three.host_ios`).
+//
+// Shares 100% of the Metal GPU backend (`three.host_metal`) with macOS and forwards
+// UIKit multi-touch + CADisplayLink events into `three.app.dispatch*` (reusing the
+// exact same pure-Sidra two-finger pinch & orbit router as WebGPU).
+//
+// Not imported by `three` umbrella so WebGPU/macOS/Linux/Windows builds never touch iOS exports.
+
+use std.option.{Option, Some, None}
+use three.gpu.GpuHost
+use three.app.{
+    AppCallbacks, mountApp,
+    dispatchInit, dispatchResize, dispatchStep,
+    dispatchPointerDown, dispatchPointerMove, dispatchPointerUp,
+    dispatchAction
+}
+use three.host_metal.{MetalState, metalLayerHost, metalResize}
+
+pub extern data IosCgSize { w: Float, h: Float }
+
+extern "sel_registerName" def c_sel(name: String): Ptr
+extern "objc_msgSend" def msg1_v_f64(obj: Ptr, sel: Ptr, a: Float): Void
+extern "objc_msgSend" def msg1_v_sz(obj: Ptr, sel: Ptr, sz: IosCgSize): Void
+
+def gIosMetal: Cell (Option MetalState) = cell None
+def gIosLayer: Cell (Option Ptr) = cell None
+
+/// Attach a `three.sdr` app to a UIKit `CAMetalLayer` (e.g., from a `UIView` whose `+layerClass` is `CAMetalLayer`).
+pub def attachIosMetalLayer(
+    caMetalLayer: Ptr,
+    cssWidth: Float,
+    cssHeight: Float,
+    contentScale: Float,
+    makeApp: (GpuHost) -> AppCallbacks
+): Bool = {
+    let sc = if (contentScale > 0.5) contentScale else 1.0;
+    let pw = floatToInt(cssWidth * sc);
+    let ph = floatToInt(cssHeight * sc);
+    msg1_v_f64(caMetalLayer, c_sel("setContentsScale:"), sc);
+    msg1_v_sz(caMetalLayer, c_sel("setDrawableSize:"), IosCgSize { w: intToFloat(pw), h: intToFloat(ph) });
+    match metalLayerHost(caMetalLayer, pw, ph) {
+        None -> false,
+        Some((host, st)) -> {
+            gIosMetal <- Some(st);
+            gIosLayer <- Some(caMetalLayer);
+            mountApp(host, makeApp(host));
+            dispatchInit(floatToF32(cssWidth), floatToF32(cssHeight));
+            true
+        },
+    }
+}
+
+/// Call from UIKit `layoutSubviews` when view bounds or `contentScaleFactor` change.
+pub def iosMetalResize(cssWidth: Float, cssHeight: Float, contentScale: Float): Void =
+    match (@gIosLayer, @gIosMetal) {
+        (Some(lp), Some(st)) -> {
+            let sc = if (contentScale > 0.5) contentScale else 1.0;
+            let pw = floatToInt(cssWidth * sc);
+            let ph = floatToInt(cssHeight * sc);
+            msg1_v_f64(lp, c_sel("setContentsScale:"), sc);
+            msg1_v_sz(lp, c_sel("setDrawableSize:"), IosCgSize { w: intToFloat(pw), h: intToFloat(ph) });
+            metalResize(st, pw, ph);
+            dispatchResize(floatToF32(cssWidth), floatToF32(cssHeight))
+        },
+        _ -> (),
+    }
+
+/// Call from `CADisplayLink` each frame.
+pub def iosMetalStep(dtSec: Float): Void =
+    dispatchStep(floatToF32(dtSec))
+
+/// Forward UIKit `touchesBegan` / `touchesMoved` / `touchesEnded` with each `UITouch`'s integer identity.
+pub def iosTouchBegan(touchId: Int, x: Float, y: Float): Void =
+    dispatchPointerDown(intToI32(touchId), floatToF32(x), floatToF32(y), 0i32)
+
+pub def iosTouchMoved(touchId: Int, x: Float, y: Float): Void =
+    dispatchPointerMove(intToI32(touchId), floatToF32(x), floatToF32(y), 1i32)
+
+pub def iosTouchEnded(touchId: Int, x: Float, y: Float): Void =
+    dispatchPointerUp(intToI32(touchId), floatToF32(x), floatToF32(y), 0i32)
+
+pub def iosAction(act: String): Void =
+    dispatchAction(act)

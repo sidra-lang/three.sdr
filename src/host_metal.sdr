@@ -1,0 +1,805 @@
+// Zero-C Pure-Sidra Apple Metal GPU Host (`three.host_metal`).
+//
+// Shared across macOS and iOS: talks directly to Metal via ARM64 `objc_msgSend` with
+// ZERO lines of C or Objective-C.
+//
+// - Supports both offscreen rendering (`metalOffscreenHost` + `metalSavePpm`) and live
+//   interactive `CAMetalLayer` presentation (`metalLayerHost`).
+// - 4x MSAA `BGRA8Unorm` + `Depth32Float`, matching `host/web/three.js` visually 1:1.
+// - Shares `MTLBuffer` handles zero-copy between `three.compute` (MSL from `kernel.codegen_msl`)
+//   and `three.shader_ir` (MSL from `three.codegen_msl`) in a single `MTLCommandBuffer`.
+// - Not imported by `three` umbrella so `wasm-gc` and Linux/Windows builds stay 100% pure.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.str.intToStr
+use sys.ffi.{withStack, withForeign, foreignAlloc, foreignBorrowed, readI64Le, writeI64Le, writeI32Le, byteAt, setByte}
+use three.gpu.{GpuHost, BackendMetal}
+
+// ============================================================================
+// C ABI Structs & Objective-C Runtime Externs (Zero C / Zero ObjC)
+// ============================================================================
+
+pub extern data MtlClearColor {
+    r: Float,
+    g: Float,
+    b: Float,
+    a: Float,
+}
+
+pub extern data MtlOrigin {
+    x: Int64,
+    y: Int64,
+    z: Int64,
+}
+
+pub extern data MtlSize {
+    w: Int64,
+    h: Int64,
+    d: Int64,
+}
+
+pub extern data MtlRegion {
+    origin: MtlOrigin,
+    size: MtlSize,
+}
+
+pub extern data MtlViewport {
+    ox: Float,
+    oy: Float,
+    w: Float,
+    h: Float,
+    znear: Float,
+    zfar: Float,
+}
+
+extern "MTLCreateSystemDefaultDevice" def c_mtl_default_device(): Option Ptr
+extern "objc_getClass" def c_objc_class(name: String): Ptr
+extern "sel_registerName" def c_sel(name: String): Ptr
+extern "objc_autoreleasePoolPush" def c_pool_push(): Ptr
+extern "objc_autoreleasePoolPop" def c_pool_pop(pool: Ptr): Void
+extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
+extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, fp: Ptr): Int64
+extern "fclose" def c_fclose(fp: Ptr): Int32
+
+extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
+extern "objc_msgSend" def msg0_opt(obj: Ptr, sel: Ptr): Option Ptr
+extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
+extern "objc_msgSend" def msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
+extern "objc_msgSend" def msg1_p_opt(obj: Ptr, sel: Ptr, a: Ptr): Option Ptr
+extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
+extern "objc_msgSend" def msg1_v_i64(obj: Ptr, sel: Ptr, a: Int64): Void
+extern "objc_msgSend" def msg1_v_b(obj: Ptr, sel: Ptr, a: Bool): Void
+extern "objc_msgSend" def msg1_i64(obj: Ptr, sel: Ptr, a: Int64): Ptr
+extern "objc_msgSend" def msg1_str(obj: Ptr, sel: Ptr, s: String): Ptr
+extern "objc_msgSend" def msg1_v_clr(obj: Ptr, sel: Ptr, c: MtlClearColor): Void
+extern "objc_msgSend" def msg1_v_vp(obj: Ptr, sel: Ptr, vp: MtlViewport): Void
+extern "objc_msgSend" def msg2_i64(obj: Ptr, sel: Ptr, a: Int64, b: Int64): Ptr
+extern "objc_msgSend" def msg2_po_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr): Option Ptr
+extern "objc_msgSend" def msg2_v_pi64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64): Void
+extern "objc_msgSend" def msg2_v_szsz(obj: Ptr, sel: Ptr, a: MtlSize, b: MtlSize): Void
+extern "objc_msgSend" def msg3_pop_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr, c: ScopedPtr): Option Ptr
+extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Int64): Void
+extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
+extern "objc_msgSend" def msg3_v_i64i64i64(obj: Ptr, sel: Ptr, a: Int64, b: Int64, c: Int64): Void
+extern "objc_msgSend" def msg4_v_reg_i64_sp_i64(obj: Ptr, sel: Ptr, reg: MtlRegion, mip: Int64, bytes: ScopedPtr, bpr: Int64): Void
+extern "objc_msgSend" def msg4_v_sp_i64_reg_i64(obj: Ptr, sel: Ptr, dst: ScopedPtr, bpr: Int64, reg: MtlRegion, mip: Int64): Void
+extern "objc_msgSend" def msg6_v_draw_idx(
+    obj: Ptr, sel: Ptr,
+    prim: Int64, idxCount: Int64, idxType: Int64, idxBuf: Ptr, idxBufOff: Int64, instCount: Int64
+): Void
+
+def nsStr(s: String): Ptr =
+    msg1_str(c_objc_class("NSString"), c_sel("stringWithUTF8String:"), s)
+
+def mtlNew(clsName: String): Ptr =
+    msg0(msg0(c_objc_class(clsName), c_sel("alloc")), c_sel("init"))
+
+def printNsError(prefix: String, errSp: ScopedPtr): Void = {
+    let raw = readI64Le(errSp, 0);
+    if (raw != 0) {
+        printLn("[three.host_metal] " + prefix + " (NSError non-null)")
+    } else ()
+}
+
+// ============================================================================
+// Resource Tables & Pipeline Metadata
+// ============================================================================
+
+data MetalRenderPipe {
+    pso: Ptr,
+    cull: Int,
+    depthTest: Bool,
+    depthWrite: Bool,
+    topology: Int,
+}
+
+data MetalBindEntry {
+    slot: Int,
+    kind: Int,   // 0=buffer, 1=texture, 2=sampler
+    resId: Int,
+}
+
+data MetalBindGroup {
+    entries: Vec MetalBindEntry,
+}
+
+pub data MetalState {
+    device: Ptr,
+    queue: Ptr,
+    layer: Option Ptr,
+    width: Cell Int,
+    height: Cell Int,
+    msaaColorTex: Cell (Option Ptr),
+    resolveColorTex: Cell (Option Ptr),
+    depthTex: Cell (Option Ptr),
+    dsTestWrite: Ptr,
+    dsTestNoWrite: Ptr,
+    dsNone: Ptr,
+    buffers: Vec Ptr,
+    textures: Vec Ptr,
+    samplers: Vec Ptr,
+    renderPipes: Vec MetalRenderPipe,
+    computePipes: Vec Ptr,
+    bindGroups: Vec MetalBindGroup,
+    cmdBuf: Cell (Option Ptr),
+    renderEnc: Cell (Option Ptr),
+    drawable: Cell (Option Ptr),
+    curPipe: Cell (Option MetalRenderPipe),
+    curIdxBuf: Cell (Option Ptr),
+    uiCb: Cell ((String) -> Void),
+}
+
+def makeDepthState(dev: Ptr, testOn: Bool, writeOn: Bool): Ptr = {
+    let d = mtlNew("MTLDepthStencilDescriptor");
+    // MTLCompareFunctionLessEqual = 3, MTLCompareFunctionAlways = 7
+    msg1_v_i64(d, c_sel("setDepthCompareFunction:"), if (testOn) 3 else 7);
+    msg1_v_b(d, c_sel("setDepthWriteEnabled:"), writeOn);
+    let st = msg1_p(dev, c_sel("newDepthStencilStateWithDescriptor:"), d);
+    msg0_v(d, c_sel("release"));
+    st
+}
+
+def allocMsaaTarget(dev: Ptr, w: Int, h: Int, pixelFmt: Int, samples: Int, storageMode: Int, usage: Int): Ptr = {
+    let td = mtlNew("MTLTextureDescriptor");
+    // MTLTextureType2D = 2, MTLTextureType2DMultisample = 4
+    msg1_v_i64(td, c_sel("setTextureType:"), if (samples > 1) 4 else 2);
+    msg1_v_i64(td, c_sel("setPixelFormat:"), pixelFmt);
+    msg1_v_i64(td, c_sel("setWidth:"), w);
+    msg1_v_i64(td, c_sel("setHeight:"), h);
+    msg1_v_i64(td, c_sel("setSampleCount:"), samples);
+    msg1_v_i64(td, c_sel("setStorageMode:"), storageMode);
+    msg1_v_i64(td, c_sel("setUsage:"), usage);
+    let tex = msg1_p(dev, c_sel("newTextureWithDescriptor:"), td);
+    msg0_v(td, c_sel("release"));
+    tex
+}
+
+def rebuildTargets(st: MetalState, w: Int, h: Int): Void = {
+    let cw = if (w < 1) 1 else w;
+    let ch = if (h < 1) 1 else h;
+    st.width <- cw;
+    st.height <- ch;
+    match @(st.msaaColorTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
+    match @(st.resolveColorTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
+    match @(st.depthTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
+    // BGRA8Unorm = 80, Depth32Float = 252, RenderTarget = 4, ShaderRead = 1, Shared = 0, Private = 2
+    st.msaaColorTex <- Some(allocMsaaTarget(st.device, cw, ch, 80, 4, 2, 4));
+    st.depthTex <- Some(allocMsaaTarget(st.device, cw, ch, 252, 4, 2, 4));
+    match st.layer {
+        None -> st.resolveColorTex <- Some(allocMsaaTarget(st.device, cw, ch, 80, 1, 0, 5)),
+        Some(_) -> st.resolveColorTex <- None,
+    }
+}
+
+/// Resize the Metal MSAA + depth (and offscreen resolve) attachments.
+pub def metalResize(st: MetalState, width: Int, height: Int): Void =
+    rebuildTargets(st, width, height)
+
+def makeStdVertexDesc(): Ptr = {
+    let vd = msg0(c_objc_class("MTLVertexDescriptor"), c_sel("vertexDescriptor"));
+    let attrs = msg0(vd, c_sel("attributes"));
+    let layouts = msg0(vd, c_sel("layouts"));
+    let setAttr = (idx: Int, fmt: Int, off: Int) -> {
+        let a = msg1_i64(attrs, c_sel("objectAtIndexedSubscript:"), idx);
+        msg1_v_i64(a, c_sel("setFormat:"), fmt);
+        msg1_v_i64(a, c_sel("setOffset:"), off);
+        msg1_v_i64(a, c_sel("setBufferIndex:"), 0)
+    };
+    // Float3 = 30, Float2 = 29, Float4 = 31
+    setAttr(0, 30, 0);
+    setAttr(1, 30, 12);
+    setAttr(2, 29, 24);
+    setAttr(3, 31, 32);
+    let l0 = msg1_i64(layouts, c_sel("objectAtIndexedSubscript:"), 0);
+    msg1_v_i64(l0, c_sel("setStride:"), 48);
+    // MTLVertexStepFunctionPerVertex = 1
+    msg1_v_i64(l0, c_sel("setStepFunction:"), 1);
+    vd
+}
+
+def compileMslLibrary(dev: Ptr, src: String, label: String): Option Ptr =
+    withStack(8, (errSp) -> {
+        writeI64Le(errSp, 0, 0);
+        match msg3_pop_opt(dev, c_sel("newLibraryWithSource:options:error:"), nsStr(src), None, errSp) {
+            None -> {
+                printNsError("MSL compile failed for `" + label + "`", errSp);
+                None
+            },
+            Some(lib) -> Some(lib),
+        }
+    })
+
+def buildMetalHost(st: MetalState): GpuHost = {
+    let getBuf = (id: Int32) -> vecGet(st.buffers, i32ToInt(id) - 1);
+    let getTex = (id: Int32) -> vecGet(st.textures, i32ToInt(id) - 1);
+    let getSmp = (id: Int32) -> vecGet(st.samplers, i32ToInt(id) - 1);
+
+    GpuHost {
+        backend: BackendMetal,
+
+        createBuffer: (byteSize, _usage) -> {
+            let sz = i32ToInt(byteSize);
+            let aligned = if (sz < 16) 16 else ((sz + 15) / 16) * 16;
+            // MTLResourceStorageModeShared = 0
+            let buf = msg2_i64(st.device, c_sel("newBufferWithLength:options:"), aligned, 0);
+            vecPush(st.buffers, buf);
+            intToI32(vecLen(st.buffers))
+        },
+
+        writeBufferF32: (id, byteOffset, vals, count) -> match getBuf(id) {
+            None -> (),
+            Some(buf) -> {
+                let raw = msg0(buf, c_sel("contents"));
+                let fp = foreignBorrowed(raw);
+                let n = i32ToInt(count);
+                let base = i32ToInt(byteOffset);
+                withForeign(fp, (sp) -> {
+                    let i = cell 0;
+                    while (@i < n) {
+                        let bits = f32ToBits32(arrayGet(vals, @i));
+                        writeI32Le(sp, base + @i * 4, bits);
+                        i <- @i + 1
+                    }
+                })
+            },
+        },
+
+        writeBufferI32: (id, byteOffset, vals, count) -> match getBuf(id) {
+            None -> (),
+            Some(buf) -> {
+                let raw = msg0(buf, c_sel("contents"));
+                let fp = foreignBorrowed(raw);
+                let n = i32ToInt(count);
+                let base = i32ToInt(byteOffset);
+                withForeign(fp, (sp) -> {
+                    let i = cell 0;
+                    while (@i < n) {
+                        writeI32Le(sp, base + @i * 4, i32ToInt(arrayGet(vals, @i)));
+                        i <- @i + 1
+                    }
+                })
+            },
+        },
+
+        createTexture2D: (w, h, fmt, mips, storage) -> {
+            let td = mtlNew("MTLTextureDescriptor");
+            let pxFmt = if (fmt == 1i32) 115 else if (fmt == 2i32) 55 else if (fmt == 3i32) 125 else 70;
+            msg1_v_i64(td, c_sel("setTextureType:"), 2);
+            msg1_v_i64(td, c_sel("setPixelFormat:"), pxFmt);
+            msg1_v_i64(td, c_sel("setWidth:"), i32ToInt(w));
+            msg1_v_i64(td, c_sel("setHeight:"), i32ToInt(h));
+            let ml = i32ToInt(mips);
+            msg1_v_i64(td, c_sel("setMipmapLevelCount:"), if (ml < 1) 1 else ml);
+            msg1_v_i64(td, c_sel("setStorageMode:"), 0); // Shared
+            msg1_v_i64(td, c_sel("setUsage:"), if (storage != 0i32) 3 else 1);
+            let tex = msg1_p(st.device, c_sel("newTextureWithDescriptor:"), td);
+            msg0_v(td, c_sel("release"));
+            vecPush(st.textures, tex);
+            intToI32(vecLen(st.textures))
+        },
+
+        writeTextureRgba8: (id, mipLevel, w, h, pixels) -> match getTex(id) {
+            None -> (),
+            Some(tex) -> {
+                let wi = i32ToInt(w);
+                let hi = i32ToInt(h);
+                let n = wi * hi;
+                let tmp = foreignAlloc(n * 4);
+                withForeign(tmp, (sp) -> {
+                    let i = cell 0;
+                    while (@i < n) {
+                        writeI32Le(sp, @i * 4, i32ToInt(arrayGet(pixels, @i)));
+                        i <- @i + 1
+                    };
+                    let reg = MtlRegion {
+                        origin: MtlOrigin { x: 0, y: 0, z: 0 },
+                        size: MtlSize { w: wi, h: hi, d: 1 },
+                    };
+                    msg4_v_reg_i64_sp_i64(
+                        tex, c_sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+                        reg, i32ToInt(mipLevel), sp, wi * 4
+                    )
+                })
+            },
+        },
+
+        createSampler: (linear, repeat) -> {
+            let sd = mtlNew("MTLSamplerDescriptor");
+            let isLin = linear != 0i32;
+            msg1_v_i64(sd, c_sel("setMinFilter:"), if (isLin) 1 else 0);
+            msg1_v_i64(sd, c_sel("setMagFilter:"), if (isLin) 1 else 0);
+            msg1_v_i64(sd, c_sel("setMipFilter:"), if (isLin) 2 else 1);
+            let addr = if (repeat != 0i32) 2 else 0;
+            msg1_v_i64(sd, c_sel("setSAddressMode:"), addr);
+            msg1_v_i64(sd, c_sel("setTAddressMode:"), addr);
+            let aniso = if (isLin) i32ToInt(linear) else 1;
+            msg1_v_i64(sd, c_sel("setMaxAnisotropy:"), if (aniso < 1) 1 else if (aniso > 16) 16 else aniso);
+            let smp = msg1_p(st.device, c_sel("newSamplerStateWithDescriptor:"), sd);
+            msg0_v(sd, c_sel("release"));
+            vecPush(st.samplers, smp);
+            intToI32(vecLen(st.samplers))
+        },
+
+        createRenderPipeline: (label, mslSrc, vsEntry, fsEntry, blendMode, cullMode, depthTest, depthWrite, topology, vertexLayout) -> {
+            let pool = c_pool_push();
+            let resId = match compileMslLibrary(st.device, mslSrc, label) {
+                None -> 0i32,
+                Some(lib) -> {
+                    let vsOpt = msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(vsEntry));
+                    let fsOpt = msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(fsEntry));
+                    let out = match (vsOpt, fsOpt) {
+                        (Some(vsFn), Some(fsFn)) -> {
+                            let pd = mtlNew("MTLRenderPipelineDescriptor");
+                            msg1_v_p(pd, c_sel("setVertexFunction:"), vsFn);
+                            msg1_v_p(pd, c_sel("setFragmentFunction:"), fsFn);
+                            msg1_v_i64(pd, c_sel("setRasterSampleCount:"), 4);
+                            msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
+                            if (vertexLayout == 0i32) {
+                                msg1_v_p(pd, c_sel("setVertexDescriptor:"), makeStdVertexDesc())
+                            } else ();
+
+                            let cas = msg0(pd, c_sel("colorAttachments"));
+                            let ca0 = msg1_i64(cas, c_sel("objectAtIndexedSubscript:"), 0);
+                            msg1_v_i64(ca0, c_sel("setPixelFormat:"), 80);
+                            if (blendMode != 0i32) {
+                                msg1_v_b(ca0, c_sel("setBlendingEnabled:"), true);
+                                let srcRgb = if (blendMode == 2i32) 1 else 4;
+                                let dstRgb = if (blendMode == 3i32) 1 else 5;
+                                msg1_v_i64(ca0, c_sel("setSourceRGBBlendFactor:"), srcRgb);
+                                msg1_v_i64(ca0, c_sel("setDestinationRGBBlendFactor:"), dstRgb);
+                                msg1_v_i64(ca0, c_sel("setSourceAlphaBlendFactor:"), 1);
+                                msg1_v_i64(ca0, c_sel("setDestinationAlphaBlendFactor:"), 5)
+                            } else ();
+
+                            let psoOpt = match msg2_po_opt(st.device, c_sel("newRenderPipelineStateWithDescriptor:error:"), pd, None) {
+                                None -> { printLn("[three.host_metal] Render PSO failed: " + label); None },
+                                Some(p) -> Some(p),
+                            };
+                            msg0_v(pd, c_sel("release"));
+                            msg0_v(vsFn, c_sel("release"));
+                            msg0_v(fsFn, c_sel("release"));
+                            match psoOpt {
+                                None -> 0i32,
+                                Some(pso) -> {
+                                    vecPush(st.renderPipes, MetalRenderPipe {
+                                        pso: pso,
+                                        cull: i32ToInt(cullMode),
+                                        depthTest: depthTest != 0i32,
+                                        depthWrite: depthWrite != 0i32,
+                                        topology: i32ToInt(topology),
+                                    });
+                                    intToI32(vecLen(st.renderPipes))
+                                },
+                            }
+                        },
+                        _ -> 0i32,
+                    };
+                    msg0_v(lib, c_sel("release"));
+                    out
+                },
+            };
+            c_pool_pop(pool);
+            resId
+        },
+
+        createRenderPipelineSpirv: (_l, _v, _f, _ve, _fe, _bl, _cu, _dt, _dw, _tp, _vl) -> 0i32,
+
+        createComputePipeline: (label, mslSrc, entry) -> {
+            let pool = c_pool_push();
+            let resId = match compileMslLibrary(st.device, mslSrc, label) {
+                None -> 0i32,
+                Some(lib) -> {
+                    let out = match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(entry)) {
+                        None -> 0i32,
+                        Some(fnObj) -> {
+                            let psoOpt = msg2_po_opt(st.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+                            msg0_v(fnObj, c_sel("release"));
+                            match psoOpt {
+                                None -> 0i32,
+                                Some(pso) -> {
+                                    vecPush(st.computePipes, pso);
+                                    intToI32(vecLen(st.computePipes))
+                                },
+                            }
+                        },
+                    };
+                    msg0_v(lib, c_sel("release"));
+                    out
+                },
+            };
+            c_pool_pop(pool);
+            resId
+        },
+
+        createBindGroup: (_isCompute, _pid, _gi, entriesArr, entryCount) -> {
+            let ents: Vec MetalBindEntry = vecNew();
+            let n = i32ToInt(entryCount);
+            let i = cell 0;
+            while (@i < n) {
+                let b = @i * 3;
+                vecPush(ents, MetalBindEntry {
+                    slot: i32ToInt(arrayGet(entriesArr, b + 0)),
+                    kind: i32ToInt(arrayGet(entriesArr, b + 1)),
+                    resId: i32ToInt(arrayGet(entriesArr, b + 2)),
+                });
+                i <- @i + 1
+            };
+            vecPush(st.bindGroups, MetalBindGroup { entries: ents });
+            intToI32(vecLen(st.bindGroups))
+        },
+
+        beginFrame: () -> {
+            let cb = msg0(st.queue, c_sel("commandBuffer"));
+            let _ = msg0(cb, c_sel("retain"));
+            st.cmdBuf <- Some(cb)
+        },
+
+        computeDispatch: (_pid, _bg, _x, _y, _z) -> (),
+
+        kernelCompile: (sig, entry, mslSrc) -> {
+            let pool = c_pool_push();
+            let resId = match compileMslLibrary(st.device, mslSrc, sig) {
+                None -> 0i32,
+                Some(lib) -> {
+                    let out = match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(entry)) {
+                        None -> 0i32,
+                        Some(fnObj) -> {
+                            let psoOpt = msg2_po_opt(st.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+                            msg0_v(fnObj, c_sel("release"));
+                            match psoOpt {
+                                None -> 0i32,
+                                Some(pso) -> {
+                                    vecPush(st.computePipes, pso);
+                                    intToI32(vecLen(st.computePipes))
+                                },
+                            }
+                        },
+                    };
+                    msg0_v(lib, c_sel("release"));
+                    out
+                },
+            };
+            c_pool_pop(pool);
+            resId
+        },
+
+        kernelCompileSpirv: (_sig, _e, _spv) -> 0i32,
+
+        kernelDispatch: (pid, bufIds, scalarBits, gridX, gridY, blockSize, wgX) -> match (@(st.cmdBuf), vecGet(st.computePipes, i32ToInt(pid) - 1)) {
+            (Some(cb), Some(pso)) -> {
+                let enc = msg0(cb, c_sel("computeCommandEncoder"));
+                msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
+                let nb = arrayLen(bufIds);
+                let i = cell 0;
+                while (@i < nb) {
+                    let bid = arrayGet(bufIds, @i);
+                    match getBuf(bid) {
+                        Some(bPtr) -> msg3_v_pi64i64(enc, c_sel("setBuffer:offset:atIndex:"), bPtr, 0, @i),
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                // Bind sc [[buffer(nb)]] inline via setBytes:length:atIndex: (zero clobbering!)
+                let ns = arrayLen(scalarBits);
+                let scBytes = if (ns < 1) 4 else ns * 4;
+                let scFp = foreignAlloc(scBytes);
+                withForeign(scFp, (sp) -> {
+                    let j = cell 0;
+                    while (@j < ns) {
+                        writeI32Le(sp, @j * 4, i32ToInt(arrayGet(scalarBits, @j)));
+                        j <- @j + 1
+                    };
+                    msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, scBytes, nb)
+                });
+                // Bind dims [[buffer(nb + 1)]] = [gridX, blockSize, gridY, 0]
+                withStack(16, (dsp) -> {
+                    writeI32Le(dsp, 0, i32ToInt(gridX));
+                    writeI32Le(dsp, 4, i32ToInt(blockSize));
+                    writeI32Le(dsp, 8, i32ToInt(gridY));
+                    writeI32Le(dsp, 12, 0);
+                    msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), dsp, 16, nb + 1)
+                });
+                let tgCount = MtlSize { w: i32ToInt(wgX), h: 1, d: 1 };
+                let tgSize  = MtlSize { w: i32ToInt(blockSize), h: 1, d: 1 };
+                msg2_v_szsz(enc, c_sel("dispatchThreadgroups:threadsPerThreadgroup:"), tgCount, tgSize);
+                msg0_v(enc, c_sel("endEncoding"))
+            },
+            _ -> (),
+        },
+
+        beginRenderPass: (clearColor, r, g, b, a, clearDepth) -> match @(st.cmdBuf) {
+            None -> (),
+            Some(cb) -> {
+                let resolveTexOpt = match st.layer {
+                    Some(layerPtr) -> match msg0_opt(layerPtr, c_sel("nextDrawable")) {
+                        None -> None,
+                        Some(dr) -> {
+                            st.drawable <- Some(dr);
+                            Some(msg0(dr, c_sel("texture")))
+                        },
+                    },
+                    None -> @(st.resolveColorTex),
+                };
+                match (@(st.msaaColorTex), resolveTexOpt, @(st.depthTex)) {
+                    (Some(msaaT), Some(resT), Some(depT)) -> {
+                        let rpd = msg0(c_objc_class("MTLRenderPassDescriptor"), c_sel("renderPassDescriptor"));
+                        let cas = msg0(rpd, c_sel("colorAttachments"));
+                        let ca0 = msg1_i64(cas, c_sel("objectAtIndexedSubscript:"), 0);
+                        msg1_v_p(ca0, c_sel("setTexture:"), msaaT);
+                        msg1_v_p(ca0, c_sel("setResolveTexture:"), resT);
+                        msg1_v_i64(ca0, c_sel("setLoadAction:"), if (clearColor != 0i32) 2 else 1);
+                        msg1_v_i64(ca0, c_sel("setStoreAction:"), 2); // MultisampleResolve
+                        msg1_v_clr(ca0, c_sel("setClearColor:"), MtlClearColor {
+                            r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
+                        });
+                        let da = msg0(rpd, c_sel("depthAttachment"));
+                        msg1_v_p(da, c_sel("setTexture:"), depT);
+                        msg1_v_i64(da, c_sel("setLoadAction:"), if (clearDepth != 0i32) 2 else 1);
+                        msg1_v_i64(da, c_sel("setStoreAction:"), 0); // DontCare
+                        let enc = msg1_p(cb, c_sel("renderCommandEncoderWithDescriptor:"), rpd);
+                        // WebGPU default: CCW front face = 1
+                        msg1_v_i64(enc, c_sel("setFrontFacingWinding:"), 1);
+                        msg1_v_vp(enc, c_sel("setViewport:"), MtlViewport {
+                            ox: 0.0, oy: 0.0,
+                            w: intToFloat(@(st.width)), h: intToFloat(@(st.height)),
+                            znear: 0.0, zfar: 1.0,
+                        });
+                        st.renderEnc <- Some(enc)
+                    },
+                    _ -> (),
+                }
+            },
+        },
+
+        setPipeline: (pid) -> match (@(st.renderEnc), vecGet(st.renderPipes, i32ToInt(pid) - 1)) {
+            (Some(enc), Some(rp)) -> {
+                msg1_v_p(enc, c_sel("setRenderPipelineState:"), rp.pso);
+                let mtlCull = if (rp.cull == 1) 2 else if (rp.cull == 2) 1 else 0;
+                msg1_v_i64(enc, c_sel("setCullMode:"), mtlCull);
+                let ds = if (!rp.depthTest) st.dsNone
+                    else if (rp.depthWrite) st.dsTestWrite
+                    else st.dsTestNoWrite;
+                msg1_v_p(enc, c_sel("setDepthStencilState:"), ds);
+                st.curPipe <- Some(rp)
+            },
+            _ -> (),
+        },
+
+        setBindGroup: (_gi, bgId) -> match (@(st.renderEnc), vecGet(st.bindGroups, i32ToInt(bgId) - 1)) {
+            (Some(enc), Some(bg)) -> {
+                let i = cell 0;
+                while (@i < vecLen(bg.entries)) {
+                    match vecGet(bg.entries, @i) {
+                        Some(ent) -> if (ent.kind == 0) {
+                            match getBuf(intToI32(ent.resId)) {
+                                Some(bp) -> {
+                                    let mtlSlot = ent.slot + 1;
+                                    msg3_v_pi64i64(enc, c_sel("setVertexBuffer:offset:atIndex:"), bp, 0, mtlSlot);
+                                    msg3_v_pi64i64(enc, c_sel("setFragmentBuffer:offset:atIndex:"), bp, 0, mtlSlot)
+                                },
+                                None -> (),
+                            }
+                        } else if (ent.kind == 1) {
+                            match getTex(intToI32(ent.resId)) {
+                                Some(tp) -> msg2_v_pi64(enc, c_sel("setFragmentTexture:atIndex:"), tp, ent.slot),
+                                None -> (),
+                            }
+                        } else {
+                            match getSmp(intToI32(ent.resId)) {
+                                Some(sp) -> msg2_v_pi64(enc, c_sel("setFragmentSamplerState:atIndex:"), sp, ent.slot),
+                                None -> (),
+                            }
+                        },
+                        None -> (),
+                    };
+                    i <- @i + 1
+                }
+            },
+            _ -> (),
+        },
+
+        setVertexBuffer: (slot, bid) -> match (@(st.renderEnc), getBuf(bid)) {
+            (Some(enc), Some(bp)) ->
+                msg3_v_pi64i64(enc, c_sel("setVertexBuffer:offset:atIndex:"), bp, 0, i32ToInt(slot)),
+            _ -> (),
+        },
+
+        setIndexBuffer: (bid) -> {
+            st.curIdxBuf <- getBuf(bid)
+        },
+
+        drawIndexed: (indexCount, firstIndex, instanceCount) -> match (@(st.renderEnc), @(st.curIdxBuf)) {
+            (Some(enc), Some(ib)) -> {
+                let prim = match @(st.curPipe) {
+                    Some(rp) -> if (rp.topology == 1) 1 else 3,
+                    None -> 3,
+                };
+                msg6_v_draw_idx(
+                    enc, c_sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"),
+                    prim,
+                    i32ToInt(indexCount),
+                    1,
+                    ib,
+                    i32ToInt(firstIndex) * 4,
+                    i32ToInt(instanceCount)
+                )
+            },
+            _ -> (),
+        },
+
+        draw: (vertexCount, _instCount) -> match @(st.renderEnc) {
+            Some(enc) -> {
+                let prim = match @(st.curPipe) {
+                    Some(rp) -> if (rp.topology == 1) 1 else 3,
+                    None -> 3,
+                };
+                msg3_v_i64i64i64(enc, c_sel("drawPrimitives:vertexStart:vertexCount:"), prim, 0, i32ToInt(vertexCount))
+            },
+            None -> (),
+        },
+
+        endRenderPass: () -> match @(st.renderEnc) {
+            Some(enc) -> {
+                msg0_v(enc, c_sel("endEncoding"));
+                st.renderEnc <- None
+            },
+            None -> (),
+        },
+
+        submitFrame: () -> match @(st.cmdBuf) {
+            None -> (),
+            Some(cb) -> {
+                match @(st.drawable) {
+                    Some(dr) -> {
+                        msg1_v_p(cb, c_sel("presentDrawable:"), dr);
+                        st.drawable <- None
+                    },
+                    None -> (),
+                };
+                msg0_v(cb, c_sel("commit"));
+                match st.layer {
+                    None -> msg0_v(cb, c_sel("waitUntilCompleted")),
+                    Some(_) -> (),
+                };
+                msg0_v(cb, c_sel("release"));
+                st.cmdBuf <- None
+            },
+        },
+
+        setUiState: (json) -> {
+            let cb = @(st.uiCb);
+            cb(json)
+        },
+    }
+}
+
+def initMetalState(layer: Option Ptr, width: Int, height: Int): Option MetalState =
+    match c_mtl_default_device() {
+        None -> None,
+        Some(dev) -> {
+            let queue = msg0(dev, c_sel("newCommandQueue"));
+            match layer {
+                Some(lp) -> {
+                    msg1_v_p(lp, c_sel("setDevice:"), dev);
+                    msg1_v_i64(lp, c_sel("setPixelFormat:"), 80); // BGRA8Unorm
+                    msg1_v_b(lp, c_sel("setFramebufferOnly:"), true)
+                },
+                None -> (),
+            };
+            let st = MetalState {
+                device: dev,
+                queue: queue,
+                layer: layer,
+                width: cell width,
+                height: cell height,
+                msaaColorTex: cell None,
+                resolveColorTex: cell None,
+                depthTex: cell None,
+                dsTestWrite: makeDepthState(dev, true, true),
+                dsTestNoWrite: makeDepthState(dev, true, false),
+                dsNone: makeDepthState(dev, false, false),
+                buffers: vecNew(),
+                textures: vecNew(),
+                samplers: vecNew(),
+                renderPipes: vecNew(),
+                computePipes: vecNew(),
+                bindGroups: vecNew(),
+                cmdBuf: cell None,
+                renderEnc: cell None,
+                drawable: cell None,
+                curPipe: cell None,
+                curIdxBuf: cell None,
+                uiCb: cell (_s -> ()),
+            };
+            rebuildTargets(st, width, height);
+            Some(st)
+        },
+    }
+
+/// Create an offscreen zero-C Apple Metal `GpuHost` (works on macOS & iOS; supports PPM readback).
+pub def metalOffscreenHost(width: Int, height: Int): Option (GpuHost, MetalState) =
+    match initMetalState(None, width, height) {
+        None -> None,
+        Some(st) -> Some((buildMetalHost(st), st)),
+    }
+
+/// Create an interactive `CAMetalLayer`-backed zero-C Apple Metal `GpuHost` (shared by macOS & iOS).
+pub def metalLayerHost(caMetalLayer: Ptr, width: Int, height: Int): Option (GpuHost, MetalState) =
+    match initMetalState(Some(caMetalLayer), width, height) {
+        None -> None,
+        Some(st) -> Some((buildMetalHost(st), st)),
+    }
+
+/// Export the last offscreen rendered frame from `MetalState` directly to a binary P6 `.ppm` image.
+pub def metalSavePpm(st: MetalState, path: String): Bool = match @(st.resolveColorTex) {
+    None -> false,
+    Some(tex) -> {
+        let w = @(st.width);
+        let h = @(st.height);
+        let bgraFp = foreignAlloc(w * h * 4);
+        let reg = MtlRegion {
+            origin: MtlOrigin { x: 0, y: 0, z: 0 },
+            size: MtlSize { w: w, h: h, d: 1 },
+        };
+        withForeign(bgraFp, (sp) ->
+            msg4_v_sp_i64_reg_i64(tex, c_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), sp, w * 4, reg, 0)
+        );
+        match c_fopen(path, "wb") {
+            None -> false,
+            Some(fp) -> {
+                let hdr = "P6\n" + intToStr(w) + " " + intToStr(h) + "\n255\n";
+                let hdrLen = strLen(hdr);
+                withStack(64, (hsp) -> {
+                    let i = cell 0;
+                    while (@i < hdrLen) {
+                        setByte(hsp, @i, strByteAt(hdr, @i));
+                        i <- @i + 1
+                    };
+                    let _ = c_fwrite(hsp, 1, hdrLen, fp);
+                    ()
+                });
+                let rgbFp = foreignAlloc(w * h * 3);
+                withForeign(bgraFp, (src) ->
+                    withForeign(rgbFp, (dst) -> {
+                        let n = w * h;
+                        let i = cell 0;
+                        while (@i < n) {
+                            let b = byteAt(src, @i * 4 + 0);
+                            let g = byteAt(src, @i * 4 + 1);
+                            let r = byteAt(src, @i * 4 + 2);
+                            setByte(dst, @i * 3 + 0, r);
+                            setByte(dst, @i * 3 + 1, g);
+                            setByte(dst, @i * 3 + 2, b);
+                            i <- @i + 1
+                        };
+                        let _ = c_fwrite(dst, 1, n * 3, fp);
+                        ()
+                    })
+                );
+                let _ = c_fclose(fp);
+                true
+            },
+        }
+    },
+}

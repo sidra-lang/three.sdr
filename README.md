@@ -2,7 +2,7 @@
 
 **Live Homepage & Interactive WebGPU Demos:** https://sidra-lang.github.io/three.sdr/
 
-Lightweight **L0 + L1 WebGPU 3D Rendering & Fine Shader Library** for [Sidra](https://github.com/sidra-lang/sidra.sdr), compiling pure `.sdr` 3D apps to **WebAssembly GC (`wasm-gc`) + WebGPU** with **zero-copy GPU buffer interop** with [`kernel.sdr`](https://github.com/sidra-lang/kernel.sdr).
+Lightweight **Cross-Platform L0 + L1 3D Rendering & Fine Shader Library** for [Sidra](https://github.com/sidra-lang/sidra.sdr), compiling a single pure `.sdr` 3D app (geometry, typed render shaders, GPU compute physics) to **Web (WasmGC + WebGPU)**, **macOS & iOS (Zero-C Native Apple Metal)**, and **Linux / Windows / Android (Binary SPIR-V + Vulkan)** with zero-copy GPU buffer interop with [`kernel.sdr`](https://github.com/sidra-lang/kernel.sdr).
 
 - **Usage Guide (setup, conventions, compute interop, testing):** [`docs/usage-guide.md`](docs/usage-guide.md)
 - **Architecture & Agent Development Rules:** [`AGENTS.md`](AGENTS.md)
@@ -16,14 +16,14 @@ Lightweight **L0 + L1 WebGPU 3D Rendering & Fine Shader Library** for [Sidra](ht
 | `three.math` | Pure-Sidra 3D math (`Vec2`/`Vec3`/`Vec4`, column-major `Mat4` with WebGPU `[0, 1]` depth projection, `Aabb`, `Ray`, Möller–Trumbore triangle/plane/sphere/AABB intersection, Z3-verified `alignUp`/`clampInt`) |
 | `three.camera` | Pure-value `OrbitState` + configurable `OrbitLimits`, optical projection helpers (`cameraHalfExtentAt`, `orbitFitDistance`, `orbitFitBox`), and screen-to-world unprojection rays |
 | `three.geometry` | Standard 48-byte interleaved `MeshData`, `SubMeshRange`/`meshMergeAtlas`, `meshGrid`/`meshParametric`/`meshSphere`/`meshPlane`, `meshSolidifyGrid`, `meshSlicePlaneCap`, Loop subdivision & periodic-U seam unwrapping, spatial nearest-neighbor matching, Wavefront `.obj` parser, `MeshBvh` raycasting, and stateless `pickNearest` |
-| `three.gpu` | `pub opaque data` GPU handles, `VertexLayout` ADT, zero-macro `std.generic` `WgslStruct`/`Std140Pack` typed `Uniform a`, single-source-of-truth `BindSpec` (`wgslBindings` + `gpuBindSpecs`), `gpuDrawRange`, `headlessGpuHost()`, and zero-copy `kernel.webgpu` interop |
-| `three.shader` | Lightweight WGSL constant emitters (`wgslConstF32`/`I32`/`Vec3`, `wgslJoin`) and opt-in shading chunks (`chunkStandardVsIn`, `chunkAcesToneMap`, `chunkValueNoise`, `chunkOrenNayar`, `chunkGgxNdf`) |
+| `three.gpu` | `pub opaque data` GPU handles, `GpuBackend`, `ShaderSource` (`ShaderIr`/`ShaderWgsl`/`ShaderMsl`), `VertexLayout` ADT, `std.generic` `WgslStruct`/`Std140Pack` typed `Uniform a`, `BindSpec`, `gpuDrawRange`, `headlessGpuHost()`, `kernel.webgpu` interop |
+| `three.shader_ir` | Pure-Sidra typed render shader eDSL & SSA IR (`compileShader`, `ShaderStruct`, Open-Concept `SF`/`S2`/`S3`/`S4`/`SM4` math, typed varyings, `sSample2D`/`sFwidth`/`sDiscard`, pure shading library) |
+| `three.codegen_*` | Three zero-dependency pure-Sidra shader backends: `codegen_wgsl` (WebGPU), `codegen_msl` (Apple Metal with std140-exact `packed_float3`), `codegen_spirv` (binary SPIR-V 1.3 Vertex/Fragment/Compute) |
 | `three.texture` | Pure-Sidra seamless periodic procedural texture combinators (`texGenerate`, `tileValueNoise`, `tileFbm`) and pure-Sidra 2×2 mipmap chain generation (`texDownsample2x`) |
-| `three.compute` | Typed `Kernel a` & opaque shift-proof `ParamF`/`ParamI`/`ParamBool`/`ParamVec3`, zero-copy `MeshVertView`/`meshVertSlice`/`Vec3BufView`, periodic 2D grid samplers, and GPU-baked `PosePolarCollider` |
-| `three.xpbd` | Staged conservative variational small-step XPBD grid cloth combinators (2-color symmetric edges, 3-color signed dihedral bending, inextensible warp sweep + LRA, polar collision + Coulomb friction, synchronized 3D shell normals/lining/rim) |
-| `three.host` | Thin `extern "three_host_*"` WasmGC host ABI (`webGpuHost()`) |
-| `three.app` | Interactive 3D app lifecycle (`AppCallbacks`, `mountApp`) & pure-Sidra multi-touch pinch/orbit pointer router |
-| `host/web/three.js` | Minimal WebGPU + DOM browser bridge (4x MSAA + `depth24plus`, shared `GPUBuffer` table across `three.sdr` & `kernel.sdr`, raw event forwarding; zero 3D math, mipmap filtering, multi-touch math, or asset decoding in JS) |
+| `three.compute` | Multi-backend typed `Kernel a` (`KernelIR` -> WGSL / MSL / SPIR-V), shift-proof opaque `Param*` handles, `MeshVertView`/`meshVertSlice`/`Vec3BufView`, and GPU-baked `PosePolarCollider` |
+| `three.xpbd` | Staged conservative variational small-step XPBD grid cloth combinators (2-color symmetric edges, 3-color signed dihedral bending, inextensible warp sweep + LRA, polar collision, 3D shell sync) |
+| `three.app` | Platform-agnostic `AppCallbacks` / `mountApp` lifecycle & pure-Sidra multi-touch pinch/orbit router |
+| `three.host*` | Opt-in platform hosts: `host` + `host/web/three.js` (497-LOC WebGPU), `host_metal` + `host_macos` + `host_ios` (Zero-C Apple Metal), `host_vulkan` (`dlOpen` Vulkan + SPIR-V) |
 
 ---
 
@@ -35,10 +35,12 @@ MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 
-# 2. Build & serve individual WebGPU demos
-make showcase       # builds examples/stocking_tears/build/web
-make serve          # serves stocking_tears on http://127.0.0.1:8742
-make shader_lab     # builds examples/shader_lab/build/web
+# 2. Build & run demos on WebGPU (WasmGC) OR Native macOS Apple Metal (Zero-C)
+make showcase           # builds examples/stocking_tears/build/web
+make serve              # serves stocking_tears on http://127.0.0.1:8742
+make shader_lab         # builds examples/shader_lab/build/web
+make shader_lab-metal   # builds native ARM64 macOS Metal app (zero C/WGSL/MSL strings)
+make stocking-metal     # builds native ARM64 macOS Metal Stocking Tears app
 
 # 3. Build & serve the full showcase site (all demos + dist/)
 make site

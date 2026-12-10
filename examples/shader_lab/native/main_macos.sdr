@@ -1,0 +1,50 @@
+// Zero-C Native macOS Apple Metal Entrypoint for Compute Torus & Shader Lab.
+//
+// Runs the EXACT same platform-agnostic `scene.sdr` (zero WGSL/MSL strings) natively on Apple Metal:
+//   - Pass `--shot <out.ppm> [mode0..mode3]` to render 12 animated compute+render frames offscreen.
+//   - Run with no arguments to open an interactive 60 FPS native macOS AppKit + Metal window.
+
+use std.option.{Option, Some, None}
+use sys.env.args
+use three.app.{mountApp, dispatchInit, dispatchStep, dispatchAction}
+use three.host_metal.{metalOffscreenHost, metalSavePpm}
+use three.host_macos.runMacosWindow
+use scene.labAppCallbacks
+
+def runOffscreenShot(outPath: String, modeAct: String): Void =
+    match metalOffscreenHost(1280, 820) {
+        None -> {
+            printLn("[shader_lab_metal] Metal device unavailable");
+            sys.proc.exit(1)
+        },
+        Some((host, st)) -> {
+            mountApp(host, labAppCallbacks(host));
+            dispatchInit(1280.0f32, 820.0f32);
+            dispatchAction(modeAct);
+            let i = cell 0;
+            while (@i < 12) {
+                dispatchStep(0.0166667f32);
+                i <- @i + 1
+            };
+            if (metalSavePpm(st, outPath)) {
+                printLn("[shader_lab_metal] Rendered native Metal 4x MSAA frame -> " + outPath)
+            } else {
+                printLn("[shader_lab_metal] Failed writing PPM: " + outPath);
+                sys.proc.exit(1)
+            }
+        },
+    }
+
+pub def main(): Void = match args() {
+    Cons(_, Cons("--shot", Cons(path, rest))) -> {
+        let modeAct = match rest {
+            Cons(m, _) -> m,
+            Nil -> "mode0",
+        };
+        runOffscreenShot(path, modeAct)
+    },
+    _ -> {
+        let _ = runMacosWindow("Compute Torus & Shader Lab · three.sdr (Native Metal)", 1100, 740, labAppCallbacks);
+        ()
+    },
+}

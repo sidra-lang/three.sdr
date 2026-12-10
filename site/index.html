@@ -50,8 +50,8 @@
 
         <div class="telemetry" aria-label="Key technical specs">
           <div class="stat">
-            <div class="stat-val accent">87 KB</div>
-            <div class="stat-lbl">Shader Lab WasmGC</div>
+            <div class="stat-val accent">3 TARGETS</div>
+            <div class="stat-lbl">WGSL · MSL · SPIR-V</div>
           </div>
           <div class="stat">
             <div class="stat-val">0 LOC</div>
@@ -151,24 +151,24 @@
         <article class="demo-card">
           <div class="demo-card-top">
             <span>DEMO 02 // COMPUTE-TO-RENDER SHADERS</span>
-            <span class="demo-badge cyan">87 KB WASM</span>
+            <span class="demo-badge cyan">WGSL · MSL · SPIR-V</span>
           </div>
           <a class="demo-media" href="./demos/shader_lab/">
             <img src="./assets/demo_shader_lab.jpg" alt="Compute Torus &amp; Shader Lab live WebGPU preview" loading="lazy" />
-            <span class="demo-media-tag">THREE.COMPUTE · 4 MODES</span>
+            <span class="demo-media-tag">THREE.SHADER_IR · 4 MODES</span>
           </a>
           <div class="demo-body">
             <h3 class="demo-title">Compute Torus &amp; Shader Lab</h3>
             <p class="demo-desc">
-              Minimal zero-copy compute-to-render reference: procedural fluted <code>(3, 2)</code> torus-knot lofted in
-              Sidra, deformed live by a typed <code>three.compute.Kernel</code> writing directly into the render
-              <code>GPUBuffer</code>, with derived <code>WgslStruct</code> uniforms, single-source <code>BindSpec</code>,
-              and 4 custom WGSL fragment modes using screen-space <code>fwidth()</code>.
+              Zero-copy cross-platform compute-to-render reference: procedural fluted <code>(3, 2)</code> torus-knot
+              deformed by a multi-backend <code>three.compute.Kernel</code> and shaded purely in typed
+              <code>three.shader_ir</code> (zero hand-written WGSL or MSL strings) — compiles identically to
+              WebGPU, Zero-C Apple Metal (macOS/iOS), and SPIR-V Vulkan.
             </p>
             <div class="tag-row">
-              <span class="tag">87 KB WasmGC</span>
+              <span class="tag">three.shader_ir</span>
               <span class="tag">three.compute</span>
-              <span class="tag">WgslStruct + BindSpec</span>
+              <span class="tag">Zero-C Metal + WebGPU</span>
               <span class="tag">OrbitState</span>
             </div>
           </div>
@@ -254,7 +254,7 @@
           <div class="code-tab-list" role="tablist">
             <button class="code-tab active" data-tab="c0" role="tab">01 // Zero-Copy Compute-to-Render</button>
             <button class="code-tab" data-tab="c1" role="tab">02 // Typed GPU Kernel (three.compute)</button>
-            <button class="code-tab" data-tab="c2" role="tab">03 // Derived Uniforms &amp; BindSpec</button>
+            <button class="code-tab" data-tab="c2" role="tab">03 // Typed Shader IR (WGSL · MSL · SPIR-V)</button>
           </div>
           <button class="copy-btn" id="copy-code" type="button">COPY</button>
         </div>
@@ -307,22 +307,20 @@
         (k, args: <span class="ty">WaveArgs</span>) -> { <span class="fn">setParamF</span>(k, pTime, args.time); <span class="fn">setParamF</span>(k, pAmp, args.amp) }
     })</code></pre>
 
-        <pre class="code-pre code-panel" id="c2"><code><span class="cm">// Zero-macro std.generic WgslStruct + Std140Pack &amp; single-source BindSpec</span>
-<span class="kw">data</span> <span class="ty">LabUniforms</span> : <span class="ty">WgslStruct</span>, <span class="ty">Std140Pack</span> {
-    vp:      <span class="ty">Mat4</span>,
-    eyeTime: <span class="ty">Vec4</span>,
-    params:  <span class="ty">Vec4</span>,
+        <pre class="code-pre code-panel" id="c2"><code><span class="cm">// Pure-Sidra typed shader IR — lowers identically to WGSL, Metal MSL &amp; binary SPIR-V 1.3</span>
+<span class="kw">data</span> <span class="ty">LabUniforms</span> : <span class="ty">ShaderStruct</span>, <span class="ty">WgslStruct</span>, <span class="ty">Std140Pack</span> {
+    vp: <span class="ty">Mat4</span>, eyeTime: <span class="ty">Vec4</span>, params: <span class="ty">Vec4</span>,
 }
 
-<span class="kw">let</span> uniforms = <span class="fn">gpuUniform</span>(host, initU);
-<span class="kw">let</span> specs    = [<span class="ty">BindUniform</span>(<span class="nu">0</span>, <span class="st">"u"</span>, <span class="st">"LabUniforms"</span>, <span class="fn">uniformBufId</span>(uniforms))];
-<span class="kw">let</span> header   = <span class="fn">wgslJoin</span>([<span class="fn">wgslStructOf</span>(initU), <span class="fn">wgslBindings</span>(<span class="nu">0</span>, specs), <span class="fn">chunkStandardVsIn</span>()]);
-
-<span class="kw">let</span> knotPipe = <span class="fn">gpuCreateRenderPipeline</span>(host, <span class="ty">RenderPipelineDesc</span> {
-    ..<span class="fn">renderPipelineDefaults</span>(<span class="st">"knot"</span>, <span class="fn">knotWgsl</span>(header)),
-    cull: <span class="ty">CullBack</span>,
+<span class="kw">let</span> prog = <span class="fn">compileShader</span>(<span class="st">"knot"</span>, () -> {
+    <span class="kw">let</span> u    = <span class="fn">sUniform</span>(<span class="nu">0</span>, <span class="st">"u"</span>, initU);
+    <span class="kw">let</span> vNrm = <span class="fn">sVary3</span>(<span class="st">"wNrm"</span>);
+    (
+        () -> { <span class="kw">let</span> inp = <span class="fn">sStdVertIn</span>(); <span class="fn">sWriteVary3</span>(vNrm, inp.nrm); <span class="fn">sFieldM4</span>(u, <span class="st">"vp"</span>) * <span class="fn">sVec4From3F</span>(inp.pos, <span class="nu">1.0</span>) },
+        () -> { <span class="kw">let</span> n = <span class="fn">sNorm3</span>(<span class="fn">sReadVary3</span>(vNrm)); <span class="fn">sVec4From3F</span>(<span class="fn">sAcesToneMap</span>(n * <span class="nu">0.5</span> + <span class="fn">s3</span>(<span class="nu">0.5</span>, <span class="nu">0.5</span>, <span class="nu">0.5</span>)), <span class="nu">1.0</span>) }
+    )
 });
-<span class="kw">let</span> knotBg = <span class="fn">gpuBindSpecs</span>(host, knotPipe, <span class="nu">0</span>, specs);</code></pre>
+<span class="kw">let</span> knotPipe = <span class="fn">gpuCreateRenderPipeline</span>(host, <span class="fn">renderPipelineIr</span>(<span class="st">"knot"</span>, prog));</code></pre>
       </div>
     </div>
   </section>
@@ -356,8 +354,8 @@
           <p class="mod-desc"><code>pub opaque data</code> GPU handles, <code>VertexLayout</code> ADT, zero-macro <code>std.generic</code> <code>WgslStruct</code>/<code>Std140Pack</code> typed <code>Uniform a</code>, single-source <code>BindSpec</code>, <code>gpuDrawRange</code>, <code>headlessGpuHost()</code>, and <code>kernel.webgpu</code> interop.</p>
         </div>
         <div class="mod-cell">
-          <div class="mod-head"><span class="mod-name">three.shader</span><span class="mod-layer">L1 · PURE SIDRA</span></div>
-          <p class="mod-desc">Lightweight WGSL constant emitters (<code>wgslConstF32/I32/Vec3</code>, <code>wgslJoin</code>) and opt-in shading chunks (<code>chunkStandardVsIn</code>, ACES, value noise, Oren-Nayar, GGX).</p>
+          <div class="mod-head"><span class="mod-name">three.shader_ir &amp; codegen_*</span><span class="mod-layer">WGSL · MSL · SPIR-V</span></div>
+          <p class="mod-desc">Pure-Sidra typed render shader eDSL &amp; SSA IR (<code>compileShader</code>, <code>ShaderStruct</code>, Open-Concept vector math, typed varyings, <code>sSample2D</code>/<code>sFwidth</code>/<code>sDiscard</code>) lowering identically to WGSL, std140-exact Metal MSL, and binary SPIR-V 1.3.</p>
         </div>
         <div class="mod-cell">
           <div class="mod-head"><span class="mod-name">three.texture</span><span class="mod-layer">L1 · PURE SIDRA</span></div>
@@ -376,8 +374,8 @@
           <p class="mod-desc">Declarative <code>AppCallbacks</code>/<code>mountApp</code> lifecycle and pure-Sidra multi-touch pinch &amp; two-finger orbit pointer router.</p>
         </div>
         <div class="mod-cell">
-          <div class="mod-head"><span class="mod-name">three.host &amp; host/web/three.js</span><span class="mod-layer">497-LOC BRIDGE</span></div>
-          <p class="mod-desc">Minimal WebGPU + DOM browser bridge (4x MSAA + <code>depth24plus</code>, isolated per-frame <code>kernelSlots</code> ring, unified indexed draw; zero 3D math, mipmaps, touch math, or asset decoding in JS).</p>
+          <div class="mod-head"><span class="mod-name">three.host* (Web · Metal · Vulkan)</span><span class="mod-layer">CROSS-PLATFORM</span></div>
+          <p class="mod-desc">Opt-in platform bridges: 497-LOC WebGPU JS bridge (<code>host/web/three.js</code>), Zero-C ARM64 Apple Metal + macOS/iOS shells (<code>host_metal</code>/<code>host_macos</code>/<code>host_ios</code>), and dynamic <code>dlOpen</code> SPIR-V Vulkan host (<code>host_vulkan</code>).</p>
         </div>
       </div>
     </div>

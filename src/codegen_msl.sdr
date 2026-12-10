@@ -1,0 +1,433 @@
+// Pure-Sidra Apple Metal Shading Language (MSL) Render Codegen (`three.codegen_msl`).
+//
+// Lowers backend-agnostic `ShaderProgram` IR directly to MSL 2.4+ (`vs_main` + `fs_main`)
+// with byte-exact std140 uniform struct layout (`packed_float3` + explicit float padding)
+// matching `Std140Pack`, `three.codegen_wgsl`, and `three.codegen_spirv`.
+//
+// Metal resource index contract (shared with `three.host_metal`):
+//   - Vertex buffer:        [[buffer(0)]]
+//   - Uniform / Storage b:  [[buffer(b + 1)]]
+//   - Texture2D b:          [[texture(b)]]
+//   - Sampler2D b:          [[sampler(b)]]
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecLen, vecGet}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}
+use std.str.{intToStr, floatToStr}
+use three.shader_ir.{
+    ShaderProgram, SValTy, StF32, StI32, StBool, StVec2, StVec3, StVec4, StMat4,
+    SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
+    SStructMeta, SBindingDecl, SBindingKind, SbUniform, SbStorageF32, SbStorageU32, SbTexture2D, SbSampler2D,
+    SVaryingDecl,
+    SUnaryOp, SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I,
+    SBinOp, SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr,
+    STernOp, StClamp, StMix, StSmoothstep, StSelect,
+    SRVal, SrLitF, SrLitI, SrLitB, SrVertAttr, SrVertId, SrFrontFacing, SrReadVary,
+    SrUniformField, SrStorageLoadF, SrStorageLoadU, SrTexSample,
+    SrMakeVec2, SrMakeVec3, SrMakeVec4, SrSwizzle, SrUnary, SrBinary, SrTernary, SrLoadVar,
+    SStmt, SsLet, SsVar, SsStore, SsWriteVary, SsIf, SsDiscard, SsReturn
+}
+
+def mslValTy(ty: SValTy): String = match ty {
+    StF32  -> "float",
+    StI32  -> "int",
+    StBool -> "bool",
+    StVec2 -> "float2",
+    StVec3 -> "float3",
+    StVec4 -> "float4",
+    StMat4 -> "float4x4",
+}
+
+def pushIndent(sb: Bytes, depth: Int): Void = {
+    let i = cell 0;
+    while (@i < depth) {
+        bytesPushStr(sb, "  ");
+        i <- @i + 1
+    }
+}
+
+def bindingName(bindings: Vec SBindingDecl, slot: Int): String = {
+    let res = cell ("b" + intToStr(slot));
+    let i = cell 0;
+    while (@i < vecLen(bindings)) {
+        match vecGet(bindings, @i) {
+            Some(bd) -> if (bd.binding == slot) res <- bd.name else (),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    @res
+}
+
+/// Emit an MSL uniform `struct` whose byte offsets match std140 (`Std140Pack`) word-for-word.
+/// Uses `packed_float3` (12 bytes, 4-byte align) + explicit `float _padN` words so a `Float`
+/// immediately following a `Vec3` packs into word +3 identically to WGSL/SPIR-V std140.
+pub def emitMslStruct(sb: Bytes, meta: SStructMeta): Void = {
+    bytesPushStr(sb, "struct ");
+    bytesPushStr(sb, meta.name);
+    bytesPushStr(sb, " {\n");
+    let curWord = cell 0;
+    let padIdx = cell 0;
+    for f in meta.fields {
+        while (@curWord < f.offsetWords) {
+            bytesPushStr(sb, "  float _pad");
+            bytesPushStr(sb, intToStr(@padIdx));
+            bytesPushStr(sb, ";\n");
+            padIdx <- @padIdx + 1;
+            curWord <- @curWord + 1
+        };
+        let (declTy, szWords) = match f.ty {
+            SftF32  -> ("float", 1),
+            SftVec2 -> ("float2", 2),
+            SftVec3 -> ("packed_float3", 3),
+            SftVec4 -> ("float4", 4),
+            SftMat4 -> ("float4x4", 16),
+        };
+        bytesPushStr(sb, "  ");
+        bytesPushStr(sb, declTy);
+        bytesPushStr(sb, " ");
+        bytesPushStr(sb, f.name);
+        bytesPushStr(sb, ";\n");
+        curWord <- f.offsetWords + szWords
+    };
+    while (@curWord < meta.totalWords) {
+        bytesPushStr(sb, "  float _pad");
+        bytesPushStr(sb, intToStr(@padIdx));
+        bytesPushStr(sb, ";\n");
+        padIdx <- @padIdx + 1;
+        curWord <- @curWord + 1
+    };
+    bytesPushStr(sb, "};\n")
+}
+
+def emitMslRVal(sb: Bytes, bindings: Vec SBindingDecl, rv: SRVal): Void = match rv {
+    SrLitF(v) -> { bytesPushStr(sb, "float("); bytesPushStr(sb, floatToStr(v)); bytesPushStr(sb, ")") },
+    SrLitI(v) -> bytesPushStr(sb, intToStr(v)),
+    SrLitB(v) -> bytesPushStr(sb, if (v) "true" else "false"),
+    SrVertAttr(idx) ->
+        if (idx == 0) bytesPushStr(sb, "inp.pos")
+        else if (idx == 1) bytesPushStr(sb, "inp.nrm")
+        else if (idx == 2) bytesPushStr(sb, "inp.uv")
+        else bytesPushStr(sb, "inp.tan"),
+    SrVertId -> bytesPushStr(sb, "int(sdr_vid)"),
+    SrFrontFacing -> bytesPushStr(sb, "isFront"),
+    SrReadVary(loc) -> { bytesPushStr(sb, "inp.v"); bytesPushStr(sb, intToStr(loc)) },
+    SrUniformField(slot, _, fname, fty) -> match fty {
+        SftVec3 -> {
+            bytesPushStr(sb, "float3(");
+            bytesPushStr(sb, bindingName(bindings, slot));
+            bytesPushStr(sb, ".");
+            bytesPushStr(sb, fname);
+            bytesPushStr(sb, ")")
+        },
+        _ -> {
+            bytesPushStr(sb, bindingName(bindings, slot));
+            bytesPushStr(sb, ".");
+            bytesPushStr(sb, fname)
+        },
+    },
+    SrStorageLoadF(slot, idxId) -> {
+        bytesPushStr(sb, bindingName(bindings, slot));
+        bytesPushStr(sb, "[uint(v");
+        bytesPushStr(sb, intToStr(idxId));
+        bytesPushStr(sb, ")]")
+    },
+    SrStorageLoadU(slot, idxId) -> {
+        bytesPushStr(sb, "int(");
+        bytesPushStr(sb, bindingName(bindings, slot));
+        bytesPushStr(sb, "[uint(v");
+        bytesPushStr(sb, intToStr(idxId));
+        bytesPushStr(sb, ")])")
+    },
+    SrTexSample(tb, smpB, uvId) -> {
+        bytesPushStr(sb, bindingName(bindings, tb));
+        bytesPushStr(sb, ".sample(");
+        bytesPushStr(sb, bindingName(bindings, smpB));
+        bytesPushStr(sb, ", v");
+        bytesPushStr(sb, intToStr(uvId));
+        bytesPushStr(sb, ")")
+    },
+    SrMakeVec2(a, b) -> {
+        bytesPushStr(sb, "float2(v"); bytesPushStr(sb, intToStr(a));
+        bytesPushStr(sb, ", v"); bytesPushStr(sb, intToStr(b)); bytesPushStr(sb, ")")
+    },
+    SrMakeVec3(a, b, c) -> {
+        bytesPushStr(sb, "float3(v"); bytesPushStr(sb, intToStr(a));
+        bytesPushStr(sb, ", v"); bytesPushStr(sb, intToStr(b));
+        bytesPushStr(sb, ", v"); bytesPushStr(sb, intToStr(c)); bytesPushStr(sb, ")")
+    },
+    SrMakeVec4(a, b, c, d) -> {
+        bytesPushStr(sb, "float4(v"); bytesPushStr(sb, intToStr(a));
+        bytesPushStr(sb, ", v"); bytesPushStr(sb, intToStr(b));
+        bytesPushStr(sb, ", v"); bytesPushStr(sb, intToStr(c));
+        bytesPushStr(sb, ", v"); bytesPushStr(sb, intToStr(d)); bytesPushStr(sb, ")")
+    },
+    SrSwizzle(a, sw) -> {
+        bytesPushStr(sb, "v"); bytesPushStr(sb, intToStr(a));
+        bytesPushStr(sb, "."); bytesPushStr(sb, sw)
+    },
+    SrLoadVar(vid) -> { bytesPushStr(sb, "m"); bytesPushStr(sb, intToStr(vid)) },
+    SrUnary(op, a) -> {
+        let va = "v" + intToStr(a);
+        match op {
+            SuNeg       -> { bytesPushStr(sb, "(-"); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuNot       -> { bytesPushStr(sb, "(!"); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuAbs       -> { bytesPushStr(sb, "abs("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuSqrt      -> { bytesPushStr(sb, "sqrt("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuExp       -> { bytesPushStr(sb, "exp("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuSin       -> { bytesPushStr(sb, "sin("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuCos       -> { bytesPushStr(sb, "cos("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuFloor     -> { bytesPushStr(sb, "floor("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuFract     -> { bytesPushStr(sb, "fract("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuLength    -> { bytesPushStr(sb, "length("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuNormalize -> { bytesPushStr(sb, "normalize("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuFwidth    -> { bytesPushStr(sb, "fwidth("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuDpdx      -> { bytesPushStr(sb, "dfdx("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuDpdy      -> { bytesPushStr(sb, "dfdy("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuI2F       -> { bytesPushStr(sb, "float("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+            SuF2I       -> { bytesPushStr(sb, "int("); bytesPushStr(sb, va); bytesPushStr(sb, ")") },
+        }
+    },
+    SrBinary(op, a, b) -> {
+        let va = "v" + intToStr(a);
+        let vb = "v" + intToStr(b);
+        match op {
+            SbMin   -> { bytesPushStr(sb, "min("); bytesPushStr(sb, va); bytesPushStr(sb, ", "); bytesPushStr(sb, vb); bytesPushStr(sb, ")") },
+            SbMax   -> { bytesPushStr(sb, "max("); bytesPushStr(sb, va); bytesPushStr(sb, ", "); bytesPushStr(sb, vb); bytesPushStr(sb, ")") },
+            SbPow   -> { bytesPushStr(sb, "pow("); bytesPushStr(sb, va); bytesPushStr(sb, ", "); bytesPushStr(sb, vb); bytesPushStr(sb, ")") },
+            SbAtan2 -> { bytesPushStr(sb, "atan2("); bytesPushStr(sb, va); bytesPushStr(sb, ", "); bytesPushStr(sb, vb); bytesPushStr(sb, ")") },
+            SbDot   -> { bytesPushStr(sb, "dot("); bytesPushStr(sb, va); bytesPushStr(sb, ", "); bytesPushStr(sb, vb); bytesPushStr(sb, ")") },
+            SbCross -> { bytesPushStr(sb, "cross("); bytesPushStr(sb, va); bytesPushStr(sb, ", "); bytesPushStr(sb, vb); bytesPushStr(sb, ")") },
+            _ -> {
+                let sym = match op {
+                    SbAdd -> " + ",
+                    SbSub -> " - ",
+                    SbMul -> " * ",
+                    SbDiv -> " / ",
+                    SbMod -> " % ",
+                    SbLt  -> " < ",
+                    SbLe  -> " <= ",
+                    SbGt  -> " > ",
+                    SbGe  -> " >= ",
+                    SbEq  -> " == ",
+                    SbNe  -> " != ",
+                    SbAnd -> " && ",
+                    SbOr  -> " || ",
+                    _     -> " + ",
+                };
+                bytesPushStr(sb, "("); bytesPushStr(sb, va); bytesPushStr(sb, sym); bytesPushStr(sb, vb); bytesPushStr(sb, ")")
+            },
+        }
+    },
+    SrTernary(op, a, b, c) -> {
+        let va = "v" + intToStr(a);
+        let vb = "v" + intToStr(b);
+        let vc = "v" + intToStr(c);
+        match op {
+            StClamp -> {
+                bytesPushStr(sb, "clamp("); bytesPushStr(sb, va);
+                bytesPushStr(sb, ", "); bytesPushStr(sb, vb);
+                bytesPushStr(sb, ", "); bytesPushStr(sb, vc); bytesPushStr(sb, ")")
+            },
+            StMix -> {
+                bytesPushStr(sb, "mix("); bytesPushStr(sb, va);
+                bytesPushStr(sb, ", "); bytesPushStr(sb, vb);
+                bytesPushStr(sb, ", "); bytesPushStr(sb, vc); bytesPushStr(sb, ")")
+            },
+            StSmoothstep -> {
+                bytesPushStr(sb, "smoothstep("); bytesPushStr(sb, va);
+                bytesPushStr(sb, ", "); bytesPushStr(sb, vb);
+                bytesPushStr(sb, ", "); bytesPushStr(sb, vc); bytesPushStr(sb, ")")
+            },
+            StSelect -> {
+                bytesPushStr(sb, "("); bytesPushStr(sb, va);
+                bytesPushStr(sb, " ? "); bytesPushStr(sb, vb);
+                bytesPushStr(sb, " : "); bytesPushStr(sb, vc); bytesPushStr(sb, ")")
+            },
+        }
+    },
+}
+
+def emitMslStmts(sb: Bytes, bindings: Vec SBindingDecl, stmts: Vec SStmt, depth: Int): Void = {
+    let i = cell 0;
+    while (@i < vecLen(stmts)) {
+        match vecGet(stmts, @i) {
+            Some(st) -> match st {
+                SsLet(id, ty, rv) -> {
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, mslValTy(ty)); bytesPushStr(sb, " v"); bytesPushStr(sb, intToStr(id));
+                    bytesPushStr(sb, " = ");
+                    emitMslRVal(sb, bindings, rv);
+                    bytesPushStr(sb, ";\n")
+                },
+                SsVar(vid, ty, initId) -> {
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, mslValTy(ty)); bytesPushStr(sb, " m"); bytesPushStr(sb, intToStr(vid));
+                    bytesPushStr(sb, " = v"); bytesPushStr(sb, intToStr(initId));
+                    bytesPushStr(sb, ";\n")
+                },
+                SsStore(vid, valId) -> {
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, "m"); bytesPushStr(sb, intToStr(vid));
+                    bytesPushStr(sb, " = v"); bytesPushStr(sb, intToStr(valId));
+                    bytesPushStr(sb, ";\n")
+                },
+                SsWriteVary(loc, valId) -> {
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, "out.v"); bytesPushStr(sb, intToStr(loc));
+                    bytesPushStr(sb, " = v"); bytesPushStr(sb, intToStr(valId));
+                    bytesPushStr(sb, ";\n")
+                },
+                SsIf(condId, tb, eb) -> {
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, "if (v"); bytesPushStr(sb, intToStr(condId)); bytesPushStr(sb, ") {\n");
+                    emitMslStmts(sb, bindings, tb, depth + 1);
+                    if (vecLen(eb) > 0) {
+                        pushIndent(sb, depth);
+                        bytesPushStr(sb, "} else {\n");
+                        emitMslStmts(sb, bindings, eb, depth + 1)
+                    } else ();
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, "}\n")
+                },
+                SsDiscard -> {
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, "discard_fragment();\n")
+                },
+                SsReturn(valId) -> {
+                    pushIndent(sb, depth);
+                    bytesPushStr(sb, "return v"); bytesPushStr(sb, intToStr(valId));
+                    bytesPushStr(sb, ";\n")
+                },
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+def emitMslBindingParams(sb: Bytes, bindings: Vec SBindingDecl): Void = {
+    let i = cell 0;
+    while (@i < vecLen(bindings)) {
+        match vecGet(bindings, @i) {
+            Some(bd) -> {
+                bytesPushStr(sb, ",\n  ");
+                match bd.kind {
+                    SbUniform(meta) -> {
+                        bytesPushStr(sb, "constant ");
+                        bytesPushStr(sb, meta.name);
+                        bytesPushStr(sb, "& ");
+                        bytesPushStr(sb, bd.name);
+                        bytesPushStr(sb, " [[buffer(");
+                        bytesPushStr(sb, intToStr(bd.binding + 1));
+                        bytesPushStr(sb, ")]]")
+                    },
+                    SbStorageF32 -> {
+                        bytesPushStr(sb, "const device float* ");
+                        bytesPushStr(sb, bd.name);
+                        bytesPushStr(sb, " [[buffer(");
+                        bytesPushStr(sb, intToStr(bd.binding + 1));
+                        bytesPushStr(sb, ")]]")
+                    },
+                    SbStorageU32 -> {
+                        bytesPushStr(sb, "const device uint* ");
+                        bytesPushStr(sb, bd.name);
+                        bytesPushStr(sb, " [[buffer(");
+                        bytesPushStr(sb, intToStr(bd.binding + 1));
+                        bytesPushStr(sb, ")]]")
+                    },
+                    SbTexture2D -> {
+                        bytesPushStr(sb, "texture2d<float> ");
+                        bytesPushStr(sb, bd.name);
+                        bytesPushStr(sb, " [[texture(");
+                        bytesPushStr(sb, intToStr(bd.binding));
+                        bytesPushStr(sb, ")]]")
+                    },
+                    SbSampler2D -> {
+                        bytesPushStr(sb, "sampler ");
+                        bytesPushStr(sb, bd.name);
+                        bytesPushStr(sb, " [[sampler(");
+                        bytesPushStr(sb, intToStr(bd.binding));
+                        bytesPushStr(sb, ")]]")
+                    },
+                }
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+/// Lower a pure-Sidra `ShaderProgram` to Apple Metal MSL 2.4+ source (`vs_main` + `fs_main`).
+pub def emitMslShader(prog: ShaderProgram): String = {
+    let sb: Bytes = bytesNew();
+    bytesPushStr(sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+
+    // 1. Uniform structs (std140-exact with packed_float3)
+    let bi = cell 0;
+    while (@bi < vecLen(prog.bindings)) {
+        match vecGet(prog.bindings, @bi) {
+            Some(bd) -> match bd.kind {
+                SbUniform(meta) -> emitMslStruct(sb, meta),
+                _ -> (),
+            },
+            None -> (),
+        };
+        bi <- @bi + 1
+    };
+
+    // 2. VsIn struct (matches StandardMesh 48-byte MTLVertexDescriptor)
+    if (prog.vsUsesAttrs) {
+        bytesPushStr(sb, "struct VsIn {\n");
+        bytesPushStr(sb, "  float3 pos [[attribute(0)]];\n");
+        bytesPushStr(sb, "  float3 nrm [[attribute(1)]];\n");
+        bytesPushStr(sb, "  float2 uv  [[attribute(2)]];\n");
+        bytesPushStr(sb, "  float4 tan [[attribute(3)]];\n");
+        bytesPushStr(sb, "};\n")
+    } else ();
+
+    // 3. VsOut struct
+    bytesPushStr(sb, "struct VsOut {\n  float4 clipPos [[position]];\n");
+    let vi = cell 0;
+    while (@vi < vecLen(prog.varyings)) {
+        match vecGet(prog.varyings, @vi) {
+            Some(vd) -> {
+                bytesPushStr(sb, "  "); bytesPushStr(sb, mslValTy(vd.ty));
+                bytesPushStr(sb, " v"); bytesPushStr(sb, intToStr(vd.location));
+                bytesPushStr(sb, " [[user(locn"); bytesPushStr(sb, intToStr(vd.location));
+                bytesPushStr(sb, ")]];\n")
+            },
+            None -> (),
+        };
+        vi <- @vi + 1
+    };
+    bytesPushStr(sb, "};\n\n");
+
+    // 4. Vertex entry point
+    bytesPushStr(sb, "vertex VsOut vs_main(\n");
+    if (prog.vsUsesAttrs) {
+        bytesPushStr(sb, "  VsIn inp [[stage_in]],\n  uint sdr_vid [[vertex_id]]")
+    } else {
+        bytesPushStr(sb, "  uint sdr_vid [[vertex_id]]")
+    };
+    emitMslBindingParams(sb, prog.bindings);
+    bytesPushStr(sb, "\n) {\n  VsOut out;\n");
+    emitMslStmts(sb, prog.bindings, prog.vsStmts, 1);
+    bytesPushStr(sb, "  out.clipPos = v");
+    bytesPushStr(sb, intToStr(prog.vsClipId));
+    bytesPushStr(sb, ";\n  return out;\n}\n\n");
+
+    // 5. Fragment entry point
+    bytesPushStr(sb, "fragment float4 fs_main(\n  VsOut inp [[stage_in]]");
+    if (prog.fsUsesFrontFacing) {
+        bytesPushStr(sb, ",\n  bool isFront [[front_facing]]")
+    } else ();
+    emitMslBindingParams(sb, prog.bindings);
+    bytesPushStr(sb, "\n) {\n");
+    emitMslStmts(sb, prog.bindings, prog.fsStmts, 1);
+    bytesPushStr(sb, "  return v");
+    bytesPushStr(sb, intToStr(prog.fsOutId));
+    bytesPushStr(sb, ";\n}\n");
+
+    bytesToString(sb)
+}

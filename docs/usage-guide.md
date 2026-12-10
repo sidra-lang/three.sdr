@@ -428,3 +428,24 @@ make site
 ```
 
 > **Note:** On macOS, always pass `MACOSX_DEPLOYMENT_TARGET=14.0` when invoking `sidra check`/`verify`/`test`. After changing WGSL shaders, `BindSpec`, `three.compute`, `three.xpbd`, or `host/web/three.js`, also open the built page in a real WebGPU browser and verify zero console or WebGPU validation errors.
+
+
+---
+
+## 9. Cross-Platform Shaders & Native Targets (`three.shader_ir`, Metal, iOS, Vulkan)
+
+To run the exact same app across **Web (WebGPU)**, **macOS / iOS (Zero-C Apple Metal)**, and **Linux / Windows / Android (Binary SPIR-V + Vulkan)** with zero hand-written WGSL or MSL strings:
+
+1. **Derive `ShaderStruct`** on uniform records (`data MyUniforms : ShaderStruct, WgslStruct, Std140Pack { ... }`).
+2. **Write shaders with `three.shader_ir.compileShader`** and construct pipelines with `renderPipelineIr("name", prog)` instead of raw WGSL strings:
+   - `sUniform` / `sStorageF32` / `sStorageU32` / `sTex2D` / `sSampler2D` declare bindings;
+   - `sFieldM4` / `sField4` / `sField3` / `sFieldF` validate field names & types against `ShaderStruct` at trace time;
+   - `sVary1`..`sVary4` bind vertex outputs and fragment inputs lexically without manual `@location` numbering;
+   - Open-Concept math (`+`, `-`, `*`, `/`, unary `-`) works naturally across `SF`, `S2`, `S3`, `S4`, `SM4`, `SI`, and mixed `Float`/`Int`.
+3. **Keep shared app code in `src/` (zero `three.host*` imports)** and add thin platform entrypoints:
+   - `web/main.sdr`: calls `three.host.webGpuHost()` (`sidra build --target wasm-gc`)
+   - `native/main_macos.sdr`: calls `three.host_macos.runMacosWindow` or `three.host_metal.metalOffscreenHost` (`sidra build --target native`)
+   - iOS: calls `three.host_ios.attachIosMetalLayer` on a `UIView`'s `CAMetalLayer` (`sidra build --target ios-app`)
+   - Linux / Windows / Android: calls `three.host_vulkan.vulkanHost()` consuming binary SPIR-V 1.3 from `three.codegen_spirv`.
+
+See [`examples/shader_lab/src/scene.sdr`](../examples/shader_lab/src/scene.sdr) and [`examples/shader_lab/native/main_macos.sdr`](../examples/shader_lab/native/main_macos.sdr) for a complete dual-target WebGPU + Zero-C macOS Metal reference.

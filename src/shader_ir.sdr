@@ -1,0 +1,908 @@
+// Pure-Sidra Typed Render Shader eDSL & Structured SSA IR (`three.shader_ir`).
+//
+// Write vertex & fragment shaders in 100% type-checked pure Sidra with natural math operators,
+// zero-macro `std.generic` uniform reflection, lexically-scoped typed varyings, and reusable
+// shading functions — then lower identically to WGSL (WebGPU), MSL (Apple Metal), or SPIR-V (Vulkan).
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.str.intToStr
+use std.generic.{
+    Unit, Prod, Field, Datatype, Proxy,
+    labelName, proxyOf, proxyField, proxyFieldLabel, proxyDatatype, proxyDatatypeLabel,
+    proxyProdL, proxyProdR
+}
+use three.math.{Vec2, Vec3, Vec4, Mat4, alignUp}
+
+// ============================================================================
+// Core Shader IR Types & Struct Metadata (`std.generic` Backend-Neutral Layout)
+// ============================================================================
+
+pub data SValTy : Eq {
+    StF32,
+    StI32,
+    StBool,
+    StVec2,
+    StVec3,
+    StVec4,
+    StMat4,
+}
+
+pub data SFieldTy : Eq {
+    SftF32,
+    SftVec2,
+    SftVec3,
+    SftVec4,
+    SftMat4,
+}
+
+pub data SFieldMeta {
+    name: String,
+    ty: SFieldTy,
+    offsetWords: Int,
+    memberIdx: Int,
+}
+
+pub data SStructMeta {
+    name: String,
+    fields: List SFieldMeta,
+    totalWords: Int,
+}
+
+/// Backend-neutral reflection for primitive uniform fields (std140 word alignment & size).
+pub concept ShaderFieldType a {
+    def shaderFieldTy(p: Proxy a): SFieldTy,
+    def shaderFieldAlignWords(p: Proxy a): Int,
+    def shaderFieldSizeWords(p: Proxy a): Int
+}
+
+instance ShaderFieldType Float {
+    def shaderFieldTy(_) = SftF32,
+    def shaderFieldAlignWords(_) = 1,
+    def shaderFieldSizeWords(_) = 1,
+}
+instance ShaderFieldType Vec2 {
+    def shaderFieldTy(_) = SftVec2,
+    def shaderFieldAlignWords(_) = 2,
+    def shaderFieldSizeWords(_) = 2,
+}
+instance ShaderFieldType Vec3 {
+    def shaderFieldTy(_) = SftVec3,
+    def shaderFieldAlignWords(_) = 4,
+    def shaderFieldSizeWords(_) = 3,
+}
+instance ShaderFieldType Vec4 {
+    def shaderFieldTy(_) = SftVec4,
+    def shaderFieldAlignWords(_) = 4,
+    def shaderFieldSizeWords(_) = 4,
+}
+instance ShaderFieldType Mat4 {
+    def shaderFieldTy(_) = SftMat4,
+    def shaderFieldAlignWords(_) = 4,
+    def shaderFieldSizeWords(_) = 16,
+}
+
+/// Structural generic collector for uniform struct fields.
+pub concept ShaderFields a {
+    def collectShaderFields(p: Proxy a, curWord: Int, curIdx: Int, acc: Vec SFieldMeta): (Int, Int)
+}
+
+instance ShaderFields Unit {
+    def collectShaderFields(_, curWord, curIdx, _) = (curWord, curIdx),
+}
+instance (KnownLabel l, ShaderFieldType a) => ShaderFields (Field l a) {
+    def collectShaderFields(p, curWord, curIdx, acc) = {
+        let fp = proxyField(p);
+        let al = shaderFieldAlignWords(fp);
+        let sz = shaderFieldSizeWords(fp);
+        let off = alignUp(curWord, al);
+        vecPush(acc, SFieldMeta {
+            name: labelName(proxyFieldLabel(p)),
+            ty: shaderFieldTy(fp),
+            offsetWords: off,
+            memberIdx: curIdx,
+        });
+        (off + sz, curIdx + 1)
+    },
+}
+instance (ShaderFields a, ShaderFields b) => ShaderFields (Prod a b) {
+    def collectShaderFields(p, curWord, curIdx, acc) = {
+        let (w1, i1) = collectShaderFields(proxyProdL(p), curWord, curIdx, acc);
+        collectShaderFields(proxyProdR(p), w1, i1, acc)
+    },
+}
+
+/// Derivable backend-neutral uniform struct reflection (`data MyUniforms : ShaderStruct, ...`).
+pub concept ShaderStruct a {
+    def shaderStructMeta(p: Proxy a): SStructMeta
+}
+
+def vecToList(v: Vec a): List a = {
+    let out: Cell (List a) = cell [];
+    let i = cell (vecLen(v) - 1);
+    while (@i >= 0) {
+        match vecGet(v, @i) {
+            Some(x) -> out <- Cons(x, @out),
+            None -> (),
+        };
+        i <- @i - 1
+    };
+    @out
+}
+
+instance (KnownLabel l, ShaderFields a) => ShaderStruct (Datatype l a) {
+    def shaderStructMeta(p) = {
+        let acc: Vec SFieldMeta = vecNew();
+        let (rawWords, _) = collectShaderFields(proxyDatatype(p), 0, 0, acc);
+        let padded = alignUp(rawWords, 4);
+        let total = if (padded < 4) 4 else padded;
+        SStructMeta {
+            name: labelName(proxyDatatypeLabel(p)),
+            fields: vecToList(acc),
+            totalWords: total,
+        }
+    },
+}
+
+/// Extract backend-neutral `SStructMeta` from a sample value of any `ShaderStruct` record.
+pub def (ShaderStruct a) => structMetaOf(sample: a): SStructMeta =
+    shaderStructMeta(proxyOf(sample))
+
+// ============================================================================
+// Structured Shader SSA IR Nodes
+// ============================================================================
+
+pub data SBindingKind {
+    SbUniform(SStructMeta),
+    SbStorageF32,
+    SbStorageU32,
+    SbTexture2D,
+    SbSampler2D,
+}
+
+pub data SBindingDecl {
+    binding: Int,
+    name: String,
+    kind: SBindingKind,
+}
+
+pub data SUnaryOp : Eq {
+    SuNeg,
+    SuNot,
+    SuAbs,
+    SuSqrt,
+    SuExp,
+    SuSin,
+    SuCos,
+    SuFloor,
+    SuFract,
+    SuLength,
+    SuNormalize,
+    SuFwidth,
+    SuDpdx,
+    SuDpdy,
+    SuI2F,
+    SuF2I,
+}
+
+pub data SBinOp : Eq {
+    SbAdd,
+    SbSub,
+    SbMul,
+    SbDiv,
+    SbMod,
+    SbMin,
+    SbMax,
+    SbPow,
+    SbAtan2,
+    SbDot,
+    SbCross,
+    SbLt,
+    SbLe,
+    SbGt,
+    SbGe,
+    SbEq,
+    SbNe,
+    SbAnd,
+    SbOr,
+}
+
+pub data STernOp : Eq {
+    StClamp,
+    StMix,
+    StSmoothstep,
+    StSelect,
+}
+
+pub data SRVal {
+    SrLitF(Float),
+    SrLitI(Int),
+    SrLitB(Bool),
+    SrVertAttr(Int),
+    SrVertId,
+    SrFrontFacing,
+    SrReadVary(Int),
+    SrUniformField(Int, Int, String, SFieldTy),
+    SrStorageLoadF(Int, Int),
+    SrStorageLoadU(Int, Int),
+    SrTexSample(Int, Int, Int),
+    SrMakeVec2(Int, Int),
+    SrMakeVec3(Int, Int, Int),
+    SrMakeVec4(Int, Int, Int, Int),
+    SrSwizzle(Int, String),
+    SrUnary(SUnaryOp, Int),
+    SrBinary(SBinOp, Int, Int),
+    SrTernary(STernOp, Int, Int, Int),
+    SrLoadVar(Int),
+}
+
+pub data SStmt {
+    SsLet(Int, SValTy, SRVal),
+    SsVar(Int, SValTy, Int),
+    SsStore(Int, Int),
+    SsWriteVary(Int, Int),
+    SsIf(Int, Vec SStmt, Vec SStmt),
+    SsDiscard,
+    SsReturn(Int),
+}
+
+pub data SVaryingDecl {
+    location: Int,
+    name: String,
+    ty: SValTy,
+}
+
+/// Complete backend-agnostic render shader program (lowers identically to WGSL, MSL, or SPIR-V).
+pub data ShaderProgram {
+    name: String,
+    bindings: Vec SBindingDecl,
+    varyings: Vec SVaryingDecl,
+    vsStmts: Vec SStmt,
+    vsClipId: Int,
+    vsUsesVid: Bool,
+    vsUsesAttrs: Bool,
+    fsStmts: Vec SStmt,
+    fsOutId: Int,
+    fsUsesFrontFacing: Bool,
+}
+
+// ============================================================================
+// Active Shader Builder Stack (Implicit Tracing Context)
+// ============================================================================
+
+data SStageCtx {
+    nextId: Cell Int,
+    nextVar: Cell Int,
+    blocks: Cell (Vec (Vec SStmt)),
+    usesVid: Cell Bool,
+    usesAttrs: Cell Bool,
+    usesFrontFacing: Cell Bool,
+}
+
+data SProgCtx {
+    name: String,
+    bindings: Vec SBindingDecl,
+    varyings: Vec SVaryingDecl,
+    stage: Cell (Option SStageCtx),
+}
+
+def gProgCtx: Cell (Option SProgCtx) = cell None
+
+def makeStageCtx(): SStageCtx = {
+    let root: Vec SStmt = vecNew();
+    let st: Vec (Vec SStmt) = vecNew();
+    vecPush(st, root);
+    SStageCtx {
+        nextId: cell 0,
+        nextVar: cell 0,
+        blocks: cell st,
+        usesVid: cell false,
+        usesAttrs: cell false,
+        usesFrontFacing: cell false,
+    }
+}
+
+def getProg(): SProgCtx = match @gProgCtx {
+    Some(p) -> p,
+    None -> panic("three.shader_ir: shader eDSL called outside compileShader(...)"),
+}
+
+def getStage(): SStageCtx = match @(getProg().stage) {
+    Some(s) -> s,
+    None -> panic("three.shader_ir: expression built outside vertex/fragment closure"),
+}
+
+def stageCurBlock(s: SStageCtx): Vec SStmt = {
+    let st = @(s.blocks);
+    match vecGet(st, vecLen(st) - 1) {
+        Some(b) -> b,
+        None -> panic("three.shader_ir: empty statement block stack"),
+    }
+}
+
+def sEmitStmt(stmt: SStmt): Void =
+    vecPush(stageCurBlock(getStage()), stmt)
+
+def sEmit(ty: SValTy, rv: SRVal): Int = {
+    let s = getStage();
+    let id = @(s.nextId);
+    s.nextId <- id + 1;
+    vecPush(stageCurBlock(s), SsLet(id, ty, rv));
+    id
+}
+
+def stagePushBlock(s: SStageCtx, blk: Vec SStmt): Void =
+    vecPush(@(s.blocks), blk)
+
+def stagePopBlock(s: SStageCtx): Void = {
+    let st = @(s.blocks);
+    let n = vecLen(st);
+    if (n > 1) {
+        let next: Vec (Vec SStmt) = vecNew();
+        let i = cell 0;
+        while (@i < n - 1) {
+            match vecGet(st, @i) {
+                Some(b) -> vecPush(next, b),
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        s.blocks <- next
+    } else ()
+}
+
+// ============================================================================
+// Strongly-Typed Shader Value, Variable, Varying & Resource Handles
+// ============================================================================
+
+pub opaque data SF(Int)
+pub opaque data SI(Int)
+pub opaque data SB(Int)
+pub opaque data S2(Int)
+pub opaque data S3(Int)
+pub opaque data S4(Int)
+pub opaque data SM4(Int)
+
+pub def sfId(SF(id): SF): Int = id
+pub def siId(SI(id): SI): Int = id
+pub def sbId(SB(id): SB): Int = id
+pub def s2Id(S2(id): S2): Int = id
+pub def s3Id(S3(id): S3): Int = id
+pub def s4Id(S4(id): S4): Int = id
+pub def sm4Id(SM4(id): SM4): Int = id
+
+pub opaque data SVarF(Int)
+pub opaque data SVar2(Int)
+pub opaque data SVar3(Int)
+pub opaque data SVar4(Int)
+
+pub opaque data SVary1(Int)
+pub opaque data SVary2(Int)
+pub opaque data SVary3(Int)
+pub opaque data SVary4(Int)
+
+pub opaque data SUniform(Int, SStructMeta)
+pub opaque data SStorageF32(Int)
+pub opaque data SStorageU32(Int)
+pub opaque data STex2D(Int)
+pub opaque data SSampler2D(Int)
+
+pub data SVertIn {
+    pos: S3,
+    nrm: S3,
+    uv: S2,
+    tan: S4,
+}
+
+// ============================================================================
+// Resource & Varying Declarations (Single Source of Truth)
+// ============================================================================
+
+/// Declare a typed uniform block binding from any `ShaderStruct` sample value.
+pub def (ShaderStruct a) => sUniform(binding: Int, name: String, sample: a): SUniform = {
+    let meta = structMetaOf(sample);
+    vecPush(getProg().bindings, SBindingDecl { binding: binding, name: name, kind: SbUniform(meta) });
+    SUniform(binding, meta)
+}
+
+/// Declare a read-only `f32` storage buffer binding.
+pub def sStorageF32(binding: Int, name: String): SStorageF32 = {
+    vecPush(getProg().bindings, SBindingDecl { binding: binding, name: name, kind: SbStorageF32 });
+    SStorageF32(binding)
+}
+
+/// Declare a read-only `u32`/`i32` storage buffer binding.
+pub def sStorageU32(binding: Int, name: String): SStorageU32 = {
+    vecPush(getProg().bindings, SBindingDecl { binding: binding, name: name, kind: SbStorageU32 });
+    SStorageU32(binding)
+}
+
+/// Declare a sampled 2D float texture binding.
+pub def sTex2D(binding: Int, name: String): STex2D = {
+    vecPush(getProg().bindings, SBindingDecl { binding: binding, name: name, kind: SbTexture2D });
+    STex2D(binding)
+}
+
+/// Declare a 2D texture sampler binding.
+pub def sSampler2D(binding: Int, name: String): SSampler2D = {
+    vecPush(getProg().bindings, SBindingDecl { binding: binding, name: name, kind: SbSampler2D });
+    SSampler2D(binding)
+}
+
+def allocVarying(name: String, ty: SValTy): Int = {
+    let p = getProg();
+    let loc = vecLen(p.varyings);
+    vecPush(p.varyings, SVaryingDecl { location: loc, name: name, ty: ty });
+    loc
+}
+
+pub def sVary1(name: String): SVary1 = SVary1(allocVarying(name, StF32))
+pub def sVary2(name: String): SVary2 = SVary2(allocVarying(name, StVec2))
+pub def sVary3(name: String): SVary3 = SVary3(allocVarying(name, StVec3))
+pub def sVary4(name: String): SVary4 = SVary4(allocVarying(name, StVec4))
+
+pub def sWriteVary1(SVary1(loc): SVary1, SF(v): SF): Void = sEmitStmt(SsWriteVary(loc, v))
+pub def sWriteVary2(SVary2(loc): SVary2, S2(v): S2): Void = sEmitStmt(SsWriteVary(loc, v))
+pub def sWriteVary3(SVary3(loc): SVary3, S3(v): S3): Void = sEmitStmt(SsWriteVary(loc, v))
+pub def sWriteVary4(SVary4(loc): SVary4, S4(v): S4): Void = sEmitStmt(SsWriteVary(loc, v))
+
+pub def sReadVary1(SVary1(loc): SVary1): SF = SF(sEmit(StF32, SrReadVary(loc)))
+pub def sReadVary2(SVary2(loc): SVary2): S2 = S2(sEmit(StVec2, SrReadVary(loc)))
+pub def sReadVary3(SVary3(loc): SVary3): S3 = S3(sEmit(StVec3, SrReadVary(loc)))
+pub def sReadVary4(SVary4(loc): SVary4): S4 = S4(sEmit(StVec4, SrReadVary(loc)))
+
+// ============================================================================
+// Validated Uniform Field Access, Storage Reads, Texture Sampling & Builtins
+// ============================================================================
+
+def lookupField(meta: SStructMeta, fieldName: String, expected: SFieldTy): SFieldMeta = {
+    let found: Cell (Option SFieldMeta) = cell None;
+    for f in meta.fields {
+        if (f.name == fieldName) found <- Some(f) else ()
+    };
+    match @found {
+        None -> panic("three.shader_ir: struct `" + meta.name + "` has no field `" + fieldName + "`"),
+        Some(fm) -> if (fm.ty != expected) {
+            panic("three.shader_ir: field `" + meta.name + "." + fieldName + "` type mismatch")
+        } else fm,
+    }
+}
+
+pub def sFieldF(SUniform(b, m): SUniform, name: String): SF = {
+    let fm = lookupField(m, name, SftF32);
+    SF(sEmit(StF32, SrUniformField(b, fm.memberIdx, fm.name, SftF32)))
+}
+pub def sField2(SUniform(b, m): SUniform, name: String): S2 = {
+    let fm = lookupField(m, name, SftVec2);
+    S2(sEmit(StVec2, SrUniformField(b, fm.memberIdx, fm.name, SftVec2)))
+}
+pub def sField3(SUniform(b, m): SUniform, name: String): S3 = {
+    let fm = lookupField(m, name, SftVec3);
+    S3(sEmit(StVec3, SrUniformField(b, fm.memberIdx, fm.name, SftVec3)))
+}
+pub def sField4(SUniform(b, m): SUniform, name: String): S4 = {
+    let fm = lookupField(m, name, SftVec4);
+    S4(sEmit(StVec4, SrUniformField(b, fm.memberIdx, fm.name, SftVec4)))
+}
+pub def sFieldM4(SUniform(b, m): SUniform, name: String): SM4 = {
+    let fm = lookupField(m, name, SftMat4);
+    SM4(sEmit(StMat4, SrUniformField(b, fm.memberIdx, fm.name, SftMat4)))
+}
+
+pub def sLoadF32(SStorageF32(b): SStorageF32, SI(idx): SI): SF =
+    SF(sEmit(StF32, SrStorageLoadF(b, idx)))
+
+pub def sLoadU32(SStorageU32(b): SStorageU32, SI(idx): SI): SI =
+    SI(sEmit(StI32, SrStorageLoadU(b, idx)))
+
+pub def sSample2D(STex2D(tb): STex2D, SSampler2D(sb): SSampler2D, S2(uv): S2): S4 =
+    S4(sEmit(StVec4, SrTexSample(tb, sb, uv)))
+
+/// Vertex stage `@builtin(vertex_index)` / `[[vertex_id]]` / `VertexIndex` as `SI`.
+pub def sVertexId(): SI = {
+    let s = getStage();
+    s.usesVid <- true;
+    SI(sEmit(StI32, SrVertId))
+}
+
+/// Fragment stage `@builtin(front_facing)` / `[[front_facing]]` / `FrontFacing`.
+pub def sFrontFacing(): SB = {
+    let s = getStage();
+    s.usesFrontFacing <- true;
+    SB(sEmit(StBool, SrFrontFacing))
+}
+
+/// Standard 48-byte `StandardMesh` vertex attributes (`pos`, `nrm`, `uv`, `tan`).
+pub def sStdVertIn(): SVertIn = {
+    let s = getStage();
+    s.usesAttrs <- true;
+    SVertIn {
+        pos: S3(sEmit(StVec3, SrVertAttr(0))),
+        nrm: S3(sEmit(StVec3, SrVertAttr(1))),
+        uv:  S2(sEmit(StVec2, SrVertAttr(2))),
+        tan: S4(sEmit(StVec4, SrVertAttr(3))),
+    }
+}
+
+// ============================================================================
+// Literals, Constructors & Swizzles
+// ============================================================================
+
+pub def sF(v: Float): SF = SF(sEmit(StF32, SrLitF(v)))
+pub def sI(v: Int): SI = SI(sEmit(StI32, SrLitI(v)))
+pub def sB(v: Bool): SB = SB(sEmit(StBool, SrLitB(v)))
+
+pub def s2(x: Float, y: Float): S2 = sVec2(sF(x), sF(y))
+pub def s3(x: Float, y: Float, z: Float): S3 = sVec3(sF(x), sF(y), sF(z))
+pub def s3v(v: Vec3): S3 = s3(v.x, v.y, v.z)
+pub def s3All(v: Float): S3 = s3(v, v, v)
+pub def s3Splat(x: SF): S3 = sVec3(x, x, x)
+pub def s4(x: Float, y: Float, z: Float, w: Float): S4 = sVec4(sF(x), sF(y), sF(z), sF(w))
+
+pub def sVec2(SF(x): SF, SF(y): SF): S2 = S2(sEmit(StVec2, SrMakeVec2(x, y)))
+pub def sVec3(SF(x): SF, SF(y): SF, SF(z): SF): S3 = S3(sEmit(StVec3, SrMakeVec3(x, y, z)))
+pub def sVec4(SF(x): SF, SF(y): SF, SF(z): SF, SF(w): SF): S4 = S4(sEmit(StVec4, SrMakeVec4(x, y, z, w)))
+pub def sVec4From3(v: S3, w: SF): S4 = sVec4(x3(v), y3(v), z3(v), w)
+pub def sVec4From3F(v: S3, w: Float): S4 = sVec4(x3(v), y3(v), z3(v), sF(w))
+
+pub def x2(S2(v): S2): SF = SF(sEmit(StF32, SrSwizzle(v, "x")))
+pub def y2(S2(v): S2): SF = SF(sEmit(StF32, SrSwizzle(v, "y")))
+
+pub def x3(S3(v): S3): SF = SF(sEmit(StF32, SrSwizzle(v, "x")))
+pub def y3(S3(v): S3): SF = SF(sEmit(StF32, SrSwizzle(v, "y")))
+pub def z3(S3(v): S3): SF = SF(sEmit(StF32, SrSwizzle(v, "z")))
+pub def xy3(S3(v): S3): S2 = S2(sEmit(StVec2, SrSwizzle(v, "xy")))
+pub def xz3(S3(v): S3): S2 = S2(sEmit(StVec2, SrSwizzle(v, "xz")))
+
+pub def x4(S4(v): S4): SF = SF(sEmit(StF32, SrSwizzle(v, "x")))
+pub def y4(S4(v): S4): SF = SF(sEmit(StF32, SrSwizzle(v, "y")))
+pub def z4(S4(v): S4): SF = SF(sEmit(StF32, SrSwizzle(v, "z")))
+pub def w4(S4(v): S4): SF = SF(sEmit(StF32, SrSwizzle(v, "w")))
+pub def xy4(S4(v): S4): S2 = S2(sEmit(StVec2, SrSwizzle(v, "xy")))
+pub def zw4(S4(v): S4): S2 = S2(sEmit(StVec2, SrSwizzle(v, "zw")))
+pub def xyz4(S4(v): S4): S3 = S3(sEmit(StVec3, SrSwizzle(v, "xyz")))
+
+// ============================================================================
+// Natural Arithmetic Open Concepts (`+`, `-`, `*`, `/`, unary `-`)
+// ============================================================================
+
+def binSF(op: SBinOp, SF(a): SF, SF(b): SF): SF = SF(sEmit(StF32, SrBinary(op, a, b)))
+def binSI(op: SBinOp, SI(a): SI, SI(b): SI): SI = SI(sEmit(StI32, SrBinary(op, a, b)))
+def binS2(op: SBinOp, S2(a): S2, S2(b): S2): S2 = S2(sEmit(StVec2, SrBinary(op, a, b)))
+def binS3(op: SBinOp, S3(a): S3, S3(b): S3): S3 = S3(sEmit(StVec3, SrBinary(op, a, b)))
+def binS4(op: SBinOp, S4(a): S4, S4(b): S4): S4 = S4(sEmit(StVec4, SrBinary(op, a, b)))
+
+// Scalar SF + mixed Float
+instance Add SF SF SF    { def (+)(a, b) = binSF(SbAdd, a, b) }
+instance Sub SF SF SF    { def (-)(a, b) = binSF(SbSub, a, b) }
+instance Mul SF SF SF    { def (*)(a, b) = binSF(SbMul, a, b) }
+instance Div SF SF SF    { def (/)(a, b) = binSF(SbDiv, a, b) }
+instance Neg SF          { def neg(SF(a)) = SF(sEmit(StF32, SrUnary(SuNeg, a))) }
+
+instance Add Float SF SF { def (+)(a, b) = binSF(SbAdd, sF(a), b) }
+instance Add SF Float SF { def (+)(a, b) = binSF(SbAdd, a, sF(b)) }
+instance Sub Float SF SF { def (-)(a, b) = binSF(SbSub, sF(a), b) }
+instance Sub SF Float SF { def (-)(a, b) = binSF(SbSub, a, sF(b)) }
+instance Mul Float SF SF { def (*)(a, b) = binSF(SbMul, sF(a), b) }
+instance Mul SF Float SF { def (*)(a, b) = binSF(SbMul, a, sF(b)) }
+instance Div Float SF SF { def (/)(a, b) = binSF(SbDiv, sF(a), b) }
+instance Div SF Float SF { def (/)(a, b) = binSF(SbDiv, a, sF(b)) }
+
+// Scalar SI + mixed Int
+instance Add SI SI SI  { def (+)(a, b) = binSI(SbAdd, a, b) }
+instance Sub SI SI SI  { def (-)(a, b) = binSI(SbSub, a, b) }
+instance Mul SI SI SI  { def (*)(a, b) = binSI(SbMul, a, b) }
+instance Div SI SI SI  { def (/)(a, b) = binSI(SbDiv, a, b) }
+instance Neg SI        { def neg(SI(a)) = SI(sEmit(StI32, SrUnary(SuNeg, a))) }
+
+instance Add Int SI SI { def (+)(a, b) = binSI(SbAdd, sI(a), b) }
+instance Add SI Int SI { def (+)(a, b) = binSI(SbAdd, a, sI(b)) }
+instance Sub Int SI SI { def (-)(a, b) = binSI(SbSub, sI(a), b) }
+instance Sub SI Int SI { def (-)(a, b) = binSI(SbSub, a, sI(b)) }
+instance Mul Int SI SI { def (*)(a, b) = binSI(SbMul, sI(a), b) }
+instance Mul SI Int SI { def (*)(a, b) = binSI(SbMul, a, sI(b)) }
+instance Div SI Int SI { def (/)(a, b) = binSI(SbDiv, a, sI(b)) }
+
+// S2 + scalar scaling
+instance Add S2 S2 S2    { def (+)(a, b) = binS2(SbAdd, a, b) }
+instance Sub S2 S2 S2    { def (-)(a, b) = binS2(SbSub, a, b) }
+instance Mul S2 S2 S2    { def (*)(a, b) = binS2(SbMul, a, b) }
+instance Div S2 S2 S2    { def (/)(a, b) = binS2(SbDiv, a, b) }
+instance Neg S2          { def neg(S2(a)) = S2(sEmit(StVec2, SrUnary(SuNeg, a))) }
+instance Mul S2 SF S2    { def (*)(S2(a), SF(b)) = S2(sEmit(StVec2, SrBinary(SbMul, a, b))) }
+instance Mul SF S2 S2    { def (*)(SF(a), S2(b)) = S2(sEmit(StVec2, SrBinary(SbMul, a, b))) }
+instance Mul S2 Float S2 { def (*)(S2(a), b) = S2(sEmit(StVec2, SrBinary(SbMul, a, sfId(sF(b))))) }
+instance Mul Float S2 S2 { def (*)(a, S2(b)) = S2(sEmit(StVec2, SrBinary(SbMul, sfId(sF(a)), b))) }
+instance Div S2 SF S2    { def (/)(S2(a), SF(b)) = S2(sEmit(StVec2, SrBinary(SbDiv, a, b))) }
+instance Div S2 Float S2 { def (/)(S2(a), b) = S2(sEmit(StVec2, SrBinary(SbDiv, a, sfId(sF(b))))) }
+
+// S3 + scalar scaling
+instance Add S3 S3 S3    { def (+)(a, b) = binS3(SbAdd, a, b) }
+instance Sub S3 S3 S3    { def (-)(a, b) = binS3(SbSub, a, b) }
+instance Mul S3 S3 S3    { def (*)(a, b) = binS3(SbMul, a, b) }
+instance Div S3 S3 S3    { def (/)(a, b) = binS3(SbDiv, a, b) }
+instance Neg S3          { def neg(S3(a)) = S3(sEmit(StVec3, SrUnary(SuNeg, a))) }
+instance Mul S3 SF S3    { def (*)(S3(a), SF(b)) = S3(sEmit(StVec3, SrBinary(SbMul, a, b))) }
+instance Mul SF S3 S3    { def (*)(SF(a), S3(b)) = S3(sEmit(StVec3, SrBinary(SbMul, a, b))) }
+instance Mul S3 Float S3 { def (*)(S3(a), b) = S3(sEmit(StVec3, SrBinary(SbMul, a, sfId(sF(b))))) }
+instance Mul Float S3 S3 { def (*)(a, S3(b)) = S3(sEmit(StVec3, SrBinary(SbMul, sfId(sF(a)), b))) }
+instance Div S3 SF S3    { def (/)(S3(a), SF(b)) = S3(sEmit(StVec3, SrBinary(SbDiv, a, b))) }
+instance Div S3 Float S3 { def (/)(S3(a), b) = S3(sEmit(StVec3, SrBinary(SbDiv, a, sfId(sF(b))))) }
+
+// S4 + scalar scaling + Mat4 * Vec4
+instance Add S4 S4 S4    { def (+)(a, b) = binS4(SbAdd, a, b) }
+instance Sub S4 S4 S4    { def (-)(a, b) = binS4(SbSub, a, b) }
+instance Mul S4 S4 S4    { def (*)(a, b) = binS4(SbMul, a, b) }
+instance Div S4 S4 S4    { def (/)(a, b) = binS4(SbDiv, a, b) }
+instance Neg S4          { def neg(S4(a)) = S4(sEmit(StVec4, SrUnary(SuNeg, a))) }
+instance Mul S4 SF S4    { def (*)(S4(a), SF(b)) = S4(sEmit(StVec4, SrBinary(SbMul, a, b))) }
+instance Mul SF S4 S4    { def (*)(SF(a), S4(b)) = S4(sEmit(StVec4, SrBinary(SbMul, a, b))) }
+instance Mul S4 Float S4 { def (*)(S4(a), b) = S4(sEmit(StVec4, SrBinary(SbMul, a, sfId(sF(b))))) }
+instance Mul Float S4 S4 { def (*)(a, S4(b)) = S4(sEmit(StVec4, SrBinary(SbMul, sfId(sF(a)), b))) }
+instance Mul SM4 S4 S4   { def (*)(SM4(m), S4(v)) = S4(sEmit(StVec4, SrBinary(SbMul, m, v))) }
+
+// ============================================================================
+// Comparisons, Booleans, Integer Modulo & Type Casts
+// ============================================================================
+
+pub def sLt(SF(a): SF, SF(b): SF): SB = SB(sEmit(StBool, SrBinary(SbLt, a, b)))
+pub def sLe(SF(a): SF, SF(b): SF): SB = SB(sEmit(StBool, SrBinary(SbLe, a, b)))
+pub def sGt(SF(a): SF, SF(b): SF): SB = SB(sEmit(StBool, SrBinary(SbGt, a, b)))
+pub def sGe(SF(a): SF, SF(b): SF): SB = SB(sEmit(StBool, SrBinary(SbGe, a, b)))
+pub def sEq(SF(a): SF, SF(b): SF): SB = SB(sEmit(StBool, SrBinary(SbEq, a, b)))
+
+pub def sLtF(a: SF, b: Float): SB = sLt(a, sF(b))
+pub def sGtF(a: SF, b: Float): SB = sGt(a, sF(b))
+pub def sLeF(a: SF, b: Float): SB = sLe(a, sF(b))
+pub def sGeF(a: SF, b: Float): SB = sGe(a, sF(b))
+
+pub def sEqI(SI(a): SI, SI(b): SI): SB = SB(sEmit(StBool, SrBinary(SbEq, a, b)))
+pub def sLtI(SI(a): SI, SI(b): SI): SB = SB(sEmit(StBool, SrBinary(SbLt, a, b)))
+pub def sGtI(SI(a): SI, SI(b): SI): SB = SB(sEmit(StBool, SrBinary(SbGt, a, b)))
+pub def sEqII(a: SI, b: Int): SB = sEqI(a, sI(b))
+pub def sModI(SI(a): SI, SI(b): SI): SI = SI(sEmit(StI32, SrBinary(SbMod, a, b)))
+
+pub def sAnd(SB(a): SB, SB(b): SB): SB = SB(sEmit(StBool, SrBinary(SbAnd, a, b)))
+pub def sOr(SB(a): SB, SB(b): SB): SB  = SB(sEmit(StBool, SrBinary(SbOr, a, b)))
+pub def sNot(SB(a): SB): SB            = SB(sEmit(StBool, SrUnary(SuNot, a)))
+
+pub def sI2F(SI(a): SI): SF = SF(sEmit(StF32, SrUnary(SuI2F, a)))
+pub def sF2I(SF(a): SF): SI = SI(sEmit(StI32, SrUnary(SuF2I, a)))
+
+// ============================================================================
+// Math Builtins (Scalar & Vector — Lower 1:1 to WGSL, MSL & SPIR-V GLSL.std.450)
+// ============================================================================
+
+pub def sAbs(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuAbs, x)))
+pub def sSqrt(SF(x): SF): SF  = SF(sEmit(StF32, SrUnary(SuSqrt, x)))
+pub def sExp(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuExp, x)))
+pub def sSin(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuSin, x)))
+pub def sCos(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuCos, x)))
+pub def sFloor(SF(x): SF): SF = SF(sEmit(StF32, SrUnary(SuFloor, x)))
+pub def sFract(SF(x): SF): SF = SF(sEmit(StF32, SrUnary(SuFract, x)))
+pub def sFwidth(SF(x): SF): SF = SF(sEmit(StF32, SrUnary(SuFwidth, x)))
+pub def sDpdx(SF(x): SF): SF  = SF(sEmit(StF32, SrUnary(SuDpdx, x)))
+pub def sDpdy(SF(x): SF): SF  = SF(sEmit(StF32, SrUnary(SuDpdy, x)))
+
+pub def sMin(SF(a): SF, SF(b): SF): SF   = SF(sEmit(StF32, SrBinary(SbMin, a, b)))
+pub def sMax(SF(a): SF, SF(b): SF): SF   = SF(sEmit(StF32, SrBinary(SbMax, a, b)))
+pub def sPow(SF(a): SF, SF(b): SF): SF   = SF(sEmit(StF32, SrBinary(SbPow, a, b)))
+pub def sPowF(a: SF, b: Float): SF       = sPow(a, sF(b))
+pub def sAtan2(SF(y): SF, SF(x): SF): SF = SF(sEmit(StF32, SrBinary(SbAtan2, y, x)))
+
+pub def sClamp(SF(x): SF, SF(lo): SF, SF(hi): SF): SF =
+    SF(sEmit(StF32, SrTernary(StClamp, x, lo, hi)))
+pub def sClampF(x: SF, lo: Float, hi: Float): SF =
+    sClamp(x, sF(lo), sF(hi))
+pub def sClampI(SI(x): SI, SI(lo): SI, SI(hi): SI): SI =
+    SI(sEmit(StI32, SrTernary(StClamp, x, lo, hi)))
+pub def sMix(SF(a): SF, SF(b): SF, SF(t): SF): SF =
+    SF(sEmit(StF32, SrTernary(StMix, a, b, t)))
+pub def sSmoothstep(SF(e0): SF, SF(e1): SF, SF(x): SF): SF =
+    SF(sEmit(StF32, SrTernary(StSmoothstep, e0, e1, x)))
+pub def sSmoothstepF(e0: Float, e1: Float, x: SF): SF =
+    sSmoothstep(sF(e0), sF(e1), x)
+
+/// `sSelect(cond, ifTrue, ifFalse)` (clean if-then-else argument order across all backends).
+pub def sSelect(SB(c): SB, SF(t): SF, SF(f): SF): SF =
+    SF(sEmit(StF32, SrTernary(StSelect, c, t, f)))
+pub def sSelectF(c: SB, t: Float, f: Float): SF =
+    sSelect(c, sF(t), sF(f))
+pub def sSelect2(SB(c): SB, S2(t): S2, S2(f): S2): S2 =
+    S2(sEmit(StVec2, SrTernary(StSelect, c, t, f)))
+pub def sSelect3(SB(c): SB, S3(t): S3, S3(f): S3): S3 =
+    S3(sEmit(StVec3, SrTernary(StSelect, c, t, f)))
+pub def sSelect4(SB(c): SB, S4(t): S4, S4(f): S4): S4 =
+    S4(sEmit(StVec4, SrTernary(StSelect, c, t, f)))
+
+// Vector math
+pub def sAbs2(S2(x): S2): S2    = S2(sEmit(StVec2, SrUnary(SuAbs, x)))
+pub def sFloor2(S2(x): S2): S2  = S2(sEmit(StVec2, SrUnary(SuFloor, x)))
+pub def sFract2(S2(x): S2): S2  = S2(sEmit(StVec2, SrUnary(SuFract, x)))
+pub def sFwidth2(S2(x): S2): S2 = S2(sEmit(StVec2, SrUnary(SuFwidth, x)))
+pub def sMax2(S2(a): S2, S2(b): S2): S2 = S2(sEmit(StVec2, SrBinary(SbMax, a, b)))
+pub def sMin2(S2(a): S2, S2(b): S2): S2 = S2(sEmit(StVec2, SrBinary(SbMin, a, b)))
+pub def sDot2(S2(a): S2, S2(b): S2): SF = SF(sEmit(StF32, SrBinary(SbDot, a, b)))
+pub def sLen2(S2(v): S2): SF            = SF(sEmit(StF32, SrUnary(SuLength, v)))
+pub def sMix2(S2(a): S2, S2(b): S2, SF(t): SF): S2 =
+    S2(sEmit(StVec2, SrTernary(StMix, a, b, t)))
+
+pub def sFloor3(S3(x): S3): S3  = S3(sEmit(StVec3, SrUnary(SuFloor, x)))
+pub def sDot3(S3(a): S3, S3(b): S3): SF  = SF(sEmit(StF32, SrBinary(SbDot, a, b)))
+pub def sCross3(S3(a): S3, S3(b): S3): S3 = S3(sEmit(StVec3, SrBinary(SbCross, a, b)))
+pub def sLen3(S3(v): S3): SF             = SF(sEmit(StF32, SrUnary(SuLength, v)))
+pub def sNorm3(S3(v): S3): S3            = S3(sEmit(StVec3, SrUnary(SuNormalize, v)))
+pub def sMix3(S3(a): S3, S3(b): S3, SF(t): SF): S3 =
+    S3(sEmit(StVec3, SrTernary(StMix, a, b, t)))
+pub def sClamp3(S3(x): S3, S3(lo): S3, S3(hi): S3): S3 =
+    S3(sEmit(StVec3, SrTernary(StClamp, x, lo, hi)))
+
+// ============================================================================
+// Mutable Shader Locals & Structured Control Flow
+// ============================================================================
+
+def allocVar(ty: SValTy, initId: Int): Int = {
+    let s = getStage();
+    let vid = @(s.nextVar);
+    s.nextVar <- vid + 1;
+    sEmitStmt(SsVar(vid, ty, initId));
+    vid
+}
+
+pub def sVarF(SF(init): SF): SVarF = SVarF(allocVar(StF32, init))
+pub def sVar2(S2(init): S2): SVar2 = SVar2(allocVar(StVec2, init))
+pub def sVar3(S3(init): S3): SVar3 = SVar3(allocVar(StVec3, init))
+pub def sVar4(S4(init): S4): SVar4 = SVar4(allocVar(StVec4, init))
+
+pub def sGetF(SVarF(v): SVarF): SF = SF(sEmit(StF32, SrLoadVar(v)))
+pub def sGet2(SVar2(v): SVar2): S2 = S2(sEmit(StVec2, SrLoadVar(v)))
+pub def sGet3(SVar3(v): SVar3): S3 = S3(sEmit(StVec3, SrLoadVar(v)))
+pub def sGet4(SVar4(v): SVar4): S4 = S4(sEmit(StVec4, SrLoadVar(v)))
+
+pub def sSetF(SVarF(v): SVarF, SF(x): SF): Void = sEmitStmt(SsStore(v, x))
+pub def sSet2(SVar2(v): SVar2, S2(x): S2): Void = sEmitStmt(SsStore(v, x))
+pub def sSet3(SVar3(v): SVar3, S3(x): S3): Void = sEmitStmt(SsStore(v, x))
+pub def sSet4(SVar4(v): SVar4, S4(x): S4): Void = sEmitStmt(SsStore(v, x))
+
+pub def sIf(SB(cond): SB, thenFn: () -> Void): Void = {
+    let s = getStage();
+    let tb: Vec SStmt = vecNew();
+    stagePushBlock(s, tb);
+    thenFn();
+    stagePopBlock(s);
+    sEmitStmt(SsIf(cond, tb, vecNew()))
+}
+
+pub def sIfElse(SB(cond): SB, thenFn: () -> Void, elseFn: () -> Void): Void = {
+    let s = getStage();
+    let tb: Vec SStmt = vecNew();
+    stagePushBlock(s, tb);
+    thenFn();
+    stagePopBlock(s);
+    let eb: Vec SStmt = vecNew();
+    stagePushBlock(s, eb);
+    elseFn();
+    stagePopBlock(s);
+    sEmitStmt(SsIf(cond, tb, eb))
+}
+
+/// Discard the current fragment (`discard` / `discard_fragment()` / `OpKill`).
+pub def sDiscard(): Void = sEmitStmt(SsDiscard)
+
+/// Early return from fragment stage with an RGBA `S4` color.
+pub def sReturn4(S4(col): S4): Void = sEmitStmt(SsReturn(col))
+
+// ============================================================================
+// Program Entry Builder (`compileShader`)
+// ============================================================================
+
+/// Trace a pure-Sidra render shader program (bindings + varyings + vertex & fragment closures).
+/// Zero GPU calls at trace time; compiles identically to WGSL, MSL, or SPIR-V.
+pub def compileShader(
+    name: String,
+    build: () -> (() -> S4, () -> S4)
+): ShaderProgram = {
+    let prev = @gProgCtx;
+    let prog = SProgCtx {
+        name: name,
+        bindings: vecNew(),
+        varyings: vecNew(),
+        stage: cell None,
+    };
+    gProgCtx <- Some(prog);
+
+    let (vsFn, fsFn) = build();
+
+    // Trace Vertex Stage
+    let vsCtx = makeStageCtx();
+    prog.stage <- Some(vsCtx);
+    let S4(vsClipId) = vsFn();
+    let vsRoot = match vecGet(@(vsCtx.blocks), 0) {
+        Some(b) -> b,
+        None -> vecNew(),
+    };
+
+    // Trace Fragment Stage
+    let fsCtx = makeStageCtx();
+    prog.stage <- Some(fsCtx);
+    let S4(fsOutId) = fsFn();
+    let fsRoot = match vecGet(@(fsCtx.blocks), 0) {
+        Some(b) -> b,
+        None -> vecNew(),
+    };
+
+    prog.stage <- None;
+    gProgCtx <- prev;
+
+    ShaderProgram {
+        name: name,
+        bindings: prog.bindings,
+        varyings: prog.varyings,
+        vsStmts: vsRoot,
+        vsClipId: vsClipId,
+        vsUsesVid: @(vsCtx.usesVid),
+        vsUsesAttrs: @(vsCtx.usesAttrs),
+        fsStmts: fsRoot,
+        fsOutId: fsOutId,
+        fsUsesFrontFacing: @(fsCtx.usesFrontFacing),
+    }
+}
+
+// ============================================================================
+// Pure-Sidra Reusable Shading Functions (Compile to WGSL, MSL & SPIR-V!)
+// ============================================================================
+
+/// Filmic ACES tone mapping (pure Sidra shader function).
+pub def sAcesToneMap(x: S3): S3 = {
+    let num = x * (x * 2.51 + s3All(0.03));
+    let den = x * (x * 2.43 + s3All(0.59)) + s3All(0.14);
+    sClamp3(num / den, s3All(0.0), s3All(1.0))
+}
+
+/// Hash-based 2D value noise in `[0, 1]`.
+pub def sHash21(p: S2): SF = {
+    let q0 = sFract2(p * s2(127.1, 311.7));
+    let q = q0 + s2(1.0, 1.0) * sDot2(q0, q0 + s2(34.53, 34.53));
+    sFract(x2(q) * y2(q))
+}
+
+/// Smooth bilinear 2D value noise in `[0, 1]`.
+pub def sValueNoise2(p: S2): SF = {
+    let i = sFloor2(p);
+    let f = sFract2(p);
+    let u = f * f * (s2(3.0, 3.0) - f * 2.0);
+    let a = sHash21(i);
+    let b = sHash21(i + s2(1.0, 0.0));
+    let c = sHash21(i + s2(0.0, 1.0));
+    let d = sHash21(i + s2(1.0, 1.0));
+    sMix(sMix(a, b, x2(u)), sMix(c, d, x2(u)), y2(u))
+}
+
+/// 3-octave 2D fractional Brownian motion.
+pub def sFbm2(p: S2): SF = {
+    let q1 = p * 2.07 + s2(13.7, 7.1);
+    let q2 = p * 2.07 * 2.03 + s2(29.3, 19.4);
+    sValueNoise2(p) * 0.55 + sValueNoise2(q1) * 0.275 + sValueNoise2(q2) * 0.1375
+}
+
+/// Rough matte Oren-Nayar diffuse reflectance.
+pub def sOrenNayarDiffuse(n: S3, l: S3, v: S3): SF = {
+    let ndl = sMax(sDot3(n, l), sF(0.0));
+    let ndv = sMax(sDot3(n, v), sF(0.0));
+    let lProj = l - n * sDot3(n, l);
+    let vProj = v - n * sDot3(n, v);
+    let cosPhi = sDot3(lProj, vProj) / sMax(sLen3(lProj) * sLen3(vProj), sF(0.0001));
+    let mMin = sMin(ndl, ndv);
+    let mMax = sMax(ndl, ndv);
+    let sinAlpha = sSqrt(sMax(1.0 - mMin * mMin, sF(0.0)));
+    let tanBeta = sSqrt(sMax(1.0 - mMax * mMax, sF(0.0))) / sMax(mMax, sF(0.12));
+    ndl * (0.76 + 0.28 * sMax(cosPhi, sF(0.0)) * sinAlpha * tanBeta)
+}
+
+/// Trowbridge-Reitz GGX normal distribution function.
+pub def sGgxNdf(ndh: SF, rough: SF): SF = {
+    let a = rough * rough;
+    let a2 = a * a;
+    let d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+    a2 / (3.14159265 * d * d + 0.0001)
+}
