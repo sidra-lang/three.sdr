@@ -556,37 +556,24 @@ def bakeLegPolarCollider(
                 bi <- @bi + 1
             };
 
-            // Pass 2: conservative outer skin envelope sampled across EVERY skin triangle (verts + midpoints + centroid)
+            // Pass 2: exact triangle-covered skin radius (nearest-bin splat -> zero staircase box-smearing!)
             let radF: MutArray Float = arrayNewZeroed(yB * aB);
             let splatPt = (qx: Float, qy: Float, qz: Float) -> {
                 if (qy >= yMin - dy && qy <= yMax + dy) {
                     let fy0 = (qy - yMin) / dy;
-                    let y0 = floatToInt(floor(fy0));
-                    let yCl = if (y0 < 0) 0 else if (y0 >= yB) yB - 1 else y0;
-                    let cx = arrayGet(cxArr, yCl);
-                    let cz = arrayGet(czArr, yCl);
+                    let y0 = floatToInt(floor(fy0 + 0.5));
+                    let yi = if (y0 < 0) 0 else if (y0 >= yB) yB - 1 else y0;
+                    let cx = arrayGet(cxArr, yi);
+                    let cz = arrayGet(czArr, yi);
                     let rx = qx - cx;
                     let rz = qz - cz;
                     let r = sqrt(rx * rx + rz * rz + 1.0e-10);
                     let az0 = atan2(rx, rz);
                     let azU = (if (az0 < 0.0) az0 + tau() else az0) / tau();
-                    let fa = azU * intToFloat(aB);
-                    let a0 = floatToInt(floor(fa));
-                    let dyk = cell 0;
-                    while (@dyk <= 1) {
-                        let yi = y0 + @dyk;
-                        if (yi >= 0 && yi < yB) {
-                            let dak = cell 0;
-                            while (@dak <= 1) {
-                                let am = (a0 + @dak) % aB;
-                                let ai = if (am < 0) am + aB else am;
-                                let idx = yi * aB + ai;
-                                if (r > arrayGet(radF, idx)) { arraySet(radF, idx, r) };
-                                dak <- @dak + 1
-                            }
-                        };
-                        dyk <- @dyk + 1
-                    }
+                    let a0 = floatToInt(floor(azU * intToFloat(aB) + 0.5)) % aB;
+                    let ai = if (a0 < 0) a0 + aB else a0;
+                    let idx = yi * aB + ai;
+                    if (r > arrayGet(radF, idx)) { arraySet(radF, idx, r) }
                 }
             };
             let posOf = (v: Int) -> vec3(
@@ -614,25 +601,63 @@ def bakeLegPolarCollider(
                 ti <- @ti + 1
             };
 
-            // Pass 3: conservative 3x3 max-weighted dilation fills any sparse bin gaps cleanly
-            let y = cell 0;
-            while (@y < yB) {
-                let a = cell 0;
-                while (@a < aB) {
-                    let cVal = arrayGet(radF, @y * aB + @a);
+            // Pass 3: fill any empty bins by neighbor average, then apply 3 C2 Gaussian smoothing passes
+            // clamped against `radF` so the envelope is BOTH silky-smooth (zero blotchy bumps!) AND conservative!
+            let smR: MutArray Float = arrayNewZeroed(yB * aB);
+            let fillPass = cell 0;
+            while (@fillPass < 2) {
+                let y = cell 0;
+                while (@y < yB) {
+                    let a = cell 0;
+                    while (@a < aB) {
+                        let cVal = arrayGet(radF, @y * aB + @a);
+                        if (cVal < 0.005) {
+                            let yU = if (@y > 0) @y - 1 else 0;
+                            let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
+                            let aL = if (@a > 0) @a - 1 else aB - 1;
+                            let aR = if (@a + 1 < aB) @a + 1 else 0;
+                            let sSum = cell 0.0;
+                            let sCnt = cell 0;
+                            let addN = (v: Float) -> if (v >= 0.005) { sSum <- @sSum + v; sCnt <- @sCnt + 1 };
+                            addN(arrayGet(radF, @y * aB + aL));
+                            addN(arrayGet(radF, @y * aB + aR));
+                            addN(arrayGet(radF, yU * aB + @a));
+                            addN(arrayGet(radF, yD * aB + @a));
+                            arraySet(smR, @y * aB + @a, if (@sCnt > 0) @sSum / intToFloat(@sCnt) else 0.0)
+                        } else {
+                            arraySet(smR, @y * aB + @a, cVal)
+                        };
+                        a <- @a + 1
+                    };
+                    y <- @y + 1
+                };
+                let k = cell 0;
+                while (@k < yB * aB) { arraySet(radF, @k, arrayGet(smR, @k)); k <- @k + 1 };
+                fillPass <- @fillPass + 1
+            };
+            let gPass = cell 0;
+            while (@gPass < 3) {
+                let y = cell 0;
+                while (@y < yB) {
                     let yU = if (@y > 0) @y - 1 else 0;
                     let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
-                    let aL = if (@a > 0) @a - 1 else aB - 1;
-                    let aR = if (@a + 1 < aB) @a + 1 else 0;
-                    let nMax = arrayGet(radF, @y * aB + aL);
-                    let nMax2 = if (arrayGet(radF, @y * aB + aR) > nMax) arrayGet(radF, @y * aB + aR) else nMax;
-                    let nMax3 = if (arrayGet(radF, yU * aB + @a) > nMax2) arrayGet(radF, yU * aB + @a) else nMax2;
-                    let nMax4 = if (arrayGet(radF, yD * aB + @a) > nMax3) arrayGet(radF, yD * aB + @a) else nMax3;
-                    let outR = if (cVal < 0.005) nMax4 else if (nMax4 > cVal) 0.72 * cVal + 0.28 * nMax4 else cVal;
-                    arraySet(radOut, rdBase + @y * aB + @a, floatToF32(outR));
-                    a <- @a + 1
+                    let a = cell 0;
+                    while (@a < aB) {
+                        let aL = if (@a > 0) @a - 1 else aB - 1;
+                        let aR = if (@a + 1 < aB) @a + 1 else 0;
+                        let avg = 0.50 * arrayGet(smR, @y * aB + @a)
+                            + 0.125 * (arrayGet(smR, @y * aB + aL) + arrayGet(smR, @y * aB + aR)
+                                     + arrayGet(smR, yU * aB + @a) + arrayGet(smR, yD * aB + @a));
+                        // Preserve strict outer bound over real skin while staying C2 smooth!
+                        let rawV = arrayGet(radF, @y * aB + @a);
+                        arraySet(radOut, rdBase + @y * aB + @a, floatToF32(if (avg > rawV) avg else rawV));
+                        a <- @a + 1
+                    };
+                    y <- @y + 1
                 };
-                y <- @y + 1
+                let k = cell 0;
+                while (@k < yB * aB) { arraySet(smR, @k, f32ToFloat(arrayGet(radOut, rdBase + @k))); k <- @k + 1 };
+                gPass <- @gPass + 1
             };
             leg <- @leg + 1
         };
@@ -732,11 +757,11 @@ def buildStockingCollideKernel(
             };
             let projectLeg = (pt: KVec3) -> {
                 let otherLeg = i32(1) - legIdx;
-                let pOther = projectOneLeg(pt, otherLeg, 0.0005);
-                let pOwn = projectOneLeg(pOther, legIdx, 0.0015);
+                let pOther = projectOneLeg(pt, otherLeg, 0.0006);
+                let pOwn = projectOneLeg(pOther, legIdx, 0.0013);
                 let inLegY = selectF(pt.y >~ f32(0.072), f32(1.0), f32(0.0));
                 let footDepth = kDot3(pt - rp, rn);
-                let footFix = kMaxF(f32(0.0), f32(0.0008) - footDepth) * (f32(1.0) - inLegY);
+                let footFix = kMaxF(f32(0.0), f32(0.0006) - footDepth) * (f32(1.0) - inLegY);
                 pOwn + rn * footFix
             };
 
@@ -815,8 +840,10 @@ def buildRecomputeNormalsKernel(
 
         let stretchU = kMaxF(f32(0.0), (kNorm3(duVec) / (kNorm3(restU) + f32(1.0e-5))) - f32(1.0));
         let stretchV = kMaxF(f32(0.0), (kNorm3(dvVec) / (kNorm3(restV) + f32(1.0e-5))) - f32(1.0));
+        // Only reveal optical thinning for true tensile strain above 8% (eliminates blotchy uneven shin patches!)
+        let visStrain = kMaxF(f32(0.0), (stretchU + stretchV) * f32(1.45) - f32(0.08));
         kWrite(hLift, tid * i32(2) + i32(0), lift);
-        kWrite(hLift, tid * i32(2) + i32(1), kClampF((stretchU + stretchV) * f32(1.75), f32(0.0), f32(1.8)))
+        kWrite(hLift, tid * i32(2) + i32(1), kClampF(visStrain, f32(0.0), f32(1.8)))
     })
 
 // ============================================================================
