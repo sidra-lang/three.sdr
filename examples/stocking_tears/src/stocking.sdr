@@ -398,24 +398,24 @@ def buildStockingPredictKernel(
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            // True 15% continuum elastic pre-stretch (`preStretch = 1.15` in Neo-Hookean FEM) supplies
-            // exact drum-tight Laplace inward skin-hugging pressure everywhere + snappy elastic recoil!
+            // True 24% continuum elastic pre-stretch (`preStretch = 1.24` in Neo-Hookean FEM) supplies
+            // exact drum-tight Laplace inward skin-hugging pressure everywhere + lightning-fast recoil!
             let peelW = kSmoothstep(f32(0.0001), f32(0.0015), curLift);
             let airBiasW = kSmoothstep(f32(0.002), f32(0.016), curLift);
-            let hoopClampA = rn * (f32(-18.0) * airBiasW);
-            let bForceSafe = kClampStep(bForce, f32(18.0));
+            let hoopClampA = rn * (f32(-32.0) * airBiasW);
+            let bForceSafe = kClampStep(bForce, f32(14.0));
             let totalA = hoopClampA + bForceSafe * (f32(1.0) - peelW);
 
-            // Crisp, snappy taut elastane damping: tight and responsive while pulling (`active * 28`),
-            // instantly dropping to `12.0` on release for drum-tight ~25 ms elastic snap-back onto skin!
-            let cIso = f32(12.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(32.0);
+            // Snappy drum-tight elastane damping: tight and crisp while pulling (`active * 22`),
+            // instantly dropping to `9.0` on release for ~20 ms elastic snap-back onto skin!
+            let cIso = f32(9.0) + active * f32(22.0) + pinchW * f32(65.0) + inSkinContact * f32(32.0);
             let nv = (v + totalA * h) * kExp(-cIso * h);
-            let pFree = cp + kClampStep(nv * h, f32(0.012));
+            let pFree = cp + kClampStep(nv * h, f32(0.014));
 
             let goal = rp + delta;
             // Strictly dt-invariant taut fingertip tracking (identical feel at 60Hz & 120Hz ProMotion!)
-            let gripAlpha = f32(1.0) - kExp(f32(-150.0) * h);
-            let gripStep = kClampStep((goal - pFree) * (pinchW * gripAlpha), f32(0.009));
+            let gripAlpha = f32(1.0) - kExp(f32(-175.0) * h);
+            let gripStep = kClampStep((goal - pFree) * (pinchW * gripAlpha), f32(0.010));
             kSetVertPos(live, tid, pFree + gripStep)
         });
 
@@ -766,7 +766,7 @@ def buildStockingCollideKernel(
             };
 
             let pCol  = projectLeg(pSkirt);
-            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.28, 0.16);
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.34, 0.18);
             let pSafe = projectLeg(pFric);
             kSetVertPos(live, tid, pSafe)
         });
@@ -967,9 +967,9 @@ def refineTearZone(host: GpuHost, sim: StockingSim, pA: Vec3, pB: Vec3, leg: Int
 /// If `splits` is non-empty and `cloneLive` is true, clones live pos/vel on GPU for seamless mid-pull splits!
 def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), cloneLive: Bool): Void = {
     let fm = sim.fm;
-    // 1. Real 15% continuum Neo-Hookean pre-stretch already opens all tears variationally;
-    //    add only a gentle hoop anisotropy bias (1600 hoop / 0 axial) to match circular-knit hosiery!
-    let tips = fractureComputeBoundary(fm, 1600.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
+    // 1. Real 24% continuum Neo-Hookean pre-stretch already opens all tears tightly & variationally;
+    //    add only a light hoop anisotropy bias (900 hoop / 0 axial) to match circular-knit hosiery!
+    let tips = fractureComputeBoundary(fm, 900.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
     sim.crackTips <- tips;
     packTearForces(sim);
 
@@ -1262,15 +1262,15 @@ pub def stockingSimCreate(
         zeroVelKernel: buildZeroVelKernel(capVerts, wgVel),
         poseKernel: buildPoseMorphKernel(capVerts, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin),
         predictKernel: buildStockingPredictKernel(capVerts, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgTearForce),
-        // 100% FULL-STIFFNESS Pre-Stretched 2D Neo-Hookean FEM (`preStretch = 1.15`, `mu = 32000, lambda = 48000`):
-        // True continuum 15% taut wear pre-stretch hugs the leg drum-tight via exact Laplace pressure P = T/R,
-        // pulls into a crisp tight peak, snaps back in ~25 ms, and opens tears purely variationally!
+        // 100% FULL-STIFFNESS Pre-Stretched 2D Neo-Hookean FEM (`preStretch = 1.24`, `mu = 48000, lambda = 72000`):
+        // True continuum 24% drum-tight wear pre-stretch hugs the leg tightly via exact Laplace pressure P = T/R,
+        // pulls into a crisp tight peak with strong resistance, snaps back in ~20 ms, and opens tears variationally!
         femTriKernel: xpbdMeshNeoHookean2DPreStretchedKernel(
-            femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 32000.0, 48000.0, 1.15, 0.010,
+            femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 48000.0, 72000.0, 1.24, 0.014,
             (_, _, _, _) -> f32(1.0)
         ),
         collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
-        velSeamKernel: xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 6.0),
+        velSeamKernel: xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 8.0),
         normalKernel: buildRecomputeNormalsKernel(capVerts, wgRest, wgLive, wgNbrs, wgLift),
     }
 }
@@ -1292,7 +1292,7 @@ pub def stockingSyncPoseCpu(host: GpuHost, sim: StockingSim, poseIdx: Int): Void
         };
         i <- @i + 1
     };
-    let tips = fractureComputeBoundary(fm, 1600.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
+    let tips = fractureComputeBoundary(fm, 900.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
     sim.crackTips <- tips;
     packTearForces(sim);
     gpuWriteBufferF32(host, sim.tearForceBuf, 0, sim.tearForceCpu, sim.capVerts * 4)
@@ -1321,7 +1321,7 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
     stockingClearPinch(host, sim);
     let seedV = fractureNearestVert(sim.fm, worldPt, v -> vertInTearableZone(sim.fm, v, leg));
     if (seedV >= 0) {
-        let touched = fractureGeodesicWeights(sim.fm, seedV, 0.024, 0.013, sim.pinchWeightCpu);
+        let touched = fractureGeodesicWeights(sim.fm, seedV, 0.020, 0.011, sim.pinchWeightCpu);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
