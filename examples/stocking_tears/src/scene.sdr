@@ -49,8 +49,8 @@ use cloth.{
     clothPinchNone, skirtClothCreate, skirtClothStep, skirtClothReset
 }
 use stocking.{
-    StockingSim, StockingPullParams, tearW, tearH,
-    stockingSimCreate, stockingSeedTears, stockingStepPoseMorph, stockingStepCloth
+    StockingSim, StockingPullParams, StockingSnapArgs, tearW, tearH,
+    stockingSimCreate, stockingSeedTears, stockingSnapTear, stockingStepPoseMorph, stockingStepCloth
 }
 use shaders.{skinShader, stockingShader, skirtShader, floorShader, waistCapShader, gizmoShader}
 
@@ -141,22 +141,22 @@ def isPinned(g: GrabState): Bool = match g {
     _                                                                      -> false,
 }
 
-/// Hyperelastic 50D nylon-spandex pinch curve: caps tangential skin-scraping slip so dragging
-/// downward/sideways along the leg always lifts cleanly outward into a crisp 3D peak without
-/// folding triangles over neighboring vertices.
+/// Taut hyperelastic 50D nylon-spandex pinch curve: builds crisp elastic resistance up to ~8.5 cm
+/// outward peak while capping tangential skin-scraping slip so dragging along the leg lifts cleanly
+/// outward and reaches discrete breaking strain on a firm/hard yank.
 def nylonHyperelasticDelta(raw: Vec3, grabNormal: Vec3): Vec3 = {
     let nComp = dot3(raw, grabNormal);
     let tanRaw = raw - nComp * grabNormal;
     let tanLen = len3(tanRaw);
-    let maxTan = 0.046;
+    let maxTan = 0.058;
     let tanVec = if (tanLen > maxTan && tanLen > 1.0e-6) (maxTan / tanLen) * tanRaw else tanRaw;
-    let minOut = 0.012 + clampF(tanLen * 0.62, 0.0, 0.056);
+    let minOut = 0.012 + clampF(tanLen * 0.80, 0.0, 0.090);
     let effN = if (nComp > minOut) nComp else minOut;
     let lifted = tanVec + effN * grabNormal;
     let dist = len3(lifted);
     if (dist < 1.0e-6) lifted
     else {
-        let eff = 0.082 * tanh(dist / 0.105);
+        let eff = 0.104 * tanh(dist / 0.100);
         (eff / dist) * lifted
     }
 }
@@ -231,6 +231,9 @@ data DemoState {
     stockingIdleTime: Cell Float,
     collidersReady: Cell Bool,
     pendingTearSeed: Cell TearSeed,
+    lastRipPull: Cell Float,
+    lastCutUv: Cell Vec2,
+    hasCutStart: Cell Bool,
 
     // BVH-accelerated picking meshes
     rayProxyMesh: MeshData,
@@ -589,6 +592,9 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         stockingIdleTime: cell 3.0,
         collidersReady: cell false,
         pendingTearSeed: cell SeedStarter,
+        lastRipPull: cell 0.0,
+        lastCutUv: cell vec2(0.0, 0.0),
+        hasCutStart: cell false,
         rayProxyMesh: model.nylonProxy,
         rayProxyBvh: cell bvhBuild(model.nylonProxy),
         skirtProxyMesh: studio.skirtProxy,
@@ -715,6 +721,36 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             dt: clampedDt,
         };
 
+        // Discrete brittle snap-rip event detection (ZERO continuous per-frame acid erosion!):
+        //   - ModeCut: snaps a razor-narrow slit ONLY when the cursor actually moves >= 0.008 UV
+        //   - ModePull: snaps ONLY when increasing pull crosses discrete breaking steps (5.6, 6.9, 8.2 cm)
+        let snapEvent: Option StockingSnapArgs = if (stockActive && !clay && !morphing) {
+            if (@(st.dragMode) == ModeCut) {
+                let prevUv = @(st.lastCutUv);
+                let du0 = grabUv.x - prevUv.x;
+                let du = if (du0 > 0.5) du0 - 1.0 else if (du0 < -0.5) du0 + 1.0 else du0;
+                let dv = grabUv.y - prevUv.y;
+                let moved = !@(st.hasCutStart) || (du * du + dv * dv) >= (0.008 * 0.008);
+                if (moved) {
+                    st.lastCutUv <- grabUv;
+                    st.hasCutStart <- true;
+                    Some(StockingSnapArgs { grabUv: grabUv, grabLeg: grabLeg, isCut: true, allowNew: true })
+                } else None
+            } else {
+                let prevPull = @(st.lastRipPull);
+                let nextThresh = if (prevPull < 0.01) 0.056 else prevPull + 0.013;
+                if (pullMag >= nextThresh) {
+                    st.lastRipPull <- pullMag;
+                    Some(StockingSnapArgs {
+                        grabUv: grabUv,
+                        grabLeg: grabLeg,
+                        isCut: false,
+                        allowNew: pullMag >= 0.068,
+                    })
+                } else None
+            }
+        } else None;
+
         // Pre-settle skirt into dead-still gravity equilibrium on first paint.
         if (!@(st.skirtInited)) {
             gpuFrame(host, () -> {
@@ -761,6 +797,10 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             if (morphing) {
                 stockingStepPoseMorph(host, st.stockingSim, pFrom, pTo, easeT)
             } else if (!clay && !stockingSleeping) {
+                match snapEvent {
+                    None     -> (),
+                    Some(ev) -> stockingSnapTear(host, st.stockingSim, ev),
+                };
                 stockingStepCloth(host, st.stockingSim, pullParams)
             };
 
@@ -786,10 +826,18 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 // Pointer, Keyboard & HUD Action Dispatch
 // ============================================================================
 
+def hitLegId(st: DemoState, triIdx: Int): Int = {
+    let i0 = i32ToInt(arrayGet(st.rayProxyMesh.indices, triIdx * 3));
+    let x0 = f32ToFloat(arrayGet(st.poseProxyPos, i0 * 3));
+    if (x0 >= 0.0) 1 else 0
+}
+
 def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
     None -> (),
     Some(st) -> {
         st.lastPointer <- vec2(px, py);
+        st.lastRipPull <- 0.0;
+        st.hasCutStart <- false;
         if (button == 2 || (button == 0 && @(st.appearance) == Clay)) {
             st.grab <- GrabOrbit
         } else if (button == 0) {
@@ -802,7 +850,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                     GrabSkirt { world: sh.point, target: sh.point + 0.012 * sh.normal, pinned: false },
                 Some((PickLeg, lh)) ->
                     GrabStocking {
-                        leg: if (lh.point.x >= 0.0) 1 else 0,
+                        leg: hitLegId(st, lh.triIndex),
                         world: lh.point,
                         normal: normalize3(lh.normal),
                         uv: lh.uv,
@@ -813,7 +861,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                     PickCandidate { tag: PickLeg, mesh: st.rayProxyMesh, bvh: Some(@(st.rayProxyBvh)), depthBias: 0.0 },
                 ]) {
                     Some((_, lh)) -> GrabStocking {
-                        leg: if (lh.point.x >= 0.0) 1 else 0,
+                        leg: hitLegId(st, lh.triIndex),
                         world: lh.point,
                         normal: normalize3(lh.normal),
                         uv: lh.uv,
@@ -844,10 +892,30 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
                 Some(t) -> st.grab <- GrabSkirt { world: world, target: rayAt(ray, t), pinned: false },
                 None    -> (),
             },
-            GrabStocking { leg, world, normal, uv, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, world, planeN) {
-                Some(t) -> st.grab <- GrabStocking { leg: leg, world: world, normal: normal, uv: uv, target: rayAt(ray, t), pinned: false },
-                None    -> (),
-            },
+            GrabStocking { leg, world, normal, uv, target: _, pinned } if (!pinned) ->
+                if (@(st.dragMode) == ModeCut) {
+                    match pickNearest(ray, [
+                        PickCandidate { tag: PickLeg, mesh: st.rayProxyMesh, bvh: Some(@(st.rayProxyBvh)), depthBias: 0.0 },
+                    ]) {
+                        Some((_, lh)) -> {
+                            let n = normalize3(lh.normal);
+                            st.grab <- GrabStocking {
+                                leg: hitLegId(st, lh.triIndex),
+                                world: lh.point,
+                                normal: n,
+                                uv: lh.uv,
+                                target: lh.point + 0.045 * n,
+                                pinned: false,
+                            }
+                        },
+                        None -> (),
+                    }
+                } else {
+                    match rayPlaneIntersect(ray, world, planeN) {
+                        Some(t) -> st.grab <- GrabStocking { leg: leg, world: world, normal: normal, uv: uv, target: rayAt(ray, t), pinned: false },
+                        None    -> (),
+                    }
+                },
             _ -> (),
         }
     },
@@ -855,10 +923,14 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
 
 def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
     None -> (),
-    Some(st) -> match @(st.grab) {
-        GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> (),
-        GrabSkirt { world: _, target: _, pinned: true }                              -> (),
-        _                                                                            -> st.grab <- GrabIdle,
+    Some(st) -> {
+        st.lastRipPull <- 0.0;
+        st.hasCutStart <- false;
+        match @(st.grab) {
+            GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> (),
+            GrabSkirt { world: _, target: _, pinned: true }                              -> (),
+            _                                                                            -> st.grab <- GrabIdle,
+        }
     },
 }
 
@@ -889,7 +961,7 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
                         Some((_, lh)) -> {
                             let n = normalize3(lh.normal);
                             GrabStocking {
-                                leg: if (lh.point.x >= 0.0) 1 else 0,
+                                leg: hitLegId(st, lh.triIndex),
                                 world: lh.point,
                                 normal: n,
                                 uv: lh.uv,
