@@ -8,10 +8,10 @@
 use std.option.{Option, Some, None}
 use kernel.edsl.{
     ExprF, ExprI, ExprB, f32, i32, threadId, kSqrt, kAtan2, kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
-    selectF, selectI, (<~), (>~), (<=~), (>=~), (==~), (@), kWrite, ifThen, forRange
+    selectF, selectI, (<~), (>~), (<=~), (>=~), (==~), (!=~), (@), kWrite, ifThen, forRange
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
-use kernel.webgpu.{WgBuf, useWgBufF}
+use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
 use three.math.{clampInt, tau}
 use three.gpu.gpuBufferAsWgBuf
 use three.compute.{
@@ -56,6 +56,18 @@ pub data CollidePoseArgs {
 pub data VelStepArgs {
     dt: Float,
     isActive: Bool,
+}
+
+pub data MeshEdgeStepArgs {
+    offset: Int,
+    count: Int,
+    invH2: Float,
+}
+
+pub data MeshTriStepArgs {
+    offset: Int,
+    count: Int,
+    invH2: Float,
 }
 
 /// Compute clamped fixed-frequency substep count (`h = 1 / subHz`) for frame-rate-invariant XPBD stiffness.
@@ -415,6 +427,64 @@ pub def xpbdWarpSweepKernel(
 // 5. Polar Envelope Contact + Static/Kinetic Coulomb Friction
 // ============================================================================
 
+/// Coulomb static/kinetic friction along a unilateral contact surface.
+/// Given post-projection `pCol`, pre-projection `p`, and substep start `pPrev`, returns friction-damped position.
+pub def kApplyCoulombFriction(
+    pCol: KVec3, p: KVec3, pPrev: KVec3, muStatic: Float, muKinetic: Float
+): KVec3 = {
+    let pushVec = pCol - p;
+    let dN = kNorm3(pushVec);
+    let hasContact = selectF(dN >~ f32(1.0e-6), f32(1.0), f32(0.0));
+    let nC = pushVec * (f32(1.0) / kMaxF(dN, f32(1.0e-7)));
+    let dx = pCol - pPrev;
+    let dxT = dx - nC * kDot3(dx, nC);
+    let slipLen = kNorm3(dxT) + f32(1.0e-8);
+    let isStatic = selectF(slipLen <=~ (f32(muStatic) * dN), f32(1.0), f32(0.0));
+    let kinFrac = kMinF(f32(1.0), (f32(muKinetic) * dN) / slipLen);
+    let fricScale = (isStatic * f32(0.97) + (f32(1.0) - isStatic) * kinFrac) * hasContact;
+    pCol - dxT * fricScale
+}
+
+/// Unilateral surface obstacle using the local osculating quadric `(kappaU, kappaV)` reconstructed
+/// from rest point `rp`, outward normal `rn`, and 4 surface neighbors `(rL, rR, rU, rD)`.
+/// Convex contours allow flush tangential sliding without outward puffing; concave creases lift cleanly.
+pub def kCollideLocalQuadric(
+    p: KVec3, rp: KVec3, rn: KVec3,
+    rL: KVec3, rR: KVec3, rU: KVec3, rD: KVec3,
+    convexScale: Float, concaveScale: Float, margin: ExprF
+): KVec3 = {
+    let uRaw = rR - rL;
+    let uProj = uRaw - rn * kDot3(uRaw, rn);
+    let uLen = kNorm3(uProj);
+    let hasFrame = selectF(uLen >~ f32(1.0e-5), f32(1.0), f32(0.0));
+    let uTan = uProj * (f32(1.0) / kMaxF(uLen, f32(1.0e-6)));
+    let vRaw = kCross3(rn, uTan);
+    let vTan = vRaw * (f32(1.0) / kMaxF(kNorm3(vRaw), f32(1.0e-6)));
+
+    let eL = rL - rp;
+    let eR = rR - rp;
+    let eU = rU - rp;
+    let eD = rD - rp;
+    let kURaw = -(kDot3(eL, rn) / (kDot3(eL, eL) + f32(1.0e-5)) + kDot3(eR, rn) / (kDot3(eR, eR) + f32(1.0e-5)));
+    let kVRaw = -(kDot3(eU, rn) / (kDot3(eU, eU) + f32(1.0e-5)) + kDot3(eD, rn) / (kDot3(eD, eD) + f32(1.0e-5)));
+    let kU = kClampF(kURaw, f32(-8.0), f32(26.0)) * hasFrame;
+    let kV = kClampF(kVRaw, f32(-16.0), f32(16.0)) * hasFrame;
+    let kUEff = selectF(kU >~ f32(0.0), kU * f32(convexScale), kU * f32(concaveScale));
+    let kVEff = selectF(kV >~ f32(0.0), kV * f32(convexScale), kV * f32(concaveScale));
+
+    let off = p - rp;
+    let dN = kDot3(off, rn);
+    let offT = off - rn * dN;
+    let tU = kDot3(offT, uTan);
+    let tV = kDot3(offT, vTan);
+    let hSurf = kClampF(
+        f32(-0.5) * (kUEff * tU * tU + kVEff * tV * tV),
+        f32(-0.012), f32(0.014)
+    ) + margin;
+    let pushOut = kMaxF(f32(0.0), hSurf - dN);
+    p + rn * pushOut
+}
+
 pub def xpbdCollidePolarKernel(
     topo: GridTopo,
     liveBuf: WgBuf,
@@ -453,19 +523,7 @@ pub def xpbdCollidePolarKernel(
             let pPrev = kReadVec3(prev, idx);
             let colMargin = marginFn(col, vFrac) * freeW;
             let pCol = kCollidePosePolar(p, hEnv, spec, poseA, poseB, pAlpha, colMargin);
-
-            let pushVec = pCol - p;
-            let dN = kNorm3(pushVec);
-            let hasContact = selectF(dN >~ f32(1.0e-6), f32(1.0), f32(0.0));
-            let nC = pushVec * (f32(1.0) / kMaxF(dN, f32(1.0e-7)));
-            let dx = pCol - pPrev;
-            let dxT = dx - nC * kDot3(dx, nC);
-            let slipLen = kNorm3(dxT) + f32(1.0e-8);
-            let isStatic = selectF(slipLen <=~ (f32(muStatic) * dN), f32(1.0), f32(0.0));
-            let kinFrac = kMinF(f32(1.0), (f32(muKinetic) * dN) / slipLen);
-            let fricScale = (isStatic * f32(0.85) + (f32(1.0) - isStatic) * kinFrac) * hasContact;
-            let pFinal = pCol - dxT * fricScale;
-
+            let pFinal = kApplyCoulombFriction(pCol, p, pPrev, muStatic, muKinetic);
             let pSafe = kCollidePosePolar(pFinal, hEnv, spec, poseA, poseB, pAlpha, colMargin);
             kSetVertPos(live, idx, pSafe)
         });
@@ -748,5 +806,256 @@ pub def xpbdInnerBoundKernel(
         });
         let safeR = selectF(val(minR) <~ f32(0.9), kMaxF(val(minR) - f32(clearance), f32(0.04)), f32(1.0));
         kWrite(hBound, tid, safeR)
+    })
+}
+
+// ============================================================================
+// 8. Unstructured Triangle-Mesh XPBD Combinators (Edge Colors + Seam Velocity)
+// ============================================================================
+
+/// Race-free pairwise XPBD distance constraints over any edge-colored unstructured triangle mesh.
+/// `restLenFn(rA, rB, legLen)` sets the unstressed rest length (e.g. hoop/vertical pre-tension);
+/// `complianceFn(curLen, restLen)` sets strain-dependent XPBD compliance (e.g. hyperelasticity).
+pub def xpbdMeshEdgeColorsKernel(
+    maxBucketSize: Int,
+    edgePairsBuf: WgBuf,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    invMassBuf: WgBuf,
+    maxStep: Float,
+    restLenFn: (KVec3, KVec3, ExprF) -> ExprF,
+    complianceFn: (ExprF, ExprF) -> ExprF
+): Kernel MeshEdgeStepArgs =
+    compileKernel("xpbd_mesh_edge_color", maxBucketSize, () -> {
+        let hEdges   = useWgBufI(edgePairsBuf);
+        let live     = useMeshVerts(liveBuf, 0);
+        let rest     = useMeshVerts(restBuf, 0);
+        let hInvMass = useWgBufF(invMassBuf);
+
+        let (pOff, offset)  = kParamI(0);
+        let (pCnt, count)   = kParamI(0);
+        let (pInvH2, invH2) = kParamF(129600.0);
+
+        let tid = threadId();
+        ifThen(tid <~ count, () -> {
+            let eBase = (offset + tid) * i32(2);
+            let idxA = hEdges @ (eBase + i32(0));
+            let idxB = hEdges @ (eBase + i32(1));
+            let wA = hInvMass @ idxA;
+            let wB = hInvMass @ idxB;
+            let wSum = wA + wB;
+
+            ifThen(wSum >~ f32(1.0e-5), () -> {
+                let pA = kVertPos(live, idxA);
+                let pB = kVertPos(live, idxB);
+                let rA = kVertPos(rest, idxA);
+                let rB = kVertPos(rest, idxB);
+
+                let legLen = kNorm3(rB - rA) + f32(1.0e-7);
+                let restLen = restLenFn(rA, rB, legLen);
+                let d = pB - pA;
+                let curLen = kNorm3(d) + f32(1.0e-7);
+                let cErr = curLen - restLen;
+
+                let alpha = complianceFn(curLen, restLen);
+                let dLam = -cErr / (wSum + alpha * invH2);
+                let corrScale = dLam / curLen;
+                let dxA = d * (-wA * corrScale);
+                let dxB = d * (wB * corrScale);
+
+                let mStep = kMaxF(kNorm3(dxA), kNorm3(dxB)) + f32(1.0e-8);
+                let sLim = kMinF(f32(1.0), f32(maxStep) / mStep);
+
+                kSetVertPos(live, idxA, pA + dxA * sLim);
+                kSetVertPos(live, idxB, pB + dxB * sLim)
+            })
+        });
+        (k, args: MeshEdgeStepArgs) -> {
+            setParamI(k, pOff, args.offset);
+            setParamI(k, pCnt, args.count);
+            setParamF(k, pInvH2, args.invH2)
+        }
+    })
+
+/// General unstructured-mesh XPBD velocity derivation + periodic UV seam synchronization.
+pub def xpbdMeshVelSeamKernel(
+    vertCount: Int,
+    liveBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    velBuf: WgBuf,
+    seamSrcBuf: WgBuf,
+    invMassBuf: WgBuf,
+    maxSpeed: Float
+): Kernel VelStepArgs =
+    compileKernel("xpbd_mesh_vel_seam", vertCount, () -> {
+        let live     = useMeshVerts(liveBuf, 0);
+        let prev     = useVec3Buf(prevPosBuf);
+        let vel      = useVec3Buf(velBuf);
+        let hSeam    = useWgBufI(seamSrcBuf);
+        let hInvMass = useWgBufF(invMassBuf);
+
+        let (pDt, dt)     = kParamF(0.0028);
+        let (pAct, isAct) = kParamBool(false);
+
+        let tid = threadId();
+        let srcIdx = hSeam @ tid;
+        let isDup = srcIdx !=~ tid;
+
+        let p = kVertPos(live, srcIdx);
+        ifThen(isDup, () -> kSetVertPos(live, tid, p));
+
+        let wSrc = hInvMass @ srcIdx;
+        let freeMask = selectF(wSrc >~ f32(1.0e-5), f32(1.0), f32(0.0));
+        let h = kClampF(dt, f32(0.0005), f32(0.005));
+        let invH = f32(1.0) / h;
+        let pPrev = kReadVec3(prev, srcIdx);
+        let vx0 = kClampF((p.x - pPrev.x) * invH, f32(-maxSpeed), f32(maxSpeed)) * freeMask;
+        let vy0 = kClampF((p.y - pPrev.y) * invH, f32(-maxSpeed), f32(maxSpeed)) * freeMask;
+        let vz0 = kClampF((p.z - pPrev.z) * invH, f32(-maxSpeed), f32(maxSpeed)) * freeMask;
+
+        let spd = kSqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0 + f32(1.0e-10));
+        let microFloor = kSmoothstep(f32(0.0012), f32(0.0045), spd);
+        let keep = microFloor * (f32(1.0) - isAct) + isAct;
+        kWriteVec3(vel, tid, kVec3(vx0 * keep, vy0 * keep, vz0 * keep));
+        (k, args: VelStepArgs) -> {
+            setParamF(k, pDt, args.dt);
+            setParamBool(k, pAct, args.isActive)
+        }
+    })
+
+/// Race-free coupled 2x2 Stable 2D Neo-Hookean Constant-Strain Triangle (CST) XPBD FEM
+/// (Macklin & Müller 2021) over any vertex-disjoint triangle coloring (`meshColorTriangles`).
+///
+/// Solves both deviatoric stretch/shear `C_D = ||F||_F` and signed-area hydrostatic
+/// `C_H = det(F) - (1 + mu/lambda)` simultaneously in one exact 2x2 Schur complement:
+///   - Identically zero residual at rest (`F = [e1, e2]`) for arbitrary triangle shapes/masses;
+///   - Exact linear & angular momentum conservation (Newton's 3rd Law);
+///   - Strictly signed `det(F)` oriented by the outward rest normal -> mathematically prevents
+///     triangles from collapsing or folding/inverting into degenerate stable states;
+///   - Naturally produces mesh-independent isotropic stretch and physical Poisson contraction.
+pub def xpbdMeshNeoHookean2DKernel(
+    maxBucketSize: Int,
+    triVertsBuf: WgBuf,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    invMassBuf: WgBuf,
+    mu: Float,
+    lambda: Float,
+    maxStep: Float
+): Kernel MeshTriStepArgs = {
+    let gamma = 1.0 + mu / lambda;
+    compileKernel("xpbd_mesh_neohookean_2d", maxBucketSize, () -> {
+        let hTris    = useWgBufI(triVertsBuf);
+        let live     = useMeshVerts(liveBuf, 0);
+        let rest     = useMeshVerts(restBuf, 0);
+        let hInvMass = useWgBufF(invMassBuf);
+
+        let (pOff, offset)  = kParamI(0);
+        let (pCnt, count)   = kParamI(0);
+        let (pInvH2, invH2) = kParamF(129600.0);
+
+        let tid = threadId();
+        ifThen(tid <~ count, () -> {
+            let tBase = (offset + tid) * i32(3);
+            let i0 = hTris @ (tBase + i32(0));
+            let i1 = hTris @ (tBase + i32(1));
+            let i2 = hTris @ (tBase + i32(2));
+            let w0 = hInvMass @ i0;
+            let w1 = hInvMass @ i1;
+            let w2 = hInvMass @ i2;
+
+            ifThen((w0 + w1 + w2) >~ f32(1.0e-5), () -> {
+                let r0 = kVertPos(rest, i0);
+                let r1 = kVertPos(rest, i1);
+                let r2 = kVertPos(rest, i2);
+
+                let uR = r1 - r0;
+                let vR = r2 - r0;
+                let nRaw = kCross3(uR, vR);
+                let twoA = kNorm3(nRaw);
+                let u1 = kNorm3(uR);
+
+                ifThen(kMinF(twoA, u1 * u1) >~ f32(1.0e-8), () -> {
+                    // Orthonormal 2D material frame (e1, e2, nR) and closed-form upper-triangular Dm^-1
+                    let nR = nRaw * (f32(1.0) / twoA);
+                    let e1 = uR * (f32(1.0) / u1);
+                    let v1 = kDot3(vR, e1);
+                    let v2 = twoA / u1;
+                    let b00 = f32(1.0) / u1;
+                    let b11 = f32(1.0) / v2;
+                    let b01 = -v1 / twoA;
+                    let areaR = twoA * f32(0.5);
+
+                    let p0 = kVertPos(live, i0);
+                    let p1 = kVertPos(live, i1);
+                    let p2 = kVertPos(live, i2);
+                    let d1 = p1 - p0;
+                    let d2 = p2 - p0;
+
+                    // 3x2 Deformation gradient F = [f1, f2]
+                    let f1 = d1 * b00;
+                    let f2 = d1 * b01 + d2 * b11;
+
+                    // 1. Deviatoric constraint C_D = ||F||_F
+                    let fSq = kDot3(f1, f1) + kDot3(f2, f2);
+                    let cD = kSqrt(fSq + f32(1.0e-10));
+                    let invCD = f32(1.0) / cD;
+                    let hD1 = f1 * invCD;
+                    let hD2 = f2 * invCD;
+
+                    // 2. Signed-area hydrostatic constraint C_H = J - gamma
+                    // Un-inverted triangles use their exact 3D surface normal (rotation-invariant);
+                    // collapsed/inverted triangles orient by outward rest normal nR to unfold cleanly!
+                    let crossF = kCross3(f1, f2);
+                    let crossLen = kNorm3(crossF);
+                    let signedProj = kDot3(crossF, nR);
+                    let isPos = selectF(signedProj >~ f32(1.0e-4), f32(1.0), f32(0.0));
+                    let nLive = crossF * (f32(1.0) / kMaxF(crossLen, f32(1.0e-6)));
+                    let nEff = nLive * isPos + nR * (f32(1.0) - isPos);
+                    let detF = crossLen * isPos + signedProj * (f32(1.0) - isPos);
+                    let cH = detF - f32(gamma);
+
+                    let hH1 = kCross3(f2, nEff);
+                    let hH2 = kCross3(nEff, f1);
+
+                    // Vertex gradients strictly obeying g0 + g1 + g2 == 0
+                    let gD1 = hD1 * b00 + hD2 * b01;
+                    let gD2 = hD2 * b11;
+                    let gD0 = (gD1 + gD2) * f32(-1.0);
+
+                    let gH1 = hH1 * b00 + hH2 * b01;
+                    let gH2 = hH2 * b11;
+                    let gH0 = (gH1 + gH2) * f32(-1.0);
+
+                    // Exact coupled 2x2 XPBD Schur complement (zero residual at rest!)
+                    let aD = invH2 / (f32(mu) * areaR);
+                    let aH = invH2 / (f32(lambda) * areaR);
+                    let mDD = w0 * kDot3(gD0, gD0) + w1 * kDot3(gD1, gD1) + w2 * kDot3(gD2, gD2) + aD;
+                    let mHH = w0 * kDot3(gH0, gH0) + w1 * kDot3(gH1, gH1) + w2 * kDot3(gH2, gH2) + aH;
+                    let mDH = w0 * kDot3(gD0, gH0) + w1 * kDot3(gD1, gH1) + w2 * kDot3(gD2, gH2);
+
+                    let detM = kMaxF(mDD * mHH - mDH * mDH, f32(1.0e-12));
+                    let invDet = f32(1.0) / detM;
+                    let dLamD = (-mHH * cD + mDH * cH) * invDet;
+                    let dLamH = ( mDH * cD - mDD * cH) * invDet;
+
+                    let dx0 = (gD0 * dLamD + gH0 * dLamH) * w0;
+                    let dx1 = (gD1 * dLamD + gH1 * dLamH) * w1;
+                    let dx2 = (gD2 * dLamD + gH2 * dLamH) * w2;
+
+                    let mStep = kMaxF(kNorm3(dx0), kMaxF(kNorm3(dx1), kNorm3(dx2))) + f32(1.0e-8);
+                    let sLim = kMinF(f32(1.0), f32(maxStep) / mStep);
+
+                    kSetVertPos(live, i0, p0 + dx0 * sLim);
+                    kSetVertPos(live, i1, p1 + dx1 * sLim);
+                    kSetVertPos(live, i2, p2 + dx2 * sLim)
+                })
+            })
+        });
+        (k, args: MeshTriStepArgs) -> {
+            setParamI(k, pOff, args.offset);
+            setParamI(k, pCnt, args.count);
+            setParamF(k, pInvH2, args.invH2)
+        }
     })
 }

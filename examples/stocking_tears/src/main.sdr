@@ -11,7 +11,7 @@ use std.option.{Option, Some, None}
 use std.control.{(|>)}
 use std.math.{sin, cos, tanh, sqrt}
 use three.math.{
-    Vec2, Vec3, vec2, vec3, vec4, vec4From3, mat4Identity, len3, normalize3, clampF, lerp, pi,
+    Vec2, Vec3, Ray, vec2, vec3, vec4, vec4From3, mat4Identity, dot3, len3, normalize3, clampF, lerp, pi,
     rayPlaneIntersect, rayAt
 }
 use three.camera.{
@@ -94,7 +94,7 @@ data PickTarget : Eq {
 data GrabState {
     GrabIdle,
     GrabOrbit,
-    GrabStocking { leg: Int, world: Vec3, uv: Vec2, target: Vec3, pinned: Bool },
+    GrabStocking { leg: Int, world: Vec3, normal: Vec3, uv: Vec2, target: Vec3, pinned: Bool },
     GrabSkirt    { world: Vec3, target: Vec3, pinned: Bool },
 }
 
@@ -142,18 +142,28 @@ def appearanceJson(a: Appearance): String = match a {
 }
 
 def isPinned(g: GrabState): Bool = match g {
-    GrabStocking { leg: _, world: _, uv: _, target: _, pinned } -> pinned,
-    GrabSkirt { world: _, target: _, pinned }                   -> pinned,
-    _                                                           -> false,
+    GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned } -> pinned,
+    GrabSkirt { world: _, target: _, pinned }                              -> pinned,
+    _                                                                      -> false,
 }
 
-/// Hyperelastic 20D nylon stretch curve: responsive at small pull, saturates crisply at ~7.6 cm.
-def nylonHyperelasticDelta(raw: Vec3): Vec3 = {
-    let dist = len3(raw);
-    if (dist < 1.0e-6) raw
+/// Hyperelastic 50D nylon-spandex pinch curve: caps tangential skin-scraping slip so dragging
+/// downward/sideways along the leg always lifts cleanly outward into a crisp 3D peak without
+/// folding triangles over neighboring vertices.
+def nylonHyperelasticDelta(raw: Vec3, grabNormal: Vec3): Vec3 = {
+    let nComp = dot3(raw, grabNormal);
+    let tanRaw = raw - nComp * grabNormal;
+    let tanLen = len3(tanRaw);
+    let maxTan = 0.046;
+    let tanVec = if (tanLen > maxTan && tanLen > 1.0e-6) (maxTan / tanLen) * tanRaw else tanRaw;
+    let minOut = 0.012 + clampF(tanLen * 0.62, 0.0, 0.056);
+    let effN = if (nComp > minOut) nComp else minOut;
+    let lifted = tanVec + effN * grabNormal;
+    let dist = len3(lifted);
+    if (dist < 1.0e-6) lifted
     else {
-        let eff = 0.076 * tanh(dist / 0.105);
-        (eff / dist) * raw
+        let eff = 0.082 * tanh(dist / 0.105);
+        (eff / dist) * lifted
     }
 }
 
@@ -224,6 +234,7 @@ data DemoState {
 
     skirtInited: Cell Bool,
     skirtIdleTime: Cell Float,
+    stockingIdleTime: Cell Float,
     collidersReady: Cell Bool,
     pendingTearSeed: Cell TearSeed,
 
@@ -484,6 +495,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
 
     let stockingSim = stockingSimCreate(
         host, stockingMesh.vertexCount, poseCount,
+        model.nylon, model.nylonSeamSources,
         skinMesh.vertexBuf, restBuf, stockingMesh.vertexBuf, nbrsBuf,
         poseSkinBuf, poseStockBuf,
         skirtCloth.hemProfileBuf, skirtCloth.skirtBoundBuf
@@ -580,6 +592,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         rightKnee: cell rightKnee0,
         skirtInited: cell false,
         skirtIdleTime: cell 3.0,
+        stockingIdleTime: cell 3.0,
         collidersReady: cell false,
         pendingTearSeed: cell SeedStarter,
         rayProxyMesh: model.nylonProxy,
@@ -643,8 +656,8 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let fRz = lerp(poseMetaVal(st, pFrom, 3), poseMetaVal(st, pTo, 3), easeT);
 
         let (stockActive, grabLeg, grabWorld, grabUv, stockDelta, pullMag) = match @(st.grab) {
-            GrabStocking { leg, world, uv, target, pinned: _ } -> {
-                let d = nylonHyperelasticDelta(target - world);
+            GrabStocking { leg, world, normal, uv, target, pinned: _ } -> {
+                let d = nylonHyperelasticDelta(target - world, normal);
                 (true, leg, world, uv, d, len3(d))
             },
             _ -> (false, 1, @(st.rightKnee), vec2(0.64, 0.455), vec3(0.0, 0.0, 0.0), 0.0),
@@ -669,10 +682,14 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         });
 
         let windOn = @(st.windOn);
-        let skirtActive = skirtPinch.active || windOn || morphing || stockActive;
+        let skirtActive = skirtPinch.active || windOn || morphing;
         let nextIdle = if (skirtActive) 0.0 else clampF(@(st.skirtIdleTime) + clampedDt, 0.0, 5.0);
         st.skirtIdleTime <- nextIdle;
         let skirtSleeping = !skirtActive && nextIdle >= 3.50;
+
+        let nextStockIdle = if (stockActive || morphing) 0.0 else clampF(@(st.stockingIdleTime) + clampedDt, 0.0, 5.0);
+        st.stockingIdleTime <- nextStockIdle;
+        let stockingSleeping = !stockActive && !morphing && nextStockIdle >= 2.50;
 
         let windDir = normalize3(vec3(
             0.86 + 0.14 * sin(tNow * 0.75),
@@ -749,7 +766,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 
             if (morphing) {
                 stockingStepPoseMorph(host, st.stockingSim, pFrom, pTo, easeT)
-            } else {
+            } else if (!clay && !stockingSleeping) {
                 stockingStepCloth(host, st.stockingSim, pullParams)
             };
 
@@ -793,6 +810,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                     GrabStocking {
                         leg: if (lh.point.x >= 0.0) 1 else 0,
                         world: lh.point,
+                        normal: normalize3(lh.normal),
                         uv: lh.uv,
                         target: lh.point + 0.014 * lh.normal,
                         pinned: false,
@@ -803,6 +821,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                     Some((_, lh)) -> GrabStocking {
                         leg: if (lh.point.x >= 0.0) 1 else 0,
                         world: lh.point,
+                        normal: normalize3(lh.normal),
                         uv: lh.uv,
                         target: lh.point + 0.014 * lh.normal,
                         pinned: false,
@@ -831,8 +850,8 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
                 Some(t) -> st.grab <- GrabSkirt { world: world, target: rayAt(ray, t), pinned: false },
                 None    -> (),
             },
-            GrabStocking { leg, world, uv, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, world, planeN) {
-                Some(t) -> st.grab <- GrabStocking { leg: leg, world: world, uv: uv, target: rayAt(ray, t), pinned: false },
+            GrabStocking { leg, world, normal, uv, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, world, planeN) {
+                Some(t) -> st.grab <- GrabStocking { leg: leg, world: world, normal: normal, uv: uv, target: rayAt(ray, t), pinned: false },
                 None    -> (),
             },
             _ -> (),
@@ -843,9 +862,9 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
 def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
     None -> (),
     Some(st) -> match @(st.grab) {
-        GrabStocking { leg: _, world: _, uv: _, target: _, pinned: true } -> (),
-        GrabSkirt { world: _, target: _, pinned: true }                   -> (),
-        _                                                                 -> st.grab <- GrabIdle,
+        GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> (),
+        GrabSkirt { world: _, target: _, pinned: true }                              -> (),
+        _                                                                            -> st.grab <- GrabIdle,
     },
 }
 
@@ -861,17 +880,40 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
         ActRepairTears    -> if (notClay) { st.pendingTearSeed <- SeedStarter; st.grab <- GrabIdle },
         ActTogglePin      -> if (notClay) {
             st.grab <- match @(st.grab) {
-                GrabStocking { leg: _, world: _, uv: _, target: _, pinned: true } -> GrabIdle,
-                GrabStocking { leg, world, uv, target, pinned: _ } ->
-                    GrabStocking { leg: leg, world: world, uv: uv, target: target, pinned: true },
+                GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> GrabIdle,
+                GrabStocking { leg, world, normal, uv, target, pinned: _ } ->
+                    GrabStocking { leg: leg, world: world, normal: normal, uv: uv, target: target, pinned: true },
                 _ -> {
-                    let pGrab = @(st.rightKnee);
-                    GrabStocking {
-                        leg: 1,
-                        world: pGrab,
-                        uv: vec2(0.64, 0.455),
-                        target: pGrab + vec3(0.095, -0.010, 0.025),
-                        pinned: true,
+                    // Raycast onto the live outer thigh surface so the pinned peak grabs real intact fabric in every pose!
+                    let rk = @(st.rightKnee);
+                    let aim = vec3(-rk.x * 0.65, rk.y + 0.085, rk.z);
+                    let origin = aim + vec3(-0.32, 0.0, 0.16);
+                    let probeRay = Ray { origin: origin, dir: normalize3(aim - origin) };
+                    match pickNearest(probeRay, [
+                        PickCandidate { tag: PickLeg, mesh: st.rayProxyMesh, bvh: Some(@(st.rayProxyBvh)), depthBias: 0.0 },
+                    ]) {
+                        Some((_, lh)) -> {
+                            let n = normalize3(lh.normal);
+                            GrabStocking {
+                                leg: if (lh.point.x >= 0.0) 1 else 0,
+                                world: lh.point,
+                                normal: n,
+                                uv: lh.uv,
+                                target: lh.point + 0.088 * n + vec3(-0.030, -0.008, 0.012),
+                                pinned: true,
+                            }
+                        },
+                        None -> {
+                            let n = normalize3(vec3(-0.78, 0.0, 0.62));
+                            GrabStocking {
+                                leg: 0,
+                                world: vec3(-0.095, rk.y + 0.085, rk.z + 0.02),
+                                normal: n,
+                                uv: vec2(0.36, 0.34),
+                                target: vec3(-0.185, rk.y + 0.075, rk.z + 0.055),
+                                pinned: true,
+                            }
+                        },
                     }
                 },
             }

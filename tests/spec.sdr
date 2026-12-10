@@ -17,14 +17,16 @@ use three.camera.{
 }
 use three.geometry.{
     MeshData, PickCandidate, meshSphere, meshPlane, meshGrid, meshSolidifyGrid, meshMergeAtlas,
-    meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest, meshSpatialNearest
+    meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest,
+    meshSpatialNearest, meshColorEdges, meshColorTriangles
 }
 use three.gpu.{
     RenderPipelineDesc, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
     WgslStruct, Std140Pack, gpuUniform, gpuWriteUniform, uniformBufId, wgslStructOf,
     BindUniform, BindTexture2D, BindSampler2D, wgslBindings, gpuBindSpecs,
     FilterLinear, WrapRepeat, SamplerDesc,
-    bufStorage, headlessGpuHost, gpuUploadMesh, gpuCreateSamplerDesc,
+    bufStorage, headlessGpuHost, gpuCreateBufferF32, gpuCreateBufferI32,
+    gpuUploadMesh, gpuCreateSamplerDesc,
     gpuCreateRenderPipeline, gpuBufferAsWgBuf, gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange,
     textureRawId, samplerRawId
 }
@@ -34,7 +36,11 @@ use three.compute.{
     compileKernel, dispatchKernel, kernelWgsl, kParamF, kParamVec3, setParamF, setParamVec3,
     useMeshVerts, kVertPos, kSetVertPos
 }
-use three.xpbd.{GridTopo, EdgeStepArgs, xpbdFixedSubsteps, xpbdEdgePairsKernel}
+use three.xpbd.{
+    GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, VelStepArgs,
+    xpbdFixedSubsteps, xpbdEdgePairsKernel, xpbdMeshEdgeColorsKernel,
+    xpbdMeshNeoHookean2DKernel, xpbdMeshVelSeamKernel
+}
 
 data TestUniforms : WgslStruct, Std140Pack {
     viewProj: Mat4,
@@ -138,6 +144,52 @@ def main(): Void = {
     let nearest = meshSpatialNearest(plNear, innerShell, 32.0);
     check("meshSpatialNearest maps matching vertices across shells", arrayLen(nearest) == plNear.vertexCount);
 
+    let coloring = meshColorEdges(sp, None);
+    let disjointOk = cell (coloring.edgeCount > 0 && coloring.colorCount > 0 && coloring.maxBucketSize > 0);
+    let seenVer: MutArray Int = arrayNew(sp.vertexCount, -1);
+    let ci = cell 0;
+    while (@ci < coloring.colorCount) {
+        let off = arrayGet(coloring.colorOffsets, @ci);
+        let cnt = arrayGet(coloring.colorCounts, @ci);
+        let ei = cell 0;
+        while (@ei < cnt) {
+            let a = i32ToInt(arrayGet(coloring.edgePairs, (off + @ei) * 2 + 0));
+            let b = i32ToInt(arrayGet(coloring.edgePairs, (off + @ei) * 2 + 1));
+            if (arrayGet(seenVer, a) == @ci || arrayGet(seenVer, b) == @ci || a == b) {
+                disjointOk <- false
+            };
+            arraySet(seenVer, a, @ci);
+            arraySet(seenVer, b, @ci);
+            ei <- @ei + 1
+        };
+        ci <- @ci + 1
+    };
+    check("meshColorEdges produces strictly vertex-disjoint color matchings", @disjointOk);
+
+    let triColoring = meshColorTriangles(sp, None);
+    let triDisjointOk = cell (triColoring.triCount > 0 && triColoring.colorCount > 0 && triColoring.maxBucketSize > 0);
+    let seenTriVer: MutArray Int = arrayNew(sp.vertexCount, -1);
+    let tci = cell 0;
+    while (@tci < triColoring.colorCount) {
+        let off = arrayGet(triColoring.colorOffsets, @tci);
+        let cnt = arrayGet(triColoring.colorCounts, @tci);
+        let ti = cell 0;
+        while (@ti < cnt) {
+            let a = i32ToInt(arrayGet(triColoring.triVerts, (off + @ti) * 3 + 0));
+            let b = i32ToInt(arrayGet(triColoring.triVerts, (off + @ti) * 3 + 1));
+            let c = i32ToInt(arrayGet(triColoring.triVerts, (off + @ti) * 3 + 2));
+            if (arrayGet(seenTriVer, a) == @tci || arrayGet(seenTriVer, b) == @tci || arrayGet(seenTriVer, c) == @tci || a == b || b == c || c == a) {
+                triDisjointOk <- false
+            };
+            arraySet(seenTriVer, a, @tci);
+            arraySet(seenTriVer, b, @tci);
+            arraySet(seenTriVer, c, @tci);
+            ti <- @ti + 1
+        };
+        tci <- @tci + 1
+    };
+    check("meshColorTriangles produces strictly vertex-disjoint triangle batches", @triDisjointOk);
+
     // 4. Wavefront OBJ Parser
     let objSrc = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
     let objMesh = meshParseObj(objSrc);
@@ -229,21 +281,63 @@ def main(): Void = {
     );
     let (nSub, hSub) = xpbdFixedSubsteps(0.016, 360.0, 2, 10);
 
+    // Unstructured-mesh XPBD edge-color & seam-velocity combinators
+    let spGpu = gpuUploadMesh(host, sp, true);
+    let spVerts = gpuBufferAsWgBuf(spGpu.vertexBuf, spGpu.vertexCount * 12);
+    let spPrevBuf = gpuCreateBufferF32(host, arrayNewZeroed(sp.vertexCount * 3), bufStorage());
+    let spVelBuf  = gpuCreateBufferF32(host, arrayNewZeroed(sp.vertexCount * 3), bufStorage());
+    let spInvBuf  = gpuCreateBufferF32(host, arrayNew(sp.vertexCount, 1.0f32),   bufStorage());
+    let spEdgeBuf = gpuCreateBufferI32(host, coloring.edgePairs,                 bufStorage());
+    let spTriBuf  = gpuCreateBufferI32(host, triColoring.triVerts,               bufStorage());
+    let spSeamArr: MutArray Int32 = arrayNewZeroed(sp.vertexCount);
+    let si = cell 0;
+    while (@si < sp.vertexCount) { arraySet(spSeamArr, @si, intToI32(@si)); si <- @si + 1 };
+    let spSeamBuf = gpuCreateBufferI32(host, spSeamArr, bufStorage());
+
+    let kMeshEdge = xpbdMeshEdgeColorsKernel(
+        coloring.maxBucketSize,
+        gpuBufferAsWgBuf(spEdgeBuf, coloring.edgeCount * 2),
+        spVerts, spVerts,
+        gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
+        0.008,
+        (_rA, _rB, legLen) -> legLen * f32(0.90),
+        (_cur, _rest) -> f32(1.5e-5)
+    );
+    let kMeshFem = xpbdMeshNeoHookean2DKernel(
+        triColoring.maxBucketSize,
+        gpuBufferAsWgBuf(spTriBuf, triColoring.triCount * 3),
+        spVerts, spVerts,
+        gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
+        115.0, 195.0, 0.012
+    );
+    let kMeshVel = xpbdMeshVelSeamKernel(
+        sp.vertexCount, spVerts,
+        gpuBufferAsWgBuf(spPrevBuf, sp.vertexCount * 3),
+        gpuBufferAsWgBuf(spVelBuf, sp.vertexCount * 3),
+        gpuBufferAsWgBuf(spSeamBuf, sp.vertexCount),
+        gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
+        3.5
+    );
+
     gpuFrame(host, () -> {
         dispatchKernel(host, kPush, PushArgs { offset: vec3(0.0, 0.01, 0.0), scale: 2.0 });
         dispatchKernel(host, kEdge, EdgeStepArgs { mode: 0, invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kMeshEdge, MeshEdgeStepArgs { offset: arrayGet(coloring.colorOffsets, 0), count: arrayGet(coloring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kMeshFem, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kMeshVel, VelStepArgs { dt: hSub, isActive: true });
         gpuRenderPass(host, 0.1, 0.1, 0.1, 1.0, () -> {
             gpuDrawRange(host, pipe, bg, gpuMesh, r0);
             gpuDraw(host, pipe, bg, gpuMesh)
         })
     });
 
-    check("Typed Kernel, MeshVertView, XPBD combinator & gpuDrawRange execute headlessly",
+    check("Typed Kernel, MeshVertView, grid + unstructured XPBD/FEM combinators & gpuDrawRange execute headlessly",
         nSub == 6 && approx(hSub, 1.0 / 360.0, 1.0e-6)
         && textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32
-        && @(stats.kernelDispatches) == 2 && @(stats.drawCalls) == 2
+        && @(stats.kernelDispatches) == 5 && @(stats.drawCalls) == 2
         && @(stats.framesSubmitted) == 1
-        && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)"));
+        && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)")
+        && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)"));
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
