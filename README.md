@@ -1,5 +1,7 @@
 # three.sdr
 
+**Live Homepage & Interactive WebGPU Demos:** https://sidra-lang.github.io/three.sdr/
+
 Lightweight **L0 + L1 WebGPU 3D Rendering & Fine Shader Library** for [Sidra](https://github.com/sidra-lang/sidra.sdr), compiling pure `.sdr` 3D apps to **WebAssembly GC (`wasm-gc`) + WebGPU** with **zero-copy GPU buffer interop** with [`kernel.sdr`](https://github.com/sidra-lang/kernel.sdr).
 
 ## Architecture
