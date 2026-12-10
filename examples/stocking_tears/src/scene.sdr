@@ -53,7 +53,8 @@ use stocking.{
     stockingIndexCount, stockingCapVerts, stockingLiveBuf, stockingIndexBuf,
     stockingLiftBuf, stockingRimBuf, stockingBufferGen,
     stockingSimCreate, stockingFlushRetiredBuffers, stockingSeedTears,
-    stockingSetPinch, stockingClearPinch, stockingPollStressFracture,
+    stockingSetPinch, stockingClearPinch,
+    stockingApplyReadyStressFracture, stockingSampleStressPeaks,
     stockingCutSwipe, stockingSyncPoseCpu, stockingStepPoseMorph, stockingStepCloth
 }
 use shaders.{skinShader, stockingShader, skirtShader, floorShader, waistCapShader, gizmoShader}
@@ -842,13 +843,18 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                             st.stockingIdleTime <- 0.0
                         },
                     };
+                    // Strictly causal WebGPU execution order:
+                    //   1. Apply any ready stress fracture BEFORE physics (so `queue.writeBuffer` + `interpMid`/`copySplit`
+                    //      always finish BEFORE `stockingStepCloth` touches the new vertices -> zero mid-air spikes!)
+                    //   2. Step 360 Hz orthotropic knit XPBD FEM
+                    //   3. Sample post-step GPU Cauchy stress peaks for next frame's non-blocking readback
+                    if (stockingApplyReadyStressFracture(host, st.stockingSim, grabWorld, grabLeg, activePullMode, clampedDt)) {
+                        st.stockingIdleTime <- 0.0
+                    };
                     if (!stockingSleeping || @(st.stockingIdleTime) < 2.50) {
                         stockingStepCloth(host, st.stockingSim, pullParams)
                     };
-                    // First-principles GPU Cauchy principal stress tensor fracture (zero hardcoded drag thresholds!)
-                    if (stockingPollStressFracture(host, st.stockingSim, grabWorld, grabLeg, activePullMode)) {
-                        st.stockingIdleTime <- 0.0
-                    }
+                    stockingSampleStressPeaks(host, st.stockingSim, grabLeg, activePullMode)
                 }
             };
 

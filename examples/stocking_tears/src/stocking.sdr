@@ -50,7 +50,7 @@ use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
 
 pub def tearW(): Int = 384
 pub def tearH(): Int = 640
-def stressPeakChunks(): Int = 64
+def stressPeakChunks(): Int = 256
 
 /// Single-source-of-truth orthotropic knitted elastane + nylon J-curve constitutive spec
 /// shared identically by the 360 Hz XPBD FEM solver AND the GPU Cauchy stress-peak fracture kernel.
@@ -146,7 +146,7 @@ pub data StockingSim {
     interpMidCpu: MutArray Int32,
     stressPeaksCpu: MutArray Float32,
     pinchTouched: Cell (Vec Int),
-    fractureCooldown: Cell Int,
+    fractureCooldownSec: Cell Float,
     // Compute kernels (rebound to grown buffers with zero WGSL recompilation via host sig cache)
     runStampKernel: Kernel RunStampArgs,
     copySplitKernel: Cell (Kernel Int),
@@ -1526,7 +1526,7 @@ pub def stockingSimCreate(
         interpMidCpu: arrayNewZeroed(512 * 3),
         stressPeaksCpu: arrayNewZeroed(stressPeakChunks() * 8),
         pinchTouched: cell vecNew(),
-        fractureCooldown: cell 0,
+        fractureCooldownSec: cell 0.0,
         runStampKernel: buildRunStampKernel(wgRun),
         copySplitKernel: cell dummyIntK,
         interpMidKernel: cell dummyIntK,
@@ -1600,8 +1600,8 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
     let capV = @(sim.capVerts);
     let seedV = fractureNearestVert(fm, worldPt, v -> vertInTearableZone(fm, v, leg));
     if (seedV >= 0) {
-        // Realistic ~2 cm fingertip pinch pad distributes elastic strain smoothly across 3 rings (no 1-triangle spike!)
-        let touched = fractureGeodesicWeights(fm, seedV, 0.032, 0.017, pw);
+        // Crisp ~2 cm fingertip pinch cone (tight, responsive elastane peak — never a wide baggy handful!)
+        let touched = fractureGeodesicWeights(fm, seedV, 0.020, 0.011, pw);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
@@ -1621,7 +1621,7 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
     stockingClearPinch(host, sim);
     let fm = @(sim.fm);
     fractureReset(fm);
-    sim.fractureCooldown <- 0;
+    sim.fractureCooldownSec <- 0.0;
     let capV = @(sim.capVerts);
     let poses = @(sim.nylonPoses);
     let stridePose = capV * 6;
@@ -1674,37 +1674,30 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
     dispatchKernel(host, @(sim.normalKernel), ())
 }
 
-/// First-Principles GPU Cauchy Principal Stress Tensor Fracture (O'Brien 1999 / Pfaff 2014):
-///   1. GPU `xpbdMeshKnitStressPeaksKernel` computes exact 2x2 knit-loop principal tensile stress `sigma1`
-///      and world-space eigenvector `e1` over ALL active triangles in parallel (64 chunks = 2 KB readback).
-///   2. Non-blocking `gpuReadbackF32` delivers the 64 peaks with zero frame stalls.
-///   3. Only when real local `sigma1 >= sigma_c` (Griffith tip toughness `92000` vs intact `128000`):
-///      - Ensures dynamic GPU buffer headroom (`stockingEnsureCapacity` -> NEVER degrades to coarse 10 mm edges!);
-///      - Locally refines the high-stress front to `~2.4 mm`;
-///      - Splits EXACTLY 1 vertex / 1 fine edge along `n x e1` (exact Mode-I plane perpendicular to tension!);
-///      - Waits 3 frames (`fractureCooldown`) for GPU stress relaxation: if tension unloaded below `sigma_c`,
-///        the crack arrests automatically; if still overloaded, it unzips organically 1 fine edge at a time!
-pub def stockingPollStressFracture(
-    host: GpuHost, sim: StockingSim, grabWorld: Vec3, grabLeg: Int, activePull: Bool
+/// Phase A (MUST run BEFORE `stockingStepCloth` inside `gpuFrame`!):
+/// Consumes the previous frame's completed GPU Cauchy principal stress snapshot (`requestNow = false`).
+/// Running topology splits & `interpMidKernel`/`copySplitKernel` strictly BEFORE `stockingStepCloth` guarantees
+/// WebGPU `queue.writeBuffer` never overwrites topology before the current frame's physics pass sees initialized vertices!
+///   - Frame-rate-invariant `0.24 s` physical cooldown (smooth ~4 Hz progressive unzip on 60Hz & 120Hz iOS, zero lag!);
+///   - Saint-Venant `4.5 cm` stress-shadowing around existing crack tips (extends existing tip smoothly, NEVER shreds overlapping holes!);
+///   - Exact Mode-I plane `n x e1` + `fractureSmoothPathRest` -> smooth organic almond tears, zero mid-air spikes!
+pub def stockingApplyReadyStressFracture(
+    host: GpuHost, sim: StockingSim, grabWorld: Vec3, grabLeg: Int, activePull: Bool, dt: Float
 ): Bool = {
-    let fm0 = @(sim.fm);
-    let actT = @(fm0.activeTriCount);
-    if (activePull && actT > 0) {
-        let lSign = if (grabLeg == 1) 1.0 else -1.0;
-        dispatchKernel(host, @(sim.stressPeaksKernel), StressPeakArgs { triCount: actT, legSign: lSign })
-    };
+    let cd0 = @(sim.fractureCooldownSec);
+    let cd1 = if (cd0 > dt) cd0 - dt else 0.0;
+    sim.fractureCooldownSec <- cd1;
+
     let nChunks = stressPeakChunks();
-    let got = gpuReadbackF32(host, sim.stressPeaksBuf, 0, sim.stressPeaksCpu, nChunks * 8, activePull);
-    if (!activePull || got < nChunks * 8) false
-    else if (@(sim.fractureCooldown) > 0) {
-        sim.fractureCooldown <- @(sim.fractureCooldown) - 1;
-        false
-    } else {
-        // Real knit-loop fracture toughness (calibrated directly to measured GPU `xpbdMeshKnitStressPeaksKernel`
-        // 1st-PK stress scale: worn rest ~ 26k, moderate 110px elastic pull ~ 460k..514k -> 100% intact;
-        // crack-tip concentration >= 485k -> 1-edge fine unzip; deliberate hard intact yank (859k..1031k >= 740k) -> micro-nucleation)
-        let sigmaTip = 485000.0;
-        let sigmaIntact = 740000.0;
+    // Strictly poll already-completed readback WITHOUT encoding a new copy before physics!
+    let got = gpuReadbackF32(host, sim.stressPeaksBuf, 0, sim.stressPeaksCpu, nChunks * 8, false);
+    if (!activePull || got < nChunks * 8 || cd1 > 0.0) false
+    else {
+        let fm0 = @(sim.fm);
+        let actT = @(fm0.activeTriCount);
+        // Real knit-loop fracture toughness calibrated to crisp (0.020, 0.011) pinch + conditioned GPU sigma1
+        let sigmaTip = 720000.0;
+        let sigmaIntact = 920000.0;
         let tips = @(sim.crackTips);
         let nTips = vecLen(tips);
 
@@ -1731,9 +1724,10 @@ pub def stockingPollStressFracture(
                       + vec3(f32ToFloat(arrayGet(fm0.mesh.verts, i1 * 12 + 0)), f32ToFloat(arrayGet(fm0.mesh.verts, i1 * 12 + 1)), f32ToFloat(arrayGet(fm0.mesh.verts, i1 * 12 + 2)))
                       + vec3(f32ToFloat(arrayGet(fm0.mesh.verts, i2 * 12 + 0)), f32ToFloat(arrayGet(fm0.mesh.verts, i2 * 12 + 1)), f32ToFloat(arrayGet(fm0.mesh.verts, i2 * 12 + 2)))
                     );
-                    // Check if this failing triangle touches or lies within 11 mm of an existing crack tip
+                    // Saint-Venant 4.5 cm crack stress-shadow: any overload within 4.5 cm of an existing tip
+                    // propagates that crack smoothly instead of punching overlapping Swiss-cheese holes!
                     let nearTip = cell -1;
-                    let nearD2 = cell (0.011 * 0.011);
+                    let nearD2 = cell (0.045 * 0.045);
                     let ti = cell 0;
                     while (@ti < nTips) {
                         let tv = vecGetOr(tips, @ti, -1);
@@ -1783,12 +1777,12 @@ pub def stockingPollStressFracture(
                 if (eLen > 1.0e-4) {
                     let perp = normalize3(cross3(n, eTan * (1.0 / eLen)));
                     let grainY = if (perp.y >= 0.0) 1.0 else -1.0;
-                    normalize3(perp + vec3(0.0, 0.08 * grainY, 0.0))
+                    normalize3(perp + vec3(0.0, 0.12 * grainY, 0.0))
                 } else vec3(0.0, 1.0, 0.0)
             };
 
             if (@bestTip >= 0) {
-                // Case 1: Existing crack-tip propagation -> refine 10 mm front + split EXACTLY 1 fine edge (~2.5 mm)!
+                // Case 1: Smooth crack-tip extension (~5 mm faired Mode-I step into intact non-rim fabric!)
                 let vTip = @bestTip;
                 let vp = vec3(
                     f32ToFloat(arrayGet(fm0.mesh.verts, vTip * 12 + 0)),
@@ -1796,7 +1790,6 @@ pub def stockingPollStressFracture(
                     f32ToFloat(arrayGet(fm0.mesh.verts, vTip * 12 + 2))
                 );
                 let perp = calcCrackDir(fm0, vTip);
-                // Orient strictly into intact (non-rim) fabric ahead of `vTip`!
                 let intactFilt0 = (v: Int) -> vertInTearableZone(fm0, v, grabLeg) && arrayGet(fm0.isTornRim, v) == 0;
                 let pPos0 = fractureWalkEdgePath(fm0, vTip, perp, 1, intactFilt0);
                 let pNeg0 = fractureWalkEdgePath(fm0, vTip, -1.0 * perp, 1, intactFilt0);
@@ -1805,13 +1798,13 @@ pub def stockingPollStressFracture(
                     else if (vecLen(pNeg0) >= 2 && vecLen(pPos0) < 2) -1.0 * perp
                     else if (dot3(perp, outRaw) >= 0.0) perp else -1.0 * perp;
 
-                refineTearZone(host, sim, vp, vp + 0.008 * crackDir, grabLeg, true);
+                refineTearZone(host, sim, vp, vp + 0.010 * crackDir, grabLeg, true);
                 let fm = @(sim.fm);
                 let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg);
                 let intactFilt = (v: Int) -> filt(v) && arrayGet(fm.isTornRim, v) == 0;
-                let ext1 = fractureWalkEdgePath(fm, vTip, crackDir, 1, intactFilt);
-                let extPath = if (vecLen(ext1) >= 2) ext1 else fractureWalkEdgePath(fm, vTip, crackDir, 1, filt);
+                let extPath = fractureWalkArcPath(fm, vTip, crackDir, 0.0055, 2, intactFilt);
                 if (vecLen(extPath) >= 2) {
+                    fractureSmoothPathRest(fm, extPath, 2);
                     let splits = fractureSplitCutPath(fm, extPath);
                     if (vecLen(splits) > 0) {
                         let newTip = vecGetOr(extPath, vecLen(extPath) - 1, vTip);
@@ -1820,12 +1813,12 @@ pub def stockingPollStressFracture(
                         stampCrossSnag(host, sim, newTip, 1.0, crackDir.y * 0.20, 0.07, 0.05);
                         syncTopologyToGpu(host, sim, splits, true);
                         let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-                        sim.fractureCooldown <- 3;
+                        sim.fractureCooldownSec <- 0.24;
                         true
                     } else false
                 } else false
             } else {
-                // Case 2: Intact knit micro-nucleation -> refine 11 mm front + split EXACTLY 1 center vertex (~5 mm micro-seed)!
+                // Case 2: Intact knit nucleation -> smooth faired ~9 mm almond slit strictly perpendicular to GPU e1!
                 let ib = @bestTri * 3;
                 let vc = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
                 let pc = vec3(
@@ -1834,30 +1827,54 @@ pub def stockingPollStressFracture(
                     f32ToFloat(arrayGet(fm0.mesh.verts, vc * 12 + 2))
                 );
                 let crackDir = calcCrackDir(fm0, vc);
-                refineTearZone(host, sim, pc - 0.005 * crackDir, pc + 0.005 * crackDir, grabLeg, true);
+                refineTearZone(host, sim, pc - 0.007 * crackDir, pc + 0.007 * crackDir, grabLeg, true);
                 let fm = @(sim.fm);
-                let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg);
-                let pPos = fractureWalkEdgePath(fm, vc, crackDir, 1, filt);
-                let pNeg = fractureWalkEdgePath(fm, vc, -1.0 * crackDir, 1, filt);
+                let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg) && arrayGet(fm.isTornRim, v) == 0;
+                let pPos = fractureWalkArcPath(fm, vc, crackDir, 0.0055, 2, filt);
+                let pNeg = fractureWalkArcPath(fm, vc, -1.0 * crackDir, 0.0055, 2, filt);
                 if (vecLen(pPos) >= 2 && vecLen(pNeg) >= 2) {
-                    let vPos = vecGetOr(pPos, 1, vc);
-                    let vNeg = vecGetOr(pNeg, 1, vc);
                     let full: Vec Int = vecNew();
-                    vecPush(full, vPos);
-                    vecPush(full, vc);
-                    vecPush(full, vNeg);
+                    let k = cell (vecLen(pPos) - 1);
+                    while (@k >= 0) {
+                        vecPush(full, vecGetOr(pPos, @k, vc));
+                        k <- @k - 1
+                    };
+                    k <- 1;
+                    while (@k < vecLen(pNeg)) {
+                        vecPush(full, vecGetOr(pNeg, @k, vc));
+                        k <- @k + 1
+                    };
+                    fractureSmoothPathRest(fm, full, 3);
+                    let tipA = vecGetOr(full, 0, vc);
+                    let tipB = vecGetOr(full, vecLen(full) - 1, vc);
                     let splits = fractureSplitCutPath(fm, full);
                     if (vecLen(splits) > 0) {
-                        stampTipRun(host, sim, vPos, 0.045, 0.012);
-                        stampTipRun(host, sim, vNeg, 0.012, 0.055);
-                        stampCrossSnag(host, sim, vc, 1.0, crackDir.y * 0.18, 0.07, 0.05);
+                        stampTipRun(host, sim, tipA, 0.055, 0.012);
+                        stampTipRun(host, sim, tipB, 0.012, 0.065);
+                        stampCrossSnag(host, sim, vc, 1.0, crackDir.y * 0.18, 0.08, 0.06);
                         syncTopologyToGpu(host, sim, splits, true);
                         let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-                        sim.fractureCooldown <- 3;
+                        sim.fractureCooldownSec <- 0.24;
                         true
                     } else false
                 } else false
             }
+        }
+    }
+}
+
+/// Phase B (MUST run AFTER `stockingStepCloth` inside `gpuFrame`!):
+/// Evaluates real GPU Cauchy principal stress peaks on the freshly stepped mesh and queues an async
+/// 8 KB staging readback ONLY while actively pulling and outside fracture cooldown (0 ms when idle!).
+pub def stockingSampleStressPeaks(host: GpuHost, sim: StockingSim, grabLeg: Int, activePull: Bool): Void = {
+    if (activePull && @(sim.fractureCooldownSec) <= 0.0) {
+        let fm = @(sim.fm);
+        let actT = @(fm.activeTriCount);
+        if (actT > 0) {
+            let lSign = if (grabLeg == 1) 1.0 else -1.0;
+            dispatchKernel(host, @(sim.stressPeaksKernel), StressPeakArgs { triCount: actT, legSign: lSign });
+            let _ = gpuReadbackF32(host, sim.stressPeaksBuf, 0, sim.stressPeaksCpu, stressPeakChunks() * 8, true);
+            ()
         }
     }
 }
