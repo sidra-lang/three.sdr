@@ -1536,6 +1536,62 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
     }
 }
 
+/// Dynamically grow a `FractureMesh`'s vertex & triangle capacity while preserving 100% of active
+/// split topology, refined vertices, rim flags & base-mesh reset snapshots (eliminates static refinement ceilings!).
+pub def fractureMeshGrow(fm: FractureMesh, newCapVerts: Int, newCapTris: Int): FractureMesh = {
+    let capV = if (newCapVerts > fm.capVerts) newCapVerts else fm.capVerts;
+    let capT = if (newCapTris > fm.capTris) newCapTris else fm.capTris;
+    let actV = @(fm.activeVertCount);
+    let actT = @(fm.activeTriCount);
+
+    let verts: MutArray Float32 = arrayNewZeroed(capV * 12);
+    let i = cell 0;
+    while (@i < actV * 12) {
+        arraySet(verts, @i, arrayGet(fm.mesh.verts, @i));
+        i <- @i + 1
+    };
+
+    let indices: MutArray Int32 = arrayNewZeroed(capT * 3);
+    i <- 0;
+    while (@i < actT * 3) {
+        arraySet(indices, @i, arrayGet(fm.mesh.indices, @i));
+        i <- @i + 1
+    };
+
+    let originVert: MutArray Int32 = arrayNewZeroed(capV);
+    let seamSources: MutArray Int = arrayNewZeroed(capV);
+    let isTornRim: MutArray Int = arrayNewZeroed(capV);
+    i <- 0;
+    while (@i < capV) {
+        if (@i < actV) {
+            arraySet(originVert, @i, arrayGet(fm.originVert, @i));
+            arraySet(seamSources, @i, arrayGet(fm.seamSources, @i));
+            arraySet(isTornRim, @i, arrayGet(fm.isTornRim, @i))
+        } else {
+            arraySet(originVert, @i, 0i32);
+            arraySet(seamSources, @i, @i);
+            arraySet(isTornRim, @i, 0)
+        };
+        i <- @i + 1
+    };
+
+    FractureMesh {
+        mesh: MeshData { verts: verts, indices: indices, vertexCount: capV, indexCount: capT * 3 },
+        baseVerts: fm.baseVerts,
+        baseIndices: fm.baseIndices,
+        baseSeamSources: fm.baseSeamSources,
+        baseVertCount: fm.baseVertCount,
+        activeVertCount: cell actV,
+        capVerts: capV,
+        baseTriCount: fm.baseTriCount,
+        activeTriCount: cell actT,
+        capTris: capT,
+        originVert: originVert,
+        seamSources: seamSources,
+        isTornRim: isTornRim,
+    }
+}
+
 /// Reset a `FractureMesh` back to its clean unsplit base topology.
 pub def fractureReset(fm: FractureMesh): Void = {
     let i = cell 0;
@@ -2066,6 +2122,65 @@ pub def fractureWalkEdgePath(
                 vecPush(path, @bestNbr);
                 let _ = mapInsert(visited, @bestNbr, 1);
                 cur <- @bestNbr;
+                step <- @step + 1
+            }
+        };
+        path
+    }
+}
+
+/// Walk connected edges aligned with `dir` until cumulative physical arc length reaches `maxArcLen`
+/// (or `maxSteps` edges). Strictly mesh-resolution-invariant (coarse edges never overshoot target length!).
+pub def fractureWalkArcPath(
+    fm: FractureMesh, startV: Int, dir: Vec3, maxArcLen: Float, maxSteps: Int, filterFn: (Int) -> Bool
+): Vec Int = {
+    let path: Vec Int = vecNew();
+    if (startV < 0 || startV >= @(fm.activeVertCount)) path else {
+        let (offs, tris) = fBuildVertTris(fm);
+        let dNorm = normalize3(dir);
+        let visited: Map Int Int = mapWithCapacity(maxSteps * 4 + 8);
+        vecPush(path, startV);
+        let _ = mapInsert(visited, startV, 1);
+        let cur = cell startV;
+        let step = cell 0;
+        let accLen = cell 0.0;
+        while (@step < maxSteps && @accLen < maxArcLen) {
+            let v = @cur;
+            let pCur = meshVertPos(fm.mesh, v);
+            let s0 = arrayGet(offs, v);
+            let s1 = arrayGet(offs, v + 1);
+            let bestNbr = cell -1;
+            let bestScore = cell 0.35;
+            let bestLen = cell 0.0;
+            let ti = cell s0;
+            while (@ti < s1) {
+                let (n1, n2) = fTriOtherVerts(fm.mesh.indices, arrayGet(tris, @ti), v);
+                let checkNbr = (cand: Int) -> {
+                    let already = match mapGet(visited, cand) { Some(_) -> true, None -> false };
+                    if (!already && filterFn(cand)) {
+                        let e = meshVertPos(fm.mesh, cand) - pCur;
+                        let el = len3(e);
+                        if (el > 1.0e-5) {
+                            let align = dot3(e, dNorm) / el;
+                            if (align > @bestScore) {
+                                bestScore <- align;
+                                bestNbr <- cand;
+                                bestLen <- el
+                            }
+                        }
+                    }
+                };
+                checkNbr(n1);
+                checkNbr(n2);
+                ti <- @ti + 1
+            };
+            if (@bestNbr < 0) {
+                step <- maxSteps
+            } else {
+                vecPush(path, @bestNbr);
+                let _ = mapInsert(visited, @bestNbr, 1);
+                cur <- @bestNbr;
+                accLen <- @accLen + @bestLen;
                 step <- @step + 1
             }
         };
