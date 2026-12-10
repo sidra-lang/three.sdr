@@ -923,10 +923,12 @@ pub def xpbdMeshVelSeamKernel(
         }
     })
 
-/// Race-free coupled 2x2 Stable 2D Neo-Hookean Constant-Strain Triangle (CST) XPBD FEM
-/// (Macklin & Müller 2021) with optional uniform elastic pre-stretch (`preStretch >= 1.0`,
-/// where `preStretch > 1.0` models a taut pre-tensioned membrane stretched over a body!).
-pub def xpbdMeshNeoHookean2DPreStretchedKernel(
+/// Race-free coupled 2x2 Stable 2D Neo-Hookean + Gent J-Curve Anisotropic Pre-Stretched CST XPBD FEM
+/// (Macklin & Müller 2021) aligned to each triangle's local circumferential/vertical knit frame `(eH, eV)`:
+///   - `preHoop >= 1.0`, `preVert >= 1.0`: unworn-to-worn knit pre-stretch (isotropic `preHoop == preVert` avoids rest-state shear buckling);
+///   - `gentGain >= 0.0`: smooth J-curve nylon loop lock-up multiplier when stretched beyond worn tension
+///     (keeps rest/tear opening controlled while feeling drum-tight & resisting further pull!).
+pub def xpbdMeshNeoHookean2DAnisoGentKernel(
     maxBucketSize: Int,
     triVertsBuf: WgBuf,
     liveBuf: WgBuf,
@@ -934,12 +936,16 @@ pub def xpbdMeshNeoHookean2DPreStretchedKernel(
     invMassBuf: WgBuf,
     mu: Float,
     lambda: Float,
-    preStretch: Float,
+    preHoop: Float,
+    preVert: Float,
+    gentGain: Float,
     maxStep: Float,
     stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
 ): Kernel MeshTriStepArgs = {
     let gamma = 1.0 + mu / lambda;
-    let psVal = if (preStretch > 0.5) preStretch else 1.0;
+    let sHVal = if (preHoop > 0.5) preHoop else 1.0;
+    let sVVal = if (preVert > 0.5) preVert else 1.0;
+    let gVal  = if (gentGain > 0.0) gentGain else 0.0;
     compileKernel("xpbd_mesh_neohookean_2d", maxBucketSize, () -> {
         let hTris    = useWgBufI(triVertsBuf);
         let live     = useMeshVerts(liveBuf, 0);
@@ -972,17 +978,28 @@ pub def xpbdMeshNeoHookean2DPreStretchedKernel(
                 let u1 = kNorm3(uR);
 
                 ifThen(kMinF(twoA, u1 * u1) >~ f32(1.0e-8), () -> {
-                    // Orthonormal 2D material frame (e1, e2, nR) and closed-form upper-triangular Dm^-1
-                    // scaled by `preStretch` (unstressed rest fabric is 1/preStretch smaller -> real taut membrane tension!)
+                    // Orthonormal knit material frame (eH = circumferential hoop, eV = vertical wale, nR = outward normal)
                     let nR = nRaw * (f32(1.0) / twoA);
-                    let e1 = uR * (f32(1.0) / u1);
-                    let v1 = kDot3(vR, e1);
-                    let v2 = twoA / u1;
-                    let ps = f32(psVal);
-                    let b00 = ps / u1;
-                    let b11 = ps / v2;
-                    let b01 = -(ps * v1) / twoA;
-                    let areaR = (twoA * f32(0.5)) / (ps * ps);
+                    let hRaw = kCross3(kVec3(f32(0.0), f32(1.0), f32(0.0)), nR);
+                    let hLen = kNorm3(hRaw);
+                    let useH = selectF(hLen >~ f32(1.0e-4), f32(1.0), f32(0.0));
+                    let eH = kNormVec3(hRaw * (useH / kMaxF(hLen, f32(1.0e-4))) + (uR * (f32(1.0) / u1)) * (f32(1.0) - useH));
+                    let eV = kCross3(nR, eH);
+
+                    // Exact unworn rest edge matrix Dm = [[uH/sH, vH/sH], [uV/sV, vV/sV]] -> closed-form B = Dm^-1
+                    // Since uR x vR = +twoA * nR, det(Dm) = twoA / (sH * sV) > 0 strictly for every triangle!
+                    let uH = kDot3(uR, eH);
+                    let uV = kDot3(uR, eV);
+                    let vH = kDot3(vR, eH);
+                    let vV = kDot3(vR, eV);
+                    let sH = f32(sHVal);
+                    let sV = f32(sVVal);
+                    let invTwoA = f32(1.0) / twoA;
+                    let b00 = ( vV * sH) * invTwoA;
+                    let b01 = (-vH * sV) * invTwoA;
+                    let b10 = (-uV * sH) * invTwoA;
+                    let b11 = ( uH * sV) * invTwoA;
+                    let areaR = (twoA * f32(0.5)) / (sH * sV);
 
                     let p0 = kVertPos(live, i0);
                     let p1 = kVertPos(live, i1);
@@ -990,8 +1007,8 @@ pub def xpbdMeshNeoHookean2DPreStretchedKernel(
                     let d1 = p1 - p0;
                     let d2 = p2 - p0;
 
-                    // 3x2 Deformation gradient F = [f1, f2]
-                    let f1 = d1 * b00;
+                    // 3x2 Deformation gradient F = [d1, d2] * B = [f1, f2]
+                    let f1 = d1 * b00 + d2 * b10;
                     let f2 = d1 * b01 + d2 * b11;
 
                     // 1. Deviatoric constraint C_D = ||F||_F
@@ -1017,20 +1034,24 @@ pub def xpbdMeshNeoHookean2DPreStretchedKernel(
 
                     // Vertex gradients strictly obeying g0 + g1 + g2 == 0
                     let gD1 = hD1 * b00 + hD2 * b01;
-                    let gD2 = hD2 * b11;
+                    let gD2 = hD1 * b10 + hD2 * b11;
                     let gD0 = (gD1 + gD2) * f32(-1.0);
 
                     let gH1 = hH1 * b00 + hH2 * b01;
-                    let gH2 = hH2 * b11;
+                    let gH2 = hH1 * b10 + hH2 * b11;
                     let gH0 = (gH1 + gH2) * f32(-1.0);
 
-                    // Exact coupled 2x2 XPBD Schur complement scaled by per-element damage/stiffness
-                    // (both mu and lambda scale together so gamma = 1 + mu/lambda keeps exact zero rest error;
-                    // severed/torn elements with stiffScale <= 1e-4 are skipped completely -> zero ghost tension!)
+                    // Exact coupled 2x2 XPBD Schur complement scaled by per-element damage & Gent J-curve lock-up:
+                    // rest/contraction stays smooth (1.0x) so tears stay controlled; extra stretch beyond worn state
+                    // triggers smooth nylon loop lock-up (up to 3.4x stiffer) -> drum-tight pull resistance!
                     let stiffScale = stiffnessFn(i0, i1, i2, rest);
                     ifThen(stiffScale >~ f32(1.0e-4), () -> {
-                        let aD = invH2 / (f32(mu) * stiffScale * areaR);
-                        let aH = invH2 / (f32(lambda) * stiffScale * areaR);
+                        let wornI1 = sH * sH + sV * sV;
+                        let exI1 = kMaxF(f32(0.0), fSq - wornI1);
+                        let gentMul = f32(1.0) + kMinF(f32(2.4), exI1 * f32(gVal) + exI1 * exI1 * f32(gVal * 0.4));
+                        let effScale = stiffScale * gentMul;
+                        let aD = invH2 / (f32(mu) * effScale * areaR);
+                        let aH = invH2 / (f32(lambda) * effScale * areaR);
                         let mDD = w0 * kDot3(gD0, gD0) + w1 * kDot3(gD1, gD1) + w2 * kDot3(gD2, gD2) + aD;
                         let mHH = w0 * kDot3(gH0, gH0) + w1 * kDot3(gH1, gH1) + w2 * kDot3(gH2, gH2) + aH;
                         let mDH = w0 * kDot3(gD0, gH0) + w1 * kDot3(gD1, gH1) + w2 * kDot3(gD2, gH2);
@@ -1062,6 +1083,23 @@ pub def xpbdMeshNeoHookean2DPreStretchedKernel(
     })
 }
 
+/// Isotropic pre-stretched 2D Stable Neo-Hookean CST XPBD FEM kernel.
+pub def xpbdMeshNeoHookean2DPreStretchedKernel(
+    maxBucketSize: Int,
+    triVertsBuf: WgBuf,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    invMassBuf: WgBuf,
+    mu: Float,
+    lambda: Float,
+    preStretch: Float,
+    maxStep: Float,
+    stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
+): Kernel MeshTriStepArgs =
+    xpbdMeshNeoHookean2DAnisoGentKernel(
+        maxBucketSize, triVertsBuf, liveBuf, restBuf, invMassBuf, mu, lambda, preStretch, preStretch, 0.0, maxStep, stiffnessFn
+    )
+
 /// Unstressed (`preStretch = 1.0`) 2D Stable Neo-Hookean CST XPBD FEM kernel.
 pub def xpbdMeshNeoHookean2DKernel(
     maxBucketSize: Int,
@@ -1074,6 +1112,6 @@ pub def xpbdMeshNeoHookean2DKernel(
     maxStep: Float,
     stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
 ): Kernel MeshTriStepArgs =
-    xpbdMeshNeoHookean2DPreStretchedKernel(
-        maxBucketSize, triVertsBuf, liveBuf, restBuf, invMassBuf, mu, lambda, 1.0, maxStep, stiffnessFn
+    xpbdMeshNeoHookean2DAnisoGentKernel(
+        maxBucketSize, triVertsBuf, liveBuf, restBuf, invMassBuf, mu, lambda, 1.0, 1.0, 0.0, maxStep, stiffnessFn
     )

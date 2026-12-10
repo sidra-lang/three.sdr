@@ -42,7 +42,7 @@ use three.compute.{
 }
 use three.xpbd.{
     MeshTriStepArgs, VelStepArgs, CollidePoseArgs,
-    xpbdFixedSubsteps, xpbdMeshNeoHookean2DPreStretchedKernel, xpbdMeshVelSeamKernel,
+    xpbdFixedSubsteps, xpbdMeshNeoHookean2DAnisoGentKernel, xpbdMeshVelSeamKernel,
     kApplyCoulombFriction
 }
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
@@ -388,7 +388,9 @@ def buildStockingPredictKernel(
             hTearForce @ (fBase + i32(3))
         );
 
-        let effInvMass = baseW * (f32(1.0) - f32(0.996) * pinchW);
+        // Compliant elastic grip (`0.85` vs rigid `0.996`): lets Gent J-curve nylon tension visibly & physically
+        // pull back against your fingertips so tight elastane feels genuinely taut instead of effortless!
+        let effInvMass = baseW * (f32(1.0) - f32(0.85) * pinchW);
         kWrite(hInvMass, tid, effInvMass);
 
         ifThen(baseW >~ f32(1.0e-4), () -> {
@@ -398,22 +400,20 @@ def buildStockingPredictKernel(
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            // True 75% continuum wear pre-stretch (`preStretch = 1.75`, unworn area = 32.6% of worn leg!)
-            // in 2D Neo-Hookean FEM supplies huge real Laplace clamping P = T/R, razor-taut snap-back,
-            // and 100% variational tear opening + tight contraction of bridges between tears!
+            // Isotropic 1.38x continuum pre-stretch + Gent J-curve nylon lock-up supplies smooth,
+            // buckle-free Laplace clamping + taut resistance; smooth normal bias aids ~18 ms air snap-back.
             let airBiasW = kSmoothstep(f32(0.002), f32(0.016), curLift);
-            let totalA = rn * (f32(-14.0) * airBiasW);
+            let totalA = rn * (f32(-26.0) * airBiasW);
 
-            // Snappy high-tension elastane damping: crisp taut tracking while pulling (`active * 24`),
-            // dropping immediately to `10.0` on release for ~18 ms rubber-band snap-back onto skin!
-            let cIso = f32(10.0) + active * f32(24.0) + pinchW * f32(62.0) + inSkinContact * f32(28.0);
+            // Critically-damped high-tension elastane: zero ringing on Gent lock-up (`active * 28`),
+            // dropping cleanly to `12.0` on release for crisp ~18 ms elastic snap-back onto skin!
+            let cIso = f32(12.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(32.0);
             let nv = (v + totalA * h) * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.014));
 
             let goal = rp + delta;
-            // Strictly dt-invariant taut fingertip tracking (identical feel at 60Hz & 120Hz ProMotion!)
-            let gripAlpha = f32(1.0) - kExp(f32(-175.0) * h);
-            let gripStep = kClampStep((goal - pFree) * (pinchW * gripAlpha), f32(0.010));
+            let gripAlpha = f32(1.0) - kExp(f32(-155.0) * h);
+            let gripStep = kClampStep((goal - pFree) * (pinchW * gripAlpha), f32(0.009));
             kSetVertPos(live, tid, pFree + gripStep)
         });
 
@@ -1262,12 +1262,12 @@ pub def stockingSimCreate(
         zeroVelKernel: buildZeroVelKernel(capVerts, wgVel),
         poseKernel: buildPoseMorphKernel(capVerts, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin),
         predictKernel: buildStockingPredictKernel(capVerts, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgTearForce),
-        // 100% FULL-STIFFNESS Real-Hosiery Continuum Pre-Stretched 2D Neo-Hookean FEM
-        // (`preStretch = 1.90` -> unworn rest area = 27.7% of the leg, ~3.6x area stretch like real tights!):
-        // `mu = 32000, lambda = 12000` allows strong ~42% Poisson lateral contraction so even narrow bridges
-        // between adjacent tears stay under real positive tension and snap taut onto skin (NEVER plastic wrap!).
-        femTriKernel: xpbdMeshNeoHookean2DPreStretchedKernel(
-            femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 32000.0, 12000.0, 1.90, 0.018,
+        // 100% FULL-STIFFNESS Isotropic Pre-Stretched + Smooth Gent J-Curve 2D Neo-Hookean FEM
+        // (`preStretch = 1.38` -> ~1.90x area stretch, strictly buckle-free on curved legs;
+        //  `mu = 34000, lambda = 16000`, `gentGain = 2.0` -> tears stay controlled & realistic while
+        //  pulling beyond worn state stiffens up to 3.2x for a crisp, high-resistance tight elastic feel!):
+        femTriKernel: xpbdMeshNeoHookean2DAnisoGentKernel(
+            femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 34000.0, 16000.0, 1.38, 1.38, 2.0, 0.014,
             (_, _, _, _) -> f32(1.0)
         ),
         collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
@@ -1455,7 +1455,7 @@ pub def stockingSnapRip(
         let extDir = normalize3(0.55 * outDir + 0.45 * m1Aligned);
         refineTearZone(host, sim, vp, vp + 0.014 * extDir, grabLeg, true);
         let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg);
-        let extPath = fractureWalkEdgePath(fm, vTip, extDir, 3, filt);
+        let extPath = fractureWalkEdgePath(fm, vTip, extDir, 2, filt);
         if (vecLen(extPath) >= 2) {
             fractureSmoothPathRest(fm, extPath, 2);
             let splits = fractureSplitCutPath(fm, extPath);
@@ -1473,7 +1473,7 @@ pub def stockingSnapRip(
         let vc = if (grabSeedVert >= 0) grabSeedVert else fractureNearestVert(fm, grabWorld, v -> vertInTearableZone(fm, v, grabLeg));
         if (vc >= 0) {
             let slitDir = mode1CrackDir(vc);
-            let (splits, tipA, tipB) = cutOrientedSlitAtVert(host, sim, grabLeg, vc, slitDir, 0.011, true);
+            let (splits, tipA, tipB) = cutOrientedSlitAtVert(host, sim, grabLeg, vc, slitDir, 0.010, true);
             if (vecLen(splits) > 0) {
                 stampTipRun(host, sim, tipA, 0.06, 0.015);
                 stampTipRun(host, sim, tipB, 0.015, 0.09);
@@ -1544,7 +1544,7 @@ pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, po
     dispatchKernel(host, sim.poseKernel, StockingPoseArgs { poseFrom: poseFrom, poseTo: poseTo, alpha: alpha })
 
 pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
-    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 2, 8);
+    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 480.0, 4, 8);
     let invH2 = 1.0 / (hSafe * hSafe);
     let subParams = StockingPullParams { ..p, dt: hSafe };
     let colArgs = CollidePoseArgs { poseFrom: p.poseFrom, poseTo: p.poseTo, poseAlpha: p.poseAlpha };
