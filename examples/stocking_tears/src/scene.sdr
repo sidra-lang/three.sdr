@@ -239,6 +239,7 @@ data DemoState {
     pinchNeedClear: Cell Bool,
     pendingCutTarget: Cell (Option (Vec3, Int)),
     pendingPoseSync: Cell Int,
+    smoothStockDelta: Cell Vec3,
 
     // BVH-accelerated picking meshes
     rayProxyMesh: MeshData,
@@ -605,6 +606,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         pinchNeedClear: cell false,
         pendingCutTarget: cell None,
         pendingPoseSync: cell -1,
+        smoothStockDelta: cell vec3(0.0, 0.0, 0.0),
         rayProxyMesh: model.nylonProxy,
         rayProxyBvh: cell bvhBuild(model.nylonProxy),
         skirtProxyMesh: studio.skirtProxy,
@@ -666,13 +668,18 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let fRx = lerp(poseMetaVal(st, pFrom, 2), poseMetaVal(st, pTo, 2), easeT);
         let fRz = lerp(poseMetaVal(st, pFrom, 3), poseMetaVal(st, pTo, 3), easeT);
 
-        let (stockActive, grabLeg, grabWorld, grabUv, stockDelta, pullMag) = match @(st.grab) {
+        let (stockActive, grabLeg, grabWorld, grabUv, rawStockDelta, pullMag) = match @(st.grab) {
             GrabStocking { leg, world, normal, uv, target, pinned: _ } -> {
                 let d = nylonHyperelasticDelta(target - world, normal);
                 (true, leg, world, uv, d, len3(d))
             },
             _ -> (false, 1, @(st.rightKnee), vec2(0.64, 0.455), vec3(0.0, 0.0, 0.0), 0.0),
         };
+        // Smooth 20 ms input low-pass filter eliminates touch-sampling step impulses while pulling
+        let deltaAlpha = clampF(clampedDt / 0.024, 0.18, 0.65);
+        let prevDelta = @(st.smoothStockDelta);
+        let stockDelta = if (stockActive) prevDelta + deltaAlpha * (rawStockDelta - prevDelta) else vec3(0.0, 0.0, 0.0);
+        st.smoothStockDelta <- stockDelta;
 
         let skirtPinch = match @(st.grab) {
             GrabSkirt { world, target, pinned: _ } if (!clay) -> skirtHingedPinch(world, target),
@@ -863,6 +870,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
     Some(st) -> {
         st.lastPointer <- vec2(px, py);
         st.lastRipPull <- 0.0;
+        st.smoothStockDelta <- vec3(0.0, 0.0, 0.0);
         st.grabSeedVert <- -1;
         st.lastCutVert <- -1;
         st.pendingCutTarget <- None;

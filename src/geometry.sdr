@@ -1992,6 +1992,60 @@ pub def fractureBuildSplitNeighbors(fm: FractureMesh): MutArray Int32 = {
         consider(c, a);  consider(a, c);
         t <- @t + 1
     };
+
+    // For torn-boundary lip vertices (`isTornRim == 1`), place their exact two 1D tear-boundary
+    // chain neighbors in slots (2, 3) so GPU rolled-cuff line-tension fairing straightens zigzag edges!
+    let edgeCount: Map Int Int = mapWithCapacity(fm.triCount * 4);
+    t <- 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let a = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 0)));
+        let bI = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 1)));
+        let c = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 2)));
+        let inc = (u: Int, w: Int) -> {
+            let key = fEdgeKey(fm.capVerts, u, w);
+            let prev = match mapGet(edgeCount, key) { Some(n) -> n, None -> 0 };
+            let _ = mapInsert(edgeCount, key, prev + 1);
+            ()
+        };
+        inc(a, bI); inc(bI, c); inc(c, a);
+        t <- @t + 1
+    };
+    let rimSlotCount: MutArray Int = arrayNewZeroed(nV);
+    let recordRimEdge = (u: Int, w: Int) -> {
+        if (u < nV && w < nV && u != w) {
+            let cu = arrayGet(fm.seamSources, u);
+            let cw = arrayGet(fm.seamSources, w);
+            let cnt = match mapGet(edgeCount, fEdgeKey(fm.capVerts, cu, cw)) { Some(n) -> n, None -> 0 };
+            if (cnt == 1) {
+                if (arrayGet(fm.isTornRim, u) > 0) {
+                    let s = arrayGet(rimSlotCount, u);
+                    if (s < 2) {
+                        arraySet(nbrs, u * 4 + 2 + s, intToI32(w));
+                        arraySet(rimSlotCount, u, s + 1)
+                    }
+                };
+                if (arrayGet(fm.isTornRim, w) > 0) {
+                    let s = arrayGet(rimSlotCount, w);
+                    if (s < 2) {
+                        arraySet(nbrs, w * 4 + 2 + s, intToI32(u));
+                        arraySet(rimSlotCount, w, s + 1)
+                    }
+                }
+            }
+        }
+    };
+    t <- 0;
+    while (@t < fm.triCount) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        recordRimEdge(a, bI);
+        recordRimEdge(bI, c);
+        recordRimEdge(c, a);
+        t <- @t + 1
+    };
     nbrs
 }
 

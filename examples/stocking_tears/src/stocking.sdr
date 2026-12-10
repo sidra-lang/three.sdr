@@ -330,7 +330,7 @@ def buildStockingPredictKernel(
             hTearForce @ (fBase + i32(3))
         );
 
-        let effInvMass = baseW * (f32(1.0) - f32(0.992) * pinchW);
+        let effInvMass = baseW * (f32(1.0) - f32(0.996) * pinchW);
         kWrite(hInvMass, tid, effInvMass);
 
         ifThen(baseW >~ f32(1.0e-4), () -> {
@@ -341,19 +341,22 @@ def buildStockingPredictKernel(
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
             // Inward hoop clamping acts strictly on lifted fabric (`peelW == 0` at rest -> zero drift!),
-            // while Cauchy free-edge hoop traction `bForce` acts strictly on split tear lips to open cuts
-            // into smooth, physically convex 3D eyes!
+            // while Cauchy free-edge hoop traction `bForce` acts strictly on skin-resting split lips
+            // (`1 - peelW` -> zero in mid-air so lifted lips obey pure 3D Neo-Hookean tension without chatter).
             let peelW = kSmoothstep(f32(0.0001), f32(0.0015), curLift);
             let hoopClampA = rn * (f32(-58.0) * peelW);
             let bForceSafe = kClampStep(bForce, f32(42.0));
-            let totalA = hoopClampA + bForceSafe * (f32(1.0) - f32(0.65) * peelW);
+            let totalA = hoopClampA + bForceSafe * (f32(1.0) - peelW);
 
-            let cIso = f32(11.0) + active * f32(4.0) + inSkinContact * f32(34.0);
+            // Critically-damped active hold (`active * 42 + pinchW * 90`): kills all 25-180 Hz FEM
+            // ringing on the lifted cone while fingers hold/drag, then drops immediately to `14.0`
+            // on release for crisp ~33 ms elastic snap-back onto skin!
+            let cIso = f32(14.0) + active * f32(42.0) + pinchW * f32(90.0) + inSkinContact * f32(34.0);
             let nv = (v + totalA * h) * kExp(-cIso * h);
-            let pFree = cp + kClampStep(nv * h, f32(0.014));
+            let pFree = cp + kClampStep(nv * h, f32(0.010));
 
             let goal = rp + delta;
-            let gripStep = kClampStep((goal - pFree) * (pinchW * f32(0.68)), f32(0.016));
+            let gripStep = kClampStep((goal - pFree) * (pinchW * f32(0.30)), f32(0.008));
             kSetVertPos(live, tid, pFree + gripStep)
         });
 
@@ -376,7 +379,8 @@ def buildStockingCollideKernel(
     prevPosBuf: WgBuf,
     nbrsBuf: WgBuf,
     invMassBuf: WgBuf,
-    skirtBoundBuf: WgBuf
+    skirtBoundBuf: WgBuf,
+    rimBuf: WgBuf
 ): Kernel Void =
     compileKernelUnit("stocking_xpbd_collide", vertCount, () -> {
         let rest     = useMeshVerts(restBuf, 0);
@@ -385,6 +389,7 @@ def buildStockingCollideKernel(
         let hNbrs    = useWgBufI(nbrsBuf);
         let hInvMass = useWgBufF(invMassBuf);
         let hBound   = useWgBufF(skirtBoundBuf);
+        let hRim     = useWgBufF(rimBuf);
 
         let tid = threadId();
         let w = hInvMass @ tid;
@@ -404,14 +409,23 @@ def buildStockingCollideKernel(
             let rU = kVertPos(rest, iU);
             let rD = kVertPos(rest, iD);
 
-            // Split-topology thin-shell curvature smoothing (neighbors strictly follow intact mesh edges;
-            // self-fallback on split boundary vertices naturally yields zero cross-cut coupling!)
+            // Split-topology thin-shell curvature smoothing + skin-resting rolled-cuff 1D fairing:
+            // On skin-resting torn boundaries (`inSkin * isRim`), slots (iU, iD) hold the exact 2
+            // boundary-chain neighbors to smoothly fair discrete 7.5 mm polygon corners into an
+            // organic oval eye. Once lifted into mid-air (`inSkin -> 0`), `cuffArc` fades to zero so
+            // it NEVER fights `mu = 24000` Neo-Hookean tension (eliminating Nyquist rim flutter!).
             let qL = kReadVec3(prev, iL);
             let qR = kReadVec3(prev, iR);
             let qU = kReadVec3(prev, iU);
             let qD = kReadVec3(prev, iD);
+            let curLift = kMaxF(f32(0.0), kDot3(pRaw - rp, rn));
+            let inSkin = f32(1.0) - kSmoothstep(f32(0.0004), f32(0.0022), curLift);
+            let isRim = kSmoothstep(f32(0.75), f32(0.95), hRim @ tid);
             let dispDiff = ((qL - rL) + (qR - rR) + (qU - rU) + (qD - rD)) * f32(0.25) - (pRaw - rp);
-            let bendCorr = kClampStep(dispDiff * (w * f32(0.085)), f32(0.0020));
+            let cuffArc  = (qU + qD) * f32(0.5) - pRaw;
+            let bendGain = f32(0.022) + inSkin * f32(0.060);
+            let bendCorr = kClampStep(dispDiff * (w * (f32(1.0) - isRim) * bendGain), f32(0.0018))
+                         + kClampStep(cuffArc * (w * isRim * inSkin * f32(0.14)), f32(0.0020));
             let p0 = pRaw + bendCorr;
 
             // Live skirt inner containment
@@ -702,6 +716,7 @@ pub def stockingSimCreate(
     let wgSeam      = gpuBufferAsWgBuf(seamSrcBuf, capVerts);
     let wgOrigin    = gpuBufferAsWgBuf(originVertBuf, capVerts);
     let wgLift      = gpuBufferAsWgBuf(liftBuf, capVerts * 2);
+    let wgRim       = gpuBufferAsWgBuf(rimBuf, capVerts);
     let wgTearForce = gpuBufferAsWgBuf(tearForceBuf, capVerts * 4);
     let wgPoseSkin  = gpuBufferAsWgBuf(poseSkinBuf, poseCount * capVerts * 6);
     let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, poseCount * capVerts * 6);
@@ -754,7 +769,7 @@ pub def stockingSimCreate(
             femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 24000.0, 42000.0, 0.010,
             (_, _, _, _) -> f32(1.0)
         ),
-        collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound),
+        collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound, wgRim),
         velSeamKernel: xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 6.0),
         normalKernel: buildRecomputeNormalsKernel(capVerts, wgRest, wgLive, wgNbrs, wgLift),
     }
