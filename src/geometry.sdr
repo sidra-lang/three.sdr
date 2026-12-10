@@ -1274,3 +1274,115 @@ pub def meshColorEdges(mesh: MeshData, seamSources: Option (MutArray Int)): Mesh
         maxBucketSize: @maxBucket,
     }
 }
+
+/// Vertex-disjoint triangle-color decomposition of an arbitrary triangle mesh for race-free
+/// parallel 2D FEM / membrane XPBD (e.g., Constant-Strain Triangle Neo-Hookean elements).
+/// No canonical vertex index appears in more than one triangle within any color bucket.
+pub data MeshTriColoring {
+    triVerts: MutArray Int32,
+    triCount: Int,
+    colorOffsets: MutArray Int,
+    colorCounts: MutArray Int,
+    colorCount: Int,
+    maxBucketSize: Int,
+}
+
+/// Canonicalize triangles across optional periodic `seamSources` and greedily color them into
+/// strictly vertex-disjoint batches for race-free parallel GPU triangle-element XPBD.
+pub def meshColorTriangles(mesh: MeshData, seamSources: Option (MutArray Int)): MeshTriColoring = {
+    let vCount = mesh.vertexCount;
+    let canon = (idx: Int) -> match seamSources {
+        Some(src) -> if (idx >= 0 && idx < arrayLen(src)) arrayGet(src, idx) else idx,
+        None      -> idx,
+    };
+
+    let rawA: Vec Int = vecNew();
+    let rawB: Vec Int = vecNew();
+    let rawC: Vec Int = vecNew();
+    let ti = cell 0;
+    while (@ti + 2 < mesh.indexCount) {
+        let a = canon(i32ToInt(arrayGet(mesh.indices, @ti + 0)));
+        let b = canon(i32ToInt(arrayGet(mesh.indices, @ti + 1)));
+        let c = canon(i32ToInt(arrayGet(mesh.indices, @ti + 2)));
+        if (a != b && b != c && c != a) {
+            vecPush(rawA, a);
+            vecPush(rawB, b);
+            vecPush(rawC, c)
+        };
+        ti <- @ti + 3
+    };
+
+    let triCount = vecLen(rawA);
+    let triColors: MutArray Int = arrayNewZeroed(triCount);
+    let usedMask: MutArray Int = arrayNewZeroed(vCount);
+    let numColors = cell 0;
+
+    let i = cell 0;
+    while (@i < triCount) {
+        let a = vecGetOr(rawA, @i, 0);
+        let b = vecGetOr(rawB, @i, 0);
+        let c = vecGetOr(rawC, @i, 0);
+        let mask = arrayGet(usedMask, a) | arrayGet(usedMask, b) | arrayGet(usedMask, c);
+        let col = cell 0;
+        while (@col < 60 && ((mask & (1 << @col)) != 0)) {
+            col <- @col + 1
+        };
+        let chosen = @col;
+        let bit = 1 << chosen;
+        arraySet(triColors, @i, chosen);
+        arraySet(usedMask, a, arrayGet(usedMask, a) | bit);
+        arraySet(usedMask, b, arrayGet(usedMask, b) | bit);
+        arraySet(usedMask, c, arrayGet(usedMask, c) | bit);
+        if (chosen + 1 > @numColors) { numColors <- chosen + 1 };
+        i <- @i + 1
+    };
+
+    let cCount = @numColors;
+    let colorCounts: MutArray Int = arrayNewZeroed(cCount);
+    i <- 0;
+    while (@i < triCount) {
+        let col = arrayGet(triColors, @i);
+        arraySet(colorCounts, col, arrayGet(colorCounts, col) + 1);
+        i <- @i + 1
+    };
+
+    let colorOffsets: MutArray Int = arrayNewZeroed(cCount);
+    let maxBucket = cell 0;
+    let acc = cell 0;
+    let ci = cell 0;
+    while (@ci < cCount) {
+        let cnt = arrayGet(colorCounts, @ci);
+        arraySet(colorOffsets, @ci, @acc);
+        if (cnt > @maxBucket) { maxBucket <- cnt };
+        acc <- @acc + cnt;
+        ci <- @ci + 1
+    };
+
+    let cursor: MutArray Int = arrayNewZeroed(cCount);
+    ci <- 0;
+    while (@ci < cCount) {
+        arraySet(cursor, @ci, arrayGet(colorOffsets, @ci));
+        ci <- @ci + 1
+    };
+
+    let triVerts: MutArray Int32 = arrayNewZeroed(triCount * 3);
+    i <- 0;
+    while (@i < triCount) {
+        let col = arrayGet(triColors, @i);
+        let pos = arrayGet(cursor, col);
+        arraySet(cursor, col, pos + 1);
+        arraySet(triVerts, pos * 3 + 0, intToI32(vecGetOr(rawA, @i, 0)));
+        arraySet(triVerts, pos * 3 + 1, intToI32(vecGetOr(rawB, @i, 0)));
+        arraySet(triVerts, pos * 3 + 2, intToI32(vecGetOr(rawC, @i, 0)));
+        i <- @i + 1
+    };
+
+    MeshTriColoring {
+        triVerts: triVerts,
+        triCount: triCount,
+        colorOffsets: colorOffsets,
+        colorCounts: colorCounts,
+        colorCount: cCount,
+        maxBucketSize: @maxBucket,
+    }
+}

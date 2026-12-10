@@ -1,8 +1,12 @@
-// First-Principles Pre-Tensioned Hyperelastic Nylon Membrane XPBD Solver (`stocking`).
+// First-Principles 2D Stable Neo-Hookean Thin-Shell Stocking XPBD Solver (`stocking`).
 //
-// Composes `three.geometry.meshColorEdges` + `three.xpbd` unstructured-mesh combinators
-// (`xpbdMeshEdgeColorsKernel`, `kCollideLocalQuadric`, `kApplyCoulombFriction`,
-// `xpbdMeshVelSeamKernel`) at fixed `h = 1/360 s` — zero analytic bump hacks!
+// Composes `three.geometry.meshColorTriangles` + `three.xpbd` unstructured-mesh FEM combinators
+// (`xpbdMeshNeoHookean2DKernel`, `kCollideLocalQuadric`, `kApplyCoulombFriction`,
+// `xpbdMeshVelSeamKernel`) at fixed `h = 1/360 s`:
+//   - Isotropic 2D CST Neo-Hookean elasticity (mesh-direction independent, natural Poisson necking)
+//   - Signed-area `det(F)` hydrostatic barrier (mathematically prevents triangle fold/inversion)
+//   - Thin-shell mean-curvature bending smoothness (`L_p - L_r` -> C2-smooth peak, zero low-poly facets)
+//   - Zero `tanRelax` patch: real stored 2D elastic tension naturally overcomes skin friction on release!
 
 use std.option.Some
 use kernel.edsl.{
@@ -10,10 +14,10 @@ use kernel.edsl.{
     kMaxF, kMinF, kClampF, kAbs, i2f,
     selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen
 }
-use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
+use kernel.linalg.{vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
 use three.math.{Vec2, Vec3, vec3}
-use three.geometry.{MeshData, MeshEdgeColoring, meshColorEdges}
+use three.geometry.{MeshData, MeshTriColoring, meshColorTriangles}
 use three.gpu.{
     GpuHost, BufferId, bufStorage, bufCopyDst,
     gpuCreateBuffer, gpuCreateBufferF32, gpuCreateBufferI32, gpuBufferAsWgBuf
@@ -26,8 +30,8 @@ use three.compute.{
     kSmoothstep, kClampStep, kWrapInt, kAzimuthU, kSampleRingPair0, kSamplePolarField
 }
 use three.xpbd.{
-    MeshEdgeStepArgs, VelStepArgs,
-    xpbdFixedSubsteps, xpbdMeshEdgeColorsKernel, xpbdMeshVelSeamKernel,
+    MeshTriStepArgs, VelStepArgs,
+    xpbdFixedSubsteps, xpbdMeshNeoHookean2DKernel, xpbdMeshVelSeamKernel,
     kCollideLocalQuadric, kApplyCoulombFriction
 }
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
@@ -56,16 +60,16 @@ pub data StockingSim {
     velBuf: BufferId,
     prevPosBuf: BufferId,
     invMassBuf: BufferId,
-    edgePairsBuf: BufferId,
+    triVertsBuf: BufferId,
     seamSrcBuf: BufferId,
     liftBuf: BufferId,
     tearBuf: BufferId,
-    coloring: MeshEdgeColoring,
+    triColoring: MeshTriColoring,
     tearSeedKernel: Kernel Bool,
     poseKernel: Kernel StockingPoseArgs,
     predictKernel: Kernel StockingPullParams,
-    edgeColorKernel: Kernel MeshEdgeStepArgs,
-    collideKernel: Kernel Bool,
+    femTriKernel: Kernel MeshTriStepArgs,
+    collideKernel: Kernel Void,
     velSeamKernel: Kernel VelStepArgs,
     normalKernel: Kernel Void,
     tearKernel: Kernel StockingPullParams,
@@ -247,12 +251,12 @@ def buildStockingPredictKernel(
         let topAnchor  = kSmoothstep(f32(0.64), f32(0.68), rp.y);
         let baseW = (f32(1.0) - underSkirt) * (f32(1.0) - toeAnchor) * (f32(1.0) - topAnchor) * hasNorm;
 
-        // Fingertip pinch holds ONLY a compact ~1.35 cm thumb-and-index pad; everything outside
-        // emerges purely from real XPBD pre-tensioned membrane edge tension & leg obstacle contact!
+        // Fingertip pinch holds a smooth ~1.7 cm thumb-and-index contact cap (covers ~10-14 mesh
+        // vertices for a C2-smooth rounded fingertip instead of a 3-triangle polyhedral pyramid).
         let sameLeg = selectF((rp.x * legSign) >~ f32(0.0), f32(1.0), f32(0.0));
         let dGrab = rp - grab;
         let dGrab2 = kDot3(dGrab, dGrab);
-        let pinchW = active * sameLeg * baseW * kExp(-(dGrab2 / f32(0.0135 * 0.0135)));
+        let pinchW = active * sameLeg * baseW * kExp(-(dGrab2 / f32(0.017 * 0.017)));
 
         // Pinched fingertips have near-zero inverse mass so fingers firmly hold the apex against membrane tension
         let effInvMass = baseW * (f32(1.0) - f32(0.985) * pinchW);
@@ -266,17 +270,15 @@ def buildStockingPredictKernel(
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
             // Real linearized pre-stressed membrane physics:
-            //   - Incremental edge elasticity uses `L_rest = L_leg` (EXACT zero unbalanced force at rest!)
+            //   - 2D CST Neo-Hookean FEM has identically zero residual at rest (`F = [e1, e2]`)
             //   - Background hoop pre-tension exerts inward normal clamping pressure `a_hoop = -p_hoop * rn`:
-            //     light normal preload (-18 m/s^2) locks grounded skin via static Coulomb friction with
-            //     ZERO untouched-leg twitch; full hoop clamping (-115 m/s^2) on peeled fabric bounds the
-            //     lifted cone to a compact ~5.5 cm sharp peak and snaps ONLY that local peak cleanly back!
+            //     gentle normal preload (-14 m/s^2) locks untouched leg via static friction, while full
+            //     hoop clamping (-115 m/s^2) on peeled fabric bounds the lifted cone to a compact sharp peak!
             let peelW = kSmoothstep(f32(0.0001), f32(0.0015), curLift);
-            let hoopClampA = rn * (f32(-18.0) - f32(98.0) * peelW);
+            let hoopClampA = rn * (f32(-14.0) - f32(100.0) * peelW);
 
-            // Real lightweight 50D nylon + viscoelastic bare-skin contact damping:
-            // brisk single-snap recoil in air, dead-stop absorption on skin contact (zero whole-leg bounce!)
-            let cIso = f32(22.0) + active * f32(6.0) + inSkinContact * f32(72.0);
+            // Lightweight 50D nylon + viscoelastic bare-skin contact damping (zero whole-leg bounce!)
+            let cIso = f32(22.0) + active * f32(6.0) + inSkinContact * f32(60.0);
             let nv = (v + hoopClampA * h) * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.009));
 
@@ -296,7 +298,7 @@ def buildStockingPredictKernel(
     })
 
 // ============================================================================
-// Kernel 2b: Local-Quadric Unilateral Leg Obstacle + Coulomb Friction + Skirt Bound
+// Kernel 2b: Thin-Shell Bending Smoothness + Local-Quadric Leg Obstacle + Coulomb Friction
 // ============================================================================
 
 def buildStockingCollideKernel(
@@ -307,25 +309,45 @@ def buildStockingCollideKernel(
     nbrsBuf: WgBuf,
     invMassBuf: WgBuf,
     skirtBoundBuf: WgBuf
-): Kernel Bool =
-    compileKernel("stocking_xpbd_collide", vertCount, () -> {
+): Kernel Void =
+    compileKernelUnit("stocking_xpbd_collide", vertCount, () -> {
         let rest     = useMeshVerts(restBuf, 0);
         let live     = useMeshVerts(liveBuf, 0);
         let prev     = useVec3Buf(prevPosBuf);
         let hNbrs    = useWgBufI(nbrsBuf);
         let hInvMass = useWgBufF(invMassBuf);
         let hBound   = useWgBufF(skirtBoundBuf);
-        let (pAct, active) = kParamBool(false);
 
         let tid = threadId();
         let w = hInvMass @ tid;
         ifThen(w >~ f32(1.0e-5), () -> {
             let rp = kVertPos(rest, tid);
             let rn = kVertNormal(rest, tid);
-            let p0 = kVertPos(live, tid);
+            let pRaw = kVertPos(live, tid);
             let pPrev = kReadVec3(prev, tid);
 
-            // 1. Live skirt inner containment (skirtBoundBuf is 1.0 m below the live skirt hem)
+            let nBase = tid * i32(4);
+            let iL = hNbrs @ (nBase + i32(0));
+            let iR = hNbrs @ (nBase + i32(1));
+            let iU = hNbrs @ (nBase + i32(2));
+            let iD = hNbrs @ (nBase + i32(3));
+            let rL = kVertPos(rest, iL);
+            let rR = kVertPos(rest, iR);
+            let rU = kVertPos(rest, iU);
+            let rD = kVertPos(rest, iD);
+
+            // 1. Thin-shell mean-curvature bending smoothness (`L_prev - L_rest`, identically zero at rest!):
+            // eliminates C0 polyhedral membrane creases along the pulled peak while preserving exact rest shape.
+            let qL = kReadVec3(prev, iL);
+            let qR = kReadVec3(prev, iR);
+            let qU = kReadVec3(prev, iU);
+            let qD = kReadVec3(prev, iD);
+            let lapRest = (rL + rR + rU + rD) * f32(0.25) - rp;
+            let lapLive = (qL + qR + qU + qD) * f32(0.25) - pRaw;
+            let bendCorr = kClampStep((lapLive - lapRest) * (w * f32(0.14)), f32(0.0025));
+            let p0 = pRaw + bendCorr;
+
+            // 2. Live skirt inner containment (skirtBoundBuf is 1.0 m below the live skirt hem)
             let bSpec = skirtBoundSpec();
             let cz = sceneCenterZ();
             let czF = f32(cz);
@@ -338,32 +360,14 @@ def buildStockingCollideKernel(
             let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR, f32(0.005))) - f32(1.0));
             let pSkirt = kVec3(p0.x * rScale, p0.y, czF + (p0.z - czF) * rScale);
 
-            // 2. Unilateral leg obstacle via smooth local osculating quadric + realistic bare-skin static friction:
-            // untouched thigh/shin/opposite leg stays locked flush on skin; only the lifted cone peels freely!
-            let nBase = tid * i32(4);
-            let rL = kVertPos(rest, hNbrs @ (nBase + i32(0)));
-            let rR = kVertPos(rest, hNbrs @ (nBase + i32(1)));
-            let rU = kVertPos(rest, hNbrs @ (nBase + i32(2)));
-            let rD = kVertPos(rest, hNbrs @ (nBase + i32(3)));
-
+            // 3. Unilateral leg obstacle via smooth local osculating quadric + pure Coulomb skin friction
+            // (ZERO `tanRelax` patch: real 2D Neo-Hookean elastic tension naturally overcomes mu_s = 0.62
+            // on stretched fabric while keeping untouched regions with zero elastic stress locked motionless!)
             let pCol  = kCollideLocalQuadric(pSkirt, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
-            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.96, 0.68);
-
-            // 3. Anti-fold & post-release skin-contact relaxation (AFTER friction so static friction
-            // never glues an inverted fold or stretched patch permanently onto the skin!):
-            let offF = pFric - rp;
-            let dNF = kDot3(offF, rn);
-            let offTF = offF - rn * dNF;
-            let onSkin = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0030), kMaxF(f32(0.0), dNF));
-            // On release, smoothly relax grounded tangential slip back to exact wrinkle-free rest;
-            // while dragging, softly bound excessive tangential pile-up on skin contact.
-            let tanRelax = (f32(1.0) - active) * onSkin * f32(0.085) + active * onSkin * f32(0.015);
-            let pSmooth = pFric - offTF * tanRelax;
-
-            let pSafe = kCollideLocalQuadric(pSmooth, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.62, 0.40);
+            let pSafe = kCollideLocalQuadric(pFric, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
             kSetVertPos(live, tid, pSafe)
-        });
-        (k, isActive: Bool) -> setParamBool(k, pAct, isActive)
+        })
     })
 
 // ============================================================================
@@ -517,28 +521,6 @@ def buildTearEvolveKernel(tearBuf: WgBuf): Kernel StockingPullParams = {
 }
 
 // ============================================================================
-// Stocking-Specific Constitutive Laws (Pre-Tension + Hyperelastic Strain-Stiffening)
-// ============================================================================
-
-/// Incremental knit rest length equals the worn equilibrium edge length `legLen` (exact zero
-/// unbalanced tangential force on the anatomical leg; hoop pre-tension acts via inward normal
-/// pressure in `buildStockingPredictKernel`).
-def kStockingRestLen(_rA: KVec3, _rB: KVec3, legLen: ExprF): ExprF = legLen
-
-/// Neo-Hookean knit compliance: uniform elastic tension produces the exact screened-Poisson
-/// concave peak `-T laplacian(u) + p_hoop = F delta(r)` with a compact free contact boundary,
-/// while moderate compression resistance (~2.6x softer than tension) permits smooth circumferential
-/// necking without ever allowing edges to collapse to zero and fold/invert over neighboring vertices.
-def kStockingCompliance(curLen: ExprF, restLen: ExprF): ExprF = {
-    let lam = curLen / (restLen + f32(1.0e-6));
-    let isTension = selectF(lam >~ f32(1.0), f32(1.0), f32(0.0));
-    let extreme = kMaxF(f32(0.0), lam - f32(1.85));
-    let alphaTens = f32(1.75e-5) / (f32(1.0) + f32(1.6) * extreme * extreme);
-    let alphaComp = f32(4.6e-5);
-    alphaTens * isTension + alphaComp * (f32(1.0) - isTension)
-}
-
-// ============================================================================
 // Public Lifecycle API
 // ============================================================================
 
@@ -557,7 +539,7 @@ pub def stockingSimCreate(
     hemBuf: BufferId,
     skirtBoundBuf: BufferId
 ): StockingSim = {
-    let coloring = meshColorEdges(nylonMesh, Some(seamSources));
+    let triColoring = meshColorTriangles(nylonMesh, Some(seamSources));
     let seamI32: MutArray Int32 = arrayNewZeroed(vertCount);
     let si = cell 0;
     while (@si < vertCount) {
@@ -565,12 +547,12 @@ pub def stockingSimCreate(
         si <- @si + 1
     };
 
-    let velBuf       = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
-    let prevPosBuf   = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
-    let invMassBuf   = gpuCreateBufferF32(host, arrayNewZeroed(vertCount),     bufStorage());
-    let edgePairsBuf = gpuCreateBufferI32(host, coloring.edgePairs,            bufStorage());
-    let seamSrcBuf   = gpuCreateBufferI32(host, seamI32,                       bufStorage());
-    let liftBuf      = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 2), bufStorage());
+    let velBuf      = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
+    let prevPosBuf  = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
+    let invMassBuf  = gpuCreateBufferF32(host, arrayNewZeroed(vertCount),     bufStorage());
+    let triVertsBuf = gpuCreateBufferI32(host, triColoring.triVerts,          bufStorage());
+    let seamSrcBuf  = gpuCreateBufferI32(host, seamI32,                       bufStorage());
+    let liftBuf     = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 2), bufStorage());
     let tearElems = 2 * tearW() * tearH() * 2;
     let tearBuf = gpuCreateBuffer(host, tearElems * 4, bufStorage() | bufCopyDst());
 
@@ -582,7 +564,7 @@ pub def stockingSimCreate(
     let wgVel       = gpuBufferAsWgBuf(velBuf, vertCount * 3);
     let wgPrev      = gpuBufferAsWgBuf(prevPosBuf, vertCount * 3);
     let wgInvMass   = gpuBufferAsWgBuf(invMassBuf, vertCount);
-    let wgEdges     = gpuBufferAsWgBuf(edgePairsBuf, coloring.edgeCount * 2);
+    let wgTris      = gpuBufferAsWgBuf(triVertsBuf, triColoring.triCount * 3);
     let wgSeam      = gpuBufferAsWgBuf(seamSrcBuf, vertCount);
     let wgLift      = gpuBufferAsWgBuf(liftBuf, vertCount * 2);
     let wgPoseSkin  = gpuBufferAsWgBuf(poseSkinBuf, poseCount * vertCount * 6);
@@ -595,15 +577,16 @@ pub def stockingSimCreate(
         velBuf: velBuf,
         prevPosBuf: prevPosBuf,
         invMassBuf: invMassBuf,
-        edgePairsBuf: edgePairsBuf,
+        triVertsBuf: triVertsBuf,
         seamSrcBuf: seamSrcBuf,
         liftBuf: liftBuf,
         tearBuf: tearBuf,
-        coloring: coloring,
+        triColoring: triColoring,
         tearSeedKernel: buildTearSeedKernel(wgTear),
         poseKernel: buildPoseMorphKernel(vertCount, wgSkin, wgRest, wgLive, wgVel, wgLift, wgPoseSkin, wgPoseStock),
         predictKernel: buildStockingPredictKernel(vertCount, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem),
-        edgeColorKernel: xpbdMeshEdgeColorsKernel(coloring.maxBucketSize, wgEdges, wgLive, wgRest, wgInvMass, 0.012, kStockingRestLen, kStockingCompliance),
+        // 50D elastic nylon-spandex Lame parameters: mu = 115 (isotropic shear/stretch), lambda = 195 (signed-area anti-inversion + Poisson necking)
+        femTriKernel: xpbdMeshNeoHookean2DKernel(triColoring.maxBucketSize, wgTris, wgLive, wgRest, wgInvMass, 115.0, 195.0, 0.012),
         collideKernel: buildStockingCollideKernel(vertCount, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound),
         velSeamKernel: xpbdMeshVelSeamKernel(vertCount, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 3.5),
         normalKernel: buildRecomputeNormalsKernel(vertCount, wgRest, wgLive, wgNbrs, wgLift),
@@ -627,13 +610,13 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
     while (@sub < nSub) {
         dispatchKernel(host, sim.predictKernel, subParams);
         let c = cell 0;
-        while (@c < sim.coloring.colorCount) {
-            let off = arrayGet(sim.coloring.colorOffsets, @c);
-            let cnt = arrayGet(sim.coloring.colorCounts, @c);
-            dispatchKernel(host, sim.edgeColorKernel, MeshEdgeStepArgs { offset: off, count: cnt, invH2: invH2 });
+        while (@c < sim.triColoring.colorCount) {
+            let off = arrayGet(sim.triColoring.colorOffsets, @c);
+            let cnt = arrayGet(sim.triColoring.colorCounts, @c);
+            dispatchKernel(host, sim.femTriKernel, MeshTriStepArgs { offset: off, count: cnt, invH2: invH2 });
             c <- @c + 1
         };
-        dispatchKernel(host, sim.collideKernel, p.active);
+        dispatchKernel(host, sim.collideKernel, ());
         dispatchKernel(host, sim.velSeamKernel, velArgs);
         sub <- @sub + 1
     };

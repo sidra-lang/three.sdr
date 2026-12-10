@@ -393,9 +393,10 @@ For fast cloth/hair collision against articulated surfaces, bake polar height/ra
   - `xpbdVelSeamKernel` — velocity update, damping & periodic-U seam closure
   - `xpbdNormalsShellKernel` / `xpbdResetShellKernel` — synchronized 3D shell normal, lining, and rim updates
   - `xpbdHemProfileKernel` / `xpbdInnerBoundKernel` — radial inner/hem bounds
-- **Unstructured triangle meshes (`three.geometry.meshColorEdges`)**:
-  - `meshColorEdges(mesh, seamSources)` — deduplicates undirected edges (welding periodic seams) and colors them into strictly vertex-disjoint matchings
-  - `xpbdMeshEdgeColorsKernel` — race-free pairwise XPBD distance constraints parameterized by custom `restLenFn` (e.g., hoop/vertical pre-tension) and `complianceFn` (e.g., hyperelastic strain-stiffening)
+- **Unstructured triangle meshes (`three.geometry.meshColorEdges` / `meshColorTriangles`)**:
+  - `meshColorEdges(mesh, seamSources)` / `meshColorTriangles(mesh, seamSources)` — canonicalize across periodic seams and color edges or triangles into strictly vertex-disjoint GPU batches
+  - `xpbdMeshEdgeColorsKernel` — race-free pairwise XPBD distance constraints parameterized by custom `restLenFn` and `complianceFn`
+  - `xpbdMeshNeoHookean2DKernel` — coupled 2×2 Stable 2D Neo-Hookean Constant-Strain Triangle (CST) XPBD FEM (exact zero residual at rest, isotropic stretch/shear, signed-area `det(F)` anti-inversion barrier, physical Poisson contraction)
   - `xpbdMeshVelSeamKernel` — XPBD velocity derivation + arbitrary `seamSources` mirroring
 
 See [`examples/stocking_tears/src/cloth.sdr`](../examples/stocking_tears/src/cloth.sdr) (structured grid) and [`examples/stocking_tears/src/stocking.sdr`](../examples/stocking_tears/src/stocking.sdr) (unstructured pre-tensioned membrane) for complete assemblies.
