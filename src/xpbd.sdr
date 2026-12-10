@@ -924,16 +924,9 @@ pub def xpbdMeshVelSeamKernel(
     })
 
 /// Race-free coupled 2x2 Stable 2D Neo-Hookean Constant-Strain Triangle (CST) XPBD FEM
-/// (Macklin & Müller 2021) over any vertex-disjoint triangle coloring (`meshColorTriangles`).
-///
-/// Solves both deviatoric stretch/shear `C_D = ||F||_F` and signed-area hydrostatic
-/// `C_H = det(F) - (1 + mu/lambda)` simultaneously in one exact 2x2 Schur complement:
-///   - Identically zero residual at rest (`F = [e1, e2]`) for arbitrary triangle shapes/masses;
-///   - Exact linear & angular momentum conservation (Newton's 3rd Law);
-///   - Strictly signed `det(F)` oriented by the outward rest normal -> mathematically prevents
-///     triangles from collapsing or folding/inverting into degenerate stable states;
-///   - Naturally produces mesh-independent isotropic stretch and physical Poisson contraction.
-pub def xpbdMeshNeoHookean2DKernel(
+/// (Macklin & Müller 2021) with optional uniform elastic pre-stretch (`preStretch >= 1.0`,
+/// where `preStretch > 1.0` models a taut pre-tensioned membrane stretched over a body!).
+pub def xpbdMeshNeoHookean2DPreStretchedKernel(
     maxBucketSize: Int,
     triVertsBuf: WgBuf,
     liveBuf: WgBuf,
@@ -941,10 +934,12 @@ pub def xpbdMeshNeoHookean2DKernel(
     invMassBuf: WgBuf,
     mu: Float,
     lambda: Float,
+    preStretch: Float,
     maxStep: Float,
     stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
 ): Kernel MeshTriStepArgs = {
     let gamma = 1.0 + mu / lambda;
+    let psVal = if (preStretch > 0.5) preStretch else 1.0;
     compileKernel("xpbd_mesh_neohookean_2d", maxBucketSize, () -> {
         let hTris    = useWgBufI(triVertsBuf);
         let live     = useMeshVerts(liveBuf, 0);
@@ -978,14 +973,16 @@ pub def xpbdMeshNeoHookean2DKernel(
 
                 ifThen(kMinF(twoA, u1 * u1) >~ f32(1.0e-8), () -> {
                     // Orthonormal 2D material frame (e1, e2, nR) and closed-form upper-triangular Dm^-1
+                    // scaled by `preStretch` (unstressed rest fabric is 1/preStretch smaller -> real taut membrane tension!)
                     let nR = nRaw * (f32(1.0) / twoA);
                     let e1 = uR * (f32(1.0) / u1);
                     let v1 = kDot3(vR, e1);
                     let v2 = twoA / u1;
-                    let b00 = f32(1.0) / u1;
-                    let b11 = f32(1.0) / v2;
-                    let b01 = -v1 / twoA;
-                    let areaR = twoA * f32(0.5);
+                    let ps = f32(psVal);
+                    let b00 = ps / u1;
+                    let b11 = ps / v2;
+                    let b01 = -(ps * v1) / twoA;
+                    let areaR = (twoA * f32(0.5)) / (ps * ps);
 
                     let p0 = kVertPos(live, i0);
                     let p1 = kVertPos(live, i1);
@@ -1064,3 +1061,19 @@ pub def xpbdMeshNeoHookean2DKernel(
         }
     })
 }
+
+/// Unstressed (`preStretch = 1.0`) 2D Stable Neo-Hookean CST XPBD FEM kernel.
+pub def xpbdMeshNeoHookean2DKernel(
+    maxBucketSize: Int,
+    triVertsBuf: WgBuf,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    invMassBuf: WgBuf,
+    mu: Float,
+    lambda: Float,
+    maxStep: Float,
+    stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
+): Kernel MeshTriStepArgs =
+    xpbdMeshNeoHookean2DPreStretchedKernel(
+        maxBucketSize, triVertsBuf, liveBuf, restBuf, invMassBuf, mu, lambda, 1.0, maxStep, stiffnessFn
+    )
