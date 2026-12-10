@@ -376,13 +376,15 @@ For fast cloth/hair collision against articulated surfaces, bake polar height/ra
 
 ---
 
-## 7. Staged Conservative XPBD Cloth (`three.xpbd`)
+## 7. Staged Conservative XPBD Cloth & Membranes (`three.xpbd`)
 
-`three.xpbd` provides composable small-step XPBD grid cloth kernels rather than a monolithic solver class:
+`three.xpbd` provides composable small-step XPBD kernels for both **structured cloth grids** (`GridTopo`) and **arbitrary unstructured triangle meshes** (`MeshEdgeColoring`):
 
-- `GridTopo { cols, rows, vertOffset, periodicU }` describes the cloth grid topology.
-- `xpbdFixedSubsteps(dt, targetHz, minSub, maxSub)` computes deterministic fixed-step substeps `(nSub, hSub)`.
-- Compose the stages you need:
+- **Shared primitives**:
+  - `xpbdFixedSubsteps(dt, targetHz, minSub, maxSub)` — deterministic fixed-step substeps `(nSub, hSub)`
+  - `kApplyCoulombFriction` — static/kinetic Coulomb surface friction (eDSL helper)
+  - `kCollideLocalQuadric` — unilateral surface obstacle using local osculating quadric curvature
+- **Structured grid cloth (`GridTopo`)**:
   - `xpbdInitWarpLenKernel` — rest warp column lengths
   - `xpbdEdgePairsKernel` — 2-color symmetric warp/weft/diagonal edge constraints
   - `xpbdDihedralKernel` — 3-color signed dihedral crease bending
@@ -391,8 +393,12 @@ For fast cloth/hair collision against articulated surfaces, bake polar height/ra
   - `xpbdVelSeamKernel` — velocity update, damping & periodic-U seam closure
   - `xpbdNormalsShellKernel` / `xpbdResetShellKernel` — synchronized 3D shell normal, lining, and rim updates
   - `xpbdHemProfileKernel` / `xpbdInnerBoundKernel` — radial inner/hem bounds
+- **Unstructured triangle meshes (`three.geometry.meshColorEdges`)**:
+  - `meshColorEdges(mesh, seamSources)` — deduplicates undirected edges (welding periodic seams) and colors them into strictly vertex-disjoint matchings
+  - `xpbdMeshEdgeColorsKernel` — race-free pairwise XPBD distance constraints parameterized by custom `restLenFn` (e.g., hoop/vertical pre-tension) and `complianceFn` (e.g., hyperelastic strain-stiffening)
+  - `xpbdMeshVelSeamKernel` — XPBD velocity derivation + arbitrary `seamSources` mirroring
 
-See [`examples/stocking_tears/src/cloth.sdr`](../examples/stocking_tears/src/cloth.sdr) for a complete assembly.
+See [`examples/stocking_tears/src/cloth.sdr`](../examples/stocking_tears/src/cloth.sdr) (structured grid) and [`examples/stocking_tears/src/stocking.sdr`](../examples/stocking_tears/src/stocking.sdr) (unstructured pre-tensioned membrane) for complete assemblies.
 
 ---
 

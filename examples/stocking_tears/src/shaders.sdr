@@ -210,7 +210,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 
   let edgeShadow = exp(-sq((hole - 0.34) * 14.0)) * restFactor * clothContact;
   let bulgeHighlight = smoothstep(0.38, 0.72, hole) * restFactor * clothContact;
-  let tentShadow = 1.0 - 0.22 * smoothstep(0.005, 0.024, lift) * (1.0 - smoothstep(0.055, 0.12, lift)) * (1.0 - smoothstep(0.28, 0.58, hole));
+  let tentShadow = 1.0 - 0.34 * smoothstep(0.004, 0.022, lift) * (1.0 - smoothstep(0.065, 0.14, lift)) * (1.0 - smoothstep(0.28, 0.58, hole));
 
   let ndl = dot(N, L);
   let diffWrap = clamp((ndl + 0.40) / 1.40, 0.0, 1.0);
@@ -241,7 +241,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 ",
 ])
 
-/// Pass 2: 20D Optical Sheer Stocking Shader.
+/// Pass 2: 40D Velvety Elastic Micro-Knit Stocking Shader.
 pub def stockingWgsl(uSample: FrameUniforms, specs: List BindSpec): String = wgslJoin([
     commonHeader(uSample, specs),
     tearSamplerWgsl(),
@@ -277,9 +277,12 @@ fn vs_main(inp: VsIn) -> VsOut {
 fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
   let duv = fwidth(inp.uv);
   let fw = max(duv.x, duv.y);
-  let knitUv = inp.uv * vec2<f32>(36.0, 62.0);
+  let knitUv = inp.uv * vec2<f32>(42.0, 74.0);
+  let knitFw = max(length(fwidth(knitUv)), 0.001);
   let knitSample = textureSample(knitTex, texSampler, knitUv);
-  let knitFine = textureSample(knitTex, texSampler, knitUv * 1.85 + vec2<f32>(0.13, 0.27));
+  let knitR = textureSample(knitTex, texSampler, knitUv + vec2<f32>(1.0 / 128.0, 0.0));
+  let knitU = textureSample(knitTex, texSampler, knitUv + vec2<f32>(0.0, 1.0 / 128.0));
+  let knitFine = textureSample(knitTex, texSampler, knitUv * 1.95 + vec2<f32>(0.13, 0.27));
   if (inp.worldPos.y > STOCKING_TOP_Y) { discard; }
 
   let tw = u.extra.x;
@@ -288,7 +291,7 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let strain = clamp(inp.liftStrain.y, 0.0, 2.2);
   let isWhite = u.lightKey.w > 0.5;
 
-  if (!isFront && lift < 0.0022) { discard; }
+  if (!isFront && lift < 0.0018) { discard; }
 
   let nWarp = fbm2(vec2<f32>(inp.uv.x * 34.0, inp.uv.y * 58.0));
   let nFine = valueNoise(vec2<f32>(inp.uv.x * 165.0, inp.uv.y * 28.0));
@@ -307,15 +310,16 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let edgeNoise = (nWarp - 0.5) * 0.12 + (nFine - 0.5) * 0.07;
   let hole = clamp(rawHole + edgeNoise * smoothstep(0.06, 0.42, rawHole), 0.0, 1.0);
 
-  let loopCover = mix(knitSample.r, knitFine.r, 0.25);
+  let loopCover = mix(knitSample.r, knitFine.r, 0.28);
   let waleRib = knitSample.g;
   let loopHeight = knitSample.b;
   let slub = knitSample.a - 0.5;
 
-  let liftedTent = smoothstep(0.004, 0.036, lift);
-  let stretchVis = clamp(liftedTent * 0.78 + strain * (0.45 + 0.55 * liftedTent), 0.0, 1.0);
-  let pullLoad = clamp(strain * 1.15 + liftedTent * 0.85, 0.0, 3.5);
-  let retained = 1.0 / (1.0 + 1.45 * pullLoad);
+  let liftedTent = smoothstep(0.003, 0.032, lift);
+  let stretchVis = clamp(liftedTent * 0.72 + strain * (0.48 + 0.52 * liftedTent), 0.0, 1.0);
+  let pullLoad = clamp(strain * 0.95 + liftedTent * 0.65, 0.0, 2.8);
+  // 50D velvety elastic hosiery: rich matte-velvet body on leg, visibly opens into taut micro-knit when pinched
+  let retained = 1.0 / (1.0 + 0.44 * pullLoad);
 
   let legAngle = (inp.uv.x - 0.5) * 6.2831853;
   let frontFace = smoothstep(0.16, 0.76, cos(legAngle));
@@ -325,15 +329,15 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let wrA = pow(0.5 + 0.5 * sin(inp.uv.y * 610.0 + nWarp * 3.5), 6.0);
   let wrB = pow(0.5 + 0.5 * sin(inp.uv.y * 930.0 - nWarp * 2.7), 7.0);
   let ankleFold = pow(0.5 + 0.5 * sin(ankleFoldV * 638.0 + nWarp * 3.5), 6.0);
-  let jointWrinkle = kneeZone * 0.28 * (wrA * 0.65 + wrB * 0.35) + ankleZone * 0.36 * ankleFold;
+  let jointWrinkle = kneeZone * 0.26 * (wrA * 0.65 + wrB * 0.35) + ankleZone * 0.34 * ankleFold;
 
-  let pullCrease = liftedTent * smoothstep(0.04, 0.50, strain + liftedTent * 0.3)
-                 * (0.5 + 0.5 * sin(inp.uv.y * 340.0 + inp.uv.x * 90.0 + nWarp * 4.5));
-  let wrinkleHighlight = clamp(jointWrinkle * 0.92 + pullCrease * 0.42, 0.0, 1.0);
+  let pullCrease = liftedTent * smoothstep(0.06, 0.55, strain + liftedTent * 0.28)
+                 * (0.5 + 0.5 * sin(inp.uv.y * 360.0 + inp.uv.x * 110.0 + nWarp * 4.0));
+  let wrinkleHighlight = clamp(jointWrinkle * 0.85 + pullCrease * 0.35, 0.0, 1.0);
 
   let cutoff = 0.35;
   let insideHole = smoothstep(cutoff - 0.025, cutoff + 0.028, hole);
-  let rimFace = select(0.28, 1.0, isFront);
+  let rimFace = select(0.32, 1.0, isFront);
   let rolledRim = exp(-pow((hole - cutoff) * 24.0, 2.0)) * smoothstep(0.10, 0.30, rawHole) * rimFace;
 
   let tWave1 = abs(sin(inp.uv.y * 540.0 + nWarp * 10.0));
@@ -359,10 +363,17 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let fabricMask = max(baseKeep, clamp(threads, 0.0, 0.86) * insideHole);
   if (fabricMask < 0.02 && rolledRim < 0.03) { discard; }
 
-  var N = normalize(inp.worldNrm);
-  if (!isFront) { N = -N; }
-  let T = normalize(inp.worldTan - dot(inp.worldTan, N) * N);
-  let B = normalize(cross(N, T));
+  var N0 = normalize(inp.worldNrm);
+  if (!isFront) { N0 = -N0; }
+  let T = normalize(inp.worldTan - dot(inp.worldTan, N0) * N0);
+  let B = normalize(cross(N0, T));
+
+  // Tangent-space micro-knit normal perturbation (breaks up smooth cellophane specular into woven yarns!)
+  let microFade = clamp(1.0 - smoothstep(0.18, 1.35, knitFw), 0.16, 1.0);
+  let hGx = (knitR.b - knitSample.b) * (0.55 + 0.35 * stretchVis);
+  let hGy = (knitU.b - knitSample.b) * (0.55 + 0.25 * stretchVis);
+  let slubGx = (nFine - 0.5) * 0.09;
+  let N = normalize(N0 - T * ((hGx + slubGx) * 0.42 * microFade) - B * (hGy * 0.42 * microFade));
 
   let V = normalize(u.camPos.xyz - inp.worldPos);
   let L = normalize(u.lightKey.xyz);
@@ -370,70 +381,85 @@ fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec
   let Lrim = normalize(vec3<f32>(0.88, 0.22, -0.58));
 
   let ndv = clamp(dot(N, V), 0.0, 1.0);
+  let ndvGeo = clamp(dot(N0, V), 0.0, 1.0);
   let toePad = smoothstep(0.895, 0.992, inp.uv.y);
-  let baseDenier = select(0.425, 0.34, isWhite);
-  let opticalPath = 1.0 / sqrt(ndv * ndv + 0.19);
+  // Substantial 50D velvety sheer hosiery with rich grazing Beer-Lambert contour depth
+  let baseDenier = select(0.635, 0.605, isWhite);
+  let opticalPath = 1.0 / sqrt(ndvGeo * ndvGeo + 0.12);
   let sheerDensity = 1.0 - pow(1.0 - baseDenier, opticalPath);
-  let beerDensity = mix(sheerDensity, select(0.66, 0.68, isWhite), toePad * 0.35);
-  let edgeSoft = pow(1.0 - ndv, 1.45);
+  let beerDensity = mix(sheerDensity, select(0.78, 0.80, isWhite), toePad * 0.42);
+  let edgeSoft = pow(1.0 - ndvGeo, 1.35);
 
+  // Broad, muted matte-satin woven yarn sheen (replaces sharp glossy plastic-bag specular)
   let H = normalize(L + V);
-  let hT = dot(H, T) / 0.22;
-  let hB = dot(H, B) / 0.72;
-  let stripSilk = exp(-(hT * hT + hB * hB)) * smoothstep(-0.08, 0.36, dot(N, L)) * smoothstep(0.22, 0.74, dot(N, H));
+  let hT = dot(H, T) / 0.42;
+  let hB = dot(H, B) / 0.92;
+  let yarnSatin = exp(-(hT * hT + hB * hB)) * smoothstep(-0.06, 0.42, dot(N, L)) * smoothstep(0.14, 0.72, dot(N, H));
 
-  let hT2 = dot(H, T) / 0.44;
-  let hB2 = dot(H, B) / 0.86;
-  let stripSoft = exp(-(hT2 * hT2 + hB2 * hB2)) * smoothstep(-0.08, 0.36, dot(N, L)) * smoothstep(0.20, 0.70, dot(N, H));
+  let hT2 = dot(H, T) / 0.68;
+  let hB2 = dot(H, B) / 1.05;
+  let yarnBroad = exp(-(hT2 * hT2 + hB2 * hB2)) * smoothstep(-0.08, 0.38, dot(N, L)) * smoothstep(0.10, 0.65, dot(N, H));
 
-  let rim = pow(1.0 - ndv, 2.8) * pow(max(dot(N, Lrim), 0.0), 1.8);
-  let tentRim = pow(1.0 - ndv, 2.0) * liftedTent;
+  // Velvet micro-fiber grazing sheen (Charlie-like soft edge fuzz, NOT cold blue plastic rim!)
+  let velvetEdge = pow(1.0 - ndv, 2.6) * smoothstep(-0.12, 0.55, dot(N, L));
+  let rim = pow(1.0 - ndv, 3.2) * pow(max(dot(N, Lrim), 0.0), 2.2);
+  let tentRim = pow(1.0 - ndvGeo, 2.2) * liftedTent;
 
-  var density = 1.0 - pow(1.0 - clamp(beerDensity, 0.01, 0.88), retained);
-  let stretchedKnit = mix(loopCover, waleRib, 0.45 * smoothstep(0.28, 1.30, pullLoad));
-  density += 0.044 * (loopCover - 0.5) + 0.032 * slub + 0.095 * stretchedKnit * (1.0 - retained) * sqrt(retained);
-  density = mix(density, 0.84, rolledRim * 0.32);
-  let poreContrast = mix(0.08, 0.48, stretchVis);
+  var density = 1.0 - pow(1.0 - clamp(beerDensity, 0.01, 0.92), retained);
+  let stretchedKnit = mix(loopCover, waleRib, 0.48 * smoothstep(0.22, 1.15, pullLoad));
+  density += 0.052 * (loopCover - 0.5) + 0.038 * slub + 0.085 * stretchedKnit * (1.0 - retained) * sqrt(retained);
+  density = mix(density, 0.88, rolledRim * 0.36);
+  let poreContrast = mix(0.14, 0.48, stretchVis);
   var alpha = density * runAlphaScale * (1.0 - poreContrast + poreContrast * stretchedKnit);
 
-  let faceWeight = select(0.42, 1.0, isFront);
-  alpha = clamp((alpha * fabricMask + rolledRim * 0.20 + wrinkleHighlight * 0.08) * faceWeight, 0.0, 0.90);
+  // Substantial double-wall back-face when lifted so the pulled peak has real 3D fabric volume
+  let faceWeight = select(0.68, 1.0, isFront);
+  alpha = clamp((alpha * fabricMask + rolledRim * 0.24 + wrinkleHighlight * 0.09) * faceWeight, 0.0, 0.93);
   if (alpha < 0.018) { discard; }
 
-  let ndl = clamp((dot(N, L) + 0.28) / 1.28, 0.0, 1.0);
-  let fillLit = clamp((dot(N, Lfill) + 0.34) / 1.34, 0.0, 1.0) * 0.22;
+  let ndl = clamp((dot(N, L) + 0.24) / 1.24, 0.0, 1.0);
+  let fillLit = clamp((dot(N, Lfill) + 0.32) / 1.32, 0.0, 1.0) * 0.24;
   let skirtAO = sampleSkirtHemLight(inp.worldPos);
   let litLip = clamp((cutR - cutL) * dot(T, L) + (cutU - cutD) * dot(B, L), -0.45, 1.0);
-  let glints = clamp(0.84 + 0.36 * loopHeight + 0.26 * (loopCover - 0.5) + 0.18 * slub, 0.64, 1.38);
-  let liftedSheerGlow = liftedTent * (0.22 + 0.44 * tentRim + 0.26 * stripSilk);
+  let yarnTexture = clamp(0.84 + 0.28 * loopHeight + 0.24 * (loopCover - 0.5) + 0.16 * slub, 0.62, 1.34);
+  let interiorShade = select(0.72, 1.0, isFront);
 
   var col: vec3<f32>;
   if (isWhite) {
-    let cCenter = vec3<f32>(0.95, 0.91, 0.89);
-    let cEdge = vec3<f32>(0.99, 0.99, 1.0);
-    col = mix(cCenter, cEdge, edgeSoft) * (0.58 + 0.42 * ndl + fillLit * 0.35) * skirtAO;
-    col += vec3<f32>(0.98, 0.985, 1.0) * ((stripSilk * 0.24 + stripSoft * 0.12) * glints + rim * 0.10 + wrinkleHighlight * 0.14);
-    col += vec3<f32>(0.15, 0.15, 0.16) * rolledRim * litLip;
-    col = mix(col, vec3<f32>(0.72, 0.68, 0.68), rolledRim * 0.28);
+    // Soft woven milky-ivory 40D knit (rich shading & micro-grain, never blown-out flat plastic white)
+    let cCenter = vec3<f32>(0.91, 0.875, 0.855);
+    let cEdge = vec3<f32>(0.955, 0.950, 0.962);
+    let weaveShade = 0.91 + 0.13 * loopCover + 0.06 * slub;
+    col = mix(cCenter, cEdge, edgeSoft) * weaveShade * (0.50 + 0.50 * ndl + fillLit * 0.38) * skirtAO * interiorShade;
+    col += vec3<f32>(0.96, 0.96, 0.97) * ((yarnSatin * 0.095 + yarnBroad * 0.055) * yarnTexture + velvetEdge * 0.065 + rim * 0.05 + wrinkleHighlight * 0.085) * skirtAO;
+    col += vec3<f32>(0.055, 0.052, 0.054) * liftedTent * (0.35 + 0.65 * stretchedKnit) * (0.45 + 0.55 * ndl);
+    col += vec3<f32>(0.14, 0.14, 0.15) * rolledRim * litLip;
+    col = mix(col, vec3<f32>(0.70, 0.66, 0.66), rolledRim * 0.30);
   } else {
-    let cCenter = vec3<f32>(0.014, 0.013, 0.016);
-    let cEdge = vec3<f32>(0.008, 0.008, 0.011);
-    col = mix(cCenter, cEdge, edgeSoft) * (0.48 + 0.52 * ndl + fillLit * 0.28) * skirtAO;
-    col += vec3<f32>(0.048, 0.046, 0.050) * stripSoft * glints * skirtAO;
-    col += vec3<f32>(0.105, 0.100, 0.106) * stripSilk * glints * skirtAO;
-    col += vec3<f32>(0.036, 0.034, 0.038) * (loopCover - 0.45) * (0.45 + 0.55 * ndl) * skirtAO;
-    col += vec3<f32>(0.032, 0.032, 0.038) * pow(1.0 - ndv, 2.2) * (0.40 + 0.60 * ndl) * skirtAO;
-    col += vec3<f32>(0.48, 0.54, 0.62) * rim * 0.14 * skirtAO;
-    col += vec3<f32>(0.18, 0.16, 0.17) * wrinkleHighlight * (0.34 + 0.42 * stretchVis) * skirtAO;
-    col += vec3<f32>(0.22, 0.23, 0.25) * liftedSheerGlow * (0.36 + 0.64 * stretchedKnit);
-    col += vec3<f32>(0.10, 0.105, 0.115) * stretchedKnit * (1.0 - retained);
-    col += vec3<f32>(0.055, 0.058, 0.062) * stripSoft * toePad;
-    col *= (1.0 - rolledRim * 0.34);
-    col += vec3<f32>(0.12, 0.11, 0.11) * rolledRim * clamp(litLip, -0.30, 1.0);
+    // Deep velvety charcoal-black 40D sheer elastic knit (zero bright grey cellophane glare!)
+    let cCenter = vec3<f32>(0.017, 0.015, 0.019);
+    let cEdge = vec3<f32>(0.007, 0.007, 0.010);
+    col = mix(cCenter, cEdge, edgeSoft) * (0.46 + 0.54 * ndl + fillLit * 0.30) * skirtAO * interiorShade;
+    // Subtle warm skin-bleed undertone on straight-on sheer center
+    col += vec3<f32>(0.026, 0.016, 0.014) * (1.0 - edgeSoft) * (0.40 + 0.60 * ndl) * skirtAO * interiorShade;
+    // Muted woven yarn luster (strictly modulated by knit loops)
+    col += vec3<f32>(0.028, 0.027, 0.030) * yarnBroad * yarnTexture * skirtAO;
+    col += vec3<f32>(0.044, 0.042, 0.046) * yarnSatin * yarnTexture * skirtAO;
+    // Tactile knit loop micro-contrast & soft velvet grazing fuzz
+    col += vec3<f32>(0.028, 0.026, 0.030) * (loopCover - 0.45) * (0.40 + 0.60 * ndl) * skirtAO;
+    col += vec3<f32>(0.046, 0.044, 0.050) * velvetEdge * (0.65 + 0.35 * yarnTexture) * skirtAO;
+    col += vec3<f32>(0.22, 0.23, 0.26) * rim * 0.075 * skirtAO;
+    // Subtle taut fiber highlight on pulled peak flanks (replaces bright grey plastic-bag liftedSheerGlow)
+    let tentYarnGlow = liftedTent * (0.042 * tentRim + 0.040 * stretchVis * stretchedKnit) * (0.42 + 0.58 * ndl);
+    col += vec3<f32>(0.78, 0.76, 0.80) * tentYarnGlow * skirtAO;
+    col += vec3<f32>(0.085, 0.078, 0.082) * wrinkleHighlight * (0.36 + 0.38 * stretchVis) * skirtAO;
+    col += vec3<f32>(0.030, 0.030, 0.034) * yarnBroad * toePad;
+    col *= (1.0 - rolledRim * 0.36);
+    col += vec3<f32>(0.11, 0.10, 0.10) * rolledRim * clamp(litLip, -0.30, 1.0);
   }
 
   let threadHighlight = clamp(threads * insideHole * 1.10 + runStrength * ladderRungs * 0.54, 0.0, 1.0);
-  col += select(vec3<f32>(0.13, 0.12, 0.13), vec3<f32>(0.16, 0.16, 0.17), isWhite) * threadHighlight;
+  col += select(vec3<f32>(0.11, 0.105, 0.112), vec3<f32>(0.14, 0.14, 0.15), isWhite) * threadHighlight;
 
   return vec4<f32>(acesToneMap(col), alpha);
 }

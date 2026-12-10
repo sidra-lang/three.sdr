@@ -1,26 +1,34 @@
-// 20D Nylon Stocking GPU Physics, Tear Evolution & Pose Morph (`stocking`).
+// First-Principles Pre-Tensioned Hyperelastic Nylon Membrane XPBD Solver (`stocking`).
 //
-// Built on `three.compute` (`Kernel a`, `kParam*`, `MeshVertView`, `Vec3BufView`, polar sampling)
-// — zero raw `* 12` vertex stride arithmetic and zero hand-counted uniform slot indices.
+// Composes `three.geometry.meshColorEdges` + `three.xpbd` unstructured-mesh combinators
+// (`xpbdMeshEdgeColorsKernel`, `kCollideLocalQuadric`, `kApplyCoulombFriction`,
+// `xpbdMeshVelSeamKernel`) at fixed `h = 1/360 s` — zero analytic bump hacks!
 
+use std.option.Some
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kSin, kCos, kAtan2,
+    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kSin, kCos,
     kMaxF, kMinF, kClampF, kAbs, i2f,
     selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen
 }
-use kernel.linalg.{vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
 use three.math.{Vec2, Vec3, vec3}
+use three.geometry.{MeshData, MeshEdgeColoring, meshColorEdges}
 use three.gpu.{
     GpuHost, BufferId, bufStorage, bufCopyDst,
-    gpuCreateBuffer, gpuCreateBufferF32, gpuBufferAsWgBuf
+    gpuCreateBuffer, gpuCreateBufferF32, gpuCreateBufferI32, gpuBufferAsWgBuf
 }
 use three.compute.{
     Kernel, compileKernel, compileKernelUnit, dispatchKernel,
     kParamF, kParamI, kParamBool, kParamVec3, setParamF, setParamI, setParamBool, setParamVec3,
-    useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal,
+    useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kVertUv,
     useVec3Buf, kReadVec3, kWriteVec3,
-    kWrapInt, kAzimuthU, kSampleRingPair0, kSamplePolarField
+    kSmoothstep, kClampStep, kWrapInt, kAzimuthU, kSampleRingPair0, kSamplePolarField
+}
+use three.xpbd.{
+    MeshEdgeStepArgs, VelStepArgs,
+    xpbdFixedSubsteps, xpbdMeshEdgeColorsKernel, xpbdMeshVelSeamKernel,
+    kCollideLocalQuadric, kApplyCoulombFriction
 }
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
 
@@ -46,11 +54,19 @@ pub data StockingPullParams {
 
 pub data StockingSim {
     velBuf: BufferId,
+    prevPosBuf: BufferId,
+    invMassBuf: BufferId,
+    edgePairsBuf: BufferId,
+    seamSrcBuf: BufferId,
     liftBuf: BufferId,
     tearBuf: BufferId,
+    coloring: MeshEdgeColoring,
     tearSeedKernel: Kernel Bool,
     poseKernel: Kernel StockingPoseArgs,
-    pullKernel: Kernel StockingPullParams,
+    predictKernel: Kernel StockingPullParams,
+    edgeColorKernel: Kernel MeshEdgeStepArgs,
+    collideKernel: Kernel Void,
+    velSeamKernel: Kernel VelStepArgs,
     normalKernel: Kernel Void,
     tearKernel: Kernel StockingPullParams,
 }
@@ -188,98 +204,80 @@ def buildPoseMorphKernel(
     })
 
 // ============================================================================
-// Kernel 2: Hyperelastic 20D Nylon Pull + Live Skirt & Convex Skin Clearance
+// Kernel 2a: Pre-Tensioned Membrane Prediction & Localized Fingertip Pinch
 // ============================================================================
 
-def buildStockingPullKernel(
+def buildStockingPredictKernel(
     vertCount: Int,
     restBuf: WgBuf,
     liveBuf: WgBuf,
+    prevPosBuf: WgBuf,
     velBuf: WgBuf,
-    liftBuf: WgBuf,
-    hemBuf: WgBuf,
-    skirtBoundBuf: WgBuf
+    invMassBuf: WgBuf,
+    hemBuf: WgBuf
 ): Kernel StockingPullParams =
-    compileKernel("stocking_nylon_pull", vertCount, () -> {
-        let rest   = useMeshVerts(restBuf, 0);
-        let live   = useMeshVerts(liveBuf, 0);
-        let vel    = useVec3Buf(velBuf);
-        let hLift  = useWgBufF(liftBuf);
-        let hHem   = useWgBufF(hemBuf);
-        let hBound = useWgBufF(skirtBoundBuf);
+    compileKernel("stocking_xpbd_predict", vertCount, () -> {
+        let rest     = useMeshVerts(restBuf, 0);
+        let live     = useMeshVerts(liveBuf, 0);
+        let prev     = useVec3Buf(prevPosBuf);
+        let vel      = useVec3Buf(velBuf);
+        let hInvMass = useWgBufF(invMassBuf);
+        let hHem     = useWgBufF(hemBuf);
 
-        let (pGrab, grab)     = kParamVec3(vec3(0.0, 0.5, 0.0));
-        let (pDelta, delta)   = kParamVec3(vec3(0.0, 0.0, 0.0));
-        let (pAct, active)    = kParamBool(false);
-        let (pLeg, legSign)   = kParamF(1.0);
-        let (pDt, dt)         = kParamF(0.016);
-        let radius = f32(0.102);
+        let (pGrab, grab)   = kParamVec3(vec3(0.0, 0.5, 0.0));
+        let (pDelta, delta) = kParamVec3(vec3(0.0, 0.0, 0.0));
+        let (pAct, active)  = kParamBool(false);
+        let (pLeg, legSign) = kParamF(1.0);
+        let (pDt, dt)       = kParamF(0.0028);
 
         let tid = threadId();
         let rp = kVertPos(rest, tid);
         let rn = kVertNormal(rest, tid);
         let cp = kVertPos(live, tid);
         let v  = kReadVec3(vel, tid);
+        kWriteVec3(prev, tid, cp);
 
-        let sameLeg = selectF((rp.x * legSign) >~ f32(0.0), f32(1.0), f32(0.0));
-        let dVec = rp - grab;
-        let pullLen = kNorm3(delta);
+        let hasNorm = selectF(kNorm3(rn) >~ f32(0.5), f32(1.0), f32(0.0));
+        let (_, uvY) = kVertUv(rest, tid);
 
         let cz = sceneCenterZ();
         let hemY = kSampleRingPair0(hHem, hemProfileBins(), kAzimuthU(rp.x, rp.z, cz));
-        let coverT = kClampF((rp.y - (hemY - f32(0.008))) / f32(0.024), f32(0.0), f32(1.0));
-        let underSkirt = coverT * coverT * (f32(3.0) - f32(2.0) * coverT);
-        let exposedMask = f32(1.0) - f32(0.92) * underSkirt;
+        let underSkirt = kSmoothstep(hemY - f32(0.008), hemY + f32(0.016), rp.y);
+        let toeAnchor  = kSmoothstep(f32(0.86), f32(0.93), uvY);
+        let topAnchor  = kSmoothstep(f32(0.64), f32(0.68), rp.y);
+        let baseW = (f32(1.0) - underSkirt) * (f32(1.0) - toeAnchor) * (f32(1.0) - topAnchor) * hasNorm;
 
-        let distHoriz2 = dVec.x * dVec.x + dVec.z * dVec.z;
-        let distVert2  = (dVec.y * f32(0.82)) * (dVec.y * f32(0.82));
-        let rNorm = kSqrt(distHoriz2 + distVert2 + f32(1.0e-8)) / radius;
+        // Fingertip pinch holds ONLY a compact ~1.35 cm thumb-and-index pad; everything outside
+        // emerges purely from real XPBD pre-tensioned membrane edge tension & leg obstacle contact!
+        let sameLeg = selectF((rp.x * legSign) >~ f32(0.0), f32(1.0), f32(0.0));
+        let dGrab = rp - grab;
+        let dGrab2 = kDot3(dGrab, dGrab);
+        let pinchW = active * sameLeg * baseW * kExp(-(dGrab2 / f32(0.0135 * 0.0135)));
 
-        let wideFall = kExp(-(rNorm * rNorm) * f32(2.65));
-        let tipSharp = kExp(-(rNorm * rNorm) * f32(11.5));
-        let tentW = wideFall * (f32(0.46) + f32(0.54) * tipSharp);
-        let pullW = active * sameLeg * tentW * exposedMask;
+        // Pinched fingertips have near-zero inverse mass so fingers firmly hold the apex against membrane tension
+        let effInvMass = baseW * (f32(1.0) - f32(0.985) * pinchW);
+        kWrite(hInvMass, tid, effInvMass);
 
-        let liftedZone = kClampF((tentW - f32(0.10)) * f32(2.4), f32(0.0), f32(1.0)) * exposedMask;
-        let gatherAmt = active * sameLeg * liftedZone * (f32(1.0) - tipSharp) * kMinF(pullLen * f32(1.35), f32(0.11));
-        let gVec = kVec3((grab.x - rp.x) * gatherAmt, (grab.y - rp.y) * gatherAmt * f32(0.60), (grab.z - rp.z) * gatherAmt);
+        ifThen(baseW >~ f32(1.0e-4), () -> {
+            let h = kClampF(dt, f32(0.0005), f32(0.005));
 
-        let angle = kAtan2(dVec.y, dVec.x * legSign + dVec.z * f32(0.65));
-        let foldWave = f32(0.5) + f32(0.5) * (kSin(angle * f32(5.0) + f32(0.7)) * f32(0.65) + kSin(angle * f32(9.0) - f32(1.2)) * f32(0.35));
-        let foldLift = active * sameLeg * liftedZone * (f32(1.0) - tipSharp) * kMinF(pullLen * f32(14.0), f32(1.0)) * foldWave * f32(0.0020);
+            // Once released and back in skin contact (< 2 mm lift), gently relax tangential UV slip
+            // so tear holes remain registered with the skin bulge; strictly zero in air or while held!
+            let off = cp - rp;
+            let curLift = kMaxF(f32(0.0), kDot3(off, rn));
+            let skinCling = (f32(1.0) - active) * (f32(1.0) - kSmoothstep(f32(0.0004), f32(0.0022), curLift));
+            let offT = off - rn * kDot3(off, rn);
+            let relaxA = offT * (-skinCling * f32(55.0));
 
-        let target = rp + delta * pullW + gVec + rn * foldLift;
+            let cIso = f32(10.0) + active * f32(4.0);
+            let nv = (v + relaxA * h) * kExp(-cIso * h);
+            let pFree = cp + kClampStep(nv * h, f32(0.010));
 
-        let sdt = kMinF(dt, f32(0.02));
-        let stiff = selectF(active >~ f32(0.5), f32(290.0), f32(235.0));
-        let damp  = selectF(active >~ f32(0.5), f32(31.5),  f32(28.0));
-        let nv = (v + (target - cp) * (stiff * sdt)) * kExp(-damp * sdt);
-        let p0 = cp + nv * sdt;
-
-        // Hard live skirt containment
-        let czF = f32(cz);
-        let pAzU = kAzimuthU(p0.x, p0.z, cz);
-        let curHemY = kSampleRingPair0(hHem, hemProfileBins(), pAzU);
-        let inSkirtY = selectF(p0.y >~ (curHemY - f32(0.004)), f32(1.0), f32(0.0));
-        let restR = kSqrt(rp.x * rp.x + (rp.z - czF) * (rp.z - czF) + f32(1.0e-8));
-        let curR  = kSqrt(p0.x * p0.x + (p0.z - czF) * (p0.z - czF) + f32(1.0e-8));
-        let skirtMaxR = kMaxF(kSamplePolarField(hBound, skirtBoundSpec(), p0.y, pAzU), restR);
-        let clampHit = selectF(curR >~ skirtMaxR, inSkirtY, f32(0.0));
-        let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR, f32(0.005))) - f32(1.0));
-        let p1 = kVec3(p0.x * rScale, p0.y, czF + (p0.z - czF) * rScale);
-
-        // Outward clearance over convex leg surface
-        let offVec = p1 - rp;
-        let normalProj = kDot3(offVec, rn);
-        let tanSq = kMaxF(f32(0.0), kDot3(offVec, offVec) - normalProj * normalProj);
-        let minClear = kMinF(tanSq * f32(11.5), f32(0.022));
-        let pushOut = kMaxF(f32(0.0), minClear - normalProj);
-        let pFinal = p1 + rn * pushOut;
-
-        kSetVertPos(live, tid, pFinal);
-        let colDamp = selectF(normalProj <~ minClear, f32(0.28), selectF(clampHit >~ f32(0.5), f32(0.35), f32(1.0)));
-        kWriteVec3(vel, tid, nv * colDamp);
-        kWrite(hLift, tid * i32(2), kMaxF(f32(0.0), kDot3(pFinal - rp, rn)));
+            // Compliant XPBD fingertip grip projection toward `rp + delta`
+            let goal = rp + delta;
+            let gripStep = kClampStep((goal - pFree) * (pinchW * f32(0.55)), f32(0.012));
+            kSetVertPos(live, tid, pFree + gripStep)
+        });
 
         (k, p: StockingPullParams) -> {
             setParamVec3(k, pGrab, p.grabWorld);
@@ -288,6 +286,63 @@ def buildStockingPullKernel(
             setParamF(k, pLeg, if (p.grabLeg == 1) 1.0 else -1.0);
             setParamF(k, pDt, p.dt)
         }
+    })
+
+// ============================================================================
+// Kernel 2b: Local-Quadric Unilateral Leg Obstacle + Coulomb Friction + Skirt Bound
+// ============================================================================
+
+def buildStockingCollideKernel(
+    vertCount: Int,
+    restBuf: WgBuf,
+    liveBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    nbrsBuf: WgBuf,
+    invMassBuf: WgBuf,
+    skirtBoundBuf: WgBuf
+): Kernel Void =
+    compileKernelUnit("stocking_xpbd_collide", vertCount, () -> {
+        let rest     = useMeshVerts(restBuf, 0);
+        let live     = useMeshVerts(liveBuf, 0);
+        let prev     = useVec3Buf(prevPosBuf);
+        let hNbrs    = useWgBufI(nbrsBuf);
+        let hInvMass = useWgBufF(invMassBuf);
+        let hBound   = useWgBufF(skirtBoundBuf);
+
+        let tid = threadId();
+        let w = hInvMass @ tid;
+        ifThen(w >~ f32(1.0e-5), () -> {
+            let rp = kVertPos(rest, tid);
+            let rn = kVertNormal(rest, tid);
+            let p0 = kVertPos(live, tid);
+            let pPrev = kReadVec3(prev, tid);
+
+            // 1. Live skirt inner containment (skirtBoundBuf is 1.0 m below the live skirt hem)
+            let bSpec = skirtBoundSpec();
+            let cz = sceneCenterZ();
+            let czF = f32(cz);
+            let pAzU = kAzimuthU(p0.x, p0.z, cz);
+            let inSkirtY = selectF(p0.y >~ f32(bSpec.yMin), f32(1.0), f32(0.0));
+            let restR = kSqrt(rp.x * rp.x + (rp.z - czF) * (rp.z - czF) + f32(1.0e-8));
+            let curR  = kSqrt(p0.x * p0.x + (p0.z - czF) * (p0.z - czF) + f32(1.0e-8));
+            let skirtMaxR = kMaxF(kSamplePolarField(hBound, bSpec, p0.y, pAzU), restR);
+            let clampHit = selectF(curR >~ skirtMaxR, inSkirtY, f32(0.0));
+            let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR, f32(0.005))) - f32(1.0));
+            let pSkirt = kVec3(p0.x * rScale, p0.y, czF + (p0.z - czF) * rScale);
+
+            // 2. Unilateral leg obstacle via local osculating quadric + silky nylon-on-skin Coulomb friction
+            // (real nylon-on-skin mu ~ 0.22..0.32 -> slides smoothly into pulled peak with zero snagging dimples!)
+            let nBase = tid * i32(4);
+            let rL = kVertPos(rest, hNbrs @ (nBase + i32(0)));
+            let rR = kVertPos(rest, hNbrs @ (nBase + i32(1)));
+            let rU = kVertPos(rest, hNbrs @ (nBase + i32(2)));
+            let rD = kVertPos(rest, hNbrs @ (nBase + i32(3)));
+
+            let pCol  = kCollideLocalQuadric(pSkirt, rp, rn, rL, rR, rU, rD, 0.25, 0.75, f32(0.0));
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.34, 0.20);
+            let pSafe = kCollideLocalQuadric(pFric, rp, rn, rL, rR, rU, rD, 0.25, 0.75, f32(0.0));
+            kSetVertPos(live, tid, pSafe)
+        })
     })
 
 // ============================================================================
@@ -314,13 +369,30 @@ def buildRecomputeNormalsKernel(
         let iU = hNbrs @ (nBase + i32(2));
         let iD = hNbrs @ (nBase + i32(3));
 
-        let duVec = kVertPos(live, iR) - kVertPos(live, iL);
-        let dvVec = kVertPos(live, iD) - kVertPos(live, iU);
-        let restU = kVertPos(rest, iR) - kVertPos(rest, iL);
-        let restV = kVertPos(rest, iD) - kVertPos(rest, iU);
+        let lp = kVertPos(live, tid);
+        let pL = kVertPos(live, iL);
+        let pR = kVertPos(live, iR);
+        let pU = kVertPos(live, iU);
+        let pD = kVertPos(live, iD);
 
-        let liveCross = kCross3(dvVec, duVec);
-        let restCross = kCross3(restV, restU);
+        let rp = kVertPos(rest, tid);
+        let rn = kVertNormal(rest, tid);
+        let rL = kVertPos(rest, iL);
+        let rR = kVertPos(rest, iR);
+        let rU = kVertPos(rest, iU);
+        let rD = kVertPos(rest, iD);
+
+        // Smooth 4-quadrant area-weighted vertex normal (tracks cone apex cleanly without dimple artifacts)
+        let eL = pL - lp; let eR = pR - lp; let eU = pU - lp; let eD = pD - lp;
+        let liveCross = kCross3(eD, eR) + kCross3(eR, eU) + kCross3(eU, eL) + kCross3(eL, eD);
+        let sL = rL - rp; let sR = rR - rp; let sU = rU - rp; let sD = rD - rp;
+        let restCross = kCross3(sD, sR) + kCross3(sR, sU) + kCross3(sU, sL) + kCross3(sL, sD);
+
+        let duVec = pR - pL;
+        let dvVec = pD - pU;
+        let restU = rR - rL;
+        let restV = rD - rU;
+
         let liveLen = kNorm3(liveCross);
         let restLen = kNorm3(restCross);
         let eps = f32(1.0e-7);
@@ -328,11 +400,13 @@ def buildRecomputeNormalsKernel(
         let restN = restCross * (f32(1.0) / kMaxF(restLen, eps));
         let w = selectF(kMinF(liveLen, restLen) >~ eps, f32(1.0), f32(0.0));
 
-        kSetVertNormal(live, tid, kNormVec3(kVertNormal(rest, tid) + (liveN - restN) * w));
+        kSetVertNormal(live, tid, kNormVec3(rn + (liveN - restN) * w));
 
+        let lift = kMaxF(f32(0.0), kDot3(lp - rp, rn));
         let stretchU = kMaxF(f32(0.0), (kNorm3(duVec) / (kNorm3(restU) + f32(1.0e-5))) - f32(1.0));
         let stretchV = kMaxF(f32(0.0), (kNorm3(dvVec) / (kNorm3(restV) + f32(1.0e-5))) - f32(1.0));
-        kWrite(hLift, tid * i32(2) + i32(1), kClampF((stretchU + stretchV) * f32(2.35), f32(0.0), f32(1.8)))
+        kWrite(hLift, tid * i32(2) + i32(0), lift);
+        kWrite(hLift, tid * i32(2) + i32(1), kClampF((stretchU + stretchV) * f32(1.75), f32(0.0), f32(1.8)))
     })
 
 // ============================================================================
@@ -395,9 +469,9 @@ def buildTearEvolveKernel(tearBuf: WgBuf): Kernel StockingPullParams = {
             let rimBoost = kClampF(nbMaxH * f32(2.4), f32(0.0), f32(1.0));
             let spreadDelta = rimBoost * stress * f32(5.4) * dt;
 
-            let cutDist2 = (du / f32(0.025)) * (du / f32(0.025)) + (dv / f32(0.040)) * (dv / f32(0.040));
-            let nucMask = kExp(-cutDist2 * f32(2.3)) * fiberVar;
-            let overTension = kMaxF(f32(0.0), pullMag - f32(0.046)) * f32(8.5) + forceCut * pullMag * f32(9.0);
+            let cutDist2 = (du / f32(0.022)) * (du / f32(0.022)) + (dv / f32(0.036)) * (dv / f32(0.036));
+            let nucMask = kExp(-cutDist2 * f32(2.4)) * fiberVar;
+            let overTension = kMaxF(f32(0.0), pullMag - f32(0.054)) * f32(8.5) + forceCut * pullMag * f32(9.0);
             let nucDelta = nucMask * overTension * dt;
 
             let nextH = kClampF(curH + spreadDelta + nucDelta, f32(0.0), f32(1.0));
@@ -422,6 +496,32 @@ def buildTearEvolveKernel(tearBuf: WgBuf): Kernel StockingPullParams = {
 }
 
 // ============================================================================
+// Stocking-Specific Constitutive Laws (Pre-Tension + Hyperelastic Strain-Stiffening)
+// ============================================================================
+
+/// Pre-tensioned knit rest length: ~14% hoop pre-stretch + ~4% vertical pre-stretch on leg.
+/// Strong circumferential pre-tension clamps the membrane flush to the leg, creating a compact
+/// touchdown boundary and a sharp concave elastic peak when pinched.
+def kStockingRestLen(rA: KVec3, rB: KVec3, legLen: ExprF): ExprF = {
+    let e = rB - rA;
+    let fv2 = (e.y * e.y) / (legLen * legLen + f32(1.0e-7));
+    let fh2 = kMaxF(f32(0.0), f32(1.0) - fv2);
+    legLen * (f32(1.0) - f32(0.14) * fh2 - f32(0.04) * fv2)
+}
+
+/// Neo-Hookean knit compliance: uniform elastic tension produces the exact harmonic concave cusp
+/// `u(r) ~ ln(R/r)` toward the pinched fingertips, with mild lockout only past extreme stretch
+/// (`lam > 1.85`) and soft buckling under compression for natural inward necking.
+def kStockingCompliance(curLen: ExprF, restLen: ExprF): ExprF = {
+    let lam = curLen / (restLen + f32(1.0e-6));
+    let isTension = selectF(lam >~ f32(1.0), f32(1.0), f32(0.0));
+    let extreme = kMaxF(f32(0.0), lam - f32(1.85));
+    let alphaTens = f32(1.65e-5) / (f32(1.0) + f32(1.6) * extreme * extreme);
+    let alphaComp = f32(3.2e-4);
+    alphaTens * isTension + alphaComp * (f32(1.0) - isTension)
+}
+
+// ============================================================================
 // Public Lifecycle API
 // ============================================================================
 
@@ -429,6 +529,8 @@ pub def stockingSimCreate(
     host: GpuHost,
     vertCount: Int,
     poseCount: Int,
+    nylonMesh: MeshData,
+    seamSources: MutArray Int,
     skinBuf: BufferId,
     restBuf: BufferId,
     liveBuf: BufferId,
@@ -438,8 +540,20 @@ pub def stockingSimCreate(
     hemBuf: BufferId,
     skirtBoundBuf: BufferId
 ): StockingSim = {
-    let velBuf  = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
-    let liftBuf = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 2), bufStorage());
+    let coloring = meshColorEdges(nylonMesh, Some(seamSources));
+    let seamI32: MutArray Int32 = arrayNewZeroed(vertCount);
+    let si = cell 0;
+    while (@si < vertCount) {
+        arraySet(seamI32, @si, intToI32(arrayGet(seamSources, @si)));
+        si <- @si + 1
+    };
+
+    let velBuf       = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
+    let prevPosBuf   = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
+    let invMassBuf   = gpuCreateBufferF32(host, arrayNewZeroed(vertCount),     bufStorage());
+    let edgePairsBuf = gpuCreateBufferI32(host, coloring.edgePairs,            bufStorage());
+    let seamSrcBuf   = gpuCreateBufferI32(host, seamI32,                       bufStorage());
+    let liftBuf      = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 2), bufStorage());
     let tearElems = 2 * tearW() * tearH() * 2;
     let tearBuf = gpuCreateBuffer(host, tearElems * 4, bufStorage() | bufCopyDst());
 
@@ -449,6 +563,10 @@ pub def stockingSimCreate(
     let wgLive      = gpuBufferAsWgBuf(liveBuf, vertCount * 12);
     let wgNbrs      = gpuBufferAsWgBuf(nbrsBuf, vertCount * 4);
     let wgVel       = gpuBufferAsWgBuf(velBuf, vertCount * 3);
+    let wgPrev      = gpuBufferAsWgBuf(prevPosBuf, vertCount * 3);
+    let wgInvMass   = gpuBufferAsWgBuf(invMassBuf, vertCount);
+    let wgEdges     = gpuBufferAsWgBuf(edgePairsBuf, coloring.edgeCount * 2);
+    let wgSeam      = gpuBufferAsWgBuf(seamSrcBuf, vertCount);
     let wgLift      = gpuBufferAsWgBuf(liftBuf, vertCount * 2);
     let wgPoseSkin  = gpuBufferAsWgBuf(poseSkinBuf, poseCount * vertCount * 6);
     let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, poseCount * vertCount * 6);
@@ -458,11 +576,19 @@ pub def stockingSimCreate(
 
     StockingSim {
         velBuf: velBuf,
+        prevPosBuf: prevPosBuf,
+        invMassBuf: invMassBuf,
+        edgePairsBuf: edgePairsBuf,
+        seamSrcBuf: seamSrcBuf,
         liftBuf: liftBuf,
         tearBuf: tearBuf,
+        coloring: coloring,
         tearSeedKernel: buildTearSeedKernel(wgTear),
         poseKernel: buildPoseMorphKernel(vertCount, wgSkin, wgRest, wgLive, wgVel, wgLift, wgPoseSkin, wgPoseStock),
-        pullKernel: buildStockingPullKernel(vertCount, wgRest, wgLive, wgVel, wgLift, wgHem, wgBound),
+        predictKernel: buildStockingPredictKernel(vertCount, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem),
+        edgeColorKernel: xpbdMeshEdgeColorsKernel(coloring.maxBucketSize, wgEdges, wgLive, wgRest, wgInvMass, 0.012, kStockingRestLen, kStockingCompliance),
+        collideKernel: buildStockingCollideKernel(vertCount, wgRest, wgLive, wgPrev, wgNbrs, wgInvMass, wgBound),
+        velSeamKernel: xpbdMeshVelSeamKernel(vertCount, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 3.5),
         normalKernel: buildRecomputeNormalsKernel(vertCount, wgRest, wgLive, wgNbrs, wgLift),
         tearKernel: buildTearEvolveKernel(wgTear),
     }
@@ -475,7 +601,25 @@ pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, po
     dispatchKernel(host, sim.poseKernel, StockingPoseArgs { poseFrom: poseFrom, poseTo: poseTo, alpha: alpha })
 
 pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
-    dispatchKernel(host, sim.pullKernel, p);
+    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 3, 8);
+    let invH2 = 1.0 / (hSafe * hSafe);
+    let subParams = StockingPullParams { ..p, dt: hSafe };
+    let velArgs = VelStepArgs { dt: hSafe, isActive: p.active };
+
+    let sub = cell 0;
+    while (@sub < nSub) {
+        dispatchKernel(host, sim.predictKernel, subParams);
+        let c = cell 0;
+        while (@c < sim.coloring.colorCount) {
+            let off = arrayGet(sim.coloring.colorOffsets, @c);
+            let cnt = arrayGet(sim.coloring.colorCounts, @c);
+            dispatchKernel(host, sim.edgeColorKernel, MeshEdgeStepArgs { offset: off, count: cnt, invH2: invH2 });
+            c <- @c + 1
+        };
+        dispatchKernel(host, sim.collideKernel, ());
+        dispatchKernel(host, sim.velSeamKernel, velArgs);
+        sub <- @sub + 1
+    };
     dispatchKernel(host, sim.normalKernel, ());
     if (p.pullMag > 0.012) dispatchKernel(host, sim.tearKernel, p)
 }

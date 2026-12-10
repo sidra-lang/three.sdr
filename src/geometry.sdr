@@ -1150,3 +1150,127 @@ pub def pickNearest(r: Ray, candidates: List (PickCandidate a)): Option (a, Mesh
     };
     @best
 }
+
+/// Disjoint edge-color decomposition of an arbitrary triangle mesh for race-free GPU XPBD.
+/// Each color bucket `[colorOffsets[c] .. colorOffsets[c] + colorCounts[c])` is a strict vertex
+/// matching: no canonical vertex index appears twice in the same bucket.
+pub data MeshEdgeColoring {
+    edgePairs: MutArray Int32,
+    edgeCount: Int,
+    colorOffsets: MutArray Int,
+    colorCounts: MutArray Int,
+    colorCount: Int,
+    maxBucketSize: Int,
+}
+
+/// Deduplicate undirected triangle edges (optionally canonicalizing across periodic `seamSources`)
+/// and greedily color them into disjoint matchings for race-free parallel XPBD edge projection.
+pub def meshColorEdges(mesh: MeshData, seamSources: Option (MutArray Int)): MeshEdgeColoring = {
+    let vCount = mesh.vertexCount;
+    let canon = (idx: Int) -> match seamSources {
+        Some(src) -> if (idx >= 0 && idx < arrayLen(src)) arrayGet(src, idx) else idx,
+        None      -> idx,
+    };
+
+    let seen: Map Int Int = mapWithCapacity(mesh.indexCount);
+    let rawA: Vec Int = vecNew();
+    let rawB: Vec Int = vecNew();
+    let addEdge = (i0: Int, j0: Int) -> {
+        let a0 = canon(i0);
+        let b0 = canon(j0);
+        if (a0 != b0) {
+            let u = if (a0 < b0) a0 else b0;
+            let v = if (a0 < b0) b0 else a0;
+            let key = u * 1048576 + v;
+            match mapGet(seen, key) {
+                Some(_) -> (),
+                None -> {
+                    mapInsert(seen, key, 1);
+                    vecPush(rawA, u);
+                    vecPush(rawB, v)
+                },
+            }
+        }
+    };
+
+    let ti = cell 0;
+    while (@ti + 2 < mesh.indexCount) {
+        let a = i32ToInt(arrayGet(mesh.indices, @ti));
+        let b = i32ToInt(arrayGet(mesh.indices, @ti + 1));
+        let c = i32ToInt(arrayGet(mesh.indices, @ti + 2));
+        addEdge(a, b);
+        addEdge(b, c);
+        addEdge(c, a);
+        ti <- @ti + 3
+    };
+
+    let edgeCount = vecLen(rawA);
+    let edgeColors: MutArray Int = arrayNewZeroed(edgeCount);
+    let usedMask: MutArray Int = arrayNewZeroed(vCount);
+    let numColors = cell 0;
+
+    let ei = cell 0;
+    while (@ei < edgeCount) {
+        let u = vecGetOr(rawA, @ei, 0);
+        let v = vecGetOr(rawB, @ei, 0);
+        let mask = arrayGet(usedMask, u) | arrayGet(usedMask, v);
+        let c = cell 0;
+        while (@c < 30 && ((mask & (1 << @c)) != 0)) {
+            c <- @c + 1
+        };
+        let chosen = @c;
+        arraySet(edgeColors, @ei, chosen);
+        arraySet(usedMask, u, arrayGet(usedMask, u) | (1 << chosen));
+        arraySet(usedMask, v, arrayGet(usedMask, v) | (1 << chosen));
+        if (chosen + 1 > @numColors) { numColors <- chosen + 1 };
+        ei <- @ei + 1
+    };
+
+    let cCount = @numColors;
+    let colorCounts: MutArray Int = arrayNewZeroed(cCount);
+    ei <- 0;
+    while (@ei < edgeCount) {
+        let c = arrayGet(edgeColors, @ei);
+        arraySet(colorCounts, c, arrayGet(colorCounts, c) + 1);
+        ei <- @ei + 1
+    };
+
+    let colorOffsets: MutArray Int = arrayNewZeroed(cCount);
+    let maxBucket = cell 0;
+    let acc = cell 0;
+    let ci = cell 0;
+    while (@ci < cCount) {
+        let cnt = arrayGet(colorCounts, @ci);
+        arraySet(colorOffsets, @ci, @acc);
+        if (cnt > @maxBucket) { maxBucket <- cnt };
+        acc <- @acc + cnt;
+        ci <- @ci + 1
+    };
+
+    let cursor: MutArray Int = arrayNewZeroed(cCount);
+    ci <- 0;
+    while (@ci < cCount) {
+        arraySet(cursor, @ci, arrayGet(colorOffsets, @ci));
+        ci <- @ci + 1
+    };
+
+    let edgePairs: MutArray Int32 = arrayNewZeroed(edgeCount * 2);
+    ei <- 0;
+    while (@ei < edgeCount) {
+        let c = arrayGet(edgeColors, @ei);
+        let pos = arrayGet(cursor, c);
+        arraySet(cursor, c, pos + 1);
+        arraySet(edgePairs, pos * 2 + 0, intToI32(vecGetOr(rawA, @ei, 0)));
+        arraySet(edgePairs, pos * 2 + 1, intToI32(vecGetOr(rawB, @ei, 0)));
+        ei <- @ei + 1
+    };
+
+    MeshEdgeColoring {
+        edgePairs: edgePairs,
+        edgeCount: edgeCount,
+        colorOffsets: colorOffsets,
+        colorCounts: colorCounts,
+        colorCount: cCount,
+        maxBucketSize: @maxBucket,
+    }
+}
