@@ -16,9 +16,12 @@ use three.camera.{
     orbitSetFov, orbitDrag, orbitZoom, cameraHalfExtentAt, orbitFitBox, cameraPosition, cameraScreenRay
 }
 use three.geometry.{
-    MeshData, PickCandidate, meshSphere, meshPlane, meshGrid, meshSolidifyGrid, meshMergeAtlas,
+    MeshData, PickCandidate, meshSphere, meshPlane, meshParametric, meshGrid, meshSolidifyGrid, meshMergeAtlas,
     meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest,
-    meshSpatialNearest, meshColorEdges, meshColorTriangles
+    meshSpatialNearest, meshColorEdges, meshColorTriangles,
+    fractureMeshCreate, fractureRefineLocal, fractureSmoothPathRest,
+    fractureSplitCutPath, fractureComputeBoundary,
+    fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
     RenderPipelineDesc, renderPipelineIr, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
@@ -45,9 +48,9 @@ use three.compute.{
     useMeshVerts, kVertPos, kSetVertPos
 }
 use three.xpbd.{
-    GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, VelStepArgs,
+    GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, VelStepArgs, KnitElastaneSpec,
     xpbdFixedSubsteps, xpbdEdgePairsKernel, xpbdMeshEdgeColorsKernel,
-    xpbdMeshNeoHookean2DKernel, xpbdMeshVelSeamKernel
+    xpbdMeshNeoHookean2DKernel, xpbdMeshKnitElastaneKernel, xpbdMeshVelSeamKernel
 }
 
 data TestUniforms : ShaderStruct, WgslStruct, Std140Pack {
@@ -319,6 +322,19 @@ def main(): Void = {
         115.0, 195.0, 0.012,
         (_a, _b, _c, _rest) -> f32(1.0)
     );
+    let kMeshKnit = xpbdMeshKnitElastaneKernel(
+        triColoring.maxBucketSize,
+        gpuBufferAsWgBuf(spTriBuf, triColoring.triCount * 3),
+        spVerts, spVerts,
+        gpuBufferAsWgBuf(spPrevBuf, sp.vertexCount * 3),
+        gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
+        KnitElastaneSpec {
+            preHoop: 2.65, preVert: 1.45, kHoop: 15800.0, kVert: 24000.0,
+            lockFactor: 1.02, kLockHoop: 160000.0, kLockVert: 140000.0,
+            kShear: 32000.0, kAreaMin: 40000.0, detMinFrac: 0.28, rayleigh: 0.35, maxStep: 0.014,
+        },
+        (_a, _b, _c, _rest) -> f32(1.0)
+    );
     let kMeshVel = xpbdMeshVelSeamKernel(
         sp.vertexCount, spVerts,
         gpuBufferAsWgBuf(spPrevBuf, sp.vertexCount * 3),
@@ -333,6 +349,7 @@ def main(): Void = {
         dispatchKernel(host, kEdge, EdgeStepArgs { mode: 0, invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshEdge, MeshEdgeStepArgs { offset: arrayGet(coloring.colorOffsets, 0), count: arrayGet(coloring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshFem, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kMeshKnit, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshVel, VelStepArgs { dt: hSub, isActive: true });
         gpuRenderPass(host, 0.1, 0.1, 0.1, 1.0, () -> {
             gpuDrawRange(host, pipe, bg, gpuMesh, r0);
@@ -343,10 +360,11 @@ def main(): Void = {
     check("Typed Kernel, MeshVertView, grid + unstructured XPBD/FEM combinators & gpuDrawRange execute headlessly",
         nSub == 6 && approx(hSub, 1.0 / 360.0, 1.0e-6)
         && textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32
-        && @(stats.kernelDispatches) == 5 && @(stats.drawCalls) == 2
+        && @(stats.kernelDispatches) == 6 && @(stats.drawCalls) == 2
         && @(stats.framesSubmitted) == 1
         && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)")
-        && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)"));
+        && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)")
+        && strContains(kernelWgsl(kMeshKnit), "@compute @workgroup_size(64, 1, 1)"));
 
     // 7. Cross-Platform Typed Shader IR -> WGSL, MSL (std140 packed_float3), & Binary SPIR-V 1.3
     let irProg = compileShader("test_pbr", () -> {
@@ -388,6 +406,49 @@ def main(): Void = {
         && arrayLen(spvFs) > 30 && arrayGet(spvFs, 0) == 119734787i32 && arrayGet(spvFs, 1) == 66304i32
         && arrayLen(spvCp) > 30 && arrayGet(spvCp, 0) == 119734787i32 && arrayGet(spvCp, 1) == 66304i32
         && std.bytes.bytesLen(spvBytes) == arrayLen(spvFs) * 4);
+
+    // 8. First-Principles Topological Mesh Fracture (Vertex Splitting + Geodesic Isolation + Cauchy Boundary)
+    let sheet = meshParametric(6, 6, false, (u, v) -> vec3((u - 0.5) * 0.12, (v - 0.5) * 0.12, 0.0));
+    let idSeam: MutArray Int = arrayNewZeroed(sheet.vertexCount);
+    let fi = cell 0;
+    while (@fi < sheet.vertexCount) { arraySet(idSeam, @fi, @fi); fi <- @fi + 1 };
+    let fm = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 32);
+    // Vertical cut along center column x=3 from row 1 to row 4 (vertices 10, 17, 24, 31)
+    let cutPath: std.vec.Vec Int = std.vec.vecNew();
+    std.vec.vecPush(cutPath, 1 * 7 + 3);
+    std.vec.vecPush(cutPath, 2 * 7 + 3);
+    std.vec.vecPush(cutPath, 3 * 7 + 3);
+    std.vec.vecPush(cutPath, 4 * 7 + 3);
+    let splits = fractureSplitCutPath(fm, cutPath);
+    let (vMidParent, vMidChild) = match std.vec.vecGet(splits, 0) { Some(p) -> p, None -> (0, 0) };
+    let rimArr: MutArray Float32 = arrayNewZeroed(fm.capVerts);
+    let forceArr: MutArray Float32 = arrayNewZeroed(fm.capVerts * 3);
+    let tips = fractureComputeBoundary(fm, 3000.0, 200.0, rimArr, forceArr);
+    let geoW: MutArray Float32 = arrayNewZeroed(fm.capVerts);
+    let _ = fractureGeodesicWeights(fm, vMidParent, 0.025, 0.015, geoW);
+    let splitNbrs = fractureBuildSplitNeighbors(fm);
+    let _ = splitNbrs;
+    let fxParent = f32ToFloat(arrayGet(forceArr, vMidParent * 3));
+    let fxChild  = f32ToFloat(arrayGet(forceArr, vMidChild * 3));
+    check("FractureMesh splits interior cut vertices, isolates geodesic grab across seam & emits opposite Cauchy hoop forces",
+        std.vec.vecLen(splits) == 2
+        && @(fm.activeVertCount) == sheet.vertexCount + 2
+        && std.vec.vecLen(tips) == 2
+        && f32ToFloat(arrayGet(geoW, vMidParent)) > 0.99
+        && f32ToFloat(arrayGet(geoW, vMidChild)) == 0.0
+        && f32ToFloat(arrayGet(rimArr, vMidParent)) > 0.99
+        && f32ToFloat(arrayGet(rimArr, vMidChild)) > 0.99
+        && fxParent * fxChild < -1.0);
+
+    // 9. Conformal Red-Green Local Refinement + Cut-Path Rest Fairing (Zero T-Junctions)
+    let fmRef = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 256);
+    let baseT = @(fmRef.activeTriCount);
+    let mids = fractureRefineLocal(fmRef, vec3(0.0, -0.02, 0.0), vec3(0.0, 0.02, 0.0), 0.035, 0.008, _ -> true);
+    let tcRef = meshColorTriangles(fmRef.mesh, Some(fmRef.seamSources));
+    check("fractureRefineLocal conformally subdivides local tear triangles and recolors cleanly",
+        std.vec.vecLen(mids) > 4
+        && @(fmRef.activeTriCount) > baseT + 6
+        && tcRef.triCount == @(fmRef.activeTriCount));
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

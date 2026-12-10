@@ -71,20 +71,36 @@ pub def texNylonKnit(size: Int): TexImage = {
     })
 }
 
-/// Seamless dermal micro-grain tile:
-///   - `R/G`: tangent normal slope centered at 0.5
-///   - `B`: subtle organic perfusion warmth
-///   - `A`: micro-roughness
+/// Multi-scale living human dermal micro-relief tile:
+///   - `R/G`: tangent normal slope from Langer rhomboid skin lines + follicular micro-pores (centered at 0.5)
+///   - `B`: organic epidermal capillary perfusion & subtle melanin mottling
+///   - `A`: micro-pore cavity & sebum roughness variation (breaks up plastic specular stripes!)
 pub def texSkinMicroGrain(size: Int): TexImage = {
     let eps = 1.0 / intToFloat(if (size < 4) 4 else size);
+    let tau = 2.0 * pi();
+    let evalDermalH = (u: Float, v: Float) -> {
+        // Fine criss-cross Langer micro-lines (±32° rhomboid epidermal mesh)
+        let warp = (tileFbm(u, v, 8, 8, 211) - 0.5) * 0.24;
+        let lineA = sin((u * 26.0 + v * 16.0 + warp) * tau);
+        let lineB = sin((u * 22.0 - v * 19.0 - warp) * tau);
+        let microMesh = (abs(lineA) * 0.5 + abs(lineB) * 0.5) * 0.36;
+        // Organic subtle follicular micro-pore dimples
+        let poreField = tileValueNoise(u, v, 56, 56, 241);
+        let poreDip = if (poreField > 0.78) -((poreField - 0.78) / 0.22) * 0.55 else 0.0;
+        let broadRelief = tileFbm(u, v, 14, 14, 193) * 0.48 + tileValueNoise(u, v, 36, 36, 269) * 0.16;
+        clampF(0.45 + broadRelief * 0.42 + microMesh * 0.22 + poreDip, 0.0, 1.0)
+    };
     texGenerate(size, size, (u, v) -> {
-        let hC = tileFbm(u, v, 12, 12, 211) * 0.60 + tileValueNoise(u, v, 48, 48, 241) * 0.40;
-        let hR = tileFbm(u + eps, v, 12, 12, 211) * 0.60 + tileValueNoise(u + eps, v, 48, 48, 241) * 0.40;
-        let hU = tileFbm(u, v + eps, 12, 12, 211) * 0.60 + tileValueNoise(u, v + eps, 48, 48, 241) * 0.40;
-        let sx = clampF(0.5 + (hR - hC) * 2.4, 0.0, 1.0);
-        let sy = clampF(0.5 + (hU - hC) * 2.4, 0.0, 1.0);
-        let perfusion = tileFbm(u, v, 6, 6, 277);
-        let rough = clampF(0.35 + hC * 0.35, 0.0, 1.0);
+        let hC = evalDermalH(u, v);
+        let hR = evalDermalH(u + eps, v);
+        let hU = evalDermalH(u, v + eps);
+        let sx = clampF(0.5 + (hR - hC) * 3.1, 0.0, 1.0);
+        let sy = clampF(0.5 + (hU - hC) * 3.1, 0.0, 1.0);
+        let perfA = tileFbm(u, v, 5, 5, 277);
+        let perfB = tileFbm(u, v, 14, 14, 313);
+        let perfusion = clampF(perfA * 0.65 + perfB * 0.35, 0.0, 1.0);
+        // Pores & micro-grooves are rougher/matte; smooth plateaus hold soft sebum sheen
+        let rough = clampF(0.30 + (1.0 - hC) * 0.52 + (perfB - 0.5) * 0.16, 0.0, 1.0);
         vec4(sx, sy, perfusion, rough)
     })
 }

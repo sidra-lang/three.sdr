@@ -11,6 +11,8 @@ use studio_model.{StudioModel, buildStudio}
 pub data GeneratedModel {
     skin: MeshData,
     nylon: MeshData,
+    nylonBase: MeshData,
+    nylonBaseSeamSources: MutArray Int,
     studio: StudioModel,
     nylonNeighbors: MutArray Int32,
     nylonSeamSources: MutArray Int,
@@ -33,16 +35,28 @@ def padSeamSources(seamSources: MutArray Int, capacity: Int): MutArray Int = {
     out
 }
 
-def padMesh(mesh: MeshData, capacity: Int): MeshData =
-    if (mesh.vertexCount == capacity) mesh else {
+def padMesh(mesh: MeshData, capacity: Int, extraTris: Int): MeshData = {
+    let baseTris = mesh.indexCount / 3;
+    let capTris = baseTris + extraTris;
+    if (mesh.vertexCount == capacity && extraTris == 0) mesh else {
         let verts: MutArray Float32 = arrayNewZeroed(capacity * 12);
         let i = cell 0;
         while (@i < arrayLen(mesh.verts)) {
             arraySet(verts, @i, arrayGet(mesh.verts, @i));
             i <- @i + 1
         };
-        MeshData { verts: verts, indices: mesh.indices, vertexCount: capacity, indexCount: mesh.indexCount }
+        let indices: MutArray Int32 = if (extraTris == 0) mesh.indices else {
+            let out: MutArray Int32 = arrayNewZeroed(capTris * 3);
+            let k = cell 0;
+            while (@k < arrayLen(mesh.indices)) {
+                arraySet(out, @k, arrayGet(mesh.indices, @k));
+                k <- @k + 1
+            };
+            out
+        };
+        MeshData { verts: verts, indices: indices, vertexCount: capacity, indexCount: capTris * 3 }
     }
+}
 
 def padPoses(surface: GeneratedSurface, capacity: Int): MutArray Float32 = {
     let count = surface.neutral.vertexCount;
@@ -75,8 +89,10 @@ def stampLegSign(mesh: MeshData): MeshData = {
 pub def generateModel(): GeneratedModel = {
     let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
     let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
-    let capacity = if (body.neutral.vertexCount > cloth.neutral.vertexCount)
-        body.neutral.vertexCount else cloth.neutral.vertexCount;
+    let needNylonCap = cloth.neutral.vertexCount + 6000;
+    let capacity = if (body.neutral.vertexCount > needNylonCap)
+        body.neutral.vertexCount else needNylonCap;
+    let clothStamped = stampLegSign(cloth.neutral);
     let studio = buildStudio(body.neutral);
     let raw = modelIntegers(poseLandmarks(), modelPoseCount() * 8);
     let landmarks: MutArray Float32 = arrayNewZeroed(modelPoseCount() * 8);
@@ -86,12 +102,14 @@ pub def generateModel(): GeneratedModel = {
         i <- @i + 1
     };
     GeneratedModel {
-        skin: stampLegSign(padMesh(body.neutral, capacity)),
-        nylon: stampLegSign(padMesh(cloth.neutral, capacity)),
+        skin: stampLegSign(padMesh(body.neutral, capacity, 0)),
+        nylon: padMesh(clothStamped, capacity, 12000),
+        nylonBase: clothStamped,
+        nylonBaseSeamSources: cloth.seamSources,
         studio: studio,
-        nylonNeighbors: meshBuildUvNeighbors(cloth.neutral, cloth.seamSources, capacity, 0.54),
+        nylonNeighbors: meshBuildUvNeighbors(clothStamped, cloth.seamSources, capacity, 0.54),
         nylonSeamSources: padSeamSources(cloth.seamSources, capacity),
-        skinContacts: meshSpatialNearest(body.neutral, cloth.neutral, 64.0),
+        skinContacts: meshSpatialNearest(body.neutral, clothStamped, 64.0),
         skinPoses: padPoses(body, capacity),
         nylonPoses: padPoses(cloth, capacity),
         poseMeta: landmarks,
