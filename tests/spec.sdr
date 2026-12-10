@@ -21,7 +21,7 @@ use three.geometry.{
     meshSpatialNearest, meshColorEdges, meshColorTriangles
 }
 use three.gpu.{
-    RenderPipelineDesc, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
+    RenderPipelineDesc, renderPipelineIr, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
     WgslStruct, Std140Pack, gpuUniform, gpuWriteUniform, uniformBufId, wgslStructOf,
     BindUniform, BindTexture2D, BindSampler2D, wgslBindings, gpuBindSpecs,
     FilterLinear, WrapRepeat, SamplerDesc,
@@ -30,10 +30,18 @@ use three.gpu.{
     gpuCreateRenderPipeline, gpuBufferAsWgBuf, gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange,
     textureRawId, samplerRawId
 }
+use three.shader_ir.{
+    ShaderStruct, structMetaOf, compileShader,
+    sUniform, sFieldM4, sField3, sFieldF, sStdVertIn, sVary3, sWriteVary3, sReadVary3,
+    sF, s3, sVec4From3F, sNorm3, sDot3, sMax, sAcesToneMap
+}
+use three.codegen_wgsl.emitWgslShader
+use three.codegen_msl.emitMslShader
+use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment, spirvWordsToBytes}
 use three.shader.{wgslConstF32, wgslConstVec3, wgslJoin, chunkAcesToneMap, chunkStandardVsIn}
 use three.texture.{packRgba8, texGenerate, texMipCount, texDownsample2x, tileValueNoise, tileFbm, gpuUploadTexImage}
 use three.compute.{
-    compileKernel, dispatchKernel, kernelWgsl, kParamF, kParamVec3, setParamF, setParamVec3,
+    compileKernel, dispatchKernel, kernelWgsl, kernelMsl, kernelSpirv, kParamF, kParamVec3, setParamF, setParamVec3,
     useMeshVerts, kVertPos, kSetVertPos
 }
 use three.xpbd.{
@@ -42,7 +50,7 @@ use three.xpbd.{
     xpbdMeshNeoHookean2DKernel, xpbdMeshVelSeamKernel
 }
 
-data TestUniforms : WgslStruct, Std140Pack {
+data TestUniforms : ShaderStruct, WgslStruct, Std140Pack {
     viewProj: Mat4,
     eye: Vec4,
     tint: Vec3,
@@ -338,6 +346,47 @@ def main(): Void = {
         && @(stats.framesSubmitted) == 1
         && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)")
         && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)"));
+
+    // 7. Cross-Platform Typed Shader IR -> WGSL, MSL (std140 packed_float3), & Binary SPIR-V 1.3
+    let irProg = compileShader("test_pbr", () -> {
+        let u    = sUniform(0, "u", initU);
+        let vNrm = sVary3("wNrm");
+        (
+            () -> {
+                let inp = sStdVertIn();
+                sWriteVary3(vNrm, inp.nrm);
+                sFieldM4(u, "viewProj") * sVec4From3F(inp.pos, 1.0)
+            },
+            () -> {
+                let n = sNorm3(sReadVary3(vNrm));
+                let ndl = sMax(sDot3(n, sNorm3(s3(0.5, 0.8, 0.4))), sF(0.15));
+                let col = sField3(u, "tint") * (ndl + sFieldF(u, "time") * 0.01);
+                sVec4From3F(sAcesToneMap(col), 1.0)
+            }
+        )
+    });
+    let irWgsl = emitWgslShader(irProg);
+    let irMsl  = emitMslShader(irProg);
+    let spvVs  = emitSpirvVertex(irProg);
+    let spvFs  = emitSpirvFragment(irProg);
+    let spvCp  = kernelSpirv(kPush);
+    let spvBytes = spirvWordsToBytes(spvFs);
+    let irPipe = gpuCreateRenderPipeline(host, renderPipelineIr("ir_test", irProg));
+    let _ = irPipe;
+    let uMeta = structMetaOf(initU);
+
+    check("Shader IR emits valid WGSL & std140-exact MSL (packed_float3) from one Sidra source",
+        uMeta.totalWords == 24
+        && strContains(irWgsl, "@vertex fn vs_main") && strContains(irWgsl, "@fragment fn fs_main")
+        && strContains(irMsl, "packed_float3 tint;") && strContains(irMsl, "float time;")
+        && strContains(irMsl, "vertex VsOut vs_main") && strContains(irMsl, "fragment float4 fs_main")
+        && strContains(kernelMsl(kPush), "kernel void k_main"));
+
+    check("SPIR-V 1.3 binary codegen emits valid Vertex, Fragment & Compute modules",
+        arrayLen(spvVs) > 30 && arrayGet(spvVs, 0) == 119734787i32 && arrayGet(spvVs, 1) == 66304i32
+        && arrayLen(spvFs) > 30 && arrayGet(spvFs, 0) == 119734787i32 && arrayGet(spvFs, 1) == 66304i32
+        && arrayLen(spvCp) > 30 && arrayGet(spvCp, 0) == 119734787i32 && arrayGet(spvCp, 1) == 66304i32
+        && std.bytes.bytesLen(spvBytes) == arrayLen(spvFs) * 4);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

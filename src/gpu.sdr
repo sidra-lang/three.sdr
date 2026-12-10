@@ -15,6 +15,10 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use kernel.webgpu.{WgBuf, WgComputeHost, WgCompiledKernel, wgBufFromExternal, wgDispatch}
 use three.math.{Vec2, Vec3, Vec4, Mat4, mat4WriteF32, alignUp}
 use three.geometry.{MeshData, SubMeshRange}
+use three.shader_ir.ShaderProgram
+use three.codegen_wgsl.emitWgslShader
+use three.codegen_msl.emitMslShader
+use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment}
 
 // ============================================================================
 // Opaque Strongly-Typed GPU Resource Handles (Zero-Cost Single-Field Newtypes)
@@ -125,9 +129,22 @@ pub data SamplerDesc {
     anisotropy: Int,
 }
 
+pub data GpuBackend : Eq {
+    BackendWebGpu,
+    BackendMetal,
+    BackendVulkan,
+    BackendHeadless,
+}
+
+pub data ShaderSource {
+    ShaderIr(ShaderProgram),
+    ShaderWgsl(String),
+    ShaderMsl(String),
+}
+
 pub data RenderPipelineDesc {
     label: String,
-    wgsl: String,
+    shader: ShaderSource,
     vsEntry: String,
     fsEntry: String,
     blend: BlendMode,
@@ -138,10 +155,24 @@ pub data RenderPipelineDesc {
     vertexLayout: VertexLayout,
 }
 
-/// Sensible opaque 3D pipeline defaults (customize via record update `RenderPipelineDesc { ..renderPipelineDefaults(...), blend: BlendAlpha }`).
+/// Primary cross-platform pipeline defaults from a pure-Sidra `ShaderProgram` (lowers to WGSL, MSL, or SPIR-V).
+pub def renderPipelineIr(label: String, prog: ShaderProgram): RenderPipelineDesc = RenderPipelineDesc {
+    label: label,
+    shader: ShaderIr(prog),
+    vsEntry: "vs_main",
+    fsEntry: "fs_main",
+    blend: BlendOpaque,
+    cull: CullBack,
+    depthTest: true,
+    depthWrite: true,
+    topology: TriangleList,
+    vertexLayout: StandardMesh,
+}
+
+/// Raw WGSL escape-hatch pipeline defaults (customize via record update `RenderPipelineDesc { ..renderPipelineDefaults(...), blend: BlendAlpha }`).
 pub def renderPipelineDefaults(label: String, wgsl: String): RenderPipelineDesc = RenderPipelineDesc {
     label: label,
-    wgsl: wgsl,
+    shader: ShaderWgsl(wgsl),
     vsEntry: "vs_main",
     fsEntry: "fs_main",
     blend: BlendOpaque,
@@ -403,6 +434,7 @@ def specToEntry(sp: BindSpec): BindEntry = match sp {
 // ============================================================================
 
 pub data GpuHost {
+    backend: GpuBackend,
     createBuffer: (Int32, Int32) -> Int32,
     writeBufferF32: (Int32, Int32, MutArray Float32, Int32) -> Void,
     writeBufferI32: (Int32, Int32, MutArray Int32, Int32) -> Void,
@@ -410,11 +442,13 @@ pub data GpuHost {
     writeTextureRgba8: (Int32, Int32, Int32, Int32, MutArray Int32) -> Void,
     createSampler: (Int32, Int32) -> Int32,
     createRenderPipeline: (String, String, String, String, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
+    createRenderPipelineSpirv: (String, MutArray Int32, MutArray Int32, String, String, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
     createComputePipeline: (String, String, String) -> Int32,
     createBindGroup: (Int32, Int32, Int32, MutArray Int32, Int32) -> Int32,
     beginFrame: () -> Void,
     computeDispatch: (Int32, Int32, Int32, Int32, Int32) -> Void,
     kernelCompile: (String, String, String) -> Int32,
+    kernelCompileSpirv: (String, String, MutArray Int32) -> Int32,
     kernelDispatch: (Int32, MutArray Int32, MutArray Int32, Int32, Int32, Int32, Int32) -> Void,
     beginRenderPass: (Int32, Float32, Float32, Float32, Float32, Int32) -> Void,
     setPipeline: (Int32) -> Void,
@@ -490,19 +524,34 @@ pub def gpuCreateSamplerDesc(host: GpuHost, d: SamplerDesc): SamplerId = {
     SamplerId(host.createSampler(mode, rep))
 }
 
-pub def gpuCreateRenderPipeline(host: GpuHost, d: RenderPipelineDesc): RenderPipelineId =
-    RenderPipelineId(host.createRenderPipeline(
-        d.label,
-        d.wgsl,
-        d.vsEntry,
-        d.fsEntry,
-        blendModeCode(d.blend),
-        cullModeCode(d.cull),
-        if (d.depthTest) 1i32 else 0i32,
-        if (d.depthWrite) 1i32 else 0i32,
-        topologyCode(d.topology),
-        vertexLayoutCode(d.vertexLayout)
-    ))
+pub def gpuCreateRenderPipeline(host: GpuHost, d: RenderPipelineDesc): RenderPipelineId = {
+    let bl = blendModeCode(d.blend);
+    let cu = cullModeCode(d.cull);
+    let dt = if (d.depthTest) 1i32 else 0i32;
+    let dw = if (d.depthWrite) 1i32 else 0i32;
+    let tp = topologyCode(d.topology);
+    let vl = vertexLayoutCode(d.vertexLayout);
+    match d.shader {
+        ShaderIr(prog) -> match host.backend {
+            BackendVulkan -> RenderPipelineId(host.createRenderPipelineSpirv(
+                d.label, emitSpirvVertex(prog), emitSpirvFragment(prog),
+                d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+            )),
+            BackendMetal -> RenderPipelineId(host.createRenderPipeline(
+                d.label, emitMslShader(prog), d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+            )),
+            _ -> RenderPipelineId(host.createRenderPipeline(
+                d.label, emitWgslShader(prog), d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+            )),
+        },
+        ShaderWgsl(src) -> RenderPipelineId(host.createRenderPipeline(
+            d.label, src, d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+        )),
+        ShaderMsl(src) -> RenderPipelineId(host.createRenderPipeline(
+            d.label, src, d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+        )),
+    }
+}
 
 pub def gpuCreateComputePipeline(host: GpuHost, label: String, wgsl: String, entry: String): ComputePipelineId =
     ComputePipelineId(host.createComputePipeline(label, wgsl, entry))
@@ -688,6 +737,7 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
         intToI32(id)
     };
     let host = GpuHost {
+        backend: BackendHeadless,
         createBuffer: (_sz, _u) -> { stats.buffers <- @(stats.buffers) + 1; alloc() },
         writeBufferF32: (_id, _off, _d, _n) -> (),
         writeBufferI32: (_id, _off, _d, _n) -> (),
@@ -695,11 +745,13 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
         writeTextureRgba8: (_id, _mip, _w, _h, _px) -> (),
         createSampler: (_lin, _rep) -> alloc(),
         createRenderPipeline: (_l, _w, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
+        createRenderPipelineSpirv: (_l, _vsW, _fsW, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
         createComputePipeline: (_l, _w, _e) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
         createBindGroup: (_isC, _pid, _gi, _ent, _n) -> alloc(),
         beginFrame: () -> (),
         computeDispatch: (_pid, _bg, _x, _y, _z) -> { stats.computeDispatches <- @(stats.computeDispatches) + 1 },
         kernelCompile: (_sig, _e, _w) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
+        kernelCompileSpirv: (_sig, _e, _spv) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
         kernelDispatch: (_pid, _b, _sc, _gx, _gy, _bs, _wgX) -> { stats.kernelDispatches <- @(stats.kernelDispatches) + 1 },
         beginRenderPass: (_clr, _r, _g, _b, _a, _cd) -> (),
         setPipeline: (_pid) -> (),

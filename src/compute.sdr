@@ -3,8 +3,11 @@
 // Eliminates magic uniform slot indices (`wgSetScalarF32(k, 14, ...)`) and raw `* 12` vertex
 // stride arithmetic across `three.sdr` + `kernel.webgpu` compute passes.
 
-use std.vec.vecLen
-use kernel.ir.activeBuilder
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet}
+use kernel.ir.{
+    KernelIR, LaunchElements, builderNew, builderFinish, withActiveBuilder, activeBuilder, f32ToBits
+}
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, paramI32, threadId, kSqrt, kAtan2, kFloor,
     kMaxF, kClampF, kAbs, i2f, f2i, kVar, val, (:=),
@@ -12,12 +15,16 @@ use kernel.edsl.{
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, norm3 as kNorm3}
 use kernel.webgpu.{
-    WgBuf, WgHandleF, WgCompiledKernel, useWgBufF, compileWgslElements, wgSetScalarF32, wgSetScalarI32
+    WgBuf, WgHandleF, WgCompiledKernel, useWgBufF, wgSetScalarF32, wgSetScalarI32
 }
+use kernel.codegen_wgsl.emitWgslKernelNamed
+use kernel.codegen_msl.emitMslKernel
+use three.codegen_spirv.emitSpirvCompute
 use three.math.{Vec3, pi, tau}
 use three.gpu.{
-    GpuHost, BufferId, bufStorage, bufCopyDst,
-    gpuCreateBufferF32, gpuBufferAsWgBuf, gpuDispatchKernel
+    GpuHost, GpuBackend, BackendWebGpu, BackendMetal, BackendVulkan, BackendHeadless,
+    BufferId, bufStorage, bufCopyDst,
+    gpuCreateBufferF32, gpuBufferAsWgBuf
 }
 
 // ============================================================================
@@ -80,8 +87,15 @@ pub def setParamVec3(k: WgCompiledKernel, ParamVec3 { slotX, slotY, slotZ }: Par
     wgSetScalarF32(k, slotZ, v.z)
 }
 
-/// Opaque compiled WebGPU compute kernel statically parameterized by its argument record `a`.
+/// Opaque compiled multi-backend GPU compute kernel statically parameterized by its argument record `a`.
+/// Lowers its captured `KernelIR` on demand to WGSL (WebGPU), MSL (Apple Metal), or SPIR-V (Vulkan).
 pub opaque data Kernel a {
+    ir: KernelIR,
+    bufIds: Vec Int32,
+    scalarBits: Vec Int,
+    gridX: Int,
+    blockSize: Int,
+    pipelineId: Cell Int32,
     raw: WgCompiledKernel,
     bind: (WgCompiledKernel, a) -> Void,
 }
@@ -93,10 +107,44 @@ pub def compileKernel(
     buildFn: () -> ((WgCompiledKernel, a) -> Void)
 ): Kernel a = {
     let bindRef: Cell ((WgCompiledKernel, a) -> Void) = cell ((_k, _a) -> ());
-    let raw = compileWgslElements(name, count, () -> {
+    let b = builderNew(name, LaunchElements);
+    withActiveBuilder(b, () -> {
         bindRef <- buildFn()
     });
-    Kernel { raw: raw, bind: @bindRef }
+    let ir = builderFinish(b);
+    let ids: Vec Int32 = vecNew();
+    let i = cell 0;
+    while (@i < vecLen(b.capturedHandles)) {
+        match vecGet(b.capturedHandles, @i) {
+            Some(hid) -> vecPush(ids, intToI32(hid)),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    let raw = WgCompiledKernel {
+        name: name,
+        entry: "k_main",
+        signature: ir.signature,
+        wgsl: "",
+        bufIds: ids,
+        writtenBufs: vecNew(),
+        scalarBits: b.scalarBits,
+        gridX: count,
+        gridY: 1,
+        blockSize: 64,
+        byGroups: false,
+        pipelineId: cell (-1i32),
+    };
+    Kernel {
+        ir: ir,
+        bufIds: ids,
+        scalarBits: b.scalarBits,
+        gridX: count,
+        blockSize: 64,
+        pipelineId: cell (-1i32),
+        raw: raw,
+        bind: @bindRef,
+    }
 }
 
 /// Compile a zero-parameter element-wise GPU compute kernel (`Kernel Void`).
@@ -106,14 +154,65 @@ pub def compileKernelUnit(name: String, count: Int, buildFn: () -> Void): Kernel
         (_k, _u) -> ()
     })
 
-/// Bind typed arguments `args` and dispatch `kernel` inside the active GPU frame encoder.
-pub def dispatchKernel(host: GpuHost, Kernel { raw, bind }: Kernel a, args: a): Void = {
-    bind(raw, args);
-    gpuDispatchKernel(host, raw)
+def packI32Vec(v: Vec Int32): MutArray Int32 = {
+    let n = vecLen(v);
+    let arr: MutArray Int32 = arrayNewZeroed(if (n > 0) n else 1);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(v, @i) { Some(x) -> arraySet(arr, @i, x), None -> () };
+        i <- @i + 1
+    };
+    arr
 }
 
-/// Return generated WGSL source for inspection and testing.
-pub def kernelWgsl(Kernel { raw, bind: _ }: Kernel a): String = raw.wgsl
+def packScalarBits(v: Vec Int): MutArray Int32 = {
+    let n = vecLen(v);
+    let arr: MutArray Int32 = arrayNewZeroed(if (n > 0) n else 1);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(v, @i) { Some(x) -> arraySet(arr, @i, intToI32(x)), None -> () };
+        i <- @i + 1
+    };
+    arr
+}
+
+/// Bind typed arguments `args` and dispatch `kernel` on any backend (`WebGPU`, `Metal`, `Vulkan`, `Headless`).
+pub def dispatchKernel(host: GpuHost, Kernel { ir, bufIds, scalarBits, gridX, blockSize, pipelineId, raw, bind }: Kernel a, args: a): Void = {
+    bind(raw, args);
+    let pid = if (@pipelineId < 0i32) {
+        let compiled = match host.backend {
+            BackendMetal  -> host.kernelCompile(ir.signature, "k_main", emitMslKernel(ir)),
+            BackendVulkan -> host.kernelCompileSpirv(ir.signature, "k_main", emitSpirvCompute(ir)),
+            _             -> host.kernelCompile(ir.signature, "k_main", emitWgslKernelNamed(ir, "k_main")),
+        };
+        pipelineId <- compiled;
+        compiled
+    } else @pipelineId;
+    let wgX = if (gridX <= 0) 0 else ((gridX - 1) / blockSize) + 1;
+    if (wgX > 0) {
+        host.kernelDispatch(
+            pid,
+            packI32Vec(bufIds),
+            packScalarBits(scalarBits),
+            intToI32(gridX),
+            1i32,
+            intToI32(blockSize),
+            intToI32(wgX)
+        )
+    } else ()
+}
+
+/// Emit WGSL source for inspection and testing.
+pub def kernelWgsl(Kernel { ir, bufIds: _, scalarBits: _, gridX: _, blockSize: _, pipelineId: _, raw: _, bind: _ }: Kernel a): String =
+    emitWgslKernelNamed(ir, "k_main")
+
+/// Emit Apple Metal MSL source for inspection and testing.
+pub def kernelMsl(Kernel { ir, bufIds: _, scalarBits: _, gridX: _, blockSize: _, pipelineId: _, raw: _, bind: _ }: Kernel a): String =
+    emitMslKernel(ir)
+
+/// Emit binary SPIR-V 1.3 words for inspection and Vulkan testing.
+pub def kernelSpirv(Kernel { ir, bufIds: _, scalarBits: _, gridX: _, blockSize: _, pipelineId: _, raw: _, bind: _ }: Kernel a): MutArray Int32 =
+    emitSpirvCompute(ir)
 
 // ============================================================================
 // Typed Zero-Copy GPU Buffer Views (`MeshVertView`, `Vec3BufView`)

@@ -25,8 +25,10 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU showc
 | `src/materials.sdr` | Seamless procedural weave/tartan/skin textures via `three.texture` |
 | `src/stocking.sdr` | 20D nylon elastic pull, live 4-neighbor normal/strain recomputation, and 256×512 tear/ladder GPU kernels |
 | `src/cloth.sdr` | Knife-pleat skirt topology, rest state, `PosePolarCollider` baking, and XPBD stepping |
-| `src/shaders.sdr` | `FrameUniforms : WgslStruct, Std140Pack`, shared `BindSpec`, and per-material WGSL shaders |
-| `src/main.sdr` | App state, picking (`three.geometry.pickNearest`), drag/tear/pin state machine, camera framing, and `mountApp` exports |
+| `src/shaders.sdr` | All 6 render shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
+| `src/scene.sdr` | Platform-agnostic app state, picking (`three.geometry.pickNearest`), drag/tear/pin state machine, camera framing, and `stockingAppCallbacks` |
+| `web/main.sdr` | Thin 20-line WebGPU WasmGC entrypoint (`webGpuHost()`) |
+| `native/main_macos.sdr` | Thin Zero-C native macOS Apple Metal entrypoint (`metalOffscreenHost` / `runMacosWindow`) |
 
 ---
 

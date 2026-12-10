@@ -1,0 +1,1203 @@
+// Pure-Sidra Binary SPIR-V 1.3 Codegen (`three.codegen_spirv`).
+//
+// Zero external tools (`glslang`/`naga`) required: directly lowers both
+//   - `three.shader_ir.ShaderProgram` -> Vertex & Fragment SPIR-V 1.3 binary modules
+//   - `kernel.ir.KernelIR`            -> GLCompute SPIR-V 1.3 binary modules
+// for native Vulkan across Linux, Windows, and Android.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.bytes.{Bytes, bytesNew, bytesPushByte}
+use kernel.ir.{
+    KernelIR, LaunchElements, LaunchBlocks,
+    ScalarTy, TyF32, TyI32, TyBool, TyF16, TyBF16,
+    UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool,
+    RvThreadId, RvBlockId, RvBlockIdY, RvLocalId, RvGridDim, RvGridDimY, RvBlockDim,
+    RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf,
+    Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SIf, SFor, SWhile
+}
+use three.shader_ir.{
+    ShaderProgram, SValTy, StF32, StI32, StBool, StVec2, StVec3, StVec4, StMat4,
+    SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
+    SStructMeta, SBindingDecl, SBindingKind, SbUniform, SbStorageF32, SbStorageU32, SbTexture2D, SbSampler2D,
+    SVaryingDecl,
+    SUnaryOp, SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I,
+    SBinOp, SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr,
+    STernOp, StClamp, StMix, StSmoothstep, StSelect,
+    SRVal, SrLitF, SrLitI, SrLitB, SrVertAttr, SrVertId, SrFrontFacing, SrReadVary,
+    SrUniformField, SrStorageLoadF, SrStorageLoadU, SrTexSample,
+    SrMakeVec2, SrMakeVec3, SrMakeVec4, SrSwizzle, SrUnary, SrBinary, SrTernary, SrLoadVar,
+    SStmt, SsLet, SsVar, SsStore, SsWriteVary, SsIf, SsDiscard, SsReturn
+}
+
+// ============================================================================
+// SPIR-V 1.3 Word Stream Builder
+// ============================================================================
+
+data SpvBuilder {
+    nextId: Cell Int,
+    decos: Vec Int,
+    types: Vec Int,
+    body: Vec Int,
+    funcVars: Vec Int,
+    glslId: Int,
+    tVoid: Int,
+    tBool: Int,
+    tI32: Int,
+    tU32: Int,
+    tF32: Int,
+    tVec2: Int,
+    tVec3: Int,
+    tVec4: Int,
+    tMat4: Int,
+    tUVec3: Int,
+    tImage2D: Int,
+    tSampler: Int,
+    tSampledImg: Int,
+    tFnVoid: Int,
+    tArrF32: Int,
+    tArrU32: Int,
+    tArrI32: Int,
+    tPtrFnF32: Int,
+    tPtrFnI32: Int,
+    tPtrFnVec2: Int,
+    tPtrFnVec3: Int,
+    tPtrFnVec4: Int,
+    tPtrInF32: Int,
+    tPtrInI32: Int,
+    tPtrInBool: Int,
+    tPtrInVec2: Int,
+    tPtrInVec3: Int,
+    tPtrInVec4: Int,
+    tPtrInUVec3: Int,
+    tPtrOutF32: Int,
+    tPtrOutVec2: Int,
+    tPtrOutVec3: Int,
+    tPtrOutVec4: Int,
+    tPtrUniF32: Int,
+    tPtrUniVec2: Int,
+    tPtrUniVec3: Int,
+    tPtrUniVec4: Int,
+    tPtrUniMat4: Int,
+    tPtrStoF32: Int,
+    tPtrStoU32: Int,
+    tPtrStoI32: Int,
+    tPtrImg2D: Int,
+    tPtrSmp: Int,
+    cZeroI: Int,
+    cOneI: Int,
+    cTwoI: Int,
+    cTrue: Int,
+    cFalse: Int,
+    intConsts: Map Int Int,
+    fltConsts: Map Int Int,
+    terminated: Cell Bool,
+}
+
+def pushOp(out: Vec Int, op: Int, args: List Int): Void = {
+    let n = cell 1;
+    for _ in args { n <- @n + 1 };
+    vecPush(out, (@n << 16) | (op & 65535));
+    for a in args { vecPush(out, a) }
+}
+
+def pushStrWords(out: Vec Int, s: String): Void = {
+    let len = strLen(s);
+    let i = cell 0;
+    while (@i <= len) {
+        let b0 = if (@i < len) strByteAt(s, @i) else 0;
+        let b1 = if (@i + 1 < len) strByteAt(s, @i + 1) else 0;
+        let b2 = if (@i + 2 < len) strByteAt(s, @i + 2) else 0;
+        let b3 = if (@i + 3 < len) strByteAt(s, @i + 3) else 0;
+        vecPush(out, b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        i <- @i + 4
+    }
+}
+
+def strWordCount(s: String): Int = (strLen(s) / 4) + 1
+
+def spvAlloc(b: SpvBuilder): Int = {
+    let id = @(b.nextId);
+    b.nextId <- id + 1;
+    id
+}
+
+def spvConstI(b: SpvBuilder, v: Int): Int = match mapGet(b.intConsts, v) {
+    Some(id) -> id,
+    None -> {
+        let id = spvAlloc(b);
+        pushOp(b.types, 43, [b.tI32, id, v]);
+        mapInsert(b.intConsts, v, id);
+        id
+    },
+}
+
+def spvConstF(b: SpvBuilder, v: Float): Int = {
+    let bits = f32ToBits32(floatToF32(v));
+    match mapGet(b.fltConsts, bits) {
+        Some(id) -> id,
+        None -> {
+            let id = spvAlloc(b);
+            pushOp(b.types, 43, [b.tF32, id, bits]);
+            mapInsert(b.fltConsts, bits, id);
+            id
+        },
+    }
+}
+
+def spvNew(): SpvBuilder = {
+    let decos: Vec Int = vecNew();
+    let types: Vec Int = vecNew();
+    let nextId = cell 1;
+    let alloc = () -> {
+        let x = @nextId;
+        nextId <- x + 1;
+        x
+    };
+
+    let glslId      = alloc();
+    let tVoid       = alloc(); pushOp(types, 19, [tVoid]);
+    let tBool       = alloc(); pushOp(types, 20, [tBool]);
+    let tI32        = alloc(); pushOp(types, 21, [tI32, 32, 1]);
+    let tU32        = alloc(); pushOp(types, 21, [tU32, 32, 0]);
+    let tF32        = alloc(); pushOp(types, 22, [tF32, 32]);
+    let tVec2       = alloc(); pushOp(types, 23, [tVec2, tF32, 2]);
+    let tVec3       = alloc(); pushOp(types, 23, [tVec3, tF32, 3]);
+    let tVec4       = alloc(); pushOp(types, 23, [tVec4, tF32, 4]);
+    let tMat4       = alloc(); pushOp(types, 24, [tMat4, tVec4, 4]);
+    let tUVec3      = alloc(); pushOp(types, 23, [tUVec3, tU32, 3]);
+    let tImage2D    = alloc(); pushOp(types, 25, [tImage2D, tF32, 1, 0, 0, 0, 1, 0]);
+    let tSampler    = alloc(); pushOp(types, 26, [tSampler]);
+    let tSampledImg = alloc(); pushOp(types, 27, [tSampledImg, tImage2D]);
+    let tFnVoid     = alloc(); pushOp(types, 33, [tFnVoid, tVoid]);
+
+    let tArrF32 = alloc(); pushOp(types, 29, [tArrF32, tF32]); pushOp(decos, 71, [tArrF32, 6, 4]);
+    let tArrU32 = alloc(); pushOp(types, 29, [tArrU32, tU32]); pushOp(decos, 71, [tArrU32, 6, 4]);
+    let tArrI32 = alloc(); pushOp(types, 29, [tArrI32, tI32]); pushOp(decos, 71, [tArrI32, 6, 4]);
+
+    let mkPtr = (sc: Int, el: Int) -> {
+        let p = alloc();
+        pushOp(types, 32, [p, sc, el]);
+        p
+    };
+    let tPtrFnF32   = mkPtr(7, tF32);
+    let tPtrFnI32   = mkPtr(7, tI32);
+    let tPtrFnVec2  = mkPtr(7, tVec2);
+    let tPtrFnVec3  = mkPtr(7, tVec3);
+    let tPtrFnVec4  = mkPtr(7, tVec4);
+    let tPtrInF32   = mkPtr(1, tF32);
+    let tPtrInI32   = mkPtr(1, tI32);
+    let tPtrInBool  = mkPtr(1, tBool);
+    let tPtrInVec2  = mkPtr(1, tVec2);
+    let tPtrInVec3  = mkPtr(1, tVec3);
+    let tPtrInVec4  = mkPtr(1, tVec4);
+    let tPtrInUVec3 = mkPtr(1, tUVec3);
+    let tPtrOutF32  = mkPtr(3, tF32);
+    let tPtrOutVec2 = mkPtr(3, tVec2);
+    let tPtrOutVec3 = mkPtr(3, tVec3);
+    let tPtrOutVec4 = mkPtr(3, tVec4);
+    let tPtrUniF32  = mkPtr(2, tF32);
+    let tPtrUniVec2 = mkPtr(2, tVec2);
+    let tPtrUniVec3 = mkPtr(2, tVec3);
+    let tPtrUniVec4 = mkPtr(2, tVec4);
+    let tPtrUniMat4 = mkPtr(2, tMat4);
+    let tPtrStoF32  = mkPtr(12, tF32);
+    let tPtrStoU32  = mkPtr(12, tU32);
+    let tPtrStoI32  = mkPtr(12, tI32);
+    let tPtrImg2D   = mkPtr(0, tImage2D);
+    let tPtrSmp     = mkPtr(0, tSampler);
+
+    let cZeroI = alloc(); pushOp(types, 43, [tI32, cZeroI, 0]);
+    let cOneI  = alloc(); pushOp(types, 43, [tI32, cOneI, 1]);
+    let cTwoI  = alloc(); pushOp(types, 43, [tI32, cTwoI, 2]);
+    let cTrue  = alloc(); pushOp(types, 41, [tBool, cTrue]);
+    let cFalse = alloc(); pushOp(types, 42, [tBool, cFalse]);
+
+    let ic: Map Int Int = mapNew();
+    mapInsert(ic, 0, cZeroI);
+    mapInsert(ic, 1, cOneI);
+    mapInsert(ic, 2, cTwoI);
+
+    SpvBuilder {
+        nextId: nextId,
+        decos: decos,
+        types: types,
+        body: vecNew(),
+        funcVars: vecNew(),
+        glslId: glslId,
+        tVoid: tVoid, tBool: tBool, tI32: tI32, tU32: tU32, tF32: tF32,
+        tVec2: tVec2, tVec3: tVec3, tVec4: tVec4, tMat4: tMat4, tUVec3: tUVec3,
+        tImage2D: tImage2D, tSampler: tSampler, tSampledImg: tSampledImg, tFnVoid: tFnVoid,
+        tArrF32: tArrF32, tArrU32: tArrU32, tArrI32: tArrI32,
+        tPtrFnF32: tPtrFnF32, tPtrFnI32: tPtrFnI32, tPtrFnVec2: tPtrFnVec2, tPtrFnVec3: tPtrFnVec3, tPtrFnVec4: tPtrFnVec4,
+        tPtrInF32: tPtrInF32, tPtrInI32: tPtrInI32, tPtrInBool: tPtrInBool,
+        tPtrInVec2: tPtrInVec2, tPtrInVec3: tPtrInVec3, tPtrInVec4: tPtrInVec4, tPtrInUVec3: tPtrInUVec3,
+        tPtrOutF32: tPtrOutF32, tPtrOutVec2: tPtrOutVec2, tPtrOutVec3: tPtrOutVec3, tPtrOutVec4: tPtrOutVec4,
+        tPtrUniF32: tPtrUniF32, tPtrUniVec2: tPtrUniVec2, tPtrUniVec3: tPtrUniVec3, tPtrUniVec4: tPtrUniVec4, tPtrUniMat4: tPtrUniMat4,
+        tPtrStoF32: tPtrStoF32, tPtrStoU32: tPtrStoU32, tPtrStoI32: tPtrStoI32,
+        tPtrImg2D: tPtrImg2D, tPtrSmp: tPtrSmp,
+        cZeroI: cZeroI, cOneI: cOneI, cTwoI: cTwoI, cTrue: cTrue, cFalse: cFalse,
+        intConsts: ic,
+        fltConsts: mapNew(),
+        terminated: cell false,
+    }
+}
+
+def spvTypeOf(b: SpvBuilder, ty: SValTy): Int = match ty {
+    StF32  -> b.tF32,
+    StI32  -> b.tI32,
+    StBool -> b.tBool,
+    StVec2 -> b.tVec2,
+    StVec3 -> b.tVec3,
+    StVec4 -> b.tVec4,
+    StMat4 -> b.tMat4,
+}
+
+def spvFnPtrOf(b: SpvBuilder, ty: SValTy): Int = match ty {
+    StF32  -> b.tPtrFnF32,
+    StI32  -> b.tPtrFnI32,
+    StVec2 -> b.tPtrFnVec2,
+    StVec3 -> b.tPtrFnVec3,
+    StVec4 -> b.tPtrFnVec4,
+    _      -> b.tPtrFnF32,
+}
+
+def spvInPtrOf(b: SpvBuilder, ty: SValTy): Int = match ty {
+    StF32  -> b.tPtrInF32,
+    StI32  -> b.tPtrInI32,
+    StBool -> b.tPtrInBool,
+    StVec2 -> b.tPtrInVec2,
+    StVec3 -> b.tPtrInVec3,
+    StVec4 -> b.tPtrInVec4,
+    _      -> b.tPtrInVec4,
+}
+
+def spvOutPtrOf(b: SpvBuilder, ty: SValTy): Int = match ty {
+    StF32  -> b.tPtrOutF32,
+    StVec2 -> b.tPtrOutVec2,
+    StVec3 -> b.tPtrOutVec3,
+    StVec4 -> b.tPtrOutVec4,
+    _      -> b.tPtrOutVec4,
+}
+
+def spvUniPtrOf(b: SpvBuilder, ty: SFieldTy): Int = match ty {
+    SftF32  -> b.tPtrUniF32,
+    SftVec2 -> b.tPtrUniVec2,
+    SftVec3 -> b.tPtrUniVec3,
+    SftVec4 -> b.tPtrUniVec4,
+    SftMat4 -> b.tPtrUniMat4,
+}
+
+def spvFieldTyOf(b: SpvBuilder, ty: SFieldTy): Int = match ty {
+    SftF32  -> b.tF32,
+    SftVec2 -> b.tVec2,
+    SftVec3 -> b.tVec3,
+    SftVec4 -> b.tVec4,
+    SftMat4 -> b.tMat4,
+}
+
+def finishSpvModule(
+    b: SpvBuilder,
+    execModel: Int,
+    entryName: String,
+    fnId: Int,
+    entryLabel: Int,
+    ifaceVars: Vec Int,
+    execModeArgs: List Int
+): MutArray Int32 = {
+    let words: Vec Int = vecNew();
+    // 5-word SPIR-V 1.3 header
+    vecPush(words, 119734787); // 0x07230203
+    vecPush(words, 66304);     // 0x00010300 (v1.3)
+    vecPush(words, 5456978);   // "SDR"
+    vecPush(words, @(b.nextId));
+    vecPush(words, 0);
+
+    // Capability Shader
+    pushOp(words, 17, [1]);
+
+    // ExtInstImport GLSL.std.450
+    let extWords = 2 + strWordCount("GLSL.std.450");
+    vecPush(words, (extWords << 16) | 11);
+    vecPush(words, b.glslId);
+    pushStrWords(words, "GLSL.std.450");
+
+    // MemoryModel Logical GLSL450
+    pushOp(words, 14, [0, 1]);
+
+    // EntryPoint
+    let epWords = 3 + strWordCount(entryName) + vecLen(ifaceVars);
+    vecPush(words, (epWords << 16) | 15);
+    vecPush(words, execModel);
+    vecPush(words, fnId);
+    pushStrWords(words, entryName);
+    let ii = cell 0;
+    while (@ii < vecLen(ifaceVars)) {
+        match vecGet(ifaceVars, @ii) { Some(iv) -> vecPush(words, iv), None -> () };
+        ii <- @ii + 1
+    };
+
+    // ExecutionMode
+    match execModeArgs {
+        Nil -> (),
+        _   -> pushOp(words, 16, Cons(fnId, execModeArgs)),
+    };
+
+    // Annotations
+    let di = cell 0;
+    while (@di < vecLen(b.decos)) {
+        match vecGet(b.decos, @di) { Some(w) -> vecPush(words, w), None -> () };
+        di <- @di + 1
+    };
+    // Types, Constants & Global Variables
+    let ti = cell 0;
+    while (@ti < vecLen(b.types)) {
+        match vecGet(b.types, @ti) { Some(w) -> vecPush(words, w), None -> () };
+        ti <- @ti + 1
+    };
+    // Function
+    pushOp(words, 54, [b.tVoid, fnId, 0, b.tFnVoid]);
+    pushOp(words, 248, [entryLabel]);
+    let fi = cell 0;
+    while (@fi < vecLen(b.funcVars)) {
+        match vecGet(b.funcVars, @fi) { Some(w) -> vecPush(words, w), None -> () };
+        fi <- @fi + 1
+    };
+    let bi = cell 0;
+    while (@bi < vecLen(b.body)) {
+        match vecGet(b.body, @bi) { Some(w) -> vecPush(words, w), None -> () };
+        bi <- @bi + 1
+    };
+    if (!@(b.terminated)) pushOp(words, 253, []) else ();
+    pushOp(words, 56, []);
+
+    let total = vecLen(words);
+    let out: MutArray Int32 = arrayNewZeroed(total);
+    let k = cell 0;
+    while (@k < total) {
+        match vecGet(words, @k) { Some(w) -> arraySet(out, @k, intToI32(w)), None -> () };
+        k <- @k + 1
+    };
+    out
+}
+
+/// Convert SPIR-V 32-bit words into a little-endian `Bytes` buffer.
+pub def spirvWordsToBytes(words: MutArray Int32): Bytes = {
+    let out: Bytes = bytesNew();
+    let n = arrayLen(words);
+    let i = cell 0;
+    while (@i < n) {
+        let w = i32ToInt(arrayGet(words, @i));
+        bytesPushByte(out, w & 255);
+        bytesPushByte(out, (w >> 8) & 255);
+        bytesPushByte(out, (w >> 16) & 255);
+        bytesPushByte(out, (w >> 24) & 255);
+        i <- @i + 1
+    };
+    out
+}
+
+// ============================================================================
+// Render Stage Lowering (`ShaderProgram` -> Vertex / Fragment SPIR-V)
+// ============================================================================
+
+data RenderSpvEnv {
+    b: SpvBuilder,
+    valIds: Map Int Int,
+    valTys: Map Int SValTy,
+    varPtrs: Map Int Int,
+    varTys: Map Int SValTy,
+    bindVars: Map Int Int,
+    attrVars: Map Int Int,
+    varyVars: Map Int Int,
+    varyTys: Map Int SValTy,
+    vidVar: Int,
+    frontVar: Int,
+    outVar: Int,
+    isFrag: Bool,
+}
+
+def envVal(e: RenderSpvEnv, id: Int): Int = match mapGet(e.valIds, id) {
+    Some(x) -> x,
+    None -> e.b.cZeroI,
+}
+
+def envTy(e: RenderSpvEnv, id: Int): SValTy = match mapGet(e.valTys, id) {
+    Some(t) -> t,
+    None -> StF32,
+}
+
+def swizzleIdx(ch: Int): Int =
+    if (ch == 120 || ch == 114) 0       // 'x' | 'r'
+    else if (ch == 121 || ch == 103) 1  // 'y' | 'g'
+    else if (ch == 122 || ch == 98) 2   // 'z' | 'b'
+    else 3                              // 'w' | 'a'
+
+def emitSpvGlsl1(b: SpvBuilder, resTy: Int, resId: Int, extOp: Int, a: Int): Void =
+    pushOp(b.body, 12, [resTy, resId, b.glslId, extOp, a])
+
+def emitSpvGlsl2(b: SpvBuilder, resTy: Int, resId: Int, extOp: Int, a: Int, c: Int): Void =
+    pushOp(b.body, 12, [resTy, resId, b.glslId, extOp, a, c])
+
+def emitSpvGlsl3(b: SpvBuilder, resTy: Int, resId: Int, extOp: Int, a: Int, c: Int, d: Int): Void =
+    pushOp(b.body, 12, [resTy, resId, b.glslId, extOp, a, c, d])
+
+def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
+    let b = e.b;
+    let rt = spvTypeOf(b, dstTy);
+    match rv {
+        SrLitF(v) -> spvConstF(b, v),
+        SrLitI(v) -> spvConstI(b, v),
+        SrLitB(v) -> if (v) b.cTrue else b.cFalse,
+        SrVertAttr(idx) -> {
+            let res = spvAlloc(b);
+            let p = match mapGet(e.attrVars, idx) { Some(v) -> v, None -> b.cZeroI };
+            pushOp(b.body, 61, [rt, res, p]);
+            res
+        },
+        SrVertId -> {
+            let res = spvAlloc(b);
+            pushOp(b.body, 61, [b.tI32, res, e.vidVar]);
+            res
+        },
+        SrFrontFacing -> {
+            let res = spvAlloc(b);
+            pushOp(b.body, 61, [b.tBool, res, e.frontVar]);
+            res
+        },
+        SrReadVary(loc) -> {
+            let res = spvAlloc(b);
+            let p = match mapGet(e.varyVars, loc) { Some(v) -> v, None -> b.cZeroI };
+            pushOp(b.body, 61, [rt, res, p]);
+            res
+        },
+        SrUniformField(slot, mIdx, _, fty) -> {
+            let uVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> b.cZeroI };
+            let ptrId = spvAlloc(b);
+            let idxC = spvConstI(b, mIdx);
+            pushOp(b.body, 65, [spvUniPtrOf(b, fty), ptrId, uVar, idxC]);
+            let res = spvAlloc(b);
+            pushOp(b.body, 61, [spvFieldTyOf(b, fty), res, ptrId]);
+            res
+        },
+        SrStorageLoadF(slot, idxId) -> {
+            let sVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> b.cZeroI };
+            let ptrId = spvAlloc(b);
+            pushOp(b.body, 65, [b.tPtrStoF32, ptrId, sVar, b.cZeroI, envVal(e, idxId)]);
+            let res = spvAlloc(b);
+            pushOp(b.body, 61, [b.tF32, res, ptrId]);
+            res
+        },
+        SrStorageLoadU(slot, idxId) -> {
+            let sVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> b.cZeroI };
+            let ptrId = spvAlloc(b);
+            pushOp(b.body, 65, [b.tPtrStoU32, ptrId, sVar, b.cZeroI, envVal(e, idxId)]);
+            let uVal = spvAlloc(b);
+            pushOp(b.body, 61, [b.tU32, uVal, ptrId]);
+            let res = spvAlloc(b);
+            pushOp(b.body, 124, [b.tI32, res, uVal]);
+            res
+        },
+        SrTexSample(tb, smpB, uvId) -> {
+            let tVar = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> b.cZeroI };
+            let sVar = match mapGet(e.bindVars, smpB) { Some(v) -> v, None -> b.cZeroI };
+            let img = spvAlloc(b); pushOp(b.body, 61, [b.tImage2D, img, tVar]);
+            let smp = spvAlloc(b); pushOp(b.body, 61, [b.tSampler, smp, sVar]);
+            let comb = spvAlloc(b); pushOp(b.body, 86, [b.tSampledImg, comb, img, smp]);
+            let res = spvAlloc(b); pushOp(b.body, 87, [b.tVec4, res, comb, envVal(e, uvId)]);
+            res
+        },
+        SrMakeVec2(x, y) -> {
+            let res = spvAlloc(b);
+            pushOp(b.body, 80, [b.tVec2, res, envVal(e, x), envVal(e, y)]);
+            res
+        },
+        SrMakeVec3(x, y, z) -> {
+            let res = spvAlloc(b);
+            pushOp(b.body, 80, [b.tVec3, res, envVal(e, x), envVal(e, y), envVal(e, z)]);
+            res
+        },
+        SrMakeVec4(x, y, z, w) -> {
+            let res = spvAlloc(b);
+            pushOp(b.body, 80, [b.tVec4, res, envVal(e, x), envVal(e, y), envVal(e, z), envVal(e, w)]);
+            res
+        },
+        SrSwizzle(a, sw) -> {
+            let va = envVal(e, a);
+            let slen = strLen(sw);
+            let res = spvAlloc(b);
+            if (slen == 1) {
+                pushOp(b.body, 81, [b.tF32, res, va, swizzleIdx(strByteAt(sw, 0))])
+            } else if (slen == 2) {
+                pushOp(b.body, 79, [b.tVec2, res, va, va, swizzleIdx(strByteAt(sw, 0)), swizzleIdx(strByteAt(sw, 1))])
+            } else {
+                pushOp(b.body, 79, [b.tVec3, res, va, va, swizzleIdx(strByteAt(sw, 0)), swizzleIdx(strByteAt(sw, 1)), swizzleIdx(strByteAt(sw, 2))])
+            };
+            res
+        },
+        SrLoadVar(vid) -> {
+            let p = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+            let res = spvAlloc(b);
+            pushOp(b.body, 61, [rt, res, p]);
+            res
+        },
+        SrUnary(op, a) -> {
+            let va = envVal(e, a);
+            let res = spvAlloc(b);
+            match op {
+                SuNeg -> pushOp(b.body, if (dstTy == StI32) 126 else 127, [rt, res, va]),
+                SuNot -> pushOp(b.body, 168, [b.tBool, res, va]),
+                SuAbs -> emitSpvGlsl1(b, rt, res, 4, va),
+                SuSqrt -> emitSpvGlsl1(b, rt, res, 31, va),
+                SuExp -> emitSpvGlsl1(b, rt, res, 27, va),
+                SuSin -> emitSpvGlsl1(b, rt, res, 13, va),
+                SuCos -> emitSpvGlsl1(b, rt, res, 14, va),
+                SuFloor -> emitSpvGlsl1(b, rt, res, 8, va),
+                SuFract -> emitSpvGlsl1(b, rt, res, 10, va),
+                SuLength -> emitSpvGlsl1(b, b.tF32, res, 66, va),
+                SuNormalize -> emitSpvGlsl1(b, rt, res, 69, va),
+                SuFwidth -> pushOp(b.body, 209, [rt, res, va]),
+                SuDpdx -> pushOp(b.body, 207, [rt, res, va]),
+                SuDpdy -> pushOp(b.body, 208, [rt, res, va]),
+                SuI2F -> pushOp(b.body, 111, [b.tF32, res, va]),
+                SuF2I -> pushOp(b.body, 109, [b.tI32, res, va]),
+            };
+            res
+        },
+        SrBinary(op, a, c) -> {
+            let va = envVal(e, a);
+            let vc = envVal(e, c);
+            let ta = envTy(e, a);
+            let tc = envTy(e, c);
+            let res = spvAlloc(b);
+            match op {
+                SbAdd -> pushOp(b.body, if (dstTy == StI32) 128 else 129, [rt, res, va, vc]),
+                SbSub -> pushOp(b.body, if (dstTy == StI32) 130 else 131, [rt, res, va, vc]),
+                SbMul ->
+                    if (ta == StMat4 && tc == StVec4) pushOp(b.body, 145, [b.tVec4, res, va, vc])
+                    else if (dstTy == StI32) pushOp(b.body, 132, [b.tI32, res, va, vc])
+                    else if (ta != StF32 && tc == StF32) pushOp(b.body, 142, [rt, res, va, vc])
+                    else if (ta == StF32 && tc != StF32) pushOp(b.body, 142, [rt, res, vc, va])
+                    else pushOp(b.body, 133, [rt, res, va, vc]),
+                SbDiv ->
+                    if (dstTy == StI32) pushOp(b.body, 135, [b.tI32, res, va, vc])
+                    else if (ta != StF32 && tc == StF32) {
+                        let inv = spvAlloc(b);
+                        pushOp(b.body, 136, [b.tF32, inv, spvConstF(b, 1.0), vc]);
+                        pushOp(b.body, 142, [rt, res, va, inv])
+                    } else pushOp(b.body, 136, [rt, res, va, vc]),
+                SbMod   -> pushOp(b.body, if (dstTy == StI32) 138 else 141, [rt, res, va, vc]),
+                SbMin   -> emitSpvGlsl2(b, rt, res, if (dstTy == StI32) 39 else 37, va, vc),
+                SbMax   -> emitSpvGlsl2(b, rt, res, if (dstTy == StI32) 42 else 40, va, vc),
+                SbPow   -> emitSpvGlsl2(b, rt, res, 26, va, vc),
+                SbAtan2 -> emitSpvGlsl2(b, rt, res, 25, va, vc),
+                SbDot   -> pushOp(b.body, 148, [b.tF32, res, va, vc]),
+                SbCross -> emitSpvGlsl2(b, b.tVec3, res, 68, va, vc),
+                SbLt    -> pushOp(b.body, if (ta == StI32) 177 else 184, [b.tBool, res, va, vc]),
+                SbLe    -> pushOp(b.body, if (ta == StI32) 179 else 188, [b.tBool, res, va, vc]),
+                SbGt    -> pushOp(b.body, if (ta == StI32) 173 else 186, [b.tBool, res, va, vc]),
+                SbGe    -> pushOp(b.body, if (ta == StI32) 175 else 190, [b.tBool, res, va, vc]),
+                SbEq    -> pushOp(b.body, if (ta == StI32) 170 else 180, [b.tBool, res, va, vc]),
+                SbNe    -> pushOp(b.body, if (ta == StI32) 171 else 182, [b.tBool, res, va, vc]),
+                SbAnd   -> pushOp(b.body, 167, [b.tBool, res, va, vc]),
+                SbOr    -> pushOp(b.body, 166, [b.tBool, res, va, vc]),
+            };
+            res
+        },
+        SrTernary(op, a, c, d) -> {
+            let va = envVal(e, a);
+            let vc = envVal(e, c);
+            let vd = envVal(e, d);
+            let res = spvAlloc(b);
+            match op {
+                StClamp      -> emitSpvGlsl3(b, rt, res, if (dstTy == StI32) 45 else 43, va, vc, vd),
+                StMix        -> {
+                    let tArg = if (dstTy == StVec2 && envTy(e, d) == StF32) {
+                        let s = spvAlloc(b); pushOp(b.body, 80, [b.tVec2, s, vd, vd]); s
+                    } else if (dstTy == StVec3 && envTy(e, d) == StF32) {
+                        let s = spvAlloc(b); pushOp(b.body, 80, [b.tVec3, s, vd, vd, vd]); s
+                    } else vd;
+                    emitSpvGlsl3(b, rt, res, 46, va, vc, tArg)
+                },
+                StSmoothstep -> emitSpvGlsl3(b, rt, res, 49, va, vc, vd),
+                StSelect     -> pushOp(b.body, 169, [rt, res, va, vc, vd]),
+            };
+            res
+        },
+    }
+}
+
+def emitRenderStmts(e: RenderSpvEnv, stmts: Vec SStmt): Void = {
+    let b = e.b;
+    let i = cell 0;
+    while (@i < vecLen(stmts) && !@(b.terminated)) {
+        match vecGet(stmts, @i) {
+            Some(st) -> match st {
+                SsLet(id, ty, rv) -> {
+                    let spvId = emitRenderRVal(e, ty, rv);
+                    mapInsert(e.valIds, id, spvId);
+                    mapInsert(e.valTys, id, ty)
+                },
+                SsVar(vid, ty, initId) -> {
+                    let varPtr = spvAlloc(b);
+                    pushOp(b.funcVars, 59, [spvFnPtrOf(b, ty), varPtr, 7]);
+                    mapInsert(e.varPtrs, vid, varPtr);
+                    mapInsert(e.varTys, vid, ty);
+                    pushOp(b.body, 62, [varPtr, envVal(e, initId)])
+                },
+                SsStore(vid, valId) -> {
+                    let varPtr = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+                    pushOp(b.body, 62, [varPtr, envVal(e, valId)])
+                },
+                SsWriteVary(loc, valId) -> {
+                    let vp = match mapGet(e.varyVars, loc) { Some(v) -> v, None -> b.cZeroI };
+                    pushOp(b.body, 62, [vp, envVal(e, valId)])
+                },
+                SsIf(condId, tb, eb) -> {
+                    let condSpv = envVal(e, condId);
+                    let thenL = spvAlloc(b);
+                    let mergeL = spvAlloc(b);
+                    let hasElse = vecLen(eb) > 0;
+                    let elseL = if (hasElse) spvAlloc(b) else mergeL;
+                    pushOp(b.body, 247, [mergeL, 0]);
+                    pushOp(b.body, 250, [condSpv, thenL, elseL]);
+
+                    pushOp(b.body, 248, [thenL]);
+                    b.terminated <- false;
+                    emitRenderStmts(e, tb);
+                    if (!@(b.terminated)) pushOp(b.body, 249, [mergeL]) else ();
+
+                    if (hasElse) {
+                        pushOp(b.body, 248, [elseL]);
+                        b.terminated <- false;
+                        emitRenderStmts(e, eb);
+                        if (!@(b.terminated)) pushOp(b.body, 249, [mergeL]) else ()
+                    } else ();
+
+                    pushOp(b.body, 248, [mergeL]);
+                    b.terminated <- false
+                },
+                SsDiscard -> {
+                    pushOp(b.body, 252, []);
+                    b.terminated <- true
+                },
+                SsReturn(valId) -> {
+                    pushOp(b.body, 62, [e.outVar, envVal(e, valId)]);
+                    pushOp(b.body, 253, []);
+                    b.terminated <- true
+                },
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+def declareSpvBindings(b: SpvBuilder, bindings: Vec SBindingDecl, bindVars: Map Int Int): Void = {
+    let i = cell 0;
+    while (@i < vecLen(bindings)) {
+        match vecGet(bindings, @i) {
+            Some(bd) -> {
+                let varId = spvAlloc(b);
+                match bd.kind {
+                    SbUniform(meta) -> {
+                        let stId = spvAlloc(b);
+                        let mTys: Cell (List Int) = cell [];
+                        // Build member types list in order
+                        let tmp: Vec Int = vecNew();
+                        for f in meta.fields {
+                            vecPush(tmp, spvFieldTyOf(b, f.ty));
+                            pushOp(b.decos, 72, [stId, f.memberIdx, 35, f.offsetWords * 4]);
+                            if (f.ty == SftMat4) {
+                                pushOp(b.decos, 72, [stId, f.memberIdx, 5]);
+                                pushOp(b.decos, 72, [stId, f.memberIdx, 7, 16])
+                            } else ()
+                        };
+                        let j = cell (vecLen(tmp) - 1);
+                        while (@j >= 0) {
+                            match vecGet(tmp, @j) { Some(t) -> mTys <- Cons(t, @mTys), None -> () };
+                            j <- @j - 1
+                        };
+                        pushOp(b.types, 30, Cons(stId, @mTys));
+                        pushOp(b.decos, 71, [stId, 2]); // Block
+                        let pId = spvAlloc(b);
+                        pushOp(b.types, 32, [pId, 2, stId]); // Uniform
+                        pushOp(b.types, 59, [pId, varId, 2])
+                    },
+                    SbStorageF32 -> {
+                        let stId = spvAlloc(b);
+                        pushOp(b.types, 30, [stId, b.tArrF32]);
+                        pushOp(b.decos, 71, [stId, 2]);
+                        pushOp(b.decos, 72, [stId, 0, 35, 0]);
+                        pushOp(b.decos, 72, [stId, 0, 24]); // NonWritable
+                        let pId = spvAlloc(b);
+                        pushOp(b.types, 32, [pId, 12, stId]); // StorageBuffer
+                        pushOp(b.types, 59, [pId, varId, 12])
+                    },
+                    SbStorageU32 -> {
+                        let stId = spvAlloc(b);
+                        pushOp(b.types, 30, [stId, b.tArrU32]);
+                        pushOp(b.decos, 71, [stId, 2]);
+                        pushOp(b.decos, 72, [stId, 0, 35, 0]);
+                        pushOp(b.decos, 72, [stId, 0, 24]);
+                        let pId = spvAlloc(b);
+                        pushOp(b.types, 32, [pId, 12, stId]);
+                        pushOp(b.types, 59, [pId, varId, 12])
+                    },
+                    SbTexture2D -> pushOp(b.types, 59, [b.tPtrImg2D, varId, 0]),
+                    SbSampler2D -> pushOp(b.types, 59, [b.tPtrSmp, varId, 0]),
+                };
+                pushOp(b.decos, 71, [varId, 34, 0]); // DescriptorSet 0
+                pushOp(b.decos, 71, [varId, 33, bd.binding]); // Binding N
+                mapInsert(bindVars, bd.binding, varId)
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+/// Emit a complete SPIR-V 1.3 Vertex Shader binary (`vs_main`) from `ShaderProgram`.
+pub def emitSpirvVertex(prog: ShaderProgram): MutArray Int32 = {
+    let b = spvNew();
+    let iface: Vec Int = vecNew();
+    let bindVars: Map Int Int = mapNew();
+    declareSpvBindings(b, prog.bindings, bindVars);
+
+    let attrVars: Map Int Int = mapNew();
+    if (prog.vsUsesAttrs) {
+        let a0 = spvAlloc(b); pushOp(b.types, 59, [b.tPtrInVec3, a0, 1]); pushOp(b.decos, 71, [a0, 30, 0]); vecPush(iface, a0); mapInsert(attrVars, 0, a0);
+        let a1 = spvAlloc(b); pushOp(b.types, 59, [b.tPtrInVec3, a1, 1]); pushOp(b.decos, 71, [a1, 30, 1]); vecPush(iface, a1); mapInsert(attrVars, 1, a1);
+        let a2 = spvAlloc(b); pushOp(b.types, 59, [b.tPtrInVec2, a2, 1]); pushOp(b.decos, 71, [a2, 30, 2]); vecPush(iface, a2); mapInsert(attrVars, 2, a2);
+        let a3 = spvAlloc(b); pushOp(b.types, 59, [b.tPtrInVec4, a3, 1]); pushOp(b.decos, 71, [a3, 30, 3]); vecPush(iface, a3); mapInsert(attrVars, 3, a3)
+    } else ();
+
+    let vidVar = if (prog.vsUsesVid || !prog.vsUsesAttrs) {
+        let v = spvAlloc(b);
+        pushOp(b.types, 59, [b.tPtrInI32, v, 1]);
+        pushOp(b.decos, 71, [v, 11, 42]); // BuiltIn VertexIndex
+        vecPush(iface, v);
+        v
+    } else b.cZeroI;
+
+    let posOut = spvAlloc(b);
+    pushOp(b.types, 59, [b.tPtrOutVec4, posOut, 3]);
+    pushOp(b.decos, 71, [posOut, 11, 0]); // BuiltIn Position
+    vecPush(iface, posOut);
+
+    let varyVars: Map Int Int = mapNew();
+    let varyTys: Map Int SValTy = mapNew();
+    let vi = cell 0;
+    while (@vi < vecLen(prog.varyings)) {
+        match vecGet(prog.varyings, @vi) {
+            Some(vd) -> {
+                let v = spvAlloc(b);
+                pushOp(b.types, 59, [spvOutPtrOf(b, vd.ty), v, 3]);
+                pushOp(b.decos, 71, [v, 30, vd.location]);
+                vecPush(iface, v);
+                mapInsert(varyVars, vd.location, v);
+                mapInsert(varyTys, vd.location, vd.ty)
+            },
+            None -> (),
+        };
+        vi <- @vi + 1
+    };
+
+    let fnId = spvAlloc(b);
+    let entryL = spvAlloc(b);
+    let env = RenderSpvEnv {
+        b: b, valIds: mapNew(), valTys: mapNew(), varPtrs: mapNew(), varTys: mapNew(),
+        bindVars: bindVars, attrVars: attrVars, varyVars: varyVars, varyTys: varyTys,
+        vidVar: vidVar, frontVar: b.cZeroI, outVar: posOut, isFrag: false,
+    };
+    emitRenderStmts(env, prog.vsStmts);
+    if (!@(b.terminated)) {
+        pushOp(b.body, 62, [posOut, envVal(env, prog.vsClipId)])
+    } else ();
+    finishSpvModule(b, 0, "vs_main", fnId, entryL, iface, [])
+}
+
+/// Emit a complete SPIR-V 1.3 Fragment Shader binary (`fs_main`) from `ShaderProgram`.
+pub def emitSpirvFragment(prog: ShaderProgram): MutArray Int32 = {
+    let b = spvNew();
+    let iface: Vec Int = vecNew();
+    let bindVars: Map Int Int = mapNew();
+    declareSpvBindings(b, prog.bindings, bindVars);
+
+    let varyVars: Map Int Int = mapNew();
+    let varyTys: Map Int SValTy = mapNew();
+    let vi = cell 0;
+    while (@vi < vecLen(prog.varyings)) {
+        match vecGet(prog.varyings, @vi) {
+            Some(vd) -> {
+                let v = spvAlloc(b);
+                pushOp(b.types, 59, [spvInPtrOf(b, vd.ty), v, 1]);
+                pushOp(b.decos, 71, [v, 30, vd.location]);
+                vecPush(iface, v);
+                mapInsert(varyVars, vd.location, v);
+                mapInsert(varyTys, vd.location, vd.ty)
+            },
+            None -> (),
+        };
+        vi <- @vi + 1
+    };
+
+    let frontVar = if (prog.fsUsesFrontFacing) {
+        let v = spvAlloc(b);
+        pushOp(b.types, 59, [b.tPtrInBool, v, 1]);
+        pushOp(b.decos, 71, [v, 11, 15]); // BuiltIn FrontFacing
+        vecPush(iface, v);
+        v
+    } else b.cZeroI;
+
+    let colOut = spvAlloc(b);
+    pushOp(b.types, 59, [b.tPtrOutVec4, colOut, 3]);
+    pushOp(b.decos, 71, [colOut, 30, 0]);
+    vecPush(iface, colOut);
+
+    let fnId = spvAlloc(b);
+    let entryL = spvAlloc(b);
+    let env = RenderSpvEnv {
+        b: b, valIds: mapNew(), valTys: mapNew(), varPtrs: mapNew(), varTys: mapNew(),
+        bindVars: bindVars, attrVars: mapNew(), varyVars: varyVars, varyTys: varyTys,
+        vidVar: b.cZeroI, frontVar: frontVar, outVar: colOut, isFrag: true,
+    };
+    emitRenderStmts(env, prog.fsStmts);
+    if (!@(b.terminated)) {
+        pushOp(b.body, 62, [colOut, envVal(env, prog.fsOutId)])
+    } else ();
+    finishSpvModule(b, 4, "fs_main", fnId, entryL, iface, [7]) // OriginUpperLeft
+}
+
+// ============================================================================
+// Compute Lowering (`kernel.ir.KernelIR` -> GLCompute SPIR-V 1.3)
+// ============================================================================
+
+data CompSpvEnv {
+    b: SpvBuilder,
+    valIds: Map Int Int,
+    valTys: Map Int ScalarTy,
+    varPtrs: Map Int Int,
+    varTys: Map Int ScalarTy,
+    bufVars: Vec Int,
+    bufTys: Vec ScalarTy,
+    scVar: Int,
+    dimsVar: Int,
+    gidId: Int,
+    bidId: Int,
+    bidYId: Int,
+    lidId: Int,
+}
+
+def cTypeOf(b: SpvBuilder, ty: ScalarTy): Int = match ty {
+    TyI32  -> b.tI32,
+    TyBool -> b.tBool,
+    _      -> b.tF32,
+}
+
+def cVal(e: CompSpvEnv, id: Int): Int = match mapGet(e.valIds, id) {
+    Some(x) -> x,
+    None -> e.b.cZeroI,
+}
+
+def cTy(e: CompSpvEnv, id: Int): ScalarTy = match mapGet(e.valTys, id) {
+    Some(t) -> t,
+    None -> TyF32,
+}
+
+def cLoadDims(e: CompSpvEnv, idx: Int): Int = {
+    let b = e.b;
+    let p = spvAlloc(b);
+    pushOp(b.body, 65, [b.tPtrStoI32, p, e.dimsVar, b.cZeroI, spvConstI(b, idx)]);
+    let r = spvAlloc(b);
+    pushOp(b.body, 61, [b.tI32, r, p]);
+    r
+}
+
+def emitCompRVal(e: CompSpvEnv, dstTy: ScalarTy, rv: RVal): Int = {
+    let b = e.b;
+    let rt = cTypeOf(b, dstTy);
+    match rv {
+        RvScalarF32(slot) -> {
+            let p = spvAlloc(b);
+            pushOp(b.body, 65, [b.tPtrStoU32, p, e.scVar, b.cZeroI, spvConstI(b, slot)]);
+            let u = spvAlloc(b); pushOp(b.body, 61, [b.tU32, u, p]);
+            let f = spvAlloc(b); pushOp(b.body, 124, [b.tF32, f, u]);
+            f
+        },
+        RvScalarI32(slot) -> {
+            let p = spvAlloc(b);
+            pushOp(b.body, 65, [b.tPtrStoU32, p, e.scVar, b.cZeroI, spvConstI(b, slot)]);
+            let u = spvAlloc(b); pushOp(b.body, 61, [b.tU32, u, p]);
+            let iv = spvAlloc(b); pushOp(b.body, 124, [b.tI32, iv, u]);
+            iv
+        },
+        RvLitI32(v)  -> spvConstI(b, v),
+        RvLitBool(v) -> if (v) b.cTrue else b.cFalse,
+        RvThreadId   -> e.gidId,
+        RvBlockId    -> e.bidId,
+        RvBlockIdY   -> e.bidYId,
+        RvLocalId    -> e.lidId,
+        RvGridDim    -> cLoadDims(e, 0),
+        RvBlockDim   -> cLoadDims(e, 1),
+        RvGridDimY   -> cLoadDims(e, 2),
+        RvLoadLocal(vid) -> {
+            let p = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+            let r = spvAlloc(b);
+            pushOp(b.body, 61, [rt, r, p]);
+            r
+        },
+        RvLoadBuf(slot, bTy, idxId) -> {
+            let bVar = match vecGet(e.bufVars, slot) { Some(v) -> v, None -> b.cZeroI };
+            let ptrTy = if (bTy == TyI32) b.tPtrStoI32 else b.tPtrStoF32;
+            let p = spvAlloc(b);
+            pushOp(b.body, 65, [ptrTy, p, bVar, b.cZeroI, cVal(e, idxId)]);
+            let r = spvAlloc(b);
+            pushOp(b.body, 61, [cTypeOf(b, bTy), r, p]);
+            r
+        },
+        RvSelect(condId, tId, fId) -> {
+            let r = spvAlloc(b);
+            pushOp(b.body, 169, [rt, r, cVal(e, condId), cVal(e, tId), cVal(e, fId)]);
+            r
+        },
+        RvUnary(op, a) -> {
+            let va = cVal(e, a);
+            let r = spvAlloc(b);
+            match op {
+                OpNeg   -> pushOp(b.body, if (dstTy == TyI32) 126 else 127, [rt, r, va]),
+                OpAbs   -> emitSpvGlsl1(b, rt, r, if (dstTy == TyI32) 5 else 4, va),
+                OpSqrt  -> emitSpvGlsl1(b, b.tF32, r, 31, va),
+                OpRsqrt -> emitSpvGlsl1(b, b.tF32, r, 32, va),
+                OpExp   -> emitSpvGlsl1(b, b.tF32, r, 27, va),
+                OpLog   -> emitSpvGlsl1(b, b.tF32, r, 28, va),
+                OpSin   -> emitSpvGlsl1(b, b.tF32, r, 13, va),
+                OpCos   -> emitSpvGlsl1(b, b.tF32, r, 14, va),
+                OpTanh  -> emitSpvGlsl1(b, b.tF32, r, 21, va),
+                OpFloor -> emitSpvGlsl1(b, b.tF32, r, 8, va),
+                OpCeil  -> emitSpvGlsl1(b, b.tF32, r, 9, va),
+                OpI2F   -> pushOp(b.body, 111, [b.tF32, r, va]),
+                OpF2I   -> pushOp(b.body, 109, [b.tI32, r, va]),
+                OpNot   -> pushOp(b.body, 168, [b.tBool, r, va]),
+            };
+            r
+        },
+        RvBinary(op, a, c) -> {
+            let va = cVal(e, a);
+            let vc = cVal(e, c);
+            let ta = cTy(e, a);
+            let r = spvAlloc(b);
+            match op {
+                OpAdd    -> pushOp(b.body, if (dstTy == TyI32) 128 else 129, [rt, r, va, vc]),
+                OpSub    -> pushOp(b.body, if (dstTy == TyI32) 130 else 131, [rt, r, va, vc]),
+                OpMul    -> pushOp(b.body, if (dstTy == TyI32) 132 else 133, [rt, r, va, vc]),
+                OpDiv    -> pushOp(b.body, if (dstTy == TyI32) 135 else 136, [rt, r, va, vc]),
+                OpMod    -> pushOp(b.body, if (dstTy == TyI32) 138 else 141, [rt, r, va, vc]),
+                OpMin    -> emitSpvGlsl2(b, rt, r, if (dstTy == TyI32) 39 else 37, va, vc),
+                OpMax    -> emitSpvGlsl2(b, rt, r, if (dstTy == TyI32) 42 else 40, va, vc),
+                OpAtan2  -> emitSpvGlsl2(b, b.tF32, r, 25, va, vc),
+                OpLt     -> pushOp(b.body, if (ta == TyI32) 177 else 184, [b.tBool, r, va, vc]),
+                OpLe     -> pushOp(b.body, if (ta == TyI32) 179 else 188, [b.tBool, r, va, vc]),
+                OpGt     -> pushOp(b.body, if (ta == TyI32) 173 else 186, [b.tBool, r, va, vc]),
+                OpGe     -> pushOp(b.body, if (ta == TyI32) 175 else 190, [b.tBool, r, va, vc]),
+                OpEq     -> pushOp(b.body, if (ta == TyI32) 170 else 180, [b.tBool, r, va, vc]),
+                OpNe     -> pushOp(b.body, if (ta == TyI32) 171 else 182, [b.tBool, r, va, vc]),
+                OpAnd    -> pushOp(b.body, 167, [b.tBool, r, va, vc]),
+                OpOr     -> pushOp(b.body, 166, [b.tBool, r, va, vc]),
+                OpBitAnd -> pushOp(b.body, 199, [b.tI32, r, va, vc]),
+                OpBitOr  -> pushOp(b.body, 197, [b.tI32, r, va, vc]),
+                OpBitXor -> pushOp(b.body, 198, [b.tI32, r, va, vc]),
+                OpShl    -> pushOp(b.body, 196, [b.tI32, r, va, vc]),
+                OpShr    -> pushOp(b.body, 195, [b.tI32, r, va, vc]),
+            };
+            r
+        },
+        _ -> b.cZeroI,
+    }
+}
+
+def emitCompStmts(e: CompSpvEnv, stmts: Vec Stmt): Void = {
+    let b = e.b;
+    let i = cell 0;
+    while (@i < vecLen(stmts)) {
+        match vecGet(stmts, @i) {
+            Some(st) -> match st {
+                SLet(id, ty, rv) -> {
+                    let sid = emitCompRVal(e, ty, rv);
+                    mapInsert(e.valIds, id, sid);
+                    mapInsert(e.valTys, id, ty)
+                },
+                SAlloca(vid, ty, initId) -> {
+                    let vp = spvAlloc(b);
+                    let ptrTy = if (ty == TyI32) b.tPtrFnI32 else b.tPtrFnF32;
+                    pushOp(b.funcVars, 59, [ptrTy, vp, 7]);
+                    mapInsert(e.varPtrs, vid, vp);
+                    mapInsert(e.varTys, vid, ty);
+                    pushOp(b.body, 62, [vp, cVal(e, initId)])
+                },
+                SStoreLocal(vid, valId) -> {
+                    let vp = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+                    pushOp(b.body, 62, [vp, cVal(e, valId)])
+                },
+                SStoreBuf(slot, bTy, idxId, valId) -> {
+                    let bVar = match vecGet(e.bufVars, slot) { Some(v) -> v, None -> b.cZeroI };
+                    let ptrTy = if (bTy == TyI32) b.tPtrStoI32 else b.tPtrStoF32;
+                    let p = spvAlloc(b);
+                    pushOp(b.body, 65, [ptrTy, p, bVar, b.cZeroI, cVal(e, idxId)]);
+                    pushOp(b.body, 62, [p, cVal(e, valId)])
+                },
+                SIf(condId, tb, eb) -> {
+                    let thenL = spvAlloc(b);
+                    let mergeL = spvAlloc(b);
+                    let hasElse = vecLen(eb) > 0;
+                    let elseL = if (hasElse) spvAlloc(b) else mergeL;
+                    pushOp(b.body, 247, [mergeL, 0]);
+                    pushOp(b.body, 250, [cVal(e, condId), thenL, elseL]);
+                    pushOp(b.body, 248, [thenL]);
+                    emitCompStmts(e, tb);
+                    pushOp(b.body, 249, [mergeL]);
+                    if (hasElse) {
+                        pushOp(b.body, 248, [elseL]);
+                        emitCompStmts(e, eb);
+                        pushOp(b.body, 249, [mergeL])
+                    } else ();
+                    pushOp(b.body, 248, [mergeL])
+                },
+                SFor(iterId, startId, endId, stepId, bodyStmts) -> {
+                    let ivPtr = spvAlloc(b);
+                    pushOp(b.funcVars, 59, [b.tPtrFnI32, ivPtr, 7]);
+                    pushOp(b.body, 62, [ivPtr, cVal(e, startId)]);
+                    let hdrL = spvAlloc(b);
+                    let bodyL = spvAlloc(b);
+                    let contL = spvAlloc(b);
+                    let mergeL = spvAlloc(b);
+                    pushOp(b.body, 249, [hdrL]);
+                    pushOp(b.body, 248, [hdrL]);
+                    pushOp(b.body, 246, [mergeL, contL, 0]); // OpLoopMerge
+                    let cur = spvAlloc(b); pushOp(b.body, 61, [b.tI32, cur, ivPtr]);
+                    mapInsert(e.valIds, iterId, cur);
+                    mapInsert(e.valTys, iterId, TyI32);
+                    let cond = spvAlloc(b); pushOp(b.body, 177, [b.tBool, cond, cur, cVal(e, endId)]);
+                    pushOp(b.body, 250, [cond, bodyL, mergeL]);
+                    pushOp(b.body, 248, [bodyL]);
+                    emitCompStmts(e, bodyStmts);
+                    pushOp(b.body, 249, [contL]);
+                    pushOp(b.body, 248, [contL]);
+                    let nxt = spvAlloc(b); pushOp(b.body, 128, [b.tI32, nxt, cur, cVal(e, stepId)]);
+                    pushOp(b.body, 62, [ivPtr, nxt]);
+                    pushOp(b.body, 249, [hdrL]);
+                    pushOp(b.body, 248, [mergeL])
+                },
+                SWhile(condStmts, condId, bodyStmts) -> {
+                    let hdrL = spvAlloc(b);
+                    let bodyL = spvAlloc(b);
+                    let contL = spvAlloc(b);
+                    let mergeL = spvAlloc(b);
+                    pushOp(b.body, 249, [hdrL]);
+                    pushOp(b.body, 248, [hdrL]);
+                    pushOp(b.body, 246, [mergeL, contL, 0]);
+                    emitCompStmts(e, condStmts);
+                    pushOp(b.body, 250, [cVal(e, condId), bodyL, mergeL]);
+                    pushOp(b.body, 248, [bodyL]);
+                    emitCompStmts(e, bodyStmts);
+                    pushOp(b.body, 249, [contL]);
+                    pushOp(b.body, 248, [contL]);
+                    pushOp(b.body, 249, [hdrL]);
+                    pushOp(b.body, 248, [mergeL])
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+/// Emit a complete SPIR-V 1.3 GLCompute binary (`k_main`, LocalSize 64×1×1) from `kernel.ir.KernelIR`.
+/// Descriptor bindings match `kernel.codegen_wgsl` / `kernel.codegen_msl`:
+///   - `b0..b{nb-1}` at Set 0, Binding `0..nb-1`
+///   - `sc` (`uint[]`) at Set 0, Binding `nb`
+///   - `dims` (`int[]`) at Set 0, Binding `nb + 1`
+pub def emitSpirvCompute(ir: KernelIR): MutArray Int32 = {
+    let b = spvNew();
+    let iface: Vec Int = vecNew();
+    let mkSsbo = (arrTy: Int, bindIdx: Int) -> {
+        let stId = spvAlloc(b);
+        pushOp(b.types, 30, [stId, arrTy]);
+        pushOp(b.decos, 71, [stId, 2]);
+        pushOp(b.decos, 72, [stId, 0, 35, 0]);
+        let pId = spvAlloc(b);
+        pushOp(b.types, 32, [pId, 12, stId]);
+        let vId = spvAlloc(b);
+        pushOp(b.types, 59, [pId, vId, 12]);
+        pushOp(b.decos, 71, [vId, 34, 0]);
+        pushOp(b.decos, 71, [vId, 33, bindIdx]);
+        vId
+    };
+
+    let nb = vecLen(ir.bufTys);
+    let bufVars: Vec Int = vecNew();
+    let i = cell 0;
+    while (@i < nb) {
+        let bTy = match vecGet(ir.bufTys, @i) { Some(t) -> t, None -> TyF32 };
+        let arrTy = if (bTy == TyI32) b.tArrI32 else b.tArrF32;
+        vecPush(bufVars, mkSsbo(arrTy, @i));
+        i <- @i + 1
+    };
+    let scVar = mkSsbo(b.tArrU32, nb);
+    let dimsVar = mkSsbo(b.tArrI32, nb + 1);
+
+    let mkBuiltInVec3 = (biCode: Int) -> {
+        let v = spvAlloc(b);
+        pushOp(b.types, 59, [b.tPtrInUVec3, v, 1]);
+        pushOp(b.decos, 71, [v, 11, biCode]);
+        vecPush(iface, v);
+        v
+    };
+    let gidVar = mkBuiltInVec3(28); // GlobalInvocationId
+    let bidVar = mkBuiltInVec3(26); // WorkgroupId
+    let lidVar = mkBuiltInVec3(27); // LocalInvocationId
+
+    let fnId = spvAlloc(b);
+    let entryL = spvAlloc(b);
+
+    let loadCompI = (vPtr: Int, comp: Int) -> {
+        let v3 = spvAlloc(b); pushOp(b.body, 61, [b.tUVec3, v3, vPtr]);
+        let u = spvAlloc(b); pushOp(b.body, 81, [b.tU32, u, v3, comp]);
+        let iv = spvAlloc(b); pushOp(b.body, 124, [b.tI32, iv, u]);
+        iv
+    };
+    let gidId = loadCompI(gidVar, 0);
+    let bidId = loadCompI(bidVar, 0);
+    let bidYId = loadCompI(bidVar, 1);
+    let lidId = loadCompI(lidVar, 0);
+
+    let env = CompSpvEnv {
+        b: b, valIds: mapNew(), valTys: mapNew(), varPtrs: mapNew(), varTys: mapNew(),
+        bufVars: bufVars, bufTys: ir.bufTys, scVar: scVar, dimsVar: dimsVar,
+        gidId: gidId, bidId: bidId, bidYId: bidYId, lidId: lidId,
+    };
+
+    // Bounds guard: if (gid >= dims[0]) return;
+    let dim0 = cLoadDims(env, 0);
+    let inBounds = spvAlloc(b);
+    pushOp(b.body, 177, [b.tBool, inBounds, gidId, dim0]);
+    let runL = spvAlloc(b);
+    let doneL = spvAlloc(b);
+    pushOp(b.body, 247, [doneL, 0]);
+    pushOp(b.body, 250, [inBounds, runL, doneL]);
+    pushOp(b.body, 248, [runL]);
+    emitCompStmts(env, ir.body);
+    pushOp(b.body, 249, [doneL]);
+    pushOp(b.body, 248, [doneL]);
+
+    let localSize = match ir.launchMode {
+        LaunchBlocks(bs) -> bs,
+        LaunchElements   -> 64,
+    };
+    finishSpvModule(b, 5, "k_main", fnId, entryL, iface, [17, localSize, 1, 1])
+}

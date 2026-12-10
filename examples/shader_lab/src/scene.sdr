@@ -1,0 +1,396 @@
+// Platform-Agnostic Compute Torus & Shader Lab (`scene`).
+//
+// 100% pure Sidra, ZERO hand-written WGSL or MSL strings:
+//   - Both render shaders (`knotShader`, `floorShader`) are written in typed `three.shader_ir`
+//     and lower identically to WGSL (WebGPU), MSL (Apple Metal), and SPIR-V (Vulkan).
+//   - Compute wave deformation uses typed `three.compute.Kernel WaveArgs` lowering to WGSL / MSL / SPIR-V.
+//   - Shared unchanged across Web (`main.sdr`), macOS (`main_macos.sdr`), iOS, and Vulkan!
+
+use std.option.{Option, Some, None}
+use std.math.{sin, cos}
+use kernel.edsl.{f32, threadId, kSin, kCos}
+use kernel.linalg.{normalize3 as kNormVec3}
+use kernel.webgpu.WgBuf
+use three.math.{Vec3, Vec4, Mat4, vec3, vec4, vec4From3, mat4Identity, cross3, normalize3, clampF, pi}
+use three.camera.{
+    OrbitState, orbitStateNew, orbitSetAspect, orbitDrag, orbitZoom,
+    orbitStep, cameraPosition, cameraViewProjMatrix
+}
+use three.geometry.{meshParametric, meshPlane}
+use three.gpu.{
+    RenderPipelineId, BindGroupId, GpuHost, GpuMesh, Uniform,
+    WgslStruct, Std140Pack, gpuUniform, gpuWriteUniform, uniformBufId,
+    BindUniform, gpuBindSpecs,
+    RenderPipelineDesc, renderPipelineIr, BlendAlpha, CullBack, CullNone,
+    gpuUploadMesh, gpuCreateRenderPipeline, gpuCreateBufferF32, gpuBufferAsWgBuf, bufStorage,
+    gpuFrame, gpuRenderPass, gpuDraw
+}
+use three.shader_ir.{
+    ShaderStruct, ShaderProgram, compileShader,
+    SF, S2, S3, S4,
+    sUniform, sFieldM4, sField4, sStdVertIn, sVary1, sVary2, sVary3,
+    sWriteVary1, sWriteVary2, sWriteVary3, sReadVary1, sReadVary2, sReadVary3,
+    sF, s2, s3, sVec2, sVec4From3, sVec4From3F, x2, y2, x3, z3, xz3, x4, w4, xyz4,
+    sAbs, sAbs2, sFract, sFract2, sFloor3, sFwidth, sFwidth2, sMin, sMax, sMax2, sPowF,
+    sClampF, sMix, sMix3, sSmoothstepF, sDot3, sLen2, sNorm3, sF2I, sEqII, sLtF,
+    sVar3, sGet3, sSet3, sIf, sIfElse, sDiscard
+}
+use three.compute.{
+    Kernel, compileKernel, dispatchKernel, kParamF, setParamF,
+    useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal,
+    kVertUv, kVertTangent, kSetVertTangentW
+}
+use three.app.AppCallbacks
+
+pub data LabUniforms : ShaderStruct, WgslStruct, Std140Pack {
+    vp: Mat4,
+    eyeTime: Vec4,
+    params: Vec4,
+}
+
+data WaveArgs {
+    time: Float,
+    amp: Float,
+}
+
+// ============================================================================
+// Procedural Fluted (3,2) Torus Knot
+// ============================================================================
+
+def knotCenter(t: Float): Vec3 = {
+    let r = 0.86 + 0.34 * cos(3.0 * t);
+    vec3(r * cos(2.0 * t), 0.38 * sin(3.0 * t), r * sin(2.0 * t))
+}
+
+def evalFlutedKnot(u: Float, v: Float): Vec3 = {
+    let tau = 2.0 * pi();
+    let t = u * tau;
+    let phi = v * tau;
+    let eps = 0.002;
+    let p0 = knotCenter(t);
+    let tang = normalize3(knotCenter(t + eps) - knotCenter(t - eps));
+    let upRef = normalize3(vec3(-p0.x, 0.35, -p0.z));
+    let nrm = normalize3(cross3(tang, upRef));
+    let bin = normalize3(cross3(tang, nrm));
+    let twist = phi + 3.0 * t;
+    let rad = 0.235 + 0.028 * cos(5.0 * twist);
+    p0 + (rad * cos(twist)) * nrm + (rad * sin(twist)) * bin
+}
+
+// ============================================================================
+// Typed Zero-Copy Multi-Backend Compute Kernel (`three.compute`)
+// ============================================================================
+
+def buildWaveComputeKernel(vertCount: Int, liveBuf: WgBuf, restBuf: WgBuf): Kernel WaveArgs =
+    compileKernel("shader_lab_wave", vertCount, () -> {
+        let live = useMeshVerts(liveBuf, 0);
+        let rest = useMeshVerts(restBuf, 0);
+        let (pTime, time) = kParamF(0.0);
+        let (pAmp,  amp)  = kParamF(1.0);
+
+        let tid = threadId();
+        let p = kVertPos(rest, tid);
+        let n = kVertNormal(rest, tid);
+        let t = kVertTangent(rest, tid);
+        let (u, v) = kVertUv(rest, tid);
+
+        let tau = f32(6.2831853);
+        let w1 = kSin(u * tau * f32(6.0) - time * f32(2.3)) * kCos(v * tau * f32(3.0) + time * f32(1.4));
+        let w2 = kSin(u * tau * f32(12.0) + v * tau * f32(2.0) - time * f32(3.6));
+        let disp = amp * (f32(0.044) * w1 + f32(0.018) * w2);
+        let slopeU = amp * f32(0.28) * kCos(u * tau * f32(6.0) - time * f32(2.3));
+
+        kSetVertPos(live, tid, p + n * disp);
+        kSetVertNormal(live, tid, kNormVec3(n - t * slopeU));
+        kSetVertTangentW(live, tid, w1 * amp);
+
+        (k, args: WaveArgs) -> {
+            setParamF(k, pTime, args.time);
+            setParamF(k, pAmp, args.amp)
+        }
+    })
+
+// ============================================================================
+// Pure-Sidra Multi-Backend Render Shaders (`three.shader_ir` -> WGSL / MSL / SPIR-V)
+// ============================================================================
+
+def gridLine(coord: S2, width: Float): SF = {
+    let g = sAbs2(sFract2(coord - s2(0.5, 0.5)) - s2(0.5, 0.5)) / sMax2(sFwidth2(coord), s2(1.0e-4, 1.0e-4));
+    let l = sMin(x2(g), y2(g));
+    1.0 - sClampF(l / width, 0.0, 1.0)
+}
+
+def buildKnotShader(uSample: LabUniforms): ShaderProgram =
+    compileShader("shader_lab_knot", () -> {
+        let u     = sUniform(0, "u", uSample);
+        let vPos  = sVary3("wPos");
+        let vNrm  = sVary3("wNrm");
+        let vUv   = sVary2("uv");
+        let vWave = sVary1("wave");
+        (
+            () -> {
+                let inp = sStdVertIn();
+                sWriteVary3(vPos, inp.pos);
+                sWriteVary3(vNrm, inp.nrm);
+                sWriteVary2(vUv, inp.uv);
+                sWriteVary1(vWave, w4(inp.tan));
+                sFieldM4(u, "vp") * sVec4From3F(inp.pos, 1.0)
+            },
+            () -> {
+                let wPos = sReadVary3(vPos);
+                let n = sNorm3(sReadVary3(vNrm));
+                let v = sNorm3(xyz4(sField4(u, "eyeTime")) - wPos);
+                let l1 = sNorm3(s3(0.55, 0.78, 0.62));
+                let l2 = sNorm3(s3(-0.72, -0.25, -0.58));
+                let ndl1 = sMax(sDot3(n, l1), sF(0.0));
+                let ndl2 = sMax(sDot3(n, l2), sF(0.0));
+                let ndv = sClampF(sDot3(n, v), 0.0, 1.0);
+                let rim = sPowF(1.0 - ndv, 2.6);
+                let mode = sF2I(x4(sField4(u, "params")) + 0.5);
+                let w = sReadVary1(vWave);
+                let uv = sReadVary2(vUv);
+                let minorG = gridLine(sVec2(x2(uv) * 72.0, y2(uv) * 16.0), 1.15);
+                let majorG = gridLine(sVec2(x2(uv) * 18.0, y2(uv) * 4.0), 1.45);
+                let col = sVar3(s3(0.0, 0.0, 0.0));
+
+                sIfElse(sEqII(mode, 0), () -> {
+                    let base = s3(0.062, 0.078, 0.098) * (0.65 + 0.55 * ndl1) + s3(0.03, 0.045, 0.06) * ndl2;
+                    let cyan = s3(0.36, 0.76, 0.86);
+                    let verm = s3(0.89, 0.36, 0.26);
+                    let crest = sSmoothstepF(0.35, 0.92, w);
+                    let lineCol = sMix3(cyan, verm, crest * 0.85);
+                    let gMix = sClampF(minorG * 0.36 + majorG * 0.92, 0.0, 1.0);
+                    let c0 = sMix3(base, lineCol, gMix);
+                    sSet3(col, c0 + sMix3(cyan, verm, sF(0.45)) * (sSmoothstepF(0.52, 0.88, rim) * 0.72))
+                }, () -> {
+                    sIfElse(sEqII(mode, 1), () -> {
+                        let ivory = s3(0.86, 0.84, 0.79);
+                        let slate = s3(0.18, 0.21, 0.25);
+                        let verm  = s3(0.88, 0.34, 0.24);
+                        let lit = sMix3(slate, ivory, 0.20 + 0.78 * ndl1) + s3(0.08, 0.11, 0.14) * ndl2;
+                        let band = sSmoothstepF(0.45, 0.90, sAbs(w));
+                        let c1 = sMix3(lit, verm * (0.45 + 0.65 * ndl1), band * 0.62);
+                        sSet3(col, sMix3(c1, s3(0.08, 0.10, 0.12), majorG * 0.28))
+                    }, () -> {
+                        sIfElse(sEqII(mode, 2), () -> {
+                            let h = sNorm3(l1 + v);
+                            let spec = sPowF(sMax(sDot3(n, h), sF(0.0)), 42.0);
+                            let iso = 1.0 - sSmoothstepF(0.0, 0.14, sAbs(sFract(w * 2.5) - 0.5));
+                            let core = s3(0.055, 0.068, 0.084) + s3(0.06, 0.09, 0.12) * ndl1;
+                            let c2 = core + s3(0.94, 0.92, 0.88) * (rim * 0.95 + spec * 0.55);
+                            sSet3(col, sMix3(c2, s3(0.89, 0.36, 0.26), iso * 0.55))
+                        }, () -> {
+                            let nCol = n * 0.5 + s3(0.5, 0.5, 0.5);
+                            let qCol = sFloor3(nCol * 6.0) / 6.0;
+                            sSet3(col, sMix3(qCol, s3(0.06, 0.07, 0.09), majorG * 0.45 + minorG * 0.16))
+                        })
+                    })
+                });
+                sVec4From3F(sGet3(col), 1.0)
+            }
+        )
+    })
+
+def buildFloorShader(uSample: LabUniforms): ShaderProgram =
+    compileShader("shader_lab_floor", () -> {
+        let u    = sUniform(0, "u", uSample);
+        let vPos = sVary3("wPos");
+        (
+            () -> {
+                let inp = sStdVertIn();
+                sWriteVary3(vPos, inp.pos);
+                sFieldM4(u, "vp") * sVec4From3F(inp.pos, 1.0)
+            },
+            () -> {
+                let wp = sReadVary3(vPos);
+                let p = xz3(wp) * 2.5;
+                let line = gridLine(p, 1.1);
+                let axisX = 1.0 - sClampF(sAbs(z3(wp)) / sMax(sFwidth(z3(wp)) * 1.4, sF(1.0e-4)), 0.0, 1.0);
+                let axisZ = 1.0 - sClampF(sAbs(x3(wp)) / sMax(sFwidth(x3(wp)) * 1.4, sF(1.0e-4)), 0.0, 1.0);
+                let r = sLen2(xz3(wp));
+                let mask = 1.0 - sSmoothstepF(2.0, 3.6, r);
+                let bg = s3(0.055, 0.067, 0.082);
+                let c0 = sMix3(bg, s3(0.18, 0.23, 0.28), line * mask);
+                let c1 = sMix3(c0, s3(0.89, 0.36, 0.26), axisX * mask * 0.65);
+                let c2 = sMix3(c1, s3(0.36, 0.76, 0.86), axisZ * mask * 0.65);
+                let alpha = sClampF((line + axisX + axisZ) * mask, 0.0, 1.0);
+                sIf(sLtF(alpha, 0.01), () -> sDiscard());
+                sVec4From3(c2, alpha)
+            }
+        )
+    })
+
+// ============================================================================
+// Platform-Agnostic App State & Callbacks
+// ============================================================================
+
+data LabState {
+    cam: Cell OrbitState,
+    uniforms: Uniform LabUniforms,
+    knotMesh: GpuMesh,
+    floorMesh: GpuMesh,
+    knotPipe: RenderPipelineId,
+    floorPipe: RenderPipelineId,
+    knotBg: BindGroupId,
+    floorBg: BindGroupId,
+    waveKernel: Kernel WaveArgs,
+    time: Cell Float,
+    mode: Cell Int,
+    computeOn: Cell Bool,
+    dragging: Cell Bool,
+    lastX: Cell Float,
+    lastY: Cell Float,
+}
+
+def gLab: Cell (Option LabState) = cell None
+
+def pushState(host: GpuHost, st: LabState): Void = {
+    let m = @(st.mode);
+    let ms = if (m == 0) "0" else if (m == 1) "1" else if (m == 2) "2" else "3";
+    let c = if (@(st.computeOn)) "true" else "false";
+    host.setUiState("{\"mode\":" + ms + ",\"compute\":" + c + "}")
+}
+
+def labCamDist(aspect: Float): Float = {
+    let a = clampF(aspect, 0.75, 1.65);
+    if (a < 1.25) 3.85 + (1.25 - a) * 1.45 else 3.85 - (a - 1.25) * 0.65
+}
+
+def initLab(host: GpuHost, w: Float, h: Float): Void = {
+    let knotData = meshParametric(192, 40, true, evalFlutedKnot);
+    let floorData = meshPlane(8.0, 8.0, 1, 1);
+    let fi = cell 0;
+    while (@fi < floorData.vertexCount) {
+        arraySet(floorData.verts, @fi * 12 + 1, floatToF32(-0.96));
+        fi <- @fi + 1
+    };
+
+    let knotMesh = gpuUploadMesh(host, knotData, true);
+    let floorMesh = gpuUploadMesh(host, floorData, false);
+    let restBuf = gpuCreateBufferF32(host, knotData.verts, bufStorage());
+    let wgLive = gpuBufferAsWgBuf(knotMesh.vertexBuf, knotData.vertexCount * 12);
+    let wgRest = gpuBufferAsWgBuf(restBuf, knotData.vertexCount * 12);
+    let waveKernel = buildWaveComputeKernel(knotData.vertexCount, wgLive, wgRest);
+
+    let initU = LabUniforms {
+        vp: mat4Identity(),
+        eyeTime: vec4(0.0, 0.0, 3.0, 0.0),
+        params: vec4(0.0, 1.0, 0.0, 0.0),
+    };
+    let uniforms = gpuUniform(host, initU);
+    let specs = [BindUniform(0, "u", "LabUniforms", uniformBufId(uniforms))];
+    let knotPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineIr("knot", buildKnotShader(initU)),
+        cull: CullBack,
+    });
+    let floorPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineIr("floor", buildFloorShader(initU)),
+        blend: BlendAlpha,
+        cull: CullNone,
+        depthWrite: false,
+    });
+    let knotBg = gpuBindSpecs(host, knotPipe, 0, specs);
+    let floorBg = gpuBindSpecs(host, floorPipe, 0, specs);
+
+    let aspect = if (h > 1.0) w / h else 1.0;
+    let cam = orbitStateNew(vec3(0.0, -0.06, 0.0), 0.58, 0.34, labCamDist(aspect), aspect);
+
+    let st = LabState {
+        cam: cell cam,
+        uniforms: uniforms,
+        knotMesh: knotMesh,
+        floorMesh: floorMesh,
+        knotPipe: knotPipe,
+        floorPipe: floorPipe,
+        knotBg: knotBg,
+        floorBg: floorBg,
+        waveKernel: waveKernel,
+        time: cell 0.0,
+        mode: cell 0,
+        computeOn: cell true,
+        dragging: cell false,
+        lastX: cell 0.0,
+        lastY: cell 0.0,
+    };
+    gLab <- Some(st);
+    pushState(host, st)
+}
+
+def stepLab(host: GpuHost, dt: Float): Void = match @gLab {
+    None -> (),
+    Some(st) -> {
+        let clampedDt = clampF(dt, 0.001, 0.033);
+        let tNow = @(st.time) + clampedDt;
+        st.time <- tNow;
+        let c0 = if (!@(st.dragging)) orbitDrag(@(st.cam), clampedDt * 22.0, 0.0) else @(st.cam);
+        let camNow = orbitStep(c0, clampedDt);
+        st.cam <- camNow;
+
+        let amp = if (@(st.computeOn)) 1.0 else 0.0;
+        gpuWriteUniform(host, st.uniforms, LabUniforms {
+            vp: cameraViewProjMatrix(camNow),
+            eyeTime: vec4From3(cameraPosition(camNow), tNow),
+            params: vec4(intToFloat(@(st.mode)), amp, 0.0, 0.0),
+        });
+
+        gpuFrame(host, () -> {
+            dispatchKernel(host, st.waveKernel, WaveArgs { time: tNow, amp: amp });
+            gpuRenderPass(host, 0.055, 0.067, 0.082, 1.0, () -> {
+                gpuDraw(host, st.knotPipe, st.knotBg, st.knotMesh);
+                gpuDraw(host, st.floorPipe, st.floorBg, st.floorMesh)
+            })
+        })
+    },
+}
+
+def handleLabAction(host: GpuHost, act: String): Void = match @gLab {
+    None -> (),
+    Some(st) -> {
+        if (act == "mode0") st.mode <- 0
+        else if (act == "mode1") st.mode <- 1
+        else if (act == "mode2") st.mode <- 2
+        else if (act == "mode3") st.mode <- 3
+        else if (act == "compute") st.computeOn <- !@(st.computeOn);
+        pushState(host, st)
+    },
+}
+
+/// Platform-agnostic `AppCallbacks` shared unchanged by WebGPU, macOS Metal, iOS Metal, and Vulkan.
+pub def labAppCallbacks(host: GpuHost): AppCallbacks = AppCallbacks {
+    onInit: (h0, width, height) -> initLab(h0, width, height),
+    onResize: (width, height) -> match @gLab {
+        Some(st) -> st.cam <- orbitSetAspect(@(st.cam), width, height),
+        None -> (),
+    },
+    onStep: (h0, dt) -> stepLab(h0, dt),
+    onPointerDown: (x, y, _btn) -> match @gLab {
+        Some(st) -> { st.dragging <- true; st.lastX <- x; st.lastY <- y },
+        None -> (),
+    },
+    onPointerMove: (x, y, btns) -> match @gLab {
+        Some(st) -> if (@(st.dragging) && btns != 0) {
+            let dx = x - @(st.lastX);
+            let dy = y - @(st.lastY);
+            st.lastX <- x;
+            st.lastY <- y;
+            st.cam <- orbitDrag(@(st.cam), dx, dy)
+        },
+        None -> (),
+    },
+    onPointerUp: (_x, _y, _btn) -> match @gLab {
+        Some(st) -> st.dragging <- false,
+        None -> (),
+    },
+    onWheel: (dy) -> match @gLab {
+        Some(st) -> st.cam <- orbitZoom(@(st.cam), dy),
+        None -> (),
+    },
+    onKeyDown: (k) -> {
+        if (k == "1") handleLabAction(host, "mode0")
+        else if (k == "2") handleLabAction(host, "mode1")
+        else if (k == "3") handleLabAction(host, "mode2")
+        else if (k == "4") handleLabAction(host, "mode3")
+        else if (k == " ") handleLabAction(host, "compute")
+    },
+    onAction: (act) -> handleLabAction(host, act),
+}

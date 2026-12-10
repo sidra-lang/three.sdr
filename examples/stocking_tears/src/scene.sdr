@@ -25,7 +25,7 @@ use three.geometry.{
 }
 use three.gpu.{
     RenderPipelineId, BindGroupId, GpuHost, GpuMesh, Uniform,
-    RenderPipelineDesc, renderPipelineDefaults, gpuUniform, gpuWriteUniform, uniformBufId,
+    RenderPipelineDesc, renderPipelineIr, gpuUniform, gpuWriteUniform, uniformBufId,
     BindUniform, BindStorageRead, BindTexture2D, BindSampler2D, gpuBindSpecs,
     FilterLinear, WrapRepeat, SamplerDesc,
     BlendAlpha, CullNone, CullBack, CullFront,
@@ -36,13 +36,7 @@ use three.gpu.{
 use three.texture.gpuUploadTexImage
 use three.compute.{PosePolarCollider, posePolarColliderCreate, posePolarColliderBakeAll}
 use three.xpbd.GridTopo
-use three.host.webGpuHost
-use three.app.{
-    AppCallbacks, mountApp,
-    dispatchInit, dispatchResize, dispatchStep,
-    dispatchPointerDown, dispatchPointerMove, dispatchPointerUp,
-    dispatchWheel, dispatchKeyDown, dispatchAction
-}
+use three.app.AppCallbacks
 use scene_config.{
     FrameUniforms, sceneCenterZ, bodyPolarSpec, bgStudioColor, bgClayColor
 }
@@ -58,7 +52,7 @@ use stocking.{
     StockingSim, StockingPullParams, tearW, tearH,
     stockingSimCreate, stockingSeedTears, stockingStepPoseMorph, stockingStepCloth
 }
-use shaders.{skinWgsl, stockingWgsl, skirtWgsl, floorWgsl, waistCapWgsl, gizmoWgsl}
+use shaders.{skinShader, stockingShader, skirtShader, floorShader, waistCapShader, gizmoShader}
 
 // ============================================================================
 // Orthogonal Domain ADTs (Zero Magic Strings/Ints, Exhaustive Pattern Matching)
@@ -511,7 +505,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         BindSampler2D(5, "texSampler", texSampler),
         BindStorageRead(6, "clothContacts", "array<u32>", contacts),
     ];
-    let skinPipe = gpuCreateRenderPipeline(host, renderPipelineDefaults("skin_surface", skinWgsl(initFrame, skinSpecs)));
+    let skinPipe = gpuCreateRenderPipeline(host, renderPipelineIr("skin_surface", skinShader(initFrame)));
     let skinBg   = gpuBindSpecs(host, skinPipe, 0, skinSpecs);
 
     let stockSpecs = [
@@ -523,7 +517,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         BindSampler2D(5, "texSampler", texSampler),
     ];
     let stockBase = RenderPipelineDesc {
-        ..renderPipelineDefaults("stocking_sheer", stockingWgsl(initFrame, stockSpecs)),
+        ..renderPipelineIr("stocking_sheer", stockingShader(initFrame)),
         blend: BlendAlpha,
         depthWrite: false,
     };
@@ -538,26 +532,26 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         BindSampler2D(2, "texSampler", texSampler),
     ];
     let skirtPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineDefaults("skirt_tartan", skirtWgsl(initFrame, skirtSpecs)),
+        ..renderPipelineIr("skirt_tartan", skirtShader(initFrame)),
         cull: CullNone,
     });
     let skirtBg = gpuBindSpecs(host, skirtPipe, 0, skirtSpecs);
 
     let uOnlySpecs = [BindUniform(0, "u", "FrameUniforms", uBuf)];
     let floorPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineDefaults("studio_floor", floorWgsl(initFrame, uOnlySpecs)),
+        ..renderPipelineIr("studio_floor", floorShader(initFrame)),
         cull: CullNone,
     });
     let floorBg = gpuBindSpecs(host, floorPipe, 0, uOnlySpecs);
 
     let waistCapPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineDefaults("waist_cap", waistCapWgsl(initFrame, uOnlySpecs)),
+        ..renderPipelineIr("waist_cap", waistCapShader(initFrame)),
         cull: CullNone,
     });
     let waistCapBg = gpuBindSpecs(host, waistCapPipe, 0, uOnlySpecs);
 
     let gizmoPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineDefaults("pull_gizmo_ring", gizmoWgsl(initFrame, uOnlySpecs)),
+        ..renderPipelineIr("pull_gizmo_ring", gizmoShader(initFrame)),
         blend: BlendAlpha,
         cull: CullNone,
         depthWrite: false,
@@ -947,40 +941,25 @@ def onKeyDown(host: GpuHost, key: String): Void = {
 }
 
 // ============================================================================
-// WasmGC Exported Entry Points
+// Platform-Agnostic App Callbacks (Shared by WebGPU, macOS/iOS Metal & Vulkan)
 // ============================================================================
 
-pub def three_init(w: Float32, h: Float32): Void = {
-    let host = webGpuHost();
-    mountApp(host, AppCallbacks {
-        onInit: (h0, width, height) -> initDemo(h0, width, height),
-        onResize: (width, height) -> match @gState {
-            Some(st) -> {
-                st.viewW <- width;
-                st.viewH <- height;
-                st.cam <- orbitSetAspect(@(st.cam), width, height);
-                applyViewPreset(st, @(st.viewPreset))
-            },
-            None -> (),
+pub def stockingAppCallbacks(host: GpuHost): AppCallbacks = AppCallbacks {
+    onInit: (h0, width, height) -> initDemo(h0, width, height),
+    onResize: (width, height) -> match @gState {
+        Some(st) -> {
+            st.viewW <- width;
+            st.viewH <- height;
+            st.cam <- orbitSetAspect(@(st.cam), width, height);
+            applyViewPreset(st, @(st.viewPreset))
         },
-        onStep: (h0, dt) -> stepDemo(h0, dt),
-        onPointerDown: (x, y, btn) -> onPointerDown(x, y, btn),
-        onPointerMove: (x, y, btns) -> onPointerMove(x, y, btns),
-        onPointerUp: (x, y, btn) -> onPointerUp(x, y, btn),
-        onWheel: (dy) -> match @gState { Some(st) -> { st.cam <- orbitZoom(@(st.cam), dy); clampDemoCamera(st) }, None -> () },
-        onKeyDown: (k) -> onKeyDown(host, k),
-        onAction: (act) -> handleAction(host, act),
-    });
-    dispatchInit(w, h)
+        None -> (),
+    },
+    onStep: (h0, dt) -> stepDemo(h0, dt),
+    onPointerDown: (x, y, btn) -> onPointerDown(x, y, btn),
+    onPointerMove: (x, y, btns) -> onPointerMove(x, y, btns),
+    onPointerUp: (x, y, btn) -> onPointerUp(x, y, btn),
+    onWheel: (dy) -> match @gState { Some(st) -> { st.cam <- orbitZoom(@(st.cam), dy); clampDemoCamera(st) }, None -> () },
+    onKeyDown: (k) -> onKeyDown(host, k),
+    onAction: (act) -> handleAction(host, act),
 }
-
-pub def three_resize(w: Float32, h: Float32): Void = dispatchResize(w, h)
-pub def three_step(dt: Float32): Void = dispatchStep(dt)
-pub def three_pointer_down(pid: Int32, x: Float32, y: Float32, btn: Int32): Void = dispatchPointerDown(pid, x, y, btn)
-pub def three_pointer_move(pid: Int32, x: Float32, y: Float32, btns: Int32): Void = dispatchPointerMove(pid, x, y, btns)
-pub def three_pointer_up(pid: Int32, x: Float32, y: Float32, btn: Int32): Void = dispatchPointerUp(pid, x, y, btn)
-pub def three_wheel(dy: Float32): Void = dispatchWheel(dy)
-pub def three_key_down(key: String): Void = dispatchKeyDown(key)
-pub def three_action(act: String): Void = dispatchAction(act)
-
-pub def main(): Void = ()
