@@ -25,7 +25,7 @@ use three.gpu.{
 use three.compute.{
     Kernel, compileKernel, compileKernelUnit, dispatchKernel,
     kParamF, kParamI, kParamBool, kParamVec3, setParamF, setParamI, setParamBool, setParamVec3,
-    useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kVertUv,
+    useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kVertUv, kVertTangentW,
     useVec3Buf, kReadVec3, kWriteVec3,
     kSmoothstep, kClampStep, kWrapInt, kAzimuthU, kSampleRingPair0, kSamplePolarField
 }
@@ -81,7 +81,7 @@ pub data StockingSim {
     velSeamKernel: Kernel VelStepArgs,
     normalKernel: Kernel Void,
     tearSnapKernel: Kernel StockingSnapArgs,
-    tearConvexKernel: Kernel Void,
+    tearConvexKernel: Kernel StockingSnapArgs,
 }
 
 // ============================================================================
@@ -294,9 +294,10 @@ def buildStockingPredictKernel(
         let topAnchor  = kSmoothstep(f32(0.64), f32(0.68), rp.y);
         let baseW = (f32(1.0) - underSkirt) * (f32(1.0) - toeAnchor) * (f32(1.0) - topAnchor) * hasNorm;
 
-        // Fingertip pinch holds a smooth ~1.7 cm thumb-and-index contact cap (covers ~10-14 mesh
-        // vertices for a C2-smooth rounded fingertip instead of a 3-triangle polyhedral pyramid).
-        let sameLeg = selectF((rp.x * legSign) >~ f32(0.0), f32(1.0), f32(0.0));
+        // Fingertip pinch holds a smooth ~1.7 cm thumb-and-index contact cap strictly on the grabbed leg
+        // (uses immutable neutral leg sign in `tan.w`, invariant across crossed poses and cross-midline drags!).
+        let vertLegSign = kVertTangentW(rest, tid);
+        let sameLeg = selectF((vertLegSign * legSign) >~ f32(0.0), f32(1.0), f32(0.0));
         let dGrab = rp - grab;
         let dGrab2 = kDot3(dGrab, dGrab);
         let pinchW = active * sameLeg * baseW * kExp(-(dGrab2 / f32(0.017 * 0.017)));
@@ -315,10 +316,10 @@ def buildStockingPredictKernel(
             // Real linearized pre-stressed taut nylon membrane physics:
             //   - High-tension 2D CST Neo-Hookean FEM (`mu = 24000, lambda = 42000`) provides snappy,
             //     taut elastic tension and fast ~0.12 s snap-back recoil (NOT soggy wet-tissue damping!)
-            //   - Background hoop pre-tension exerts inward normal clamping pressure `a_hoop = -p_hoop * rn`
-            //     that locks untouched regions via static skin friction and keeps lifted peaks razor-taut.
+            //   - Inward hoop clamping pressure acts strictly on lifted fabric (`peelW == 0` at rest ->
+            //     the untouched leg stays 100% bit-for-bit motionless even around open tears!).
             let peelW = kSmoothstep(f32(0.0001), f32(0.0015), curLift);
-            let hoopClampA = rn * (f32(-14.0) - f32(55.0) * peelW);
+            let hoopClampA = rn * (f32(-58.0) * peelW);
 
             // Crisp elastic 50D nylon damping + clean bare-skin impact catch (snappy recoil, zero bounce!)
             let cIso = f32(10.0) + active * f32(4.0) + inSkinContact * f32(34.0);
@@ -610,12 +611,15 @@ def buildTearSnapKernel(srcBuf: WgBuf, dstBuf: WgBuf): Kernel StockingSnapArgs =
     })
 }
 
-def buildTearConvexKernel(srcBuf: WgBuf, dstBuf: WgBuf): Kernel Void = {
+def buildTearConvexKernel(srcBuf: WgBuf, dstBuf: WgBuf): Kernel StockingSnapArgs = {
     let tw = tearW();
     let th = tearH();
-    compileKernelUnit("stocking_tear_convex", 2 * tw * th, () -> {
+    compileKernel("stocking_tear_convex", 2 * tw * th, () -> {
         let hSrc = useWgBufF(srcBuf);
         let hDst = useWgBufF(dstBuf);
+        let (pU, grabU)     = kParamF(0.59);
+        let (pV, grabV)     = kParamF(0.46);
+        let (pLeg, pullLeg) = kParamF(1.0);
 
         let tid = threadId();
         let perLeg = i32(tw * th);
@@ -628,20 +632,32 @@ def buildTearConvexKernel(srcBuf: WgBuf, dstBuf: WgBuf): Kernel Void = {
         let curH = hSrc @ (baseIdx + i32(0));
         let curR = hSrc @ (baseIdx + i32(1));
 
-        // Exact 4-axis opposite-chord convex hull closure (Supporting Hyperplane Theorem):
-        // ZERO drift on any convex opening; instantaneously eliminates every inward peninsula or notch!
-        let xm1  = kWrapInt(tx - i32(1), tw);
-        let xp1  = kWrapInt(tx + i32(1), tw);
-        let ym1  = selectI(ty >~ i32(0), ty - i32(1), i32(0));
-        let yp1  = selectI(ty <~ i32(th - 1), ty + i32(1), i32(th - 1));
-        let xm6  = kWrapInt(tx - i32(6), tw);
-        let xp6  = kWrapInt(tx + i32(6), tw);
-        let ym6  = selectI(ty >~ i32(6), ty - i32(6), i32(0));
-        let yp6  = selectI(ty <~ i32(th - 7), ty + i32(6), i32(th - 1));
-        let xm12 = kWrapInt(tx - i32(12), tw);
-        let xp12 = kWrapInt(tx + i32(12), tw);
-        let ym12 = selectI(ty >~ i32(12), ty - i32(12), i32(0));
-        let yp12 = selectI(ty <~ i32(th - 13), ty + i32(12), i32(th - 1));
+        let u = (i2f(tx) + f32(0.5)) / f32(intToFloat(tw));
+        let v = (i2f(ty) + f32(0.5)) / f32(intToFloat(th));
+        let du0 = u - grabU;
+        let du1 = selectF(du0 >~ f32(0.5), du0 - f32(1.0), du0);
+        let du  = selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1);
+        let dv  = v - grabV;
+
+        // Strictly isolated to the active leg AND the local snap/cut neighborhood:
+        // guarantees bit-for-bit invariance on the opposite leg and any distant tears!
+        let sameLeg = kAbs(i2f(leg) - pullLeg) <~ f32(0.5);
+        let inLocal = selectF(kAbs(du) <~ f32(0.11), selectF(kAbs(dv) <~ f32(0.15), f32(1.0), f32(0.0)), f32(0.0));
+        let activeZone = selectF(sameLeg, inLocal, f32(0.0));
+
+        // Exact 4-axis opposite-chord convex hull closure (scales 1, 4, 8 texels) inside activeZone only
+        let xm1 = kWrapInt(tx - i32(1), tw);
+        let xp1 = kWrapInt(tx + i32(1), tw);
+        let ym1 = selectI(ty >~ i32(0), ty - i32(1), i32(0));
+        let yp1 = selectI(ty <~ i32(th - 1), ty + i32(1), i32(th - 1));
+        let xm4 = kWrapInt(tx - i32(4), tw);
+        let xp4 = kWrapInt(tx + i32(4), tw);
+        let ym4 = selectI(ty >~ i32(4), ty - i32(4), i32(0));
+        let yp4 = selectI(ty <~ i32(th - 5), ty + i32(4), i32(th - 1));
+        let xm8 = kWrapInt(tx - i32(8), tw);
+        let xp8 = kWrapInt(tx + i32(8), tw);
+        let ym8 = selectI(ty >~ i32(8), ty - i32(8), i32(0));
+        let yp8 = selectI(ty <~ i32(th - 9), ty + i32(8), i32(th - 1));
 
         let hL1  = hSrc @ ((legOff + ty  * i32(tw) + xm1) * i32(2));
         let hR1  = hSrc @ ((legOff + ty  * i32(tw) + xp1) * i32(2));
@@ -653,29 +669,34 @@ def buildTearConvexKernel(srcBuf: WgBuf, dstBuf: WgBuf): Kernel Void = {
         let hLD1 = hSrc @ ((legOff + yp1 * i32(tw) + xm1) * i32(2));
         let c1 = kMaxF(kMaxF(kMinF(hL1, hR1), kMinF(hU1, hD1)), kMaxF(kMinF(hLU1, hRD1), kMinF(hRU1, hLD1)));
 
-        let hL6  = hSrc @ ((legOff + ty  * i32(tw) + xm6) * i32(2));
-        let hR6  = hSrc @ ((legOff + ty  * i32(tw) + xp6) * i32(2));
-        let hU6  = hSrc @ ((legOff + ym6 * i32(tw) + tx)  * i32(2));
-        let hD6  = hSrc @ ((legOff + yp6 * i32(tw) + tx)  * i32(2));
-        let hLU6 = hSrc @ ((legOff + ym6 * i32(tw) + xm6) * i32(2));
-        let hRD6 = hSrc @ ((legOff + yp6 * i32(tw) + xp6) * i32(2));
-        let hRU6 = hSrc @ ((legOff + ym6 * i32(tw) + xp6) * i32(2));
-        let hLD6 = hSrc @ ((legOff + yp6 * i32(tw) + xm6) * i32(2));
-        let c6 = kMaxF(kMaxF(kMinF(hL6, hR6), kMinF(hU6, hD6)), kMaxF(kMinF(hLU6, hRD6), kMinF(hRU6, hLD6)));
+        let hL4  = hSrc @ ((legOff + ty  * i32(tw) + xm4) * i32(2));
+        let hR4  = hSrc @ ((legOff + ty  * i32(tw) + xp4) * i32(2));
+        let hU4  = hSrc @ ((legOff + ym4 * i32(tw) + tx)  * i32(2));
+        let hD4  = hSrc @ ((legOff + yp4 * i32(tw) + tx)  * i32(2));
+        let hLU4 = hSrc @ ((legOff + ym4 * i32(tw) + xm4) * i32(2));
+        let hRD4 = hSrc @ ((legOff + yp4 * i32(tw) + xp4) * i32(2));
+        let hRU4 = hSrc @ ((legOff + ym4 * i32(tw) + xp4) * i32(2));
+        let hLD4 = hSrc @ ((legOff + yp4 * i32(tw) + xm4) * i32(2));
+        let c4 = kMaxF(kMaxF(kMinF(hL4, hR4), kMinF(hU4, hD4)), kMaxF(kMinF(hLU4, hRD4), kMinF(hRU4, hLD4)));
 
-        let hL12  = hSrc @ ((legOff + ty   * i32(tw) + xm12) * i32(2));
-        let hR12  = hSrc @ ((legOff + ty   * i32(tw) + xp12) * i32(2));
-        let hU12  = hSrc @ ((legOff + ym12 * i32(tw) + tx)   * i32(2));
-        let hD12  = hSrc @ ((legOff + yp12 * i32(tw) + tx)   * i32(2));
-        let hLU12 = hSrc @ ((legOff + ym12 * i32(tw) + xm12) * i32(2));
-        let hRD12 = hSrc @ ((legOff + yp12 * i32(tw) + xp12) * i32(2));
-        let hRU12 = hSrc @ ((legOff + ym12 * i32(tw) + xp12) * i32(2));
-        let hLD12 = hSrc @ ((legOff + yp12 * i32(tw) + xm12) * i32(2));
-        let c12 = kMaxF(kMaxF(kMinF(hL12, hR12), kMinF(hU12, hD12)), kMaxF(kMinF(hLU12, hRD12), kMinF(hRU12, hLD12)));
+        let hL8  = hSrc @ ((legOff + ty  * i32(tw) + xm8) * i32(2));
+        let hR8  = hSrc @ ((legOff + ty  * i32(tw) + xp8) * i32(2));
+        let hU8  = hSrc @ ((legOff + ym8 * i32(tw) + tx)  * i32(2));
+        let hD8  = hSrc @ ((legOff + yp8 * i32(tw) + tx)  * i32(2));
+        let hLU8 = hSrc @ ((legOff + ym8 * i32(tw) + xm8) * i32(2));
+        let hRD8 = hSrc @ ((legOff + yp8 * i32(tw) + xp8) * i32(2));
+        let hRU8 = hSrc @ ((legOff + ym8 * i32(tw) + xp8) * i32(2));
+        let hLD8 = hSrc @ ((legOff + yp8 * i32(tw) + xm8) * i32(2));
+        let c8 = kMaxF(kMaxF(kMinF(hL8, hR8), kMinF(hU8, hD8)), kMaxF(kMinF(hLU8, hRD8), kMinF(hRU8, hLD8)));
 
-        let convexH = kMaxF(curH, kMaxF(c1, kMaxF(c6, c12)));
+        let convexH = kMaxF(curH, kMaxF(c1, kMaxF(c4, c8)) * activeZone);
         kWrite(hDst, baseIdx + i32(0), kClampF(convexH, f32(0.0), f32(1.0)));
-        kWrite(hDst, baseIdx + i32(1), curR)
+        kWrite(hDst, baseIdx + i32(1), curR);
+        (k, a: StockingSnapArgs) -> {
+            setParamF(k, pU, a.grabUv.x);
+            setParamF(k, pV, a.grabUv.y);
+            setParamF(k, pLeg, intToFloat(a.grabLeg))
+        }
     })
 }
 
@@ -761,8 +782,7 @@ pub def stockingSimCreate(
                 let (u2, v2) = kVertUv(restV, i2);
                 let uC = (u0 + u1 + u2) * f32(0.33333334);
                 let vC = kClampF((v0 + v1 + v2) * f32(0.33333334), f32(0.0), f32(0.999));
-                let cx = (kVertPos(restV, i0).x + kVertPos(restV, i1).x + kVertPos(restV, i2).x);
-                let legIdx = selectI(cx >~ f32(0.0), i32(1), i32(0));
+                let legIdx = selectI(kVertTangentW(restV, i0) >~ f32(0.0), i32(1), i32(0));
                 let tx = kWrapInt(f2i(uC * f32(intToFloat(tw))), tw);
                 let ty = selectI(f2i(vC * f32(intToFloat(th))) <~ i32(th - 1), f2i(vC * f32(intToFloat(th))), i32(th - 1));
                 let holeVal = hTear @ ((legIdx * i32(tw * th) + ty * i32(tw) + tx) * i32(2));
@@ -783,7 +803,7 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool): Void =
 
 pub def stockingSnapTear(host: GpuHost, sim: StockingSim, args: StockingSnapArgs): Void = {
     dispatchKernel(host, sim.tearSnapKernel, args);
-    dispatchKernel(host, sim.tearConvexKernel, ())
+    dispatchKernel(host, sim.tearConvexKernel, args)
 }
 
 pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, poseTo: Int, alpha: Float): Void =
