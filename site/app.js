@@ -53,6 +53,7 @@ wireCopy("copy-qs", () => {
   return [
     "git clone https://github.com/sidra-lang/three.sdr.git && cd three.sdr",
     "MACOSX_DEPLOYMENT_TARGET=14.0 sidra check",
+    "MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify",
     "MACOSX_DEPLOYMENT_TARGET=14.0 sidra test",
     "make serve-site",
   ].join("\n");
