@@ -11,6 +11,7 @@
 //     (`fractureBuildSplitNeighbors`) strictly respect topological cuts -> pulling one lip never moves the other!
 //   - `runBuf` stores ONLY semi-sheer vertical hairline ladders (抽丝) shooting from real crack tips.
 
+use std.math.{sin, cos}
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
 use kernel.edsl.{
@@ -20,7 +21,7 @@ use kernel.edsl.{
 }
 use kernel.linalg.{vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
-use three.math.{Vec2, Vec3, vec2, vec3, len3, len3Sq, normalize3}
+use three.math.{Vec2, Vec3, vec2, vec3, dot3, cross3, len3, len3Sq, normalize3}
 use three.geometry.{
     MeshData, MeshTriColoring, FractureMesh, meshColorTriangles,
     fractureMeshCreate, fractureReset, fractureSplitCutPath,
@@ -67,8 +68,12 @@ data RunStampArgs {
     leg: Int,
     u: Float,
     v: Float,
-    runUp: Float,
-    runDown: Float,
+    dirU: Float,
+    dirV: Float,
+    runPos: Float,
+    runNeg: Float,
+    halfW: Float,
+    strength: Float,
     clearAll: Bool,
 }
 
@@ -114,7 +119,8 @@ pub data StockingSim {
 }
 
 // ============================================================================
-// Kernel 0: Hairline Vertical Ladder (抽丝) Stamping (Optical Runs ONLY, Never Cuts Holes!)
+// Kernel 0: Oriented Ladder & Cross-Course Snag (竖抽丝 + 横/斜勾丝) Stamping
+// (Optical Runs & Snags ONLY, Never Cuts Holes!)
 // ============================================================================
 
 def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
@@ -125,8 +131,12 @@ def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let (pLeg, tLeg)     = kParamF(1.0);
         let (pU, uC)         = kParamF(0.5);
         let (pV, vC)         = kParamF(0.5);
-        let (pUp, runUp)     = kParamF(0.12);
-        let (pDn, runDown)   = kParamF(0.14);
+        let (pDU, dirU)      = kParamF(0.0);
+        let (pDV, dirV)      = kParamF(1.0);
+        let (pPos, runPos)   = kParamF(0.12);
+        let (pNeg, runNeg)   = kParamF(0.14);
+        let (pHW, halfW)     = kParamF(0.0014);
+        let (pStr, strength) = kParamF(0.85);
         let (pClr, clearAll) = kParamBool(false);
 
         let tid = threadId();
@@ -142,26 +152,35 @@ def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let v = (i2f(ty) + f32(0.5)) / f32(intToFloat(th));
         let du0 = u - uC;
         let du1 = selectF(du0 >~ f32(0.5), du0 - f32(1.0), du0);
-        let du  = selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1);
+        let du  = (selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1)) * f32(0.54);
         let dv  = v - vC;
 
-        let upT = kClampF(f32(1.0) - (-dv / kMaxF(runUp, f32(0.005))), f32(0.0), f32(1.0));
-        let dnT = kClampF(f32(1.0) - (dv / kMaxF(runDown, f32(0.005))), f32(0.0), f32(1.0));
-        let envV = selectF(dv <~ f32(0.0),
-            selectF(dv >~ (runUp * f32(-1.0)), upT * kSqrt(upT + f32(0.01)), f32(0.0)),
-            selectF(dv <~ runDown, dnT * kSqrt(dnT + f32(0.01)), f32(0.0)));
-        let w0 = f32(0.0014) + f32(0.0020) * envV;
-        let rx = du / w0;
-        let track = kExp(-(rx * rx) * (rx * rx)) * (f32(0.22) + f32(0.78) * envV)
-            * selectF(envV >~ f32(0.01), f32(0.88), f32(0.0)) * legOk * (f32(1.0) - clearAll);
+        // Metric-scaled projection along unit direction (dirU, dirV): supports vertical ladders,
+        // horizontal cross-course snags, and diagonal pulled threads uniformly!
+        let along = du * dirU + dv * dirV;
+        let perp  = kAbs(-du * dirV + dv * dirU);
+
+        let posT = kClampF(f32(1.0) - (along / kMaxF(runPos, f32(0.005))), f32(0.0), f32(1.0));
+        let negT = kClampF(f32(1.0) - (-along / kMaxF(runNeg, f32(0.005))), f32(0.0), f32(1.0));
+        let env = selectF(along >~ f32(0.0),
+            selectF(along <~ runPos, posT * kSqrt(posT + f32(0.01)), f32(0.0)),
+            selectF(along >~ (runNeg * f32(-1.0)), negT * kSqrt(negT + f32(0.01)), f32(0.0)));
+        let w0 = halfW * (f32(0.75) + f32(1.15) * env);
+        let rx = perp / kMaxF(w0, f32(0.0005));
+        let track = kExp(-(rx * rx) * (rx * rx)) * (f32(0.20) + f32(0.80) * env)
+            * selectF(env >~ f32(0.01), strength, f32(0.0)) * legOk * (f32(1.0) - clearAll);
         kWrite(hRun, tid, kClampF(kMaxF(curR, track), f32(0.0), f32(1.0)));
 
         (k, a: RunStampArgs) -> {
             setParamF(k, pLeg, intToFloat(a.leg));
             setParamF(k, pU, a.u);
             setParamF(k, pV, a.v);
-            setParamF(k, pUp, a.runUp);
-            setParamF(k, pDn, a.runDown);
+            setParamF(k, pDU, a.dirU);
+            setParamF(k, pDV, a.dirV);
+            setParamF(k, pPos, a.runPos);
+            setParamF(k, pNeg, a.runNeg);
+            setParamF(k, pHW, a.halfW);
+            setParamF(k, pStr, a.strength);
             setParamBool(k, pClr, a.clearAll)
         }
     })
@@ -340,23 +359,26 @@ def buildStockingPredictKernel(
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            // Inward hoop clamping acts strictly on lifted fabric (`peelW == 0` at rest -> zero drift!),
-            // while Cauchy free-edge hoop traction `bForce` acts strictly on skin-resting split lips
-            // (`1 - peelW` -> zero in mid-air so lifted lips obey pure 3D Neo-Hookean tension without chatter).
+            // Real 2D Neo-Hookean membrane tension (`mu = 24000`) naturally supplies Laplace radial snap-back;
+            // only a gentle smooth normal bias acts well off skin (`2..20 mm`) so there is ZERO force cliff
+            // or collider chatter at the peel-off ring (`0..2 mm`)!
             let peelW = kSmoothstep(f32(0.0001), f32(0.0015), curLift);
-            let hoopClampA = rn * (f32(-58.0) * peelW);
+            let airBiasW = kSmoothstep(f32(0.002), f32(0.020), curLift);
+            let hoopClampA = rn * (f32(-8.0) * airBiasW);
             let bForceSafe = kClampStep(bForce, f32(42.0));
             let totalA = hoopClampA + bForceSafe * (f32(1.0) - peelW);
 
-            // Critically-damped active hold (`active * 42 + pinchW * 90`): kills all 25-180 Hz FEM
-            // ringing on the lifted cone while fingers hold/drag, then drops immediately to `14.0`
-            // on release for crisp ~33 ms elastic snap-back onto skin!
-            let cIso = f32(14.0) + active * f32(42.0) + pinchW * f32(90.0) + inSkinContact * f32(34.0);
+            // Critically overdamped active hold (`active * 82 + pinchW * 120`): suppresses 100% of dynamic
+            // wave ringing & cone-base flutter on both 60Hz desktop and 120Hz iOS ProMotion, then drops
+            // immediately back to `14.0` on release for crisp ~35 ms elastic snap-back onto skin!
+            let cIso = f32(14.0) + active * f32(82.0) + pinchW * f32(120.0) + inSkinContact * f32(38.0);
             let nv = (v + totalA * h) * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.010));
 
             let goal = rp + delta;
-            let gripStep = kClampStep((goal - pFree) * (pinchW * f32(0.30)), f32(0.008));
+            // Strictly dt-invariant compliant fingertip tracking (identical feel at 60Hz & 120Hz ProMotion!)
+            let gripAlpha = f32(1.0) - kExp(f32(-115.0) * h);
+            let gripStep = kClampStep((goal - pFree) * (pinchW * gripAlpha), f32(0.008));
             kSetVertPos(live, tid, pFree + gripStep)
         });
 
@@ -423,8 +445,8 @@ def buildStockingCollideKernel(
             let isRim = kSmoothstep(f32(0.75), f32(0.95), hRim @ tid);
             let dispDiff = ((qL - rL) + (qR - rR) + (qU - rU) + (qD - rD)) * f32(0.25) - (pRaw - rp);
             let cuffArc  = (qU + qD) * f32(0.5) - pRaw;
-            let bendGain = f32(0.022) + inSkin * f32(0.060);
-            let bendCorr = kClampStep(dispDiff * (w * (f32(1.0) - isRim) * bendGain), f32(0.0018))
+            let bendGain = f32(0.012) + inSkin * f32(0.065);
+            let bendCorr = kClampStep(dispDiff * (w * (f32(1.0) - isRim) * bendGain), f32(0.0016))
                          + kClampStep(cuffArc * (w * isRim * inSkin * f32(0.14)), f32(0.0020));
             let p0 = pRaw + bendCorr;
 
@@ -441,9 +463,10 @@ def buildStockingCollideKernel(
             let rScale = f32(1.0) + clampHit * ((skirtMaxR / kMaxF(curR, f32(0.005))) - f32(1.0));
             let pSkirt = kVec3(p0.x * rScale, p0.y, czF + (p0.z - czF) * rScale);
 
-            // Unilateral leg obstacle via local osculating quadric + pure Coulomb skin friction
+            // Unilateral leg obstacle via local osculating quadric + silky nylon-on-skin Coulomb friction
+            // (low `muS = 0.16, muK = 0.12` eliminates stick-slip chatter & sharp skin-pinning creases!)
             let pCol  = kCollideLocalQuadric(pSkirt, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
-            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.42, 0.24);
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.16, 0.12);
             let pSafe = kCollideLocalQuadric(pFric, rp, rn, rL, rR, rU, rD, 0.20, 0.75, f32(0.0));
             kSetVertPos(live, tid, pSafe)
         })
@@ -541,7 +564,7 @@ def packTearForces(sim: StockingSim): Void = {
 def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), cloneLive: Bool): Void = {
     let fm = sim.fm;
     // 1. Recompute Cauchy free-edge hoop traction (3800 hoop / 350 vert) + smooth rim cuff + exact crack tips
-    let tips = fractureComputeBoundary(fm, 3800.0, 350.0, sim.rimCpu, sim.boundaryForceCpu);
+    let tips = fractureComputeBoundary(fm, 3200.0, 1450.0, sim.rimCpu, sim.boundaryForceCpu);
     sim.crackTips <- tips;
     packTearForces(sim);
 
@@ -597,16 +620,32 @@ def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), c
     }
 }
 
-def stampTipRun(host: GpuHost, sim: StockingSim, vTip: Int, runUp: Float, runDown: Float): Void = {
+def stampOrientedRun(
+    host: GpuHost, sim: StockingSim, vTip: Int, dirU: Float, dirV: Float, runPos: Float, runNeg: Float, halfW: Float, strength: Float
+): Void = {
     let fm = sim.fm;
     if (vTip >= 0 && vTip < @(fm.activeVertCount)) {
         let leg = vertLeg(fm, vTip);
         let u = f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 6));
         let v = f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 7));
+        let mag = len3(vec3(dirU, dirV, 0.0));
+        let nu = if (mag > 1.0e-5) dirU / mag else 0.0;
+        let nv = if (mag > 1.0e-5) dirV / mag else 1.0;
         dispatchKernel(host, sim.runStampKernel, RunStampArgs {
-            leg: leg, u: u, v: v, runUp: runUp, runDown: runDown, clearAll: false,
+            leg: leg, u: u, v: v, dirU: nu, dirV: nv,
+            runPos: runPos, runNeg: runNeg, halfW: halfW, strength: strength, clearAll: false,
         })
     }
+}
+
+def stampTipRun(host: GpuHost, sim: StockingSim, vTip: Int, runUp: Float, runDown: Float): Void = {
+    // Classic vertical wale ladder (`dirV = 1`, where `-v` is up and `+v` is down)
+    stampOrientedRun(host, sim, vTip, 0.0, 1.0, runDown, runUp, 0.0012, 0.85)
+}
+
+def stampCrossSnag(host: GpuHost, sim: StockingSim, vTip: Int, dirU: Float, dirV: Float, lenPos: Float, lenNeg: Float): Void = {
+    // Delicate long horizontal or oblique pulled cross-course yarn snag (横勾丝 / 斜拉丝)
+    stampOrientedRun(host, sim, vTip, dirU, dirV, lenPos, lenNeg, 0.00058, 0.46)
 }
 
 def findNearestByUv(fm: FractureMesh, leg: Int, targetU: Float, targetV: Float): Int = {
@@ -629,36 +668,54 @@ def findNearestByUv(fm: FractureMesh, leg: Int, targetU: Float, targetV: Float):
     @bestV
 }
 
-/// Build a straight meridian-aligned knit-wale slit path centered at `vCenter`
-/// (`halfSteps` edges up + `halfSteps` down, keeping `u` close to `vCenter`'s wale column!)
-/// and split its interior vertices topologically. Returns `(splits, topTip, botTip)`.
-def cutVerticalSlitAtVert(fm: FractureMesh, leg: Int, vCenter: Int, halfSteps: Int): (Vec (Int, Int), Int, Int) = {
+/// Build an arbitrarily oriented geodesic slit path centered at `vCenter` along `slitDir`
+/// (vertical, diagonal, OR horizontal!) and split its interior vertices topologically.
+/// Returns `(splits, tipA, tipB)`.
+def cutOrientedSlitAtVert(fm: FractureMesh, leg: Int, vCenter: Int, slitDir: Vec3, halfSteps: Int): (Vec (Int, Int), Int, Int) = {
     if (vCenter < 0) (vecNew(), -1, -1) else {
-        let u0 = f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 6));
-        let filt = (v: Int) -> {
-            let uv = f32ToFloat(arrayGet(fm.mesh.verts, v * 12 + 6));
-            let du0 = uv - u0;
-            let du = if (du0 > 0.5) du0 - 1.0 else if (du0 < -0.5) du0 + 1.0 else du0;
-            let adu = if (du < 0.0) -du else du;
-            vertInTearableZone(fm, v, leg) && adu < 0.024
-        };
-        let upPath = fractureWalkEdgePath(fm, vCenter, vec3(0.0, 1.0, 0.0), halfSteps, filt);
-        let dnPath = fractureWalkEdgePath(fm, vCenter, vec3(0.0, -1.0, 0.0), halfSteps, filt);
+        let n = vec3(
+            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 3)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 4)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 5))
+        );
+        let dTan0 = slitDir - dot3(slitDir, n) * n;
+        let dTan = if (len3(dTan0) > 1.0e-4) normalize3(dTan0) else vec3(0.0, 1.0, 0.0);
+        let filt = (v: Int) -> vertInTearableZone(fm, v, leg);
+        let posPath = fractureWalkEdgePath(fm, vCenter, dTan, halfSteps, filt);
+        let negPath = fractureWalkEdgePath(fm, vCenter, -1.0 * dTan, halfSteps, filt);
         let full: Vec Int = vecNew();
-        let k = cell (vecLen(upPath) - 1);
+        let k = cell (vecLen(posPath) - 1);
         while (@k >= 0) {
-            vecPush(full, vecGetOr(upPath, @k, vCenter));
+            vecPush(full, vecGetOr(posPath, @k, vCenter));
             k <- @k - 1
         };
         k <- 1;
-        while (@k < vecLen(dnPath)) {
-            vecPush(full, vecGetOr(dnPath, @k, vCenter));
+        while (@k < vecLen(negPath)) {
+            vecPush(full, vecGetOr(negPath, @k, vCenter));
             k <- @k + 1
         };
-        let topTip = vecGetOr(full, 0, vCenter);
-        let botTip = vecGetOr(full, vecLen(full) - 1, vCenter);
+        let tipA = vecGetOr(full, 0, vCenter);
+        let tipB = vecGetOr(full, vecLen(full) - 1, vCenter);
         let splits = fractureSplitCutPath(fm, full);
-        (splits, topTip, botTip)
+        (splits, tipA, tipB)
+    }
+}
+
+/// Build an oriented geodesic slit at exact surface angle `angleDeg` (0 = vertical, 45 = diagonal, 90 = horizontal!)
+/// in the local `(tHoriz, tVert)` leg surface frame at `vCenter`.
+def cutAngleSlitAtVert(fm: FractureMesh, leg: Int, vCenter: Int, angleDeg: Float, halfSteps: Int): (Vec (Int, Int), Int, Int) = {
+    if (vCenter < 0) (vecNew(), -1, -1) else {
+        let n = normalize3(vec3(
+            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 3)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 4)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 5))
+        ));
+        let hRaw = cross3(vec3(0.0, 1.0, 0.0), n);
+        let tHoriz = if (len3(hRaw) > 1.0e-4) normalize3(hRaw) else vec3(1.0, 0.0, 0.0);
+        let tVert  = normalize3(cross3(n, tHoriz));
+        let rad = angleDeg * 0.0174532925;
+        let dir = normalize3(sin(rad) * tHoriz + cos(rad) * tVert);
+        cutOrientedSlitAtVert(fm, leg, vCenter, dir, halfSteps)
     }
 }
 
@@ -792,7 +849,7 @@ pub def stockingSyncPoseCpu(host: GpuHost, sim: StockingSim, poseIdx: Int): Void
         };
         i <- @i + 1
     };
-    let tips = fractureComputeBoundary(fm, 3800.0, 350.0, sim.rimCpu, sim.boundaryForceCpu);
+    let tips = fractureComputeBoundary(fm, 3200.0, 1450.0, sim.rimCpu, sim.boundaryForceCpu);
     sim.crackTips <- tips;
     packTearForces(sim);
     gpuWriteBufferF32(host, sim.tearForceBuf, 0, sim.tearForceCpu, sim.capVerts * 4)
@@ -821,7 +878,7 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
     stockingClearPinch(host, sim);
     let seedV = fractureNearestVert(sim.fm, worldPt, v -> vertInTearableZone(sim.fm, v, leg));
     if (seedV >= 0) {
-        let touched = fractureGeodesicWeights(sim.fm, seedV, 0.028, 0.015, sim.pinchWeightCpu);
+        let touched = fractureGeodesicWeights(sim.fm, seedV, 0.024, 0.013, sim.pinchWeightCpu);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
@@ -851,25 +908,34 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         };
         i <- @i + 1
     };
-    // Clear optical ladder runs
+    // Clear optical ladder & cross-snag buffer
     dispatchKernel(host, sim.runStampKernel, RunStampArgs {
-        leg: 0, u: 0.5, v: 0.5, runUp: 0.01, runDown: 0.01, clearAll: true,
+        leg: 0, u: 0.5, v: 0.5, dirU: 0.0, dirV: 1.0,
+        runPos: 0.01, runNeg: 0.01, halfW: 0.001, strength: 0.0, clearAll: true,
     });
 
-    let cutAndRun = (leg: Int, u: Float, v: Float, halfSteps: Int, rUp: Float, rDn: Float) -> {
+    let cutAndRun = (leg: Int, u: Float, v: Float, angleDeg: Float, halfSteps: Int, rUp: Float, rDn: Float, snagH: Float) -> {
         let vc = findNearestByUv(sim.fm, leg, u, v);
-        let (_, tTop, tBot) = cutVerticalSlitAtVert(sim.fm, leg, vc, halfSteps);
-        stampTipRun(host, sim, tTop, rUp, 0.015);
-        stampTipRun(host, sim, tBot, 0.015, rDn)
+        let (_, tipA, tipB) = cutAngleSlitAtVert(sim.fm, leg, vc, angleDeg, halfSteps);
+        if (rUp > 0.01) stampTipRun(host, sim, tipA, rUp, 0.015);
+        if (rDn > 0.01) stampTipRun(host, sim, tipB, 0.015, rDn);
+        if (snagH > 0.005) {
+            stampCrossSnag(host, sim, vc, 1.0, 0.04, snagH, snagH * 0.72);
+            stampCrossSnag(host, sim, tipA, 1.0, -0.08, snagH * 0.65, snagH * 0.45)
+        }
     };
 
-    // Starter tear on right outer knee
-    cutAndRun(1, 0.590, 0.470, 3, 0.13, 0.16);
+    // Starter tear on right outer knee (natural 14-deg oblique cut + vertical ladder + delicate horizontal cross-snag)
+    cutAndRun(1, 0.590, 0.470, 14.0, 3, 0.12, 0.14, 0.13);
     if (rich) {
-        cutAndRun(1, 0.598, 0.285, 3, 0.10, 0.13);
-        cutAndRun(1, 0.595, 0.635, 3, 0.13, 0.15);
-        cutAndRun(0, 0.405, 0.315, 3, 0.11, 0.14);
-        cutAndRun(0, 0.410, 0.635, 3, 0.12, 0.14)
+        // Upper right thigh: 52-deg diagonal snag-tear + long horizontal pulled yarn
+        cutAndRun(1, 0.560, 0.285, 52.0, 3, 0.07, 0.09, 0.16);
+        // Lower right calf: 86-deg HORIZONTAL cross-course tear + fine horizontal pull snag!
+        cutAndRun(1, 0.555, 0.635, 86.0, 3, 0.04, 0.06, 0.19);
+        // Upper left thigh: -44-deg diagonal tear + oblique cross-snag
+        cutAndRun(0, 0.435, 0.315, -44.0, 3, 0.08, 0.10, 0.15);
+        // Lower left calf: -82-deg HORIZONTAL/oblique tear + subtle vertical ladder & horizontal snag
+        cutAndRun(0, 0.440, 0.635, -82.0, 3, 0.05, 0.08, 0.17)
     };
 
     syncTopologyToGpu(host, sim, vecNew(), false);
@@ -885,16 +951,19 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
     }
 }
 
-/// Discrete 1-frame topological snap-rip during a hard pull:
-///   - If near an existing crack tip (< 6.5 cm) -> splits 2 more wale edges from that tip (real 3D crack extension!)
-///   - Else if `allowNew` -> pops open a brand-new vertical topological slit right under fingertips!
+/// Discrete 1-frame Mode-I Griffith topological snap-rip during a hard pull:
+///   - Crack propagates perpendicular to the tangent pull direction (so pulling sideways tears
+///     vertically, pulling up/down tears horizontally/diagonally, and diagonal pulls tear diagonally!).
+///   - Near an existing crack tip (< 5.2 cm) -> controlled 1-edge (~7.5 mm) extension along Mode-I direction.
+///   - Else if `allowNew` -> pops a compact oriented slit + mixed vertical/horizontal knit snags!
+/// Returns `true` iff an actual topological split occurred (so caller only advances rip threshold on real fracture!).
 pub def stockingSnapRip(
-    host: GpuHost, sim: StockingSim, grabWorld: Vec3, grabLeg: Int, grabSeedVert: Int, allowNew: Bool
-): Void = {
+    host: GpuHost, sim: StockingSim, grabWorld: Vec3, pullDelta: Vec3, grabLeg: Int, grabSeedVert: Int, allowNew: Bool
+): Bool = {
     let fm = sim.fm;
     let tips = @(sim.crackTips);
     let bestTip = cell -1;
-    let bestD2 = cell (0.065 * 0.065);
+    let bestD2 = cell (0.052 * 0.052);
     let ti = cell 0;
     while (@ti < vecLen(tips)) {
         let v = vecGetOr(tips, @ti, -1);
@@ -910,35 +979,63 @@ pub def stockingSnapRip(
         ti <- @ti + 1
     };
 
+    let mode1CrackDir = (vRef: Int) -> {
+        let n = normalize3(vec3(
+            f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 3)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 4)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 5))
+        ));
+        let tPull = pullDelta - dot3(pullDelta, n) * n;
+        let tLen = len3(tPull);
+        if (tLen > 0.008) {
+            let perp = normalize3(cross3(n, tPull));
+            // Light 15% knit-wale bias so cracks still feel knitted while cleanly honoring horizontal/diagonal pulls!
+            let grainY = if (perp.y >= 0.0) 1.0 else -1.0;
+            normalize3(perp + vec3(0.0, 0.15 * grainY, 0.0))
+        } else vec3(0.0, 1.0, 0.0)
+    };
+
     if (@bestTip >= 0) {
         let vTip = @bestTip;
-        let tipY = f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 1));
-        // Extend outward along vertical wale away from the tear's body (prefer direction of grab offset or up/down)
-        let dirY = if (tipY >= grabWorld.y) 1.0 else -1.0;
+        let vp = vec3(
+            f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 0)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 1)),
+            f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 2))
+        );
+        let outRaw = vp - grabWorld;
+        let outDir = if (len3(outRaw) > 1.0e-4) normalize3(outRaw) else vec3(0.0, 1.0, 0.0);
+        let m1 = mode1CrackDir(vTip);
+        let m1Aligned = if (dot3(m1, outDir) >= 0.0) m1 else -1.0 * m1;
+        let extDir = normalize3(0.55 * outDir + 0.45 * m1Aligned);
         let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg);
-        let extPath = fractureWalkEdgePath(fm, vTip, vec3(0.0, dirY, 0.0), 2, filt);
+        let extPath = fractureWalkEdgePath(fm, vTip, extDir, 1, filt);
         if (vecLen(extPath) >= 2) {
             let splits = fractureSplitCutPath(fm, extPath);
             if (vecLen(splits) > 0) {
                 let newTip = vecGetOr(extPath, vecLen(extPath) - 1, vTip);
-                if (dirY > 0.0) stampTipRun(host, sim, newTip, 0.13, 0.02)
-                else stampTipRun(host, sim, newTip, 0.02, 0.14);
+                if (extDir.y >= 0.0) stampTipRun(host, sim, newTip, 0.08, 0.015)
+                else stampTipRun(host, sim, newTip, 0.015, 0.09);
+                stampCrossSnag(host, sim, newTip, 1.0, extDir.y * 0.20, 0.14, 0.11);
                 syncTopologyToGpu(host, sim, splits, true);
                 let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-                ()
-            }
-        }
+                true
+            } else false
+        } else false
     } else if (allowNew) {
         let vc = if (grabSeedVert >= 0) grabSeedVert else fractureNearestVert(fm, grabWorld, v -> vertInTearableZone(fm, v, grabLeg));
-        let (splits, tTop, tBot) = cutVerticalSlitAtVert(fm, grabLeg, vc, 3);
-        if (vecLen(splits) > 0) {
-            stampTipRun(host, sim, tTop, 0.11, 0.015);
-            stampTipRun(host, sim, tBot, 0.015, 0.13);
-            syncTopologyToGpu(host, sim, splits, true);
-            let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-            ()
-        }
-    }
+        if (vc >= 0) {
+            let slitDir = mode1CrackDir(vc);
+            let (splits, tipA, tipB) = cutOrientedSlitAtVert(fm, grabLeg, vc, slitDir, 2);
+            if (vecLen(splits) > 0) {
+                stampTipRun(host, sim, tipA, 0.07, 0.015);
+                stampTipRun(host, sim, tipB, 0.015, 0.08);
+                stampCrossSnag(host, sim, vc, 1.0, slitDir.y * 0.18, 0.15, 0.12);
+                syncTopologyToGpu(host, sim, splits, true);
+                let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
+                true
+            } else false
+        } else false
+    } else false
 }
 
 /// Interactive topological slashing (`ModeCut`): splits actual mesh edges along the finger's path!
@@ -976,7 +1073,8 @@ pub def stockingCutSwipe(host: GpuHost, sim: StockingSim, prevVert: Int, targetW
             let splits = fractureSplitCutPath(fm, full);
             if (vecLen(splits) > 0) {
                 let endTip = vecGetOr(full, vecLen(full) - 1, curV);
-                stampTipRun(host, sim, endTip, 0.06, 0.07);
+                stampTipRun(host, sim, endTip, 0.05, 0.06);
+                stampCrossSnag(host, sim, endTip, 1.0, dir.y * 0.4, 0.055, 0.055);
                 syncTopologyToGpu(host, sim, splits, true)
             }
         };
@@ -988,7 +1086,7 @@ pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, po
     dispatchKernel(host, sim.poseKernel, StockingPoseArgs { poseFrom: poseFrom, poseTo: poseTo, alpha: alpha })
 
 pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
-    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 4, 8);
+    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 2, 8);
     let invH2 = 1.0 / (hSafe * hSafe);
     let subParams = StockingPullParams { ..p, dt: hSafe };
     let velArgs = VelStepArgs { dt: hSafe, isActive: p.active };

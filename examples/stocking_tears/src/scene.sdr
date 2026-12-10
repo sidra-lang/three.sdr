@@ -151,13 +151,13 @@ def nylonHyperelasticDelta(raw: Vec3, grabNormal: Vec3): Vec3 = {
     let tanLen = len3(tanRaw);
     let maxTan = 0.058;
     let tanVec = if (tanLen > maxTan && tanLen > 1.0e-6) (maxTan / tanLen) * tanRaw else tanRaw;
-    let minOut = 0.012 + clampF(tanLen * 0.80, 0.0, 0.090);
+    let minOut = 0.012 + clampF(tanLen * 0.72, 0.0, 0.115);
     let effN = if (nComp > minOut) nComp else minOut;
     let lifted = tanVec + effN * grabNormal;
     let dist = len3(lifted);
     if (dist < 1.0e-6) lifted
     else {
-        let eff = 0.104 * tanh(dist / 0.100);
+        let eff = 0.112 * tanh(dist / 0.105);
         (eff / dist) * lifted
     }
 }
@@ -675,11 +675,12 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             },
             _ -> (false, 1, @(st.rightKnee), vec2(0.64, 0.455), vec3(0.0, 0.0, 0.0), 0.0),
         };
-        // Smooth 20 ms input low-pass filter eliminates touch-sampling step impulses while pulling
-        let deltaAlpha = clampF(clampedDt / 0.024, 0.18, 0.65);
+        // Smooth 34 ms input low-pass filter eliminates iOS touch-digitizer tremor & step impulses while pulling
+        let deltaAlpha = clampF(clampedDt / 0.034, 0.14, 0.55);
         let prevDelta = @(st.smoothStockDelta);
         let stockDelta = if (stockActive) prevDelta + deltaAlpha * (rawStockDelta - prevDelta) else vec3(0.0, 0.0, 0.0);
         st.smoothStockDelta <- stockDelta;
+        let smoothPullMag = len3(stockDelta);
 
         let skirtPinch = match @(st.grab) {
             GrabSkirt { world, target, pinned: _ } if (!clay) -> skirtHingedPinch(world, target),
@@ -736,16 +737,15 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             dt: clampedDt,
         };
 
-        // Discrete 1-frame brittle topological snap-rip trigger (ZERO continuous UV erosion!)
-        let doSnapRip = if (stockActive && !clay && !morphing && @(st.dragMode) == ModePull) {
-            let prevPull = @(st.lastRipPull);
-            let nextThresh = if (prevPull < 0.01) 0.056 else prevPull + 0.014;
-            if (pullMag >= nextThresh) {
-                st.lastRipPull <- pullMag;
-                true
-            } else false
-        } else false;
-        let allowNewRip = pullMag >= 0.068;
+        // Tough high-denier elastane Griffith fracture criterion (uses smoothed stretch `smoothPullMag`):
+        //   - Normal/medium pull (< 8.0 cm): resilient elastic peak, ZERO tearing (even next to a slit or when pinned!)
+        //   - Hard pull near crack tip (>= 8.0 cm, +1.2 cm per step): controlled 1-edge (~7.5 mm) crack extension
+        //   - Extreme full-force yank on intact nylon (>= 9.2 cm): finally pops a compact Mode-I oriented slit
+        // `lastRipPull` advances ONLY when `stockingSnapRip` actually splits the mesh!
+        let prevPull = @(st.lastRipPull);
+        let nextThresh = if (prevPull < 0.01) 0.080 else prevPull + 0.012;
+        let doSnapRip = stockActive && !clay && !morphing && @(st.dragMode) == ModePull && smoothPullMag >= nextThresh;
+        let allowNewRip = smoothPullMag >= 0.092;
 
         // Pre-settle skirt into dead-still gravity equilibrium on first paint.
         if (!@(st.skirtInited)) {
@@ -828,8 +828,11 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                         },
                     };
                     if (doSnapRip) {
-                        stockingSnapRip(host, st.stockingSim, grabWorld, grabLeg, @(st.grabSeedVert), allowNewRip);
-                        st.stockingIdleTime <- 0.0
+                        let ripped = stockingSnapRip(host, st.stockingSim, grabWorld, stockDelta, grabLeg, @(st.grabSeedVert), allowNewRip);
+                        if (ripped) {
+                            st.lastRipPull <- smoothPullMag;
+                            st.stockingIdleTime <- 0.0
+                        }
                     };
                     if (!stockingSleeping || @(st.stockingIdleTime) < 2.50) {
                         stockingStepCloth(host, st.stockingSim, pullParams)
