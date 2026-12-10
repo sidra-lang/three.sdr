@@ -48,9 +48,9 @@ use three.compute.{
     useMeshVerts, kVertPos, kSetVertPos
 }
 use three.xpbd.{
-    GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, VelStepArgs,
+    GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, VelStepArgs, KnitElastaneSpec,
     xpbdFixedSubsteps, xpbdEdgePairsKernel, xpbdMeshEdgeColorsKernel,
-    xpbdMeshNeoHookean2DKernel, xpbdMeshVelSeamKernel
+    xpbdMeshNeoHookean2DKernel, xpbdMeshKnitElastaneKernel, xpbdMeshVelSeamKernel
 }
 
 data TestUniforms : ShaderStruct, WgslStruct, Std140Pack {
@@ -322,6 +322,19 @@ def main(): Void = {
         115.0, 195.0, 0.012,
         (_a, _b, _c, _rest) -> f32(1.0)
     );
+    let kMeshKnit = xpbdMeshKnitElastaneKernel(
+        triColoring.maxBucketSize,
+        gpuBufferAsWgBuf(spTriBuf, triColoring.triCount * 3),
+        spVerts, spVerts,
+        gpuBufferAsWgBuf(spPrevBuf, sp.vertexCount * 3),
+        gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
+        KnitElastaneSpec {
+            preHoop: 2.65, preVert: 1.45, kHoop: 15800.0, kVert: 24000.0,
+            lockFactor: 1.02, kLockHoop: 160000.0, kLockVert: 140000.0,
+            kShear: 32000.0, kAreaMin: 40000.0, detMinFrac: 0.28, rayleigh: 0.35, maxStep: 0.014,
+        },
+        (_a, _b, _c, _rest) -> f32(1.0)
+    );
     let kMeshVel = xpbdMeshVelSeamKernel(
         sp.vertexCount, spVerts,
         gpuBufferAsWgBuf(spPrevBuf, sp.vertexCount * 3),
@@ -336,6 +349,7 @@ def main(): Void = {
         dispatchKernel(host, kEdge, EdgeStepArgs { mode: 0, invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshEdge, MeshEdgeStepArgs { offset: arrayGet(coloring.colorOffsets, 0), count: arrayGet(coloring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshFem, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kMeshKnit, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshVel, VelStepArgs { dt: hSub, isActive: true });
         gpuRenderPass(host, 0.1, 0.1, 0.1, 1.0, () -> {
             gpuDrawRange(host, pipe, bg, gpuMesh, r0);
@@ -346,10 +360,11 @@ def main(): Void = {
     check("Typed Kernel, MeshVertView, grid + unstructured XPBD/FEM combinators & gpuDrawRange execute headlessly",
         nSub == 6 && approx(hSub, 1.0 / 360.0, 1.0e-6)
         && textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32
-        && @(stats.kernelDispatches) == 5 && @(stats.drawCalls) == 2
+        && @(stats.kernelDispatches) == 6 && @(stats.drawCalls) == 2
         && @(stats.framesSubmitted) == 1
         && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)")
-        && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)"));
+        && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)")
+        && strContains(kernelWgsl(kMeshKnit), "@compute @workgroup_size(64, 1, 1)"));
 
     // 7. Cross-Platform Typed Shader IR -> WGSL, MSL (std140 packed_float3), & Binary SPIR-V 1.3
     let irProg = compileShader("test_pbr", () -> {

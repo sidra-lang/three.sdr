@@ -41,8 +41,8 @@ use three.compute.{
     kSmoothstep, kClampStep, kAzimuthU, kSampleRingPair0, kSamplePolarField, kSampleGridBilinear
 }
 use three.xpbd.{
-    MeshTriStepArgs, VelStepArgs, CollidePoseArgs,
-    xpbdFixedSubsteps, xpbdMeshNeoHookean2DAnisoGentKernel, xpbdMeshVelSeamKernel,
+    MeshTriStepArgs, VelStepArgs, CollidePoseArgs, KnitElastaneSpec,
+    xpbdFixedSubsteps, xpbdMeshKnitElastaneKernel, xpbdMeshVelSeamKernel,
     kApplyCoulombFriction
 }
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
@@ -1262,12 +1262,29 @@ pub def stockingSimCreate(
         zeroVelKernel: buildZeroVelKernel(capVerts, wgVel),
         poseKernel: buildPoseMorphKernel(capVerts, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin),
         predictKernel: buildStockingPredictKernel(capVerts, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgTearForce),
-        // 100% FULL-STIFFNESS Isotropic Pre-Stretched + Smooth Gent J-Curve 2D Neo-Hookean FEM
-        // (`preStretch = 1.38` -> ~1.90x area stretch, strictly buckle-free on curved legs;
-        //  `mu = 34000, lambda = 16000`, `gentGain = 2.0` -> tears stay controlled & realistic while
-        //  pulling beyond worn state stiffens up to 3.2x for a crisp, high-resistance tight elastic feel!):
-        femTriKernel: xpbdMeshNeoHookean2DAnisoGentKernel(
-            femMaxBucket, wgTris, wgLive, wgRest, wgInvMass, 34000.0, 16000.0, 1.38, 1.38, 2.0, 0.014,
+        // 100% FULL-STIFFNESS Orthotropic Core-Spun Spandex + Nylon J-Curve XPBD FEM + Rayleigh Damping
+        // (`preHoop = 2.65`, `preVert = 1.45` -> real 3.84x unworn-to-worn area stretch, zero vertical buckling!):
+        //   - Soft spandex plateau (`kHoop = 15800`, `kVert = 24000`): keeps resting tears compact & rounded while
+        //     narrow bridges between tears stay under real positive tension even after 50%+ shrinkage!
+        //   - C0 force-continuous nylon loop lock-up (`lockFactor = 1.02`, `kLockHoop = 160000`, `kLockVert = 140000`):
+        //     inactive at rest/tears, locks up ~11x stiffer the instant you pull outward past worn fit!
+        //   - Exact XPBD Rayleigh constraint damping (`rayleigh = 0.35`): mathematically kills period-2 tear-rim jitter!
+        femTriKernel: xpbdMeshKnitElastaneKernel(
+            femMaxBucket, wgTris, wgLive, wgRest, wgPrev, wgInvMass,
+            KnitElastaneSpec {
+                preHoop: 2.65,
+                preVert: 1.45,
+                kHoop: 15800.0,
+                kVert: 24000.0,
+                lockFactor: 1.02,
+                kLockHoop: 160000.0,
+                kLockVert: 140000.0,
+                kShear: 32000.0,
+                kAreaMin: 40000.0,
+                detMinFrac: 0.28,
+                rayleigh: 0.35,
+                maxStep: 0.014,
+            },
             (_, _, _, _) -> f32(1.0)
         ),
         collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
@@ -1544,7 +1561,7 @@ pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, po
     dispatchKernel(host, sim.poseKernel, StockingPoseArgs { poseFrom: poseFrom, poseTo: poseTo, alpha: alpha })
 
 pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
-    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 480.0, 4, 8);
+    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 3, 6);
     let invH2 = 1.0 / (hSafe * hSafe);
     let subParams = StockingPullParams { ..p, dt: hSafe };
     let colArgs = CollidePoseArgs { poseFrom: p.poseFrom, poseTo: p.poseTo, poseAlpha: p.poseAlpha };

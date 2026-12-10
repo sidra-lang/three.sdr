@@ -70,6 +70,30 @@ pub data MeshTriStepArgs {
     invH2: Float,
 }
 
+/// Strictly variational orthotropic knitted elastane + nylon J-curve constitutive spec.
+/// Models real core-spun spandex/nylon hosiery:
+///   - `preHoop`, `preVert`: real unworn-to-worn knit pre-stretch (e.g. `2.65` hoop x `1.45` wale = `3.84x` area!)
+///   - `kHoop`, `kVert`: soft spandex plateau moduli (pure positive tension in both directions, zero vertical buckling)
+///   - `lockFactor`: stretch ratio past worn fit where nylon cover yarn loops lock (e.g. `1.02`)
+///   - `kLockHoop`, `kLockVert`: hard nylon loop lock-up moduli (`8-14x` stiffer, C0 force-continuous convex J-curve)
+///   - `kShear`: course-wale knit angle shear stiffness
+///   - `kAreaMin`, `detMinFrac`: one-sided anti-inversion area barrier (inactive at worn rest)
+///   - `rayleigh`: exact XPBD Rayleigh constraint velocity damping ratio (eliminates period-2 rim jitter with zero equilibrium shift)
+pub data KnitElastaneSpec {
+    preHoop: Float,
+    preVert: Float,
+    kHoop: Float,
+    kVert: Float,
+    lockFactor: Float,
+    kLockHoop: Float,
+    kLockVert: Float,
+    kShear: Float,
+    kAreaMin: Float,
+    detMinFrac: Float,
+    rayleigh: Float,
+    maxStep: Float,
+}
+
 /// Compute clamped fixed-frequency substep count (`h = 1 / subHz`) for frame-rate-invariant XPBD stiffness.
 pub def xpbdFixedSubsteps(dt: Float, subHz: Float, minSub: Int, maxSub: Int): (Int, Float) = {
     let h = 1.0 / subHz;
@@ -923,12 +947,9 @@ pub def xpbdMeshVelSeamKernel(
         }
     })
 
-/// Race-free coupled 2x2 Stable 2D Neo-Hookean + Gent J-Curve Anisotropic Pre-Stretched CST XPBD FEM
-/// (Macklin & Müller 2021) aligned to each triangle's local circumferential/vertical knit frame `(eH, eV)`:
-///   - `preHoop >= 1.0`, `preVert >= 1.0`: unworn-to-worn knit pre-stretch (isotropic `preHoop == preVert` avoids rest-state shear buckling);
-///   - `gentGain >= 0.0`: smooth J-curve nylon loop lock-up multiplier when stretched beyond worn tension
-///     (keeps rest/tear opening controlled while feeling drum-tight & resisting further pull!).
-pub def xpbdMeshNeoHookean2DAnisoGentKernel(
+/// Race-free coupled 2x2 Stable 2D Neo-Hookean Constant-Strain Triangle (CST) XPBD FEM
+/// (Macklin & Müller 2021) with optional uniform elastic pre-stretch (`preStretch >= 1.0`).
+pub def xpbdMeshNeoHookean2DPreStretchedKernel(
     maxBucketSize: Int,
     triVertsBuf: WgBuf,
     liveBuf: WgBuf,
@@ -936,16 +957,12 @@ pub def xpbdMeshNeoHookean2DAnisoGentKernel(
     invMassBuf: WgBuf,
     mu: Float,
     lambda: Float,
-    preHoop: Float,
-    preVert: Float,
-    gentGain: Float,
+    preStretch: Float,
     maxStep: Float,
     stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
 ): Kernel MeshTriStepArgs = {
     let gamma = 1.0 + mu / lambda;
-    let sHVal = if (preHoop > 0.5) preHoop else 1.0;
-    let sVVal = if (preVert > 0.5) preVert else 1.0;
-    let gVal  = if (gentGain > 0.0) gentGain else 0.0;
+    let psVal = if (preStretch > 0.5) preStretch else 1.0;
     compileKernel("xpbd_mesh_neohookean_2d", maxBucketSize, () -> {
         let hTris    = useWgBufI(triVertsBuf);
         let live     = useMeshVerts(liveBuf, 0);
@@ -978,28 +995,15 @@ pub def xpbdMeshNeoHookean2DAnisoGentKernel(
                 let u1 = kNorm3(uR);
 
                 ifThen(kMinF(twoA, u1 * u1) >~ f32(1.0e-8), () -> {
-                    // Orthonormal knit material frame (eH = circumferential hoop, eV = vertical wale, nR = outward normal)
                     let nR = nRaw * (f32(1.0) / twoA);
-                    let hRaw = kCross3(kVec3(f32(0.0), f32(1.0), f32(0.0)), nR);
-                    let hLen = kNorm3(hRaw);
-                    let useH = selectF(hLen >~ f32(1.0e-4), f32(1.0), f32(0.0));
-                    let eH = kNormVec3(hRaw * (useH / kMaxF(hLen, f32(1.0e-4))) + (uR * (f32(1.0) / u1)) * (f32(1.0) - useH));
-                    let eV = kCross3(nR, eH);
-
-                    // Exact unworn rest edge matrix Dm = [[uH/sH, vH/sH], [uV/sV, vV/sV]] -> closed-form B = Dm^-1
-                    // Since uR x vR = +twoA * nR, det(Dm) = twoA / (sH * sV) > 0 strictly for every triangle!
-                    let uH = kDot3(uR, eH);
-                    let uV = kDot3(uR, eV);
-                    let vH = kDot3(vR, eH);
-                    let vV = kDot3(vR, eV);
-                    let sH = f32(sHVal);
-                    let sV = f32(sVVal);
-                    let invTwoA = f32(1.0) / twoA;
-                    let b00 = ( vV * sH) * invTwoA;
-                    let b01 = (-vH * sV) * invTwoA;
-                    let b10 = (-uV * sH) * invTwoA;
-                    let b11 = ( uH * sV) * invTwoA;
-                    let areaR = (twoA * f32(0.5)) / (sH * sV);
+                    let e1 = uR * (f32(1.0) / u1);
+                    let v1 = kDot3(vR, e1);
+                    let v2 = twoA / u1;
+                    let ps = f32(psVal);
+                    let b00 = ps / u1;
+                    let b11 = ps / v2;
+                    let b01 = -(ps * v1) / twoA;
+                    let areaR = (twoA * f32(0.5)) / (ps * ps);
 
                     let p0 = kVertPos(live, i0);
                     let p1 = kVertPos(live, i1);
@@ -1007,20 +1011,15 @@ pub def xpbdMeshNeoHookean2DAnisoGentKernel(
                     let d1 = p1 - p0;
                     let d2 = p2 - p0;
 
-                    // 3x2 Deformation gradient F = [d1, d2] * B = [f1, f2]
-                    let f1 = d1 * b00 + d2 * b10;
+                    let f1 = d1 * b00;
                     let f2 = d1 * b01 + d2 * b11;
 
-                    // 1. Deviatoric constraint C_D = ||F||_F
                     let fSq = kDot3(f1, f1) + kDot3(f2, f2);
                     let cD = kSqrt(fSq + f32(1.0e-10));
                     let invCD = f32(1.0) / cD;
                     let hD1 = f1 * invCD;
                     let hD2 = f2 * invCD;
 
-                    // 2. Rotation-invariant 3D membrane area constraint C_H = ||f1 x f2|| - gamma
-                    // Pure 3D surface normal `nLive` stays C-infinity smooth at ANY 3D angle (even > 90 deg
-                    // on steep pulled cones!), blending to rest normal `nR` only near zero collapsed area.
                     let crossF = kCross3(f1, f2);
                     let crossLen = kNorm3(crossF);
                     let nLive = crossF * (f32(1.0) / kMaxF(crossLen, f32(1.0e-5)));
@@ -1032,26 +1031,18 @@ pub def xpbdMeshNeoHookean2DAnisoGentKernel(
                     let hH1 = kCross3(f2, nEff);
                     let hH2 = kCross3(nEff, f1);
 
-                    // Vertex gradients strictly obeying g0 + g1 + g2 == 0
                     let gD1 = hD1 * b00 + hD2 * b01;
-                    let gD2 = hD1 * b10 + hD2 * b11;
+                    let gD2 = hD2 * b11;
                     let gD0 = (gD1 + gD2) * f32(-1.0);
 
                     let gH1 = hH1 * b00 + hH2 * b01;
-                    let gH2 = hH1 * b10 + hH2 * b11;
+                    let gH2 = hH2 * b11;
                     let gH0 = (gH1 + gH2) * f32(-1.0);
 
-                    // Exact coupled 2x2 XPBD Schur complement scaled by per-element damage & Gent J-curve lock-up:
-                    // rest/contraction stays smooth (1.0x) so tears stay controlled; extra stretch beyond worn state
-                    // triggers smooth nylon loop lock-up (up to 3.4x stiffer) -> drum-tight pull resistance!
                     let stiffScale = stiffnessFn(i0, i1, i2, rest);
                     ifThen(stiffScale >~ f32(1.0e-4), () -> {
-                        let wornI1 = sH * sH + sV * sV;
-                        let exI1 = kMaxF(f32(0.0), fSq - wornI1);
-                        let gentMul = f32(1.0) + kMinF(f32(2.4), exI1 * f32(gVal) + exI1 * exI1 * f32(gVal * 0.4));
-                        let effScale = stiffScale * gentMul;
-                        let aD = invH2 / (f32(mu) * effScale * areaR);
-                        let aH = invH2 / (f32(lambda) * effScale * areaR);
+                        let aD = invH2 / (f32(mu) * stiffScale * areaR);
+                        let aH = invH2 / (f32(lambda) * stiffScale * areaR);
                         let mDD = w0 * kDot3(gD0, gD0) + w1 * kDot3(gD1, gD1) + w2 * kDot3(gD2, gD2) + aD;
                         let mHH = w0 * kDot3(gH0, gH0) + w1 * kDot3(gH1, gH1) + w2 * kDot3(gH2, gH2) + aH;
                         let mDH = w0 * kDot3(gD0, gH0) + w1 * kDot3(gD1, gH1) + w2 * kDot3(gD2, gH2);
@@ -1083,23 +1074,6 @@ pub def xpbdMeshNeoHookean2DAnisoGentKernel(
     })
 }
 
-/// Isotropic pre-stretched 2D Stable Neo-Hookean CST XPBD FEM kernel.
-pub def xpbdMeshNeoHookean2DPreStretchedKernel(
-    maxBucketSize: Int,
-    triVertsBuf: WgBuf,
-    liveBuf: WgBuf,
-    restBuf: WgBuf,
-    invMassBuf: WgBuf,
-    mu: Float,
-    lambda: Float,
-    preStretch: Float,
-    maxStep: Float,
-    stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
-): Kernel MeshTriStepArgs =
-    xpbdMeshNeoHookean2DAnisoGentKernel(
-        maxBucketSize, triVertsBuf, liveBuf, restBuf, invMassBuf, mu, lambda, preStretch, preStretch, 0.0, maxStep, stiffnessFn
-    )
-
 /// Unstressed (`preStretch = 1.0`) 2D Stable Neo-Hookean CST XPBD FEM kernel.
 pub def xpbdMeshNeoHookean2DKernel(
     maxBucketSize: Int,
@@ -1112,6 +1086,186 @@ pub def xpbdMeshNeoHookean2DKernel(
     maxStep: Float,
     stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
 ): Kernel MeshTriStepArgs =
-    xpbdMeshNeoHookean2DAnisoGentKernel(
-        maxBucketSize, triVertsBuf, liveBuf, restBuf, invMassBuf, mu, lambda, 1.0, 1.0, 0.0, maxStep, stiffnessFn
+    xpbdMeshNeoHookean2DPreStretchedKernel(
+        maxBucketSize, triVertsBuf, liveBuf, restBuf, invMassBuf, mu, lambda, 1.0, maxStep, stiffnessFn
     )
+
+/// Strictly variational orthotropic knitted elastane + nylon J-curve CST XPBD FEM kernel
+/// with exact XPBD Rayleigh constraint damping (`prevPosBuf`, 6/8 WebGPU buffers).
+/// Supports huge real anisotropic wear pre-stretch (e.g. `2.65x` hoop x `1.45x` wale = `3.84x` area)
+/// with ZERO compressive vertical buckling, C0 force-continuous nylon loop lock-up past worn fit,
+/// and unconditionally A-stable Rayleigh damping that eliminates period-2 tear-rim jitter.
+pub def xpbdMeshKnitElastaneKernel(
+    maxBucketSize: Int,
+    triVertsBuf: WgBuf,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    invMassBuf: WgBuf,
+    spec: KnitElastaneSpec,
+    stiffnessFn: (ExprI, ExprI, ExprI, MeshVertView) -> ExprF
+): Kernel MeshTriStepArgs = {
+    let sHVal = if (spec.preHoop > 0.5) spec.preHoop else 1.0;
+    let sVVal = if (spec.preVert > 0.5) spec.preVert else 1.0;
+    let lockHVal = sHVal * (if (spec.lockFactor > 1.0) spec.lockFactor else 1.02);
+    let lockVVal = sVVal * (if (spec.lockFactor > 1.0) spec.lockFactor else 1.02);
+    let invSVH = 1.0 / (sHVal * sVVal);
+    let detMinVal = spec.detMinFrac * sHVal * sVVal;
+    let rayVal = if (spec.rayleigh > 0.0) spec.rayleigh else 0.0;
+    compileKernel("xpbd_mesh_knit_elastane", maxBucketSize, () -> {
+        let hTris    = useWgBufI(triVertsBuf);
+        let live     = useMeshVerts(liveBuf, 0);
+        let rest     = useMeshVerts(restBuf, 0);
+        let prev     = useVec3Buf(prevPosBuf);
+        let hInvMass = useWgBufF(invMassBuf);
+
+        let (pOff, offset)  = kParamI(0);
+        let (pCnt, count)   = kParamI(0);
+        let (pInvH2, invH2) = kParamF(129600.0);
+
+        let tid = threadId();
+        ifThen(tid <~ count, () -> {
+            let tBase = (offset + tid) * i32(3);
+            let i0 = hTris @ (tBase + i32(0));
+            let i1 = hTris @ (tBase + i32(1));
+            let i2 = hTris @ (tBase + i32(2));
+            let w0 = hInvMass @ i0;
+            let w1 = hInvMass @ i1;
+            let w2 = hInvMass @ i2;
+
+            ifThen((w0 + w1 + w2) >~ f32(1.0e-5), () -> {
+                let r0 = kVertPos(rest, i0);
+                let r1 = kVertPos(rest, i1);
+                let r2 = kVertPos(rest, i2);
+
+                let uR = r1 - r0;
+                let vR = r2 - r0;
+                let nRaw = kCross3(uR, vR);
+                let twoA = kNorm3(nRaw);
+                let u1 = kNorm3(uR);
+
+                ifThen(kMinF(twoA, u1 * u1) >~ f32(1.0e-8), () -> {
+                    let stiffScale = stiffnessFn(i0, i1, i2, rest);
+                    ifThen(stiffScale >~ f32(1.0e-4), () -> {
+                        // Right-handed knit frame (eH = circumferential course, eV = vertical wale, nR = outward normal)
+                        let nR = nRaw * (f32(1.0) / twoA);
+                        let hRaw = kCross3(kVec3(f32(0.0), f32(1.0), f32(0.0)), nR);
+                        let hLen = kNorm3(hRaw);
+                        let useH = selectF(hLen >~ f32(1.0e-4), f32(1.0), f32(0.0));
+                        let eH = kNormVec3(hRaw * (useH / kMaxF(hLen, f32(1.0e-4))) + (uR * (f32(1.0) / u1)) * (f32(1.0) - useH));
+                        let eV = kCross3(nR, eH);
+
+                        let uH = kDot3(uR, eH);
+                        let uV = kDot3(uR, eV);
+                        let vH = kDot3(vR, eH);
+                        let vV = kDot3(vR, eV);
+                        let invTwoA = f32(1.0) / twoA;
+                        let b00 = ( vV * f32(sHVal)) * invTwoA;
+                        let b01 = (-vH * f32(sVVal)) * invTwoA;
+                        let b10 = (-uV * f32(sHVal)) * invTwoA;
+                        let b11 = ( uH * f32(sVVal)) * invTwoA;
+                        let areaR = (twoA * f32(0.5)) * f32(invSVH);
+                        let effArea = stiffScale * areaR;
+                        let ray = f32(rayVal);
+                        let onePlusRay = f32(1.0) + ray;
+
+                        let pInit0 = kVertPos(live, i0);
+                        let pInit1 = kVertPos(live, i1);
+                        let pInit2 = kVertPos(live, i2);
+                        let q0 = kReadVec3(prev, i0);
+                        let q1 = kReadVec3(prev, i1);
+                        let q2 = kReadVec3(prev, i2);
+
+                        // Exact convex 2-stage Implicit Euler + Rayleigh projection along one yarn axis
+                        let stepYarn = (pA: KVec3, pB: KVec3, pC: KVec3, ba: ExprF, bb: ExprF, kBase: Float, kLock: Float, lockLam: Float) -> {
+                            let fVec = (pB - pA) * ba + (pC - pA) * bb;
+                            let len = kNorm3(fVec);
+                            let dir = fVec * (f32(1.0) / kMaxF(len, f32(1.0e-6)));
+                            let exBase = kMaxF(f32(0.0), len - f32(1.0));
+                            let exLock = kMaxF(f32(0.0), len - f32(lockLam));
+                            let inBase = selectF(len >~ f32(1.0), f32(1.0), f32(0.0));
+                            let inLock = selectF(len >~ f32(lockLam), f32(1.0), f32(0.0));
+                            // C0-continuous convex stress & exact derivative tangent stiffness (zero force cliff!)
+                            let stress = f32(kBase) * exBase + f32(kLock) * exLock;
+                            let eTan   = f32(kBase) * inBase + f32(kLock) * inLock;
+                            let g1 = dir * ba;
+                            let g2 = dir * bb;
+                            let g0 = (g1 + g2) * f32(-1.0);
+                            let m = w0 * kDot3(g0, g0) + w1 * kDot3(g1, g1) + w2 * kDot3(g2, g2);
+                            let cDot = kDot3(g0, pA - q0) + kDot3(g1, pB - q1) + kDot3(g2, pC - q2);
+                            let sA = stress * effArea;
+                            let eA = eTan * effArea;
+                            let rawLam = (-sA - ray * eA * cDot) / kMaxF(onePlusRay * eA * m + invH2, f32(1.0e-10));
+                            let dLam = selectF(inBase >~ f32(0.5), kMinF(f32(0.0), rawLam), f32(0.0));
+                            (pA + g0 * (dLam * w0), pB + g1 * (dLam * w1), pC + g2 * (dLam * w2))
+                        };
+
+                        // 1. Circumferential hoop yarn (soft spandex 1.0..2.65 -> 11x hard nylon J-curve lock-up!)
+                        let (p0a, p1a, p2a) = stepYarn(pInit0, pInit1, pInit2, b00, b10, spec.kHoop, spec.kLockHoop, lockHVal);
+                        // 2. Vertical wale yarn (soft spandex 1.0..1.45 -> 7x hard nylon J-curve lock-up, zero vertical buckling!)
+                        let (p0b, p1b, p2b) = stepYarn(p0a, p1a, p2a, b01, b11, spec.kVert, spec.kLockVert, lockVVal);
+
+                        // 3. Course-wale knit angle shear (two-sided, exactly 0 at worn rest)
+                        let d1b = p1b - p0b;
+                        let d2b = p2b - p0b;
+                        let f1b = d1b * b00 + d2b * b10;
+                        let f2b = d1b * b01 + d2b * b11;
+                        let cS = kDot3(f1b, f2b) * f32(invSVH);
+                        let hS1 = f2b * f32(invSVH);
+                        let hS2 = f1b * f32(invSVH);
+                        let gS1 = hS1 * b00 + hS2 * b01;
+                        let gS2 = hS1 * b10 + hS2 * b11;
+                        let gS0 = (gS1 + gS2) * f32(-1.0);
+                        let mS = w0 * kDot3(gS0, gS0) + w1 * kDot3(gS1, gS1) + w2 * kDot3(gS2, gS2);
+                        let cDotS = kDot3(gS0, p0b - q0) + kDot3(gS1, p1b - q1) + kDot3(gS2, p2b - q2);
+                        let eAS = f32(spec.kShear) * effArea;
+                        let dLamS = (-eAS * cS - ray * eAS * cDotS) / kMaxF(onePlusRay * eAS * mS + invH2, f32(1.0e-10));
+                        let p0c = p0b + gS0 * (dLamS * w0);
+                        let p1c = p1b + gS1 * (dLamS * w1);
+                        let p2c = p2b + gS2 * (dLamS * w2);
+
+                        // 4. One-sided anti-inversion area barrier (completely inactive at worn rest!)
+                        let d1c = p1c - p0c;
+                        let d2c = p2c - p0c;
+                        let f1c = d1c * b00 + d2c * b10;
+                        let f2c = d1c * b01 + d2c * b11;
+                        let crossF = kCross3(f1c, f2c);
+                        let detF = kNorm3(crossF);
+                        let cA = kMaxF(f32(0.0), f32(detMinVal) - detF);
+                        let nLive = crossF * (f32(1.0) / kMaxF(detF, f32(1.0e-5)));
+                        let hasArea = kSmoothstep(f32(0.01), f32(0.06), detF);
+                        let nEff = kNormVec3(nLive * hasArea + nR * (f32(1.0) - hasArea));
+                        let hA1 = kCross3(nEff, f2c);
+                        let hA2 = kCross3(f1c, nEff);
+                        let gA1 = hA1 * b00 + hA2 * b01;
+                        let gA2 = hA1 * b10 + hA2 * b11;
+                        let gA0 = (gA1 + gA2) * f32(-1.0);
+                        let mA = w0 * kDot3(gA0, gA0) + w1 * kDot3(gA1, gA1) + w2 * kDot3(gA2, gA2);
+                        let cDotA = kDot3(gA0, p0c - q0) + kDot3(gA1, p1c - q1) + kDot3(gA2, p2c - q2);
+                        let eAA = f32(spec.kAreaMin) * effArea;
+                        let rawLamA = (-eAA * cA - ray * eAA * cDotA) / kMaxF(onePlusRay * eAA * mA + invH2, f32(1.0e-10));
+                        let dLamA = selectF(cA >~ f32(0.0), kMinF(f32(0.0), rawLamA), f32(0.0));
+                        let p0d = p0c + gA0 * (dLamA * w0);
+                        let p1d = p1c + gA1 * (dLamA * w1);
+                        let p2d = p2c + gA2 * (dLamA * w2);
+
+                        let dx0 = p0d - pInit0;
+                        let dx1 = p1d - pInit1;
+                        let dx2 = p2d - pInit2;
+                        let mStep = kMaxF(kNorm3(dx0), kMaxF(kNorm3(dx1), kNorm3(dx2))) + f32(1.0e-8);
+                        let sLim = kMinF(f32(1.0), f32(spec.maxStep) / mStep);
+
+                        kSetVertPos(live, i0, pInit0 + dx0 * sLim);
+                        kSetVertPos(live, i1, pInit1 + dx1 * sLim);
+                        kSetVertPos(live, i2, pInit2 + dx2 * sLim)
+                    })
+                })
+            })
+        });
+        (k, args: MeshTriStepArgs) -> {
+            setParamI(k, pOff, args.offset);
+            setParamI(k, pCnt, args.count);
+            setParamF(k, pInvH2, args.invH2)
+        }
+    })
+}
