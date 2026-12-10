@@ -146,8 +146,14 @@ def kPleatRestAngle(rowsF: Float): (ExprB, ExprI, ExprF) -> ExprF =
 
 def kPleatBendCompliance(isWeft: ExprB, theta0: ExprF, dTheta: ExprF): ExprF = {
     let isAcuteCrease = selectF(kAbs(theta0) <~ f32(1.5), f32(1.0), f32(0.0));
+    let sign0 = selectF(theta0 >=~ f32(0.0), f32(1.0), f32(-1.0));
     let isOpening = selectF((dTheta * theta0) >~ f32(0.0), f32(1.0), f32(0.0));
-    let alphaCrease = f32(0.25) + isOpening * f32(10.75);
+    let thetaCur = kWrapPi(theta0 + dTheta);
+    // Smooth anti-inversion barrier ONLY if crease actually approaches/crosses 0 rad;
+    // gentle compliance (2.2) while closing on the valid side -> zero left-drag chatter!
+    let invertW = kSmoothstep(f32(0.10), f32(-0.12), thetaCur * sign0);
+    let alphaClose = f32(2.20) * (f32(1.0) - invertW) + f32(0.45) * invertW;
+    let alphaCrease = alphaClose * (f32(1.0) - isOpening) + f32(11.0) * isOpening;
     let alphaWeft = f32(1.6) * (f32(1.0) - isAcuteCrease) + alphaCrease * isAcuteCrease;
     selectF(isWeft, alphaWeft, f32(4.2))
 }
@@ -213,37 +219,36 @@ def buildSkirtPredictKernel(
 
         let ayGrav = f32(spec.gravity) * freeMask;
         let az = kAtan2(rP.x, rP.z - f32(sceneCenterZ()));
-        let gustA = f32(0.55) + f32(0.45) * kSin(time * f32(2.2) + az * f32(2.0) - vFrac * f32(2.5));
-        let gustB = f32(0.50) + f32(0.50) * kCos(time * f32(4.1) - az * f32(3.0) + vFrac * f32(3.8));
-        let gust = gustA * (f32(1.0) - wTurb * f32(0.40) + wTurb * f32(0.80) * gustB);
+        let gustA = f32(0.65) + f32(0.35) * kSin(time * f32(2.0) + az * f32(2.0) - vFrac * f32(2.6));
+        let gustB = f32(0.50) + f32(0.50) * kCos(time * f32(3.4) - az * f32(3.0) + vFrac * f32(3.8));
+        let gust = gustA * (f32(1.0) - wTurb * f32(0.38) + wTurb * f32(0.76) * gustB);
+        let ripple = kSin(time * f32(4.2) + az * f32(5.0) - vFrac * f32(4.2)) * f32(0.28) * wTurb;
         let windDot = kAbs(kDot3(cn, wDir));
-        let windAmp = wStr * gust * swingW * freeW;
+        let windAmp = wStr * gust * swingW * freeMask;
         let windA = kVec3(
-            windAmp * (wDir.x * (f32(0.55) + f32(0.45) * windDot) + cn.x * f32(0.20)),
-            windAmp * (wDir.y * f32(0.40) + cn.y * f32(0.14) + f32(0.16) * gustB),
-            windAmp * (wDir.z * (f32(0.55) + f32(0.45) * windDot) + cn.z * f32(0.20))
+            windAmp * (wDir.x * (f32(0.60) + f32(0.45) * windDot) + cn.x * (f32(0.24) + ripple)),
+            windAmp * (wDir.y * f32(0.48) + cn.y * f32(0.14) + f32(0.20) * gustB),
+            windAmp * (wDir.z * (f32(0.60) + f32(0.45) * windDot) + cn.z * (f32(0.24) + ripple))
         );
 
-        // Critically-damped heavy wool dissipation + anisotropic thin-sheet normal air drag
+        // Pure rest-space material pinch mask (fingers hold fixed cloth fibers -> zero live-distance chatter!)
+        let dr = rP - grab;
+        let dist2 = dr.x * dr.x + dr.y * dr.y * f32(0.55) + dr.z * dr.z;
+        let r2 = grabRad * grabRad + f32(1.0e-5);
+        let grabW = pinchAct * freeW * kExp(-(dist2 / r2) * f32(2.4));
+
+        // Critically-damped heavy wool dissipation + overdamped spring-damper hand grip (ZERO 150G position teleport!)
         let h = kClampF(dt, f32(0.0005), f32(0.005));
         let isWind = selectF(wStr >~ f32(0.001), f32(1.0), f32(0.0));
-        let cIso = f32(18.0) * (f32(1.0) - isWind * f32(0.78));
-        let cNorm = f32(12.0) * (f32(1.0) - isWind * f32(0.55)) * freeW;
+        let goal = rP + (target - grab);
+        let grabA = (goal - cur) * (grabW * f32(480.0));
+        let cIso = f32(18.0) * (f32(1.0) - isWind * f32(0.80)) + pinchAct * f32(14.0) + grabW * f32(68.0);
+        let cNorm = f32(12.0) * (f32(1.0) - isWind * f32(0.68)) * freeMask;
         let dragA = cn * (-kDot3(v, cn) * cNorm);
 
         let decay = kExp(-cIso * h);
-        let nv = (v + (windA + dragA + kVec3(f32(0.0), ayGrav, f32(0.0))) * h) * decay;
-        let p0 = cur + kClampStep(nv * h, f32(0.012));
-
-        // Unified compliant user pinch
-        let dr = rP - grab;
-        let dg = cur - grab;
-        let dist2 = (dr.x * dr.x + dr.y * dr.y * f32(0.55) + dr.z * dr.z) * f32(0.75)
-                  + (dg.x * dg.x + dg.y * dg.y * f32(0.55) + dg.z * dg.z) * f32(0.25);
-        let r2 = grabRad * grabRad + f32(1.0e-5);
-        let grabW = pinchAct * freeW * kExp(-(dist2 / r2) * f32(2.8));
-        let goal = rP + (target - grab);
-        let p1 = p0 + (goal - p0) * (grabW * f32(0.16));
+        let nv = (v + (windA + dragA + grabA + kVec3(f32(0.0), ayGrav, f32(0.0))) * h) * decay;
+        let p1 = cur + kClampStep(nv * h, f32(0.009));
 
         kSetVertPos(live, tid, p1 * freeMask + rP * pinned);
         (k, args: PredictArgs) -> {
@@ -322,10 +327,12 @@ def buildPleatLayerContactKernel(
 
             let vFrac = i2f(row) / f32(rowsF);
             let tMin = f32(0.0028) * kPleatRadScale(vFrac);
-            let pen = kMaxF(tMin - sepN, f32(0.0)) * near * freeW;
+            // Only separate within physical thin-shell contact slab (-7mm..+tMin) -> zero flipped-normal flutter!
+            let slabGate = kSmoothstep(f32(-0.007), f32(-0.002), sepN);
+            let pen = kMaxF(tMin - sepN, f32(0.0)) * near * slabGate * freeW;
 
             ifThen(pen >~ f32(1.0e-6), () -> {
-                let halfPush = kMinF(pen * f32(0.26), f32(0.002));
+                let halfPush = kMinF(pen * f32(0.26), f32(0.0020));
                 kSetVertPos(live, idxOut, pOut + nOut * halfPush);
                 kSetVertPos(live, idxIn,  pIn  - nOut * halfPush)
             })
