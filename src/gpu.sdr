@@ -438,6 +438,10 @@ pub data GpuHost {
     createBuffer: (Int32, Int32) -> Int32,
     writeBufferF32: (Int32, Int32, MutArray Float32, Int32) -> Void,
     writeBufferI32: (Int32, Int32, MutArray Int32, Int32) -> Void,
+    copyBuffer: (Int32, Int32, Int32, Int32, Int32) -> Void,
+    destroyBuffer: (Int32) -> Void,
+    readbackPollF32: (Int32, Int32, Int32, Int32) -> Int32,
+    readbackElemF32: (Int32, Int32) -> Float32,
     createTexture2D: (Int32, Int32, Int32, Int32, Int32) -> Int32,
     writeTextureRgba8: (Int32, Int32, Int32, Int32, MutArray Int32) -> Void,
     createSampler: (Int32, Int32) -> Int32,
@@ -488,6 +492,32 @@ pub def gpuWriteBufferF32(host: GpuHost, BufferId(id): BufferId, byteOffset: Int
 
 pub def gpuWriteBufferI32(host: GpuHost, BufferId(id): BufferId, byteOffset: Int, vals: MutArray Int32, count: Int): Void =
     host.writeBufferI32(id, intToI32(byteOffset), vals, intToI32(count))
+
+/// Encode a GPU-to-GPU buffer copy inside the active `gpuFrame` (outside any render pass).
+pub def gpuCopyBuffer(host: GpuHost, BufferId(src): BufferId, srcOffset: Int, BufferId(dst): BufferId, dstOffset: Int, byteSize: Int): Void =
+    if (byteSize > 0) host.copyBuffer(src, intToI32(srcOffset), dst, intToI32(dstOffset), intToI32(byteSize)) else ()
+
+/// Destroy a GPU buffer (and any staged readback slot bound to it) to reclaim VRAM after dynamic resize.
+pub def gpuDestroyBuffer(host: GpuHost, BufferId(id): BufferId): Void =
+    host.destroyBuffer(id)
+
+/// Non-blocking staged GPU->CPU Float32 readback:
+///   1. Copies the latest completed staging snapshot into `dst` (returns float count written, or `0` if none ready yet);
+///   2. If `requestNow` and staging is idle, encodes an async copy into the active `gpuFrame` (outside render passes).
+/// Source buffer must be created with `bufCopySrc()`.
+pub def gpuReadbackF32(
+    host: GpuHost, BufferId(id): BufferId, byteOffset: Int, dst: MutArray Float32, count: Int, requestNow: Bool
+): Int = {
+    let n = if (count < arrayLen(dst)) count else arrayLen(dst);
+    let ready = i32ToInt(host.readbackPollF32(id, intToI32(byteOffset), intToI32(n), if (requestNow) 1i32 else 0i32));
+    let k = if (ready < n) ready else n;
+    let i = cell 0;
+    while (@i < k) {
+        arraySet(dst, @i, host.readbackElemF32(id, intToI32(@i)));
+        i <- @i + 1
+    };
+    k
+}
 
 pub def gpuCreateTexture2D(host: GpuHost, width: Int, height: Int, fmt: TexFormat, storage: Bool): TextureId =
     TextureId(host.createTexture2D(intToI32(width), intToI32(height), texFormatCode(fmt), 1i32, if (storage) 1i32 else 0i32))
@@ -628,7 +658,7 @@ pub data GpuMesh {
 }
 
 pub def gpuUploadMesh(host: GpuHost, mesh: MeshData, computeWritable: Bool): GpuMesh = {
-    let vUsage = if (computeWritable) bufVertex() | bufStorage() | bufCopyDst() else bufVertex() | bufCopyDst();
+    let vUsage = if (computeWritable) bufVertex() | bufStorage() | bufCopyDst() | bufCopySrc() else bufVertex() | bufCopyDst();
     let vb = gpuCreateBufferF32(host, mesh.verts, vUsage);
     let ib = gpuCreateBufferI32(host, mesh.indices, bufIndex() | bufCopyDst());
     GpuMesh {
@@ -741,6 +771,10 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
         createBuffer: (_sz, _u) -> { stats.buffers <- @(stats.buffers) + 1; alloc() },
         writeBufferF32: (_id, _off, _d, _n) -> (),
         writeBufferI32: (_id, _off, _d, _n) -> (),
+        copyBuffer: (_s, _so, _d, _do, _sz) -> (),
+        destroyBuffer: (_id) -> (),
+        readbackPollF32: (_id, _off, _n, _req) -> 0i32,
+        readbackElemF32: (_id, _i) -> 0.0f32,
         createTexture2D: (_w, _h, _fmt, _mips, _st) -> { stats.textures <- @(stats.textures) + 1; alloc() },
         writeTextureRgba8: (_id, _mip, _w, _h, _px) -> (),
         createSampler: (_lin, _rep) -> alloc(),

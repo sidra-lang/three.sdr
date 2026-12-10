@@ -61,6 +61,8 @@ export class ThreeWebGpuHost {
     this.renderPipelines = new Map();
     this.computePipelines = new Map();
     this.bindGroups = new Map();
+    this.readbacks = new Map();
+    this.pendingReadbacks = [];
 
     // Shared `kernel.sdr` compute pipeline & per-frame uniform slot ring.
     this.kernelSigToId = new Map();
@@ -120,6 +122,69 @@ export class ThreeWebGpuHost {
         const n = Math.min(count | 0, arr.length);
         const view = arr instanceof Int32Array ? arr.subarray(0, n) : new Int32Array(arr.slice(0, n));
         self.device.queue.writeBuffer(buf, byteOffset | 0, view);
+      },
+
+      three_host_copy_buffer(srcId, srcOff, dstId, dstOff, byteSize) {
+        const src = self.buffers.get(srcId | 0);
+        const dst = self.buffers.get(dstId | 0);
+        const sz = byteSize | 0;
+        if (self.encoder && !self.pass && src && dst && sz > 0) {
+          self.encoder.copyBufferToBuffer(src, srcOff | 0, dst, dstOff | 0, sz);
+        }
+      },
+
+      three_host_destroy_buffer(id) {
+        const bid = id | 0;
+        const buf = self.buffers.get(bid);
+        if (buf) { buf.destroy(); self.buffers.delete(bid); }
+        const slot = self.readbacks.get(bid);
+        if (slot) {
+          slot.state = "destroyed";
+          slot.staging.destroy();
+          self.readbacks.delete(bid);
+        }
+        for (const ks of self.kernelSlots) ks?.bgCache?.clear();
+      },
+
+      three_host_readback_poll_f32(id, byteOffset, count, requestNow) {
+        const bid = id | 0;
+        const off = byteOffset | 0;
+        const n = count | 0;
+        const src = self.buffers.get(bid);
+        if (!src || n <= 0) return 0;
+        const bytes = n * 4;
+        let slot = self.readbacks.get(bid);
+        if (!slot || slot.bytes !== bytes) {
+          if (slot) { slot.state = "destroyed"; slot.staging.destroy(); }
+          slot = {
+            bytes,
+            count: n,
+            state: "idle",
+            staging: self.device.createBuffer({
+              size: Math.max(16, bytes),
+              usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+            }),
+            cpu: null,
+          };
+          self.readbacks.set(bid, slot);
+        }
+        let readyCount = 0;
+        if (slot.state === "ready" && slot.cpu) {
+          readyCount = slot.count;
+          slot.state = "idle";
+        }
+        if (requestNow && slot.state === "idle" && self.encoder && !self.pass) {
+          self.encoder.copyBufferToBuffer(src, off, slot.staging, 0, bytes);
+          slot.state = "queued";
+          self.pendingReadbacks.push(slot);
+        }
+        return readyCount;
+      },
+
+      three_host_readback_elem_f32(id, idx) {
+        const slot = self.readbacks.get(id | 0);
+        const i = idx | 0;
+        return slot && slot.cpu && i >= 0 && i < slot.cpu.length ? slot.cpu[i] : 0;
       },
 
       three_host_create_texture_2d(width, height, fmtCode, mipLevels, isStorage) {
@@ -376,6 +441,23 @@ export class ThreeWebGpuHost {
         if (self.encoder) {
           self.device.queue.submit([self.encoder.finish()]);
           self.encoder = null;
+          if (self.pendingReadbacks.length > 0) {
+            const queued = self.pendingReadbacks;
+            self.pendingReadbacks = [];
+            for (const slot of queued) {
+              if (slot.state !== "queued") continue;
+              slot.state = "mapping";
+              slot.staging.mapAsync(GPUMapMode.READ).then(() => {
+                if (slot.state === "mapping") {
+                  slot.cpu = new Float32Array(slot.staging.getMappedRange(0, slot.bytes).slice(0));
+                  slot.staging.unmap();
+                  slot.state = "ready";
+                }
+              }).catch(() => {
+                if (slot.state === "mapping") slot.state = "idle";
+              });
+            }
+          }
         }
       },
 

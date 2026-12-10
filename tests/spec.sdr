@@ -19,9 +19,9 @@ use three.geometry.{
     MeshData, PickCandidate, meshSphere, meshPlane, meshParametric, meshGrid, meshSolidifyGrid, meshMergeAtlas,
     meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest,
     meshSpatialNearest, meshColorEdges, meshColorTriangles,
-    fractureMeshCreate, fractureRefineLocal, fractureSmoothPathRest,
-    fractureSplitCutPath, fractureComputeBoundary,
-    fractureBuildSplitNeighbors, fractureGeodesicWeights
+    fractureMeshCreate, fractureMeshGrow, fractureRefineLocal, fractureSmoothPathRest,
+    fractureSliceByPlane, fractureSplitCutPath, fractureWalkArcPath, fractureComputeBoundary,
+    fractureComputeAreaInvMass, fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
     RenderPipelineDesc, renderPipelineIr, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
@@ -48,9 +48,9 @@ use three.compute.{
     useMeshVerts, kVertPos, kSetVertPos
 }
 use three.xpbd.{
-    GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, VelStepArgs, KnitElastaneSpec,
+    GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, StressPeakArgs, VelStepArgs, KnitElastaneSpec,
     xpbdFixedSubsteps, xpbdEdgePairsKernel, xpbdMeshEdgeColorsKernel,
-    xpbdMeshNeoHookean2DKernel, xpbdMeshKnitElastaneKernel, xpbdMeshVelSeamKernel
+    xpbdMeshNeoHookean2DKernel, xpbdMeshKnitElastaneKernel, xpbdMeshKnitStressPeaksKernel, xpbdMeshVelSeamKernel
 }
 
 data TestUniforms : ShaderStruct, WgslStruct, Std140Pack {
@@ -322,18 +322,28 @@ def main(): Void = {
         115.0, 195.0, 0.012,
         (_a, _b, _c, _rest) -> f32(1.0)
     );
+    let knitSpec = KnitElastaneSpec {
+        preHoop: 2.65, preVert: 1.45, kHoop: 15800.0, kVert: 24000.0,
+        lockFactor: 1.02, kLockHoop: 160000.0, kLockVert: 140000.0,
+        kShear: 32000.0, kAreaMin: 40000.0, detMinFrac: 0.28, rayleigh: 0.35, maxStep: 0.014,
+    };
     let kMeshKnit = xpbdMeshKnitElastaneKernel(
         triColoring.maxBucketSize,
         gpuBufferAsWgBuf(spTriBuf, triColoring.triCount * 3),
         spVerts, spVerts,
         gpuBufferAsWgBuf(spPrevBuf, sp.vertexCount * 3),
         gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
-        KnitElastaneSpec {
-            preHoop: 2.65, preVert: 1.45, kHoop: 15800.0, kVert: 24000.0,
-            lockFactor: 1.02, kLockHoop: 160000.0, kLockVert: 140000.0,
-            kShear: 32000.0, kAreaMin: 40000.0, detMinFrac: 0.28, rayleigh: 0.35, maxStep: 0.014,
-        },
+        knitSpec,
         (_a, _b, _c, _rest) -> f32(1.0)
+    );
+    let spPeaksBuf = gpuCreateBufferF32(host, arrayNewZeroed(64 * 8), bufStorage());
+    let kMeshStress = xpbdMeshKnitStressPeaksKernel(
+        64, triColoring.triCount,
+        gpuBufferAsWgBuf(spGpu.indexBuf, triColoring.triCount * 3),
+        spVerts, spVerts,
+        gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
+        gpuBufferAsWgBuf(spPeaksBuf, 64 * 8),
+        knitSpec
     );
     let kMeshVel = xpbdMeshVelSeamKernel(
         sp.vertexCount, spVerts,
@@ -350,6 +360,7 @@ def main(): Void = {
         dispatchKernel(host, kMeshEdge, MeshEdgeStepArgs { offset: arrayGet(coloring.colorOffsets, 0), count: arrayGet(coloring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshFem, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshKnit, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kMeshStress, StressPeakArgs { triCount: triColoring.triCount, legSign: 0.0 });
         dispatchKernel(host, kMeshVel, VelStepArgs { dt: hSub, isActive: true });
         gpuRenderPass(host, 0.1, 0.1, 0.1, 1.0, () -> {
             gpuDrawRange(host, pipe, bg, gpuMesh, r0);
@@ -360,11 +371,12 @@ def main(): Void = {
     check("Typed Kernel, MeshVertView, grid + unstructured XPBD/FEM combinators & gpuDrawRange execute headlessly",
         nSub == 6 && approx(hSub, 1.0 / 360.0, 1.0e-6)
         && textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32
-        && @(stats.kernelDispatches) == 6 && @(stats.drawCalls) == 2
+        && @(stats.kernelDispatches) == 7 && @(stats.drawCalls) == 2
         && @(stats.framesSubmitted) == 1
         && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)")
         && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)")
-        && strContains(kernelWgsl(kMeshKnit), "@compute @workgroup_size(64, 1, 1)"));
+        && strContains(kernelWgsl(kMeshKnit), "@compute @workgroup_size(64, 1, 1)")
+        && strContains(kernelWgsl(kMeshStress), "@compute @workgroup_size(64, 1, 1)"));
 
     // 7. Cross-Platform Typed Shader IR -> WGSL, MSL (std140 packed_float3), & Binary SPIR-V 1.3
     let irProg = compileShader("test_pbr", () -> {
@@ -440,15 +452,64 @@ def main(): Void = {
         && f32ToFloat(arrayGet(rimArr, vMidChild)) > 0.99
         && fxParent * fxChild < -1.0);
 
-    // 9. Conformal Red-Green Local Refinement + Cut-Path Rest Fairing (Zero T-Junctions)
+    // 9. Conformal Red-Green Local Refinement + Dynamic Growth + Arc-Length Walk (Zero T-Junctions)
     let fmRef = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 256);
     let baseT = @(fmRef.activeTriCount);
     let mids = fractureRefineLocal(fmRef, vec3(0.0, -0.02, 0.0), vec3(0.0, 0.02, 0.0), 0.035, 0.008, _ -> true);
-    let tcRef = meshColorTriangles(fmRef.mesh, Some(fmRef.seamSources));
-    check("fractureRefineLocal conformally subdivides local tear triangles and recolors cleanly",
+    let fmGrown = fractureMeshGrow(fmRef, fmRef.capVerts + 512, fmRef.capTris + 1024);
+    let arcP = fractureWalkArcPath(fmGrown, 4 * 9 + 4, vec3(0.0, 1.0, 0.0), 0.03, 12, _ -> true);
+    let tcRef = meshColorTriangles(fmGrown.mesh, Some(fmGrown.seamSources));
+    check("fractureRefineLocal, fractureMeshGrow & fractureWalkArcPath preserve topology and recolor cleanly",
         std.vec.vecLen(mids) > 4
-        && @(fmRef.activeTriCount) > baseT + 6
-        && tcRef.triCount == @(fmRef.activeTriCount));
+        && @(fmGrown.activeTriCount) > baseT + 6
+        && fmGrown.capVerts == fmRef.capVerts + 512
+        && std.vec.vecLen(arcP) >= 2
+        && tcRef.triCount == @(fmGrown.activeTriCount));
+
+    // 10. Geometric Plane-Partition Slicing (`fractureSliceByPlane`): exact '+' cross-cut + seamless chained curved cuts
+    let fmCut = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 512);
+    let _ = fractureRefineLocal(fmCut, vec3(-0.04, 0.0, 0.0), vec3(0.04, 0.0, 0.0), 0.045, 0.008, _ -> true);
+    let shN = vec3(
+        f32ToFloat(arrayGet(sheet.verts, 3)),
+        f32ToFloat(arrayGet(sheet.verts, 4)),
+        f32ToFloat(arrayGet(sheet.verts, 5))
+    );
+    let (vSp, _) = fractureSliceByPlane(fmCut, vec3(0.0, -0.035, 0.0), vec3(0.0, 0.035, 0.0), shN, vec3(1.0, 0.0, 0.0), 0.001, 0.012, _ -> true);
+    let (hSp1, _) = fractureSliceByPlane(fmCut, vec3(-0.04, 0.0, 0.0), vec3(-0.01, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.001, 0.012, _ -> true);
+    let (hSp2, _) = fractureSliceByPlane(fmCut, vec3(-0.01, 0.0, 0.0), vec3(0.04, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.004, 0.012, _ -> true);
+    let cyl = meshParametric(72, 24, true, (u, v) -> {
+        let ang = (u - 0.5) * 6.2831853;
+        vec3(0.06 * std.math.sin(ang), 0.40 + (1.0 - v) * 0.16, 0.06 * std.math.cos(ang))
+    });
+    let cylSeam: MutArray Int = arrayNewZeroed(cyl.vertexCount);
+    let ci = cell 0;
+    while (@ci < cyl.vertexCount) { arraySet(cylSeam, @ci, @ci); ci <- @ci + 1 };
+    let fmCyl = fractureMeshCreate(cyl, cylSeam, cyl.vertexCount + 2048);
+    let ptAt = (ang: Float) -> vec3(0.06 * std.math.sin(ang), 0.48, 0.06 * std.math.cos(ang));
+    let cSplits = cell 0;
+    let k = cell 0;
+    while (@k < 4) {
+        let a0 = -0.55 + intToFloat(@k) * 0.22;
+        let a1 = a0 + 0.22;
+        let p0 = ptAt(a0);
+        let p1 = ptAt(a1);
+        let tD = normalize3(p1 - p0);
+        let _ = fractureRefineLocal(fmCyl, p0, p1, 0.018, 0.0052, _ -> true);
+        let _ = fractureRefineLocal(fmCyl, p0, p1, 0.010, 0.0030, _ -> true);
+        let nA = normalize3(vec3(p0.x + p1.x, 0.0, p0.z + p1.z));
+        let pN = normalize3(cross3(tD, nA));
+        let (sp, _) = fractureSliceByPlane(fmCyl, p0, p1, nA, pN, if (@k > 0) 0.003 else 0.001, 0.0065, _ -> true);
+        cSplits <- @cSplits + std.vec.vecLen(sp);
+        k <- @k + 1
+    };
+    let cylColors = meshColorTriangles(fmCyl.mesh, Some(fmCyl.seamSources));
+    let cylInvMass: MutArray Float32 = arrayNewZeroed(fmCyl.capVerts);
+    fractureComputeAreaInvMass(fmCyl, 4.5e-5, 14.0, cylInvMass);
+    let wCoarse = f32ToFloat(arrayGet(cylInvMass, 0));
+    let wFine = f32ToFloat(arrayGet(cylInvMass, @(fmCyl.activeVertCount) - 1));
+    check("fractureSliceByPlane cuts exact '+' junctions & chains seamlessly on curved cylinders with bounded coloring",
+        std.vec.vecLen(vSp) >= 2 && std.vec.vecLen(hSp1) >= 1 && std.vec.vecLen(hSp2) >= 2
+        && @cSplits >= 16 && cylColors.colorCount <= 15 && wCoarse >= 0.5 && wFine > wCoarse);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

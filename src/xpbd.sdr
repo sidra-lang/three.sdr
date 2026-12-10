@@ -17,7 +17,7 @@ use three.gpu.gpuBufferAsWgBuf
 use three.compute.{
     Kernel, MeshVertView, PolarGridSpec, PosePolarCollider,
     compileKernel, compileKernelUnit, kParamF, kParamI, kParamBool, setParamF, setParamI, setParamBool,
-    useMeshVerts, meshVertSlice, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kSetVertTangent, kSetVertTangentW,
+    useMeshVerts, meshVertSlice, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kSetVertTangent, kVertTangentW, kSetVertTangentW,
     useVec3Buf, kReadVec3, kWriteVec3,
     kSmoothstep, kWrapInt, kWrapPi, kCollidePosePolar
 }
@@ -68,6 +68,12 @@ pub data MeshTriStepArgs {
     offset: Int,
     count: Int,
     invH2: Float,
+}
+
+/// Dispatch arguments for `xpbdMeshKnitStressPeaksKernel`.
+pub data StressPeakArgs {
+    triCount: Int,
+    legSign: Float,
 }
 
 /// Strictly variational orthotropic knitted elastane + nylon J-curve constitutive spec.
@@ -1110,7 +1116,10 @@ pub def xpbdMeshKnitElastaneKernel(
     let lockHVal = sHVal * (if (spec.lockFactor > 1.0) spec.lockFactor else 1.02);
     let lockVVal = sVVal * (if (spec.lockFactor > 1.0) spec.lockFactor else 1.02);
     let invSVH = 1.0 / (sHVal * sVVal);
-    let detMinVal = spec.detMinFrac * sHVal * sVVal;
+    // Anti-inversion floor in UNWORN fabric area units (unworn rest = 1.0, worn = sH * sV ~ 3.84!):
+    // MUST stay strictly < 1.0 so free torn corners & T-junction flaps can retract all the way to unworn size
+    // (3.84x area shrinkage!) instead of being propping open as stiff protruding tongues!
+    let detMinVal = if (spec.detMinFrac > 0.05) spec.detMinFrac else 0.25;
     let rayVal = if (spec.rayleigh > 0.0) spec.rayleigh else 0.0;
     compileKernel("xpbd_mesh_knit_elastane", maxBucketSize, () -> {
         let hTris    = useWgBufI(triVertsBuf);
@@ -1266,6 +1275,162 @@ pub def xpbdMeshKnitElastaneKernel(
             setParamI(k, pOff, args.offset);
             setParamI(k, pCnt, args.count);
             setParamF(k, pInvH2, args.invH2)
+        }
+    })
+}
+
+/// Single-pass race-free GPU continuum stress peak reduction kernel for `KnitElastaneSpec` (6/8 buffers).
+/// Each of `numChunks` threads scans a strided slice of all active mesh triangles, evaluates the exact
+/// 2x2 knit-loop principal tensile stress eigenvalue `sigma1` and world-space principal tension eigenvector `e1`
+/// (pure algebraic Mohr's circle, zero trig/atomics), and writes `[sigma1, triIdx, e1.x, e1.y, e1.z, cx, cy, cz]`
+/// into `peaksOutBuf` (`numChunks * 8` floats, ~2 KB for 64 chunks) for non-blocking staged readback.
+pub def xpbdMeshKnitStressPeaksKernel(
+    numChunks: Int,
+    maxCapTris: Int,
+    indexBuf: WgBuf,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    invMassBuf: WgBuf,
+    peaksOutBuf: WgBuf,
+    spec: KnitElastaneSpec
+): Kernel StressPeakArgs = {
+    let sHVal = if (spec.preHoop > 0.5) spec.preHoop else 1.0;
+    let sVVal = if (spec.preVert > 0.5) spec.preVert else 1.0;
+    let lockHVal = sHVal * (if (spec.lockFactor > 1.0) spec.lockFactor else 1.02);
+    let lockVVal = sVVal * (if (spec.lockFactor > 1.0) spec.lockFactor else 1.02);
+    let invSVH = 1.0 / (sHVal * sVVal);
+    let waleNorm = sHVal / sVVal;
+    let stepsPerChunk = (maxCapTris + numChunks - 1) / numChunks;
+    compileKernel("xpbd_mesh_knit_stress_peaks", numChunks, () -> {
+        let hIdx     = useWgBufI(indexBuf);
+        let live     = useMeshVerts(liveBuf, 0);
+        let rest     = useMeshVerts(restBuf, 0);
+        let hInvMass = useWgBufF(invMassBuf);
+        let hPeaks   = useWgBufF(peaksOutBuf);
+
+        let (pCnt, triCount) = kParamI(0);
+        let (pLeg, legSign)  = kParamF(0.0);
+
+        let tid = threadId();
+        let bestS1  = kVar(0.0);
+        let bestTri = kVar(-1.0);
+        let bestEx  = kVar(1.0);
+        let bestEy  = kVar(0.0);
+        let bestEz  = kVar(0.0);
+        let bestCx  = kVar(0.0);
+        let bestCy  = kVar(0.0);
+        let bestCz  = kVar(0.0);
+
+        forRange(0, stepsPerChunk, (step) -> {
+            let t = tid + step * i32(numChunks);
+            ifThen(t <~ triCount, () -> {
+                let tBase = t * i32(3);
+                let i0 = hIdx @ (tBase + i32(0));
+                let i1 = hIdx @ (tBase + i32(1));
+                let i2 = hIdx @ (tBase + i32(2));
+                let w0 = hInvMass @ i0;
+                let w1 = hInvMass @ i1;
+                let w2 = hInvMass @ i2;
+                let tw0 = kVertTangentW(rest, i0);
+                let legOk = selectF(kAbs(legSign) <~ f32(0.1), f32(1.0), selectF((tw0 * legSign) >~ f32(0.0), f32(1.0), f32(0.0)));
+                // Exclude anchored waistband/skirt/toe triangles & opposite-leg triangles!
+                ifThen(kMinF(w0, kMinF(w1, w2)) >~ f32(0.04), () -> {
+                ifThen(legOk >~ f32(0.5), () -> {
+                    let r0 = kVertPos(rest, i0);
+                    let r1 = kVertPos(rest, i1);
+                    let r2 = kVertPos(rest, i2);
+                    let uR = r1 - r0;
+                    let vR = r2 - r0;
+                    let wR = r2 - r1;
+                    let nRaw = kCross3(uR, vR);
+                    let twoA = kNorm3(nRaw);
+                    let u1 = kNorm3(uR);
+                    let v1 = kNorm3(vR);
+                    let w1e = kNorm3(wR);
+                    let maxE2 = kMaxF(u1 * u1, kMaxF(v1 * v1, w1e * w1e));
+
+                    // Strict FEM Jacobian conditioning guard: reject degenerate Green-closure slivers
+                    // (`twoA / maxE^2 < 0.22` or microscopic `twoA < 1.8e-6`) whose `Dm^-1` explodes!
+                    ifThen(twoA >~ maxE2 * f32(0.22), () -> {
+                    ifThen(twoA >~ f32(1.8e-6), () -> {
+                        let nR = nRaw * (f32(1.0) / twoA);
+                        let hRaw = kCross3(kVec3(f32(0.0), f32(1.0), f32(0.0)), nR);
+                        let hLen = kNorm3(hRaw);
+                        let useH = selectF(hLen >~ f32(1.0e-4), f32(1.0), f32(0.0));
+                        let eH = kNormVec3(hRaw * (useH / kMaxF(hLen, f32(1.0e-4))) + (uR * (f32(1.0) / u1)) * (f32(1.0) - useH));
+                        let eV = kCross3(nR, eH);
+
+                        let uH = kDot3(uR, eH);
+                        let uV = kDot3(uR, eV);
+                        let vH = kDot3(vR, eH);
+                        let vV = kDot3(vR, eV);
+                        let invTwoA = f32(1.0) / twoA;
+                        let b00 = ( vV * f32(sHVal)) * invTwoA;
+                        let b01 = (-vH * f32(sVVal)) * invTwoA;
+                        let b10 = (-uV * f32(sHVal)) * invTwoA;
+                        let b11 = ( uH * f32(sVVal)) * invTwoA;
+
+                        let p0 = kVertPos(live, i0);
+                        let p1 = kVertPos(live, i1);
+                        let p2 = kVertPos(live, i2);
+                        let d1 = p1 - p0;
+                        let d2 = p2 - p0;
+                        let f1 = d1 * b00 + d2 * b10;
+                        let f2 = d1 * b01 + d2 * b11;
+
+                        let len1 = kNorm3(f1);
+                        let len2 = kNorm3(f2);
+                        let dir1 = f1 * (f32(1.0) / kMaxF(len1, f32(1.0e-6)));
+                        let dir2 = f2 * (f32(1.0) / kMaxF(len2, f32(1.0e-6)));
+
+                        // Exact 2-stage knit-loop stress tensor components (1st-PK normalized per knit yarn)
+                        let sHH = f32(spec.kHoop) * kMaxF(f32(0.0), len1 - f32(1.0))
+                                + f32(spec.kLockHoop) * kMaxF(f32(0.0), len1 - f32(lockHVal));
+                        let sVV = (f32(spec.kVert) * kMaxF(f32(0.0), len2 - f32(1.0))
+                                + f32(spec.kLockVert) * kMaxF(f32(0.0), len2 - f32(lockVVal))) * f32(waleNorm);
+                        let tau = f32(spec.kShear) * kDot3(f1, f2) * f32(invSVH);
+
+                        // Exact closed-form Mohr's circle eigenvalue & trig-free principal tension eigenvector
+                        let halfSum  = (sHH + sVV) * f32(0.5);
+                        let halfDiff = (sHH - sVV) * f32(0.5);
+                        let rad      = kSqrt(halfDiff * halfDiff + tau * tau + f32(1.0e-6));
+                        let sigma1   = halfSum + rad;
+
+                        ifThen(sigma1 >~ val(bestS1), () -> {
+                            let hDom = selectF(sHH >=~ sVV, f32(1.0), f32(0.0));
+                            let v1 = hDom * (halfDiff + rad) + (f32(1.0) - hDom) * tau;
+                            let v2 = hDom * tau + (f32(1.0) - hDom) * (rad - halfDiff);
+                            let e1 = kNormVec3(dir1 * v1 + dir2 * v2);
+                            let cP = (p0 + p1 + p2) * f32(0.33333334);
+                            bestS1  := sigma1;
+                            bestTri := i2f(t);
+                            bestEx  := e1.x;
+                            bestEy  := e1.y;
+                            bestEz  := e1.z;
+                            bestCx  := cP.x;
+                            bestCy  := cP.y;
+                            bestCz  := cP.z
+                        })
+                    })
+                    })
+                })
+                })
+            })
+        });
+
+        let outBase = tid * i32(8);
+        kWrite(hPeaks, outBase + i32(0), val(bestS1));
+        kWrite(hPeaks, outBase + i32(1), val(bestTri));
+        kWrite(hPeaks, outBase + i32(2), val(bestEx));
+        kWrite(hPeaks, outBase + i32(3), val(bestEy));
+        kWrite(hPeaks, outBase + i32(4), val(bestEz));
+        kWrite(hPeaks, outBase + i32(5), val(bestCx));
+        kWrite(hPeaks, outBase + i32(6), val(bestCy));
+        kWrite(hPeaks, outBase + i32(7), val(bestCz));
+
+        (k, args: StressPeakArgs) -> {
+            setParamI(k, pCnt, args.triCount);
+            setParamF(k, pLeg, args.legSign)
         }
     })
 }

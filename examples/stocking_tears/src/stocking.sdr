@@ -24,14 +24,16 @@ use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
 use three.math.{Vec2, Vec3, vec2, vec3, dot3, cross3, len3, len3Sq, normalize3, tau}
 use three.geometry.{
     MeshData, MeshTriColoring, FractureMesh, meshColorTriangles,
-    fractureMeshCreate, fractureReset, fractureRefineLocal, fractureSmoothPathRest,
-    fractureSplitCutPath, fractureNearestVert, fractureWalkEdgePath, fractureShortestPath,
-    fractureComputeBoundary, fractureBuildSplitNeighbors, fractureGeodesicWeights
+    fractureMeshCreate, fractureMeshGrow, fractureReset, fractureRefineLocal, fractureSmoothPathRest,
+    fractureSliceByPlane, fractureSplitCutPath, fractureNearestVert, fractureWalkEdgePath,
+    fractureWalkArcPath, fractureComputeBoundary, fractureComputeAreaInvMass,
+    fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
-    GpuHost, BufferId, GpuMesh, bufStorage, bufCopyDst,
+    GpuHost, BufferId, GpuMesh, bufVertex, bufIndex, bufStorage, bufCopyDst, bufCopySrc,
     gpuCreateBuffer, gpuCreateBufferF32, gpuCreateBufferI32,
-    gpuWriteBufferF32, gpuWriteBufferI32, gpuBufferAsWgBuf
+    gpuWriteBufferF32, gpuWriteBufferI32, gpuCopyBuffer, gpuDestroyBuffer, gpuReadbackF32,
+    gpuBufferAsWgBuf
 }
 use three.compute.{
     Kernel, compileKernel, compileKernelUnit, dispatchKernel,
@@ -41,14 +43,32 @@ use three.compute.{
     kSmoothstep, kClampStep, kAzimuthU, kSampleRingPair0, kSamplePolarField, kSampleGridBilinear
 }
 use three.xpbd.{
-    MeshTriStepArgs, VelStepArgs, CollidePoseArgs, KnitElastaneSpec,
-    xpbdFixedSubsteps, xpbdMeshKnitElastaneKernel, xpbdMeshVelSeamKernel,
+    MeshTriStepArgs, StressPeakArgs, VelStepArgs, CollidePoseArgs, KnitElastaneSpec,
+    xpbdFixedSubsteps, xpbdMeshKnitElastaneKernel, xpbdMeshKnitStressPeaksKernel, xpbdMeshVelSeamKernel,
     kApplyCoulombFriction
 }
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
 
 pub def tearW(): Int = 384
 pub def tearH(): Int = 640
+def stressPeakChunks(): Int = 256
+
+/// Single-source-of-truth orthotropic knitted elastane + nylon J-curve constitutive spec
+/// shared identically by the 360 Hz XPBD FEM solver AND the GPU Cauchy stress-peak fracture kernel.
+def knitElastaneConfig(): KnitElastaneSpec = KnitElastaneSpec {
+    preHoop: 2.15,
+    preVert: 1.38,
+    kHoop: 17500.0,
+    kVert: 23000.0,
+    lockFactor: 1.02,
+    kLockHoop: 175000.0,
+    kLockVert: 155000.0,
+    kShear: 3200.0,
+    kAreaMin: 24000.0,
+    detMinFrac: 0.14,
+    rayleigh: 0.38,
+    maxStep: 0.014,
+}
 
 pub data StockingPoseArgs {
     poseFrom: Int,
@@ -81,52 +101,75 @@ data RunStampArgs {
 }
 
 pub data StockingSim {
-    capVerts: Int,
-    capTris: Int,
+    skinVertCount: Int,
     poseCount: Int,
-    nylonPoses: MutArray Float32,
-    poseStockBuf: BufferId,
-    restBuf: BufferId,
-    liveBuf: BufferId,
-    indexBuf: BufferId,
-    nbrsBuf: BufferId,
-    velBuf: BufferId,
-    prevPosBuf: BufferId,
-    invMassBuf: BufferId,
-    triVertsBuf: BufferId,
-    seamSrcBuf: BufferId,
-    originVertBuf: BufferId,
-    liftBuf: BufferId,
-    rimBuf: BufferId,
-    tearForceBuf: BufferId,
+    capVerts: Cell Int,
+    capTris: Cell Int,
+    bufferGen: Cell Int,
+    nylonPoses: Cell (MutArray Float32),
+    // Fixed-size GPU buffers (never grow)
+    skinBuf: BufferId,
+    poseSkinBuf: BufferId,
+    hemBuf: BufferId,
+    skirtBoundBuf: BufferId,
+    legAxisBuf: BufferId,
+    legRadBuf: BufferId,
     runBuf: BufferId,
     splitCopyBuf: BufferId,
     interpMidBuf: BufferId,
-    fm: FractureMesh,
+    stressPeaksBuf: BufferId,
+    // Dynamically growable GPU buffers (preserved via `gpuCopyBuffer` on resize!)
+    poseStockBuf: Cell BufferId,
+    restBuf: Cell BufferId,
+    liveBuf: Cell BufferId,
+    indexBuf: Cell BufferId,
+    nbrsBuf: Cell BufferId,
+    velBuf: Cell BufferId,
+    prevPosBuf: Cell BufferId,
+    invMassBuf: Cell BufferId,
+    triVertsBuf: Cell BufferId,
+    seamSrcBuf: Cell BufferId,
+    originVertBuf: Cell BufferId,
+    liftBuf: Cell BufferId,
+    rimBuf: Cell BufferId,
+    tearForceBuf: Cell BufferId,
+    retiredBufs: Cell (Vec BufferId),
+    // CPU dynamic fracture state
+    fm: Cell FractureMesh,
     triColoring: Cell MeshTriColoring,
     crackTips: Cell (Vec Int),
-    rimCpu: MutArray Float32,
-    boundaryForceCpu: MutArray Float32,
-    pinchWeightCpu: MutArray Float32,
-    tearForceCpu: MutArray Float32,
-    seamI32Cpu: MutArray Int32,
+    rimCpu: Cell (MutArray Float32),
+    boundaryForceCpu: Cell (MutArray Float32),
+    pinchWeightCpu: Cell (MutArray Float32),
+    tearForceCpu: Cell (MutArray Float32),
+    seamI32Cpu: Cell (MutArray Int32),
     splitPairsCpu: MutArray Int32,
     interpMidCpu: MutArray Int32,
+    stressPeaksCpu: MutArray Float32,
     pinchTouched: Cell (Vec Int),
+    fractureCooldownSec: Cell Float,
+    // Compute kernels (rebound to grown buffers with zero WGSL recompilation via host sig cache)
     runStampKernel: Kernel RunStampArgs,
-    copySplitKernel: Kernel Int,
-    interpMidKernel: Kernel Int,
-    resetLiveKernel: Kernel Void,
-    zeroVelKernel: Kernel Void,
-    poseKernel: Kernel StockingPoseArgs,
-    predictKernel: Kernel StockingPullParams,
-    femTriKernel: Kernel MeshTriStepArgs,
-    collideKernel: Kernel CollidePoseArgs,
-    velSeamKernel: Kernel VelStepArgs,
-    normalKernel: Kernel Void,
+    copySplitKernel: Cell (Kernel Int),
+    interpMidKernel: Cell (Kernel Int),
+    resetLiveKernel: Cell (Kernel Void),
+    zeroVelKernel: Cell (Kernel Void),
+    poseKernel: Cell (Kernel StockingPoseArgs),
+    predictKernel: Cell (Kernel StockingPullParams),
+    femTriKernel: Cell (Kernel MeshTriStepArgs),
+    stressPeaksKernel: Cell (Kernel StressPeakArgs),
+    collideKernel: Cell (Kernel CollidePoseArgs),
+    velSeamKernel: Cell (Kernel VelStepArgs),
+    normalKernel: Cell (Kernel Void),
 }
 
-pub def stockingIndexCount(sim: StockingSim): Int = @(sim.fm.activeTriCount) * 3
+pub def stockingIndexCount(sim: StockingSim): Int = @((@(sim.fm)).activeTriCount) * 3
+pub def stockingCapVerts(sim: StockingSim): Int = @(sim.capVerts)
+pub def stockingLiveBuf(sim: StockingSim): BufferId = @(sim.liveBuf)
+pub def stockingIndexBuf(sim: StockingSim): BufferId = @(sim.indexBuf)
+pub def stockingLiftBuf(sim: StockingSim): BufferId = @(sim.liftBuf)
+pub def stockingRimBuf(sim: StockingSim): BufferId = @(sim.rimBuf)
+pub def stockingBufferGen(sim: StockingSim): Int = @(sim.bufferGen)
 
 // ============================================================================
 // Kernel 0: Oriented Ladder & Cross-Course Snag (竖抽丝 + 横/斜勾丝) Stamping
@@ -201,7 +244,7 @@ def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
 // ============================================================================
 
 def buildCopySplitKernel(liveBuf: WgBuf, velBuf: WgBuf, splitPairsBuf: WgBuf): Kernel Int =
-    compileKernel("stocking_copy_splits", 512, () -> {
+    compileKernel("stocking_copy_splits", 4096, () -> {
         let live   = useMeshVerts(liveBuf, 0);
         let vel    = useVec3Buf(velBuf);
         let hPairs = useWgBufI(splitPairsBuf);
@@ -219,7 +262,7 @@ def buildCopySplitKernel(liveBuf: WgBuf, velBuf: WgBuf, splitPairsBuf: WgBuf): K
     })
 
 def buildInterpMidKernel(liveBuf: WgBuf, velBuf: WgBuf, interpMidBuf: WgBuf): Kernel Int =
-    compileKernel("stocking_interp_mids", 512, () -> {
+    compileKernel("stocking_interp_mids", 4096, () -> {
         let live  = useMeshVerts(liveBuf, 0);
         let vel   = useVec3Buf(velBuf);
         let hMids = useWgBufI(interpMidBuf);
@@ -266,7 +309,8 @@ def buildResetLiveKernel(capVerts: Int, restBuf: WgBuf, liveBuf: WgBuf, velBuf: 
 // ============================================================================
 
 def buildPoseMorphKernel(
-    vertCount: Int,
+    skinVertCount: Int,
+    stockCapVerts: Int,
     skinBuf: WgBuf,
     restBuf: WgBuf,
     liveBuf: WgBuf,
@@ -275,7 +319,7 @@ def buildPoseMorphKernel(
     poseStockBuf: WgBuf,
     originVertBuf: WgBuf
 ): Kernel StockingPoseArgs =
-    compileKernel("stocking_pose_morph", vertCount, () -> {
+    compileKernel("stocking_pose_morph", stockCapVerts, () -> {
         let skin       = useMeshVerts(skinBuf, 0);
         let rest       = useMeshVerts(restBuf, 0);
         let live       = useMeshVerts(liveBuf, 0);
@@ -290,27 +334,29 @@ def buildPoseMorphKernel(
         let oneM = f32(1.0) - alpha;
 
         let tid = threadId();
-        let stridePose = i32(vertCount * 6);
-        let sBaseA = poseA * stridePose + tid * i32(6);
-        let sBaseB = poseB * stridePose + tid * i32(6);
-
-        let sp = kVec3(
-            (hPoseSkin @ (sBaseA + i32(0))) * oneM + (hPoseSkin @ (sBaseB + i32(0))) * alpha,
-            (hPoseSkin @ (sBaseA + i32(1))) * oneM + (hPoseSkin @ (sBaseB + i32(1))) * alpha,
-            (hPoseSkin @ (sBaseA + i32(2))) * oneM + (hPoseSkin @ (sBaseB + i32(2))) * alpha
-        );
-        let sn = kNormVec3(kVec3(
-            (hPoseSkin @ (sBaseA + i32(3))) * oneM + (hPoseSkin @ (sBaseB + i32(3))) * alpha,
-            (hPoseSkin @ (sBaseA + i32(4))) * oneM + (hPoseSkin @ (sBaseB + i32(4))) * alpha,
-            (hPoseSkin @ (sBaseA + i32(5))) * oneM + (hPoseSkin @ (sBaseB + i32(5))) * alpha
-        ));
-        kSetVertPos(skin, tid, sp);
-        kSetVertNormal(skin, tid, sn);
+        ifThen(tid <~ i32(skinVertCount), () -> {
+            let skinStride = i32(skinVertCount * 6);
+            let sBaseA = poseA * skinStride + tid * i32(6);
+            let sBaseB = poseB * skinStride + tid * i32(6);
+            let sp = kVec3(
+                (hPoseSkin @ (sBaseA + i32(0))) * oneM + (hPoseSkin @ (sBaseB + i32(0))) * alpha,
+                (hPoseSkin @ (sBaseA + i32(1))) * oneM + (hPoseSkin @ (sBaseB + i32(1))) * alpha,
+                (hPoseSkin @ (sBaseA + i32(2))) * oneM + (hPoseSkin @ (sBaseB + i32(2))) * alpha
+            );
+            let sn = kNormVec3(kVec3(
+                (hPoseSkin @ (sBaseA + i32(3))) * oneM + (hPoseSkin @ (sBaseB + i32(3))) * alpha,
+                (hPoseSkin @ (sBaseA + i32(4))) * oneM + (hPoseSkin @ (sBaseB + i32(4))) * alpha,
+                (hPoseSkin @ (sBaseA + i32(5))) * oneM + (hPoseSkin @ (sBaseB + i32(5))) * alpha
+            ));
+            kSetVertPos(skin, tid, sp);
+            kSetVertNormal(skin, tid, sn)
+        });
 
         // Split stocking children inherit their original neutral vertex's pose trajectory seamlessly!
+        let stockStride = i32(stockCapVerts * 6);
         let origV = hOrigin @ tid;
-        let tBaseA = poseA * stridePose + origV * i32(6);
-        let tBaseB = poseB * stridePose + origV * i32(6);
+        let tBaseA = poseA * stockStride + origV * i32(6);
+        let tBaseB = poseB * stockStride + origV * i32(6);
         let tp = kVec3(
             (hPoseStock @ (tBaseA + i32(0))) * oneM + (hPoseStock @ (tBaseB + i32(0))) * alpha,
             (hPoseStock @ (tBaseA + i32(1))) * oneM + (hPoseStock @ (tBaseB + i32(1))) * alpha,
@@ -379,18 +425,15 @@ def buildStockingPredictKernel(
         let topAnchor  = kSmoothstep(f32(0.64), f32(0.68), rp.y);
         let baseW = (f32(1.0) - underSkirt) * (f32(1.0) - toeAnchor) * (f32(1.0) - topAnchor) * hasNorm;
 
-        // Exact topological geodesic pinch weight + Cauchy free-edge hoop traction (zero cross-cut bleed!)
+        // Exact topological geodesic pinch weight + true continuum lumped area-weighted inverse mass!
+        // `hTearForce[v*4 + 0]` = pinchW; `hTearForce[v*4 + 1]` = lumped areaInvMass (uniform areal density kg/m^2!).
         let fBase = tid * i32(4);
         let pinchW = active * baseW * (hTearForce @ (fBase + i32(0)));
-        let bForce = kVec3(
-            hTearForce @ (fBase + i32(1)),
-            hTearForce @ (fBase + i32(2)),
-            hTearForce @ (fBase + i32(3))
-        );
+        let rawAreaW = hTearForce @ (fBase + i32(1));
+        let areaInvMass = selectF(rawAreaW >~ f32(0.1), rawAreaW, f32(1.0));
 
-        // Compliant elastic grip (`0.85` vs rigid `0.996`): lets Gent J-curve nylon tension visibly & physically
-        // pull back against your fingertips so tight elastane feels genuinely taut instead of effortless!
-        let effInvMass = baseW * (f32(1.0) - f32(0.85) * pinchW);
+        // Compliant elastic grip (`0.15` under fingertips, full lumped `areaInvMass` everywhere else!)
+        let effInvMass = baseW * (areaInvMass * (f32(1.0) - pinchW) + f32(0.15) * pinchW);
         kWrite(hInvMass, tid, effInvMass);
 
         ifThen(baseW >~ f32(1.0e-4), () -> {
@@ -400,14 +443,12 @@ def buildStockingPredictKernel(
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            // Isotropic 1.38x continuum pre-stretch + Gent J-curve nylon lock-up supplies smooth,
-            // buckle-free Laplace clamping + taut resistance; smooth normal bias aids ~18 ms air snap-back.
             let airBiasW = kSmoothstep(f32(0.002), f32(0.016), curLift);
             let totalA = rn * (f32(-26.0) * airBiasW);
 
-            // Critically-damped high-tension elastane: zero ringing on Gent lock-up (`active * 28`),
-            // dropping cleanly to `12.0` on release for crisp ~18 ms elastic snap-back onto skin!
-            let cIso = f32(12.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(32.0);
+            // Light skin viscous drag (`10.0`) paired with realistic skin-on-nylon static Coulomb friction:
+            // holds far-field stocking anchored so small tears stay realistically compact while sharp corners retract!
+            let cIso = f32(10.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(10.0);
             let nv = (v + totalA * h) * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.014));
 
@@ -763,10 +804,11 @@ def buildStockingCollideKernel(
                 pOwn + rn * footFix
             };
 
-            // Silky nylon-on-skin friction (`0.14 / 0.08`): holds intact stocking against ~6-deg calf taper,
-            // while letting torn edges & bridges between tears glide freely and snap razor-taut (never stuck like plastic!)
+            // True dry human-skin Coulomb cling (`0.65 / 0.35`): locks far-field fabric firmly on skin so
+            // small cuts stay realistically sleek & compact, while sharp 90-deg corners of T/+ cuts still
+            // overcome static friction via local 2-sided tension and retract cleanly into convex ovals!
             let pCol  = projectLeg(pSkirt);
-            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.14, 0.08);
+            let pFric = kApplyCoulombFriction(pCol, pSkirt, pPrev, 0.65, 0.35);
             let pSafe = projectLeg(pFric);
             kSetVertPos(live, tid, pSafe)
         });
@@ -838,10 +880,13 @@ def buildRecomputeNormalsKernel(
 
         kSetVertNormal(live, tid, kNormVec3(rn + (liveN - restN) * w));
 
-        let stretchU = kMaxF(f32(0.0), (kNorm3(duVec) / (kNorm3(restU) + f32(1.0e-5))) - f32(1.0));
-        let stretchV = kMaxF(f32(0.0), (kNorm3(dvVec) / (kNorm3(restV) + f32(1.0e-5))) - f32(1.0));
-        // Only reveal optical thinning for true tensile strain above 8% (eliminates blotchy uneven shin patches!)
-        let visStrain = kMaxF(f32(0.0), (stretchU + stretchV) * f32(1.45) - f32(0.08));
+        // Exact coordinate-free surface area Jacobian `sqrt(||liveCross|| / ||restCross||) - 1`:
+        // gates optical sheer thinning primarily to genuinely lifted/stretched tents (eliminating unstructured
+        // 4-neighbor cloudy grey halos around flat-on-skin retracted holes!).
+        let hasAreaRatio = selectF(kMinF(liveLen, restLen) >~ eps, f32(1.0), f32(0.0));
+        let areaStretch = kMaxF(f32(0.0), kSqrt(liveLen / kMaxF(restLen, eps)) - f32(1.0)) * hasAreaRatio;
+        let liftStrainW = f32(0.12) + f32(0.88) * kSmoothstep(f32(0.0015), f32(0.0095), lift);
+        let visStrain = kMaxF(f32(0.0), areaStretch * f32(1.45) - f32(0.14)) * liftStrainW;
         kWrite(hLift, tid * i32(2) + i32(0), lift);
         kWrite(hLift, tid * i32(2) + i32(1), kClampF(visStrain, f32(0.0), f32(1.8)))
     })
@@ -860,13 +905,204 @@ def vertInTearableZone(fm: FractureMesh, v: Int, leg: Int): Bool = {
 }
 
 def packTearForces(sim: StockingSim): Void = {
+    let capV = @(sim.capVerts);
+    let tf = @(sim.tearForceCpu);
+    let pw = @(sim.pinchWeightCpu);
+    let bf = @(sim.boundaryForceCpu);
     let i = cell 0;
-    while (@i < sim.capVerts) {
-        arraySet(sim.tearForceCpu, @i * 4 + 0, arrayGet(sim.pinchWeightCpu, @i));
-        arraySet(sim.tearForceCpu, @i * 4 + 1, arrayGet(sim.boundaryForceCpu, @i * 3 + 0));
-        arraySet(sim.tearForceCpu, @i * 4 + 2, arrayGet(sim.boundaryForceCpu, @i * 3 + 1));
-        arraySet(sim.tearForceCpu, @i * 4 + 3, arrayGet(sim.boundaryForceCpu, @i * 3 + 2));
+    while (@i < capV) {
+        arraySet(tf, @i * 4 + 0, arrayGet(pw, @i));
+        arraySet(tf, @i * 4 + 1, arrayGet(bf, @i * 3 + 0));
+        arraySet(tf, @i * 4 + 2, arrayGet(bf, @i * 3 + 1));
+        arraySet(tf, @i * 4 + 3, arrayGet(bf, @i * 3 + 2));
         i <- @i + 1
+    }
+}
+
+/// Rebind all stocking compute kernels to the active (possibly grown) GPU buffers.
+/// Pipeline WGSL compilation is cached by signature in the GPU host -> zero shader recompilation!
+def rebuildStockingKernels(sim: StockingSim): Void = {
+    let capV = @(sim.capVerts);
+    let capT = @(sim.capTris);
+    let bSpec = skirtBoundSpec();
+    let wgSkin      = gpuBufferAsWgBuf(sim.skinBuf, sim.skinVertCount * 12);
+    let wgRest      = gpuBufferAsWgBuf(@(sim.restBuf), capV * 12);
+    let wgLive      = gpuBufferAsWgBuf(@(sim.liveBuf), capV * 12);
+    let wgIdx       = gpuBufferAsWgBuf(@(sim.indexBuf), capT * 3);
+    let wgNbrs      = gpuBufferAsWgBuf(@(sim.nbrsBuf), capV * 4);
+    let wgVel       = gpuBufferAsWgBuf(@(sim.velBuf), capV * 3);
+    let wgPrev      = gpuBufferAsWgBuf(@(sim.prevPosBuf), capV * 3);
+    let wgInvMass   = gpuBufferAsWgBuf(@(sim.invMassBuf), capV);
+    let wgTris      = gpuBufferAsWgBuf(@(sim.triVertsBuf), capT * 3);
+    let wgSeam      = gpuBufferAsWgBuf(@(sim.seamSrcBuf), capV);
+    let wgOrigin    = gpuBufferAsWgBuf(@(sim.originVertBuf), capV);
+    let wgLift      = gpuBufferAsWgBuf(@(sim.liftBuf), capV * 2);
+    let wgTearForce = gpuBufferAsWgBuf(@(sim.tearForceBuf), capV * 4);
+    let wgPoseSkin  = gpuBufferAsWgBuf(sim.poseSkinBuf, sim.poseCount * sim.skinVertCount * 6);
+    let wgPoseStock = gpuBufferAsWgBuf(@(sim.poseStockBuf), sim.poseCount * capV * 6);
+    let wgHem       = gpuBufferAsWgBuf(sim.hemBuf, hemProfileBins() * 2);
+    let wgBound     = gpuBufferAsWgBuf(sim.skirtBoundBuf, bSpec.yBins * bSpec.azBins);
+    let wgLegAxis   = gpuBufferAsWgBuf(sim.legAxisBuf, sim.poseCount * 2 * legColYBins() * 2);
+    let wgLegRad    = gpuBufferAsWgBuf(sim.legRadBuf,  sim.poseCount * 2 * legColYBins() * legColAzBins());
+    let wgSplits    = gpuBufferAsWgBuf(sim.splitCopyBuf, 4096 * 2);
+    let wgMids      = gpuBufferAsWgBuf(sim.interpMidBuf, 4096 * 3);
+    let wgPeaks     = gpuBufferAsWgBuf(sim.stressPeaksBuf, stressPeakChunks() * 8);
+
+    let femMaxBucket = capT / 2 + 4096;
+    let spec = knitElastaneConfig();
+
+    sim.copySplitKernel   <- buildCopySplitKernel(wgLive, wgVel, wgSplits);
+    sim.interpMidKernel   <- buildInterpMidKernel(wgLive, wgVel, wgMids);
+    sim.resetLiveKernel   <- buildResetLiveKernel(capV, wgRest, wgLive, wgVel, wgLift);
+    sim.zeroVelKernel     <- buildZeroVelKernel(capV, wgVel);
+    sim.poseKernel        <- buildPoseMorphKernel(sim.skinVertCount, capV, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin);
+    sim.predictKernel     <- buildStockingPredictKernel(capV, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgTearForce);
+    sim.femTriKernel      <- xpbdMeshKnitElastaneKernel(femMaxBucket, wgTris, wgLive, wgRest, wgPrev, wgInvMass, spec, (_, _, _, _) -> f32(1.0));
+    sim.stressPeaksKernel <- xpbdMeshKnitStressPeaksKernel(stressPeakChunks(), capT, wgIdx, wgLive, wgRest, wgInvMass, wgPeaks, spec);
+    sim.collideKernel     <- buildStockingCollideKernel(capV, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad);
+    sim.velSeamKernel     <- xpbdMeshVelSeamKernel(capV, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 10.0);
+    sim.normalKernel      <- buildRecomputeNormalsKernel(capV, wgRest, wgLive, wgNbrs, wgLift)
+}
+
+/// Safely destroy buffers retired during a previous frame's dynamic GPU resize (after queue submit completed).
+pub def stockingFlushRetiredBuffers(host: GpuHost, sim: StockingSim): Void = {
+    let q = @(sim.retiredBufs);
+    let n = vecLen(q);
+    if (n > 0) {
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(q, @i) { Some(bid) -> gpuDestroyBuffer(host, bid), None -> () };
+            i <- @i + 1
+        };
+        sim.retiredBufs <- vecNew()
+    }
+}
+
+/// Dynamically grow `FractureMesh` and ALL GPU simulation buffers when vertex or triangle headroom runs low,
+/// copying live GPU positions/velocities/prev/lift directly on GPU via `gpuCopyBuffer` (zero jump, zero stall!).
+/// Eliminates static refinement capacity ceilings so every tear stays silky 2.4 mm regardless of tear count.
+def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, needTris: Int, cloneLive: Bool): Bool = {
+    let fm0 = @(sim.fm);
+    let actV = @(fm0.activeVertCount);
+    let actT = @(fm0.activeTriCount);
+    let oldCapV = @(sim.capVerts);
+    let oldCapT = @(sim.capTris);
+    if (actV + needVerts <= oldCapV && actT + needTris <= oldCapT) false else {
+        let newCapV = if (actV + needVerts > oldCapV) oldCapV + 8192 else oldCapV;
+        let newCapT = if (actT + needTris > oldCapT) oldCapT + 16384 else oldCapT;
+        let fmNew = fractureMeshGrow(fm0, newCapV, newCapT);
+
+        // Re-stride 4-pose stocking trajectories to `newCapV`
+        let oldPoses = @(sim.nylonPoses);
+        let newPoses: MutArray Float32 = arrayNewZeroed(sim.poseCount * newCapV * 6);
+        let p = cell 0;
+        while (@p < sim.poseCount) {
+            let srcOff = @p * oldCapV * 6;
+            let dstOff = @p * newCapV * 6;
+            let j = cell 0;
+            while (@j < actV * 6) {
+                arraySet(newPoses, dstOff + @j, arrayGet(oldPoses, srcOff + @j));
+                j <- @j + 1
+            };
+            p <- @p + 1
+        };
+
+        // Grow CPU attribute arrays preserving `[0 .. actV)`
+        let newRim: MutArray Float32 = arrayNewZeroed(newCapV);
+        let newBf:  MutArray Float32 = arrayNewZeroed(newCapV * 3);
+        let newPw:  MutArray Float32 = arrayNewZeroed(newCapV);
+        let newTf:  MutArray Float32 = arrayNewZeroed(newCapV * 4);
+        let newSeam: MutArray Int32  = arrayNewZeroed(newCapV);
+        let oldRim = @(sim.rimCpu);
+        let oldBf  = @(sim.boundaryForceCpu);
+        let oldPw  = @(sim.pinchWeightCpu);
+        let oldTf  = @(sim.tearForceCpu);
+        let i = cell 0;
+        while (@i < newCapV) {
+            if (@i < actV) {
+                arraySet(newRim, @i, arrayGet(oldRim, @i));
+                arraySet(newPw, @i, arrayGet(oldPw, @i));
+                arraySet(newBf, @i * 3 + 0, arrayGet(oldBf, @i * 3 + 0));
+                arraySet(newBf, @i * 3 + 1, arrayGet(oldBf, @i * 3 + 1));
+                arraySet(newBf, @i * 3 + 2, arrayGet(oldBf, @i * 3 + 2));
+                arraySet(newTf, @i * 4 + 0, arrayGet(oldTf, @i * 4 + 0));
+                arraySet(newTf, @i * 4 + 1, arrayGet(oldTf, @i * 4 + 1));
+                arraySet(newTf, @i * 4 + 2, arrayGet(oldTf, @i * 4 + 2));
+                arraySet(newTf, @i * 4 + 3, arrayGet(oldTf, @i * 4 + 3))
+            };
+            arraySet(newSeam, @i, intToI32(arrayGet(fmNew.seamSources, @i)));
+            i <- @i + 1
+        };
+
+        // Allocate grown GPU buffers & preserve live GPU state via GPU-to-GPU copy
+        let newPoseStockBuf = gpuCreateBufferF32(host, newPoses, bufStorage() | bufCopyDst());
+        let newRestBuf      = gpuCreateBufferF32(host, fmNew.mesh.verts, bufStorage() | bufCopyDst());
+        let newLiveBuf      = gpuCreateBuffer(host, newCapV * 48, bufVertex() | bufStorage() | bufCopyDst() | bufCopySrc());
+        let newIndexBuf     = gpuCreateBufferI32(host, fmNew.mesh.indices, bufIndex() | bufStorage() | bufCopyDst());
+        let newNbrsBuf      = gpuCreateBuffer(host, newCapV * 16, bufStorage() | bufCopyDst());
+        let newVelBuf       = gpuCreateBuffer(host, newCapV * 12, bufStorage() | bufCopyDst() | bufCopySrc());
+        let newPrevBuf      = gpuCreateBuffer(host, newCapV * 12, bufStorage() | bufCopyDst() | bufCopySrc());
+        let newInvMassBuf   = gpuCreateBuffer(host, newCapV * 4,  bufStorage() | bufCopyDst());
+        let newTriVertsBuf  = gpuCreateBuffer(host, newCapT * 12, bufStorage() | bufCopyDst());
+        let newSeamSrcBuf   = gpuCreateBufferI32(host, newSeam, bufStorage() | bufCopyDst());
+        let newOriginBuf    = gpuCreateBufferI32(host, fmNew.originVert, bufStorage() | bufCopyDst());
+        let newLiftBuf      = gpuCreateBuffer(host, newCapV * 8,  bufStorage() | bufCopyDst() | bufCopySrc());
+        let newRimBuf       = gpuCreateBufferF32(host, newRim, bufStorage() | bufCopyDst());
+        let newTearForceBuf = gpuCreateBufferF32(host, newTf,  bufStorage() | bufCopyDst());
+
+        if (cloneLive) {
+            gpuCopyBuffer(host, @(sim.liveBuf),    0, newLiveBuf, 0, actV * 48);
+            gpuCopyBuffer(host, @(sim.velBuf),     0, newVelBuf,  0, actV * 12);
+            gpuCopyBuffer(host, @(sim.prevPosBuf), 0, newPrevBuf, 0, actV * 12);
+            gpuCopyBuffer(host, @(sim.liftBuf),    0, newLiftBuf, 0, actV * 8)
+        } else {
+            gpuWriteBufferF32(host, newLiveBuf, 0, fmNew.mesh.verts, actV * 12)
+        };
+
+        // Queue old GPU buffers for destruction on next frame (strictly after current encoder submits!)
+        let ret = @(sim.retiredBufs);
+        vecPush(ret, @(sim.poseStockBuf));
+        vecPush(ret, @(sim.restBuf));
+        vecPush(ret, @(sim.liveBuf));
+        vecPush(ret, @(sim.indexBuf));
+        vecPush(ret, @(sim.nbrsBuf));
+        vecPush(ret, @(sim.velBuf));
+        vecPush(ret, @(sim.prevPosBuf));
+        vecPush(ret, @(sim.invMassBuf));
+        vecPush(ret, @(sim.triVertsBuf));
+        vecPush(ret, @(sim.seamSrcBuf));
+        vecPush(ret, @(sim.originVertBuf));
+        vecPush(ret, @(sim.liftBuf));
+        vecPush(ret, @(sim.rimBuf));
+        vecPush(ret, @(sim.tearForceBuf));
+
+        sim.fm               <- fmNew;
+        sim.capVerts         <- newCapV;
+        sim.capTris          <- newCapT;
+        sim.nylonPoses       <- newPoses;
+        sim.rimCpu           <- newRim;
+        sim.boundaryForceCpu <- newBf;
+        sim.pinchWeightCpu   <- newPw;
+        sim.tearForceCpu     <- newTf;
+        sim.seamI32Cpu       <- newSeam;
+        sim.poseStockBuf     <- newPoseStockBuf;
+        sim.restBuf          <- newRestBuf;
+        sim.liveBuf          <- newLiveBuf;
+        sim.indexBuf         <- newIndexBuf;
+        sim.nbrsBuf          <- newNbrsBuf;
+        sim.velBuf           <- newVelBuf;
+        sim.prevPosBuf       <- newPrevBuf;
+        sim.invMassBuf       <- newInvMassBuf;
+        sim.triVertsBuf      <- newTriVertsBuf;
+        sim.seamSrcBuf       <- newSeamSrcBuf;
+        sim.originVertBuf    <- newOriginBuf;
+        sim.liftBuf          <- newLiftBuf;
+        sim.rimBuf           <- newRimBuf;
+        sim.tearForceBuf     <- newTearForceBuf;
+        sim.bufferGen        <- @(sim.bufferGen) + 1;
+
+        rebuildStockingKernels(sim);
+        true
     }
 }
 
@@ -875,35 +1111,40 @@ def packTearForces(sim: StockingSim): Void = {
 def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, Int), cloneLive: Bool): Void = {
     let nM = vecLen(mids);
     if (nM > 0) {
-        let stridePose = sim.capVerts * 6;
-        let minV = cell sim.capVerts;
+        let capV = @(sim.capVerts);
+        let poses = @(sim.nylonPoses);
+        let fm = @(sim.fm);
+        let stridePose = capV * 6;
+        let minV = cell capV;
         let maxV = cell 0;
         let i = cell 0;
         while (@i < nM) {
             let (m, a, b) = match vecGet(mids, @i) { Some(x) -> x, None -> (0, 0, 0) };
+            let oa = i32ToInt(arrayGet(fm.originVert, a));
+            let ob = i32ToInt(arrayGet(fm.originVert, b));
             if (m < @minV) { minV <- m };
             if (m + 1 > @maxV) { maxV <- m + 1 };
             let p = cell 0;
             while (@p < sim.poseCount) {
                 let offP = @p * stridePose;
-                let ba = offP + a * 6;
-                let bb = offP + b * 6;
+                let ba = offP + oa * 6;
+                let bb = offP + ob * 6;
                 let bm = offP + m * 6;
                 let k = cell 0;
                 while (@k < 3) {
-                    let va = f32ToFloat(arrayGet(sim.nylonPoses, ba + @k));
-                    let vb = f32ToFloat(arrayGet(sim.nylonPoses, bb + @k));
-                    arraySet(sim.nylonPoses, bm + @k, floatToF32(0.5 * (va + vb)));
+                    let va = f32ToFloat(arrayGet(poses, ba + @k));
+                    let vb = f32ToFloat(arrayGet(poses, bb + @k));
+                    arraySet(poses, bm + @k, floatToF32(0.5 * (va + vb)));
                     k <- @k + 1
                 };
                 let n = normalize3(vec3(
-                    f32ToFloat(arrayGet(sim.nylonPoses, ba + 3)) + f32ToFloat(arrayGet(sim.nylonPoses, bb + 3)),
-                    f32ToFloat(arrayGet(sim.nylonPoses, ba + 4)) + f32ToFloat(arrayGet(sim.nylonPoses, bb + 4)),
-                    f32ToFloat(arrayGet(sim.nylonPoses, ba + 5)) + f32ToFloat(arrayGet(sim.nylonPoses, bb + 5))
+                    f32ToFloat(arrayGet(poses, ba + 3)) + f32ToFloat(arrayGet(poses, bb + 3)),
+                    f32ToFloat(arrayGet(poses, ba + 4)) + f32ToFloat(arrayGet(poses, bb + 4)),
+                    f32ToFloat(arrayGet(poses, ba + 5)) + f32ToFloat(arrayGet(poses, bb + 5))
                 ));
-                arraySet(sim.nylonPoses, bm + 3, floatToF32(n.x));
-                arraySet(sim.nylonPoses, bm + 4, floatToF32(n.y));
-                arraySet(sim.nylonPoses, bm + 5, floatToF32(n.z));
+                arraySet(poses, bm + 3, floatToF32(n.x));
+                arraySet(poses, bm + 4, floatToF32(n.y));
+                arraySet(poses, bm + 5, floatToF32(n.z));
                 p <- @p + 1
             };
             i <- @i + 1
@@ -917,10 +1158,10 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
                 let srcOff = @p * stridePose + @minV * 6;
                 let j = cell 0;
                 while (@j < span * 6) {
-                    arraySet(sliceP, @j, arrayGet(sim.nylonPoses, srcOff + @j));
+                    arraySet(sliceP, @j, arrayGet(poses, srcOff + @j));
                     j <- @j + 1
                 };
-                gpuWriteBufferF32(host, sim.poseStockBuf, srcOff * 4, sliceP, span * 6);
+                gpuWriteBufferF32(host, @(sim.poseStockBuf), srcOff * 4, sliceP, span * 6);
                 p <- @p + 1
             };
             // On mid-pull refinement, initialize uv & tan.w in liveBuf then interpolate pos/nrm/vel on GPU!
@@ -928,14 +1169,14 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
                 let sliceV: MutArray Float32 = arrayNewZeroed(span * 12);
                 let j = cell 0;
                 while (@j < span * 12) {
-                    arraySet(sliceV, @j, arrayGet(sim.fm.mesh.verts, @minV * 12 + @j));
+                    arraySet(sliceV, @j, arrayGet(fm.mesh.verts, @minV * 12 + @j));
                     j <- @j + 1
                 };
-                gpuWriteBufferF32(host, sim.liveBuf, @minV * 48, sliceV, span * 12);
+                gpuWriteBufferF32(host, @(sim.liveBuf), @minV * 48, sliceV, span * 12);
                 let off = cell 0;
                 while (@off < nM) {
                     let rem = nM - @off;
-                    let batch = if (rem > 512) 512 else rem;
+                    let batch = if (rem > 4096) 4096 else rem;
                     let k = cell 0;
                     while (@k < batch) {
                         let (m, a, b) = match vecGet(mids, @off + @k) { Some(x) -> x, None -> (0, 0, 0) };
@@ -945,7 +1186,7 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
                         k <- @k + 1
                     };
                     gpuWriteBufferI32(host, sim.interpMidBuf, 0, sim.interpMidCpu, batch * 3);
-                    dispatchKernel(host, sim.interpMidKernel, batch);
+                    dispatchKernel(host, @(sim.interpMidKernel), batch);
                     off <- @off + batch
                 }
             }
@@ -953,24 +1194,42 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
     }
 }
 
-/// Locally refine triangles around segment `(pA, pB)` in 2 conformal Red-Green passes (`~10 mm -> ~2.4 mm`)
-/// so every tear opens into a silky-curved 12..18-segment oval instead of coarse zigzag triangles!
+/// Locally refine triangles around segment `(pA, pB)` in 2 strictly idempotent conformal Red-Green passes
+/// (`~7.5 mm -> ~3.8 mm -> ~2.0 mm`, strictly halting below `2.8 mm` so overlapping strokes NEVER cascade!).
 def refineTearZone(host: GpuHost, sim: StockingSim, pA: Vec3, pB: Vec3, leg: Int, cloneLive: Bool): Void = {
-    let filt = (v: Int) -> vertInTearableZone(sim.fm, v, leg);
-    let m1 = fractureRefineLocal(sim.fm, pA, pB, 0.024, 0.0042, filt);
+    let _ = stockingEnsureCapacity(host, sim, 700, 1400, cloneLive);
+    let fm = @(sim.fm);
+    let filt = (v: Int) -> vertInTearableZone(fm, v, leg);
+    let m1 = fractureRefineLocal(fm, pA, pB, 0.018, 0.0052, filt);
     syncRefinedMidpoints(host, sim, m1, cloneLive);
-    let m2 = fractureRefineLocal(sim.fm, pA, pB, 0.015, 0.0022, filt);
+    let _ = stockingEnsureCapacity(host, sim, 700, 1400, cloneLive);
+    let fm2 = @(sim.fm);
+    let filt2 = (v: Int) -> vertInTearableZone(fm2, v, leg);
+    let m2 = fractureRefineLocal(fm2, pA, pB, 0.010, 0.0030, filt2);
     syncRefinedMidpoints(host, sim, m2, cloneLive)
 }
 
-/// Sync updated split topology, Cauchy free-edge hoop forces, rim cuff mask, neighbors & coloring to GPU.
+/// Sync updated split topology, rim mask, neighbors & coloring to GPU.
 /// If `splits` is non-empty and `cloneLive` is true, clones live pos/vel on GPU for seamless mid-pull splits!
 def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), cloneLive: Bool): Void = {
-    let fm = sim.fm;
-    // 1. 100% pure variational tear opening from real `preStretch = 1.75` Neo-Hookean energy (`0` ad-hoc boundary force!):
-    //    `fractureComputeBoundary` still computes crisp `rimCpu` & exact `crackTips`!
-    let tips = fractureComputeBoundary(fm, 0.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
+    let fm = @(sim.fm);
+    let capV = @(sim.capVerts);
+    let rimCpu = @(sim.rimCpu);
+    let bfCpu = @(sim.boundaryForceCpu);
+    let seamCpu = @(sim.seamI32Cpu);
+    let tfCpu = @(sim.tearForceCpu);
+
+    // 1. 100% pure variational tear opening from real 2.65x/1.72x knit elastane energy + exact lumped area mass!
+    let tips = fractureComputeBoundary(fm, 0.0, 0.0, rimCpu, bfCpu);
     sim.crackTips <- tips;
+    let areaInv: MutArray Float32 = arrayNewZeroed(capV);
+    // Base ~7.5 mm vertex dual area is ~4.5e-5 m^2; refined ~2.0 mm vertices get ~8-12x invMass (true kg/m^2 density!)
+    fractureComputeAreaInvMass(fm, 4.5e-5, 14.0, areaInv);
+    let ai = cell 0;
+    while (@ai < capV) {
+        arraySet(bfCpu, @ai * 3 + 0, arrayGet(areaInv, @ai));
+        ai <- @ai + 1
+    };
     packTearForces(sim);
 
     // 2. Rebuild split 4-neighbor table + vertex-disjoint triangle coloring over all active refined triangles
@@ -979,27 +1238,27 @@ def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), c
     sim.triColoring <- coloring;
 
     let i = cell 0;
-    while (@i < sim.capVerts) {
-        arraySet(sim.seamI32Cpu, @i, intToI32(arrayGet(fm.seamSources, @i)));
+    while (@i < capV) {
+        arraySet(seamCpu, @i, intToI32(arrayGet(fm.seamSources, @i)));
         i <- @i + 1
     };
 
-    // 3. Upload updated topology & attributes into pre-allocated GPU buffers (zero pipeline rebuild!)
+    // 3. Upload updated topology & attributes into active GPU buffers
     let activeV = @(fm.activeVertCount);
     let activeT = @(fm.activeTriCount);
-    gpuWriteBufferF32(host, sim.restBuf, 0, fm.mesh.verts, activeV * 12);
-    gpuWriteBufferI32(host, sim.indexBuf, 0, fm.mesh.indices, activeT * 3);
-    gpuWriteBufferI32(host, sim.triVertsBuf, 0, coloring.triVerts, coloring.triCount * 3);
-    gpuWriteBufferI32(host, sim.nbrsBuf, 0, splitNbrs, sim.capVerts * 4);
-    gpuWriteBufferI32(host, sim.seamSrcBuf, 0, sim.seamI32Cpu, sim.capVerts);
-    gpuWriteBufferI32(host, sim.originVertBuf, 0, fm.originVert, sim.capVerts);
-    gpuWriteBufferF32(host, sim.rimBuf, 0, sim.rimCpu, sim.capVerts);
-    gpuWriteBufferF32(host, sim.tearForceBuf, 0, sim.tearForceCpu, sim.capVerts * 4);
+    gpuWriteBufferF32(host, @(sim.restBuf), 0, fm.mesh.verts, activeV * 12);
+    gpuWriteBufferI32(host, @(sim.indexBuf), 0, fm.mesh.indices, activeT * 3);
+    gpuWriteBufferI32(host, @(sim.triVertsBuf), 0, coloring.triVerts, coloring.triCount * 3);
+    gpuWriteBufferI32(host, @(sim.nbrsBuf), 0, splitNbrs, capV * 4);
+    gpuWriteBufferI32(host, @(sim.seamSrcBuf), 0, seamCpu, capV);
+    gpuWriteBufferI32(host, @(sim.originVertBuf), 0, fm.originVert, capV);
+    gpuWriteBufferF32(host, @(sim.rimBuf), 0, rimCpu, capV);
+    gpuWriteBufferF32(host, @(sim.tearForceBuf), 0, tfCpu, capV * 4);
 
     // 4. Mid-pull split: copy newly created vertex's `liveBuf` & `velBuf` from its parent on GPU!
     let nSp = vecLen(splits);
     if (cloneLive && nSp > 0) {
-        let count = if (nSp > 512) 512 else nSp;
+        let count = if (nSp > 4096) 4096 else nSp;
         let k = cell 0;
         while (@k < count) {
             let (pIdx, cIdx) = match vecGet(splits, @k) { Some(pr) -> pr, None -> (0, 0) };
@@ -1007,7 +1266,6 @@ def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), c
             arraySet(sim.splitPairsCpu, @k * 2 + 1, intToI32(cIdx));
             k <- @k + 1
         };
-        // Write full vertex row for new children into liveBuf (so uv & tan.w are initialized!) then overwrite pos/nrm/vel on GPU
         let baseNew = activeV - nSp;
         if (baseNew >= 0 && nSp > 0) {
             let sliceF: MutArray Float32 = arrayNewZeroed(nSp * 12);
@@ -1016,20 +1274,20 @@ def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), c
                 arraySet(sliceF, @j, arrayGet(fm.mesh.verts, baseNew * 12 + @j));
                 j <- @j + 1
             };
-            gpuWriteBufferF32(host, sim.liveBuf, baseNew * 48, sliceF, nSp * 12)
+            gpuWriteBufferF32(host, @(sim.liveBuf), baseNew * 48, sliceF, nSp * 12)
         };
         gpuWriteBufferI32(host, sim.splitCopyBuf, 0, sim.splitPairsCpu, count * 2);
-        dispatchKernel(host, sim.copySplitKernel, count)
+        dispatchKernel(host, @(sim.copySplitKernel), count)
     } else if (!cloneLive) {
-        gpuWriteBufferF32(host, sim.liveBuf, 0, fm.mesh.verts, activeV * 12);
-        dispatchKernel(host, sim.resetLiveKernel, ())
+        gpuWriteBufferF32(host, @(sim.liveBuf), 0, fm.mesh.verts, activeV * 12);
+        dispatchKernel(host, @(sim.resetLiveKernel), ())
     }
 }
 
 def stampOrientedRun(
     host: GpuHost, sim: StockingSim, vTip: Int, dirU: Float, dirV: Float, runPos: Float, runNeg: Float, halfW: Float, strength: Float
 ): Void = {
-    let fm = sim.fm;
+    let fm = @(sim.fm);
     if (vTip >= 0 && vTip < @(fm.activeVertCount)) {
         let leg = vertLeg(fm, vTip);
         let u = f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 6));
@@ -1045,12 +1303,10 @@ def stampOrientedRun(
 }
 
 def stampTipRun(host: GpuHost, sim: StockingSim, vTip: Int, runUp: Float, runDown: Float): Void = {
-    // Classic vertical wale ladder (`dirV = 1`, where `-v` is up and `+v` is down)
     stampOrientedRun(host, sim, vTip, 0.0, 1.0, runDown, runUp, 0.0012, 0.85)
 }
 
 def stampCrossSnag(host: GpuHost, sim: StockingSim, vTip: Int, dirU: Float, dirV: Float, lenPos: Float, lenNeg: Float): Void = {
-    // Delicate long horizontal or oblique pulled cross-course yarn snag (横勾丝 / 斜拉丝)
     stampOrientedRun(host, sim, vTip, dirU, dirV, lenPos, lenNeg, 0.00058, 0.46)
 }
 
@@ -1074,33 +1330,30 @@ def findNearestByUv(fm: FractureMesh, leg: Int, targetU: Float, targetV: Float):
     @bestV
 }
 
-/// Locally refine (`~2.4 mm`), smoothly fair the cut path (`C1` curved contour!), and split topologically
-/// along `slitDir` centered at `vCenter` with physical half-length `halfLen` (meters).
+/// Locally refine (`~2.4 mm`), smoothly fair, and split a preset slit bounded strictly by physical arc length `halfLen`.
 def cutOrientedSlitAtVert(
     host: GpuHost, sim: StockingSim, leg: Int, vCenter: Int, slitDir: Vec3, halfLen: Float, cloneLive: Bool
 ): (Vec (Int, Int), Int, Int) = {
-    let fm = sim.fm;
+    let fm0 = @(sim.fm);
     if (vCenter < 0) (vecNew(), -1, -1) else {
         let pc = vec3(
-            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 0)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 1)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 2))
+            f32ToFloat(arrayGet(fm0.mesh.verts, vCenter * 12 + 0)),
+            f32ToFloat(arrayGet(fm0.mesh.verts, vCenter * 12 + 1)),
+            f32ToFloat(arrayGet(fm0.mesh.verts, vCenter * 12 + 2))
         );
         let n = normalize3(vec3(
-            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 3)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 4)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 5))
+            f32ToFloat(arrayGet(fm0.mesh.verts, vCenter * 12 + 3)),
+            f32ToFloat(arrayGet(fm0.mesh.verts, vCenter * 12 + 4)),
+            f32ToFloat(arrayGet(fm0.mesh.verts, vCenter * 12 + 5))
         ));
         let dTan0 = slitDir - dot3(slitDir, n) * n;
         let dTan = if (len3(dTan0) > 1.0e-4) normalize3(dTan0) else vec3(0.0, 1.0, 0.0);
-        // Refine local patch around the cut line to ~2.4 mm before walking!
         refineTearZone(host, sim, pc - halfLen * dTan, pc + halfLen * dTan, leg, cloneLive);
 
+        let fm = @(sim.fm);
         let filt = (v: Int) -> vertInTearableZone(fm, v, leg);
-        let stepsRaw = floatToInt(halfLen / 0.0026);
-        let halfSteps = if (stepsRaw < 4) 4 else if (stepsRaw > 12) 12 else stepsRaw;
-        let posPath = fractureWalkEdgePath(fm, vCenter, dTan, halfSteps, filt);
-        let negPath = fractureWalkEdgePath(fm, vCenter, -1.0 * dTan, halfSteps, filt);
+        let posPath = fractureWalkArcPath(fm, vCenter, dTan, halfLen, 10, filt);
+        let negPath = fractureWalkArcPath(fm, vCenter, -1.0 * dTan, halfLen, 10, filt);
         let full: Vec Int = vecNew();
         let k = cell (vecLen(posPath) - 1);
         while (@k >= 0) {
@@ -1112,7 +1365,6 @@ def cutOrientedSlitAtVert(
             vecPush(full, vecGetOr(negPath, @k, vCenter));
             k <- @k + 1
         };
-        // Smooth cut-path rest positions tangentially BEFORE splitting -> silky curved contour, ZERO zig-zag!
         fractureSmoothPathRest(fm, full, 3);
         let tipA = vecGetOr(full, 0, vCenter);
         let tipB = vecGetOr(full, vecLen(full) - 1, vCenter);
@@ -1121,12 +1373,10 @@ def cutOrientedSlitAtVert(
     }
 }
 
-/// Build an oriented refined geodesic slit at exact surface angle `angleDeg` (0 = vertical, 45 = diagonal, 90 = horizontal!)
-/// in the local `(tHoriz, tVert)` leg surface frame at `vCenter`.
 def cutAngleSlitAtVert(
     host: GpuHost, sim: StockingSim, leg: Int, vCenter: Int, angleDeg: Float, halfLen: Float, cloneLive: Bool
 ): (Vec (Int, Int), Int, Int) = {
-    let fm = sim.fm;
+    let fm = @(sim.fm);
     if (vCenter < 0) (vecNew(), -1, -1) else {
         let n = normalize3(vec3(
             f32ToFloat(arrayGet(fm.mesh.verts, vCenter * 12 + 3)),
@@ -1168,8 +1418,6 @@ pub def stockingSimCreate(
     let (legAxisCpu, legRadCpu) = bakeLegPolarCollider(skinMeshData, skinPoses, capVerts, poseCount);
     let legAxisBuf = gpuCreateBufferF32(host, legAxisCpu, bufStorage());
     let legRadBuf  = gpuCreateBufferF32(host, legRadCpu,  bufStorage());
-    let wgLegAxis  = gpuBufferAsWgBuf(legAxisBuf, poseCount * 2 * legColYBins() * 2);
-    let wgLegRad   = gpuBufferAsWgBuf(legRadBuf,  poseCount * 2 * legColYBins() * legColAzBins());
     let triColoring = meshColorTriangles(fm.mesh, Some(fm.seamSources));
     let seamI32: MutArray Int32 = arrayNewZeroed(capVerts);
     let si = cell 0;
@@ -1178,8 +1426,10 @@ pub def stockingSimCreate(
         si <- @si + 1
     };
 
-    let velBuf        = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 3), bufStorage());
-    let prevPosBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 3), bufStorage());
+    // Index buffer needs `bufStorage()` so `xpbdMeshKnitStressPeaksKernel` can read active mesh triangles directly!
+    let indexBuf      = gpuCreateBufferI32(host, fm.mesh.indices, bufIndex() | bufStorage() | bufCopyDst());
+    let velBuf        = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 3), bufStorage() | bufCopyDst() | bufCopySrc());
+    let prevPosBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 3), bufStorage() | bufCopyDst() | bufCopySrc());
     let invMassBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts),     bufStorage());
     let triVertsPad: MutArray Int32 = arrayNewZeroed(fm.capTris * 3);
     let ti = cell 0;
@@ -1187,117 +1437,128 @@ pub def stockingSimCreate(
         arraySet(triVertsPad, @ti, arrayGet(triColoring.triVerts, @ti));
         ti <- @ti + 1
     };
-    let triVertsBuf   = gpuCreateBufferI32(host, triVertsPad,                  bufStorage() | bufCopyDst());
-    let seamSrcBuf    = gpuCreateBufferI32(host, seamI32,                      bufStorage() | bufCopyDst());
-    let originVertBuf = gpuCreateBufferI32(host, fm.originVert,                bufStorage() | bufCopyDst());
-    let liftBuf       = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 2), bufStorage());
-    let rimBuf        = gpuCreateBufferF32(host, arrayNewZeroed(capVerts),     bufStorage() | bufCopyDst());
-    let tearForceBuf  = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 4), bufStorage() | bufCopyDst());
-    let runElems      = 2 * tearW() * tearH();
-    let runBuf        = gpuCreateBuffer(host, runElems * 4, bufStorage() | bufCopyDst());
-    let splitCopyBuf  = gpuCreateBufferI32(host, arrayNewZeroed(512 * 2),      bufStorage() | bufCopyDst());
-    let interpMidBuf  = gpuCreateBufferI32(host, arrayNewZeroed(512 * 3),      bufStorage() | bufCopyDst());
+    let triVertsBuf    = gpuCreateBufferI32(host, triVertsPad,                     bufStorage() | bufCopyDst());
+    let seamSrcBuf     = gpuCreateBufferI32(host, seamI32,                         bufStorage() | bufCopyDst());
+    let originVertBuf  = gpuCreateBufferI32(host, fm.originVert,                   bufStorage() | bufCopyDst());
+    let liftBuf        = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 2),    bufStorage() | bufCopyDst() | bufCopySrc());
+    let rimBuf         = gpuCreateBufferF32(host, arrayNewZeroed(capVerts),        bufStorage() | bufCopyDst());
+    let tearForceBuf   = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 4),    bufStorage() | bufCopyDst());
+    let runElems       = 2 * tearW() * tearH();
+    let runBuf         = gpuCreateBuffer(host, runElems * 4, bufStorage() | bufCopyDst());
+    let splitCopyBuf   = gpuCreateBufferI32(host, arrayNewZeroed(4096 * 2),         bufStorage() | bufCopyDst());
+    let interpMidBuf   = gpuCreateBufferI32(host, arrayNewZeroed(4096 * 3),         bufStorage() | bufCopyDst());
+    let stressPeaksBuf = gpuCreateBufferF32(host, arrayNewZeroed(stressPeakChunks() * 8), bufStorage() | bufCopySrc());
 
+    let wgRun = gpuBufferAsWgBuf(runBuf, runElems);
+    let dummyIntK = buildCopySplitKernel(gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12), gpuBufferAsWgBuf(velBuf, capVerts * 3), gpuBufferAsWgBuf(splitCopyBuf, 4096 * 2));
+    let dummyVoidK = buildZeroVelKernel(capVerts, gpuBufferAsWgBuf(velBuf, capVerts * 3));
+    let dummyPoseK = buildPoseMorphKernel(
+        capVerts, capVerts,
+        gpuBufferAsWgBuf(skinBuf, capVerts * 12), gpuBufferAsWgBuf(restBuf, capVerts * 12),
+        gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12), gpuBufferAsWgBuf(velBuf, capVerts * 3),
+        gpuBufferAsWgBuf(poseSkinBuf, poseCount * capVerts * 6), gpuBufferAsWgBuf(poseStockBuf, poseCount * capVerts * 6),
+        gpuBufferAsWgBuf(originVertBuf, capVerts)
+    );
+    let dummyPredK = buildStockingPredictKernel(
+        capVerts, gpuBufferAsWgBuf(restBuf, capVerts * 12), gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12),
+        gpuBufferAsWgBuf(prevPosBuf, capVerts * 3), gpuBufferAsWgBuf(velBuf, capVerts * 3),
+        gpuBufferAsWgBuf(invMassBuf, capVerts), gpuBufferAsWgBuf(hemBuf, hemProfileBins() * 2),
+        gpuBufferAsWgBuf(tearForceBuf, capVerts * 4)
+    );
+    let dummyFemK = xpbdMeshKnitElastaneKernel(
+        fm.capTris / 2 + 4096, gpuBufferAsWgBuf(triVertsBuf, fm.capTris * 3),
+        gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12), gpuBufferAsWgBuf(restBuf, capVerts * 12),
+        gpuBufferAsWgBuf(prevPosBuf, capVerts * 3), gpuBufferAsWgBuf(invMassBuf, capVerts),
+        knitElastaneConfig(), (_, _, _, _) -> f32(1.0)
+    );
+    let dummyStressK = xpbdMeshKnitStressPeaksKernel(
+        stressPeakChunks(), fm.capTris, gpuBufferAsWgBuf(indexBuf, fm.capTris * 3),
+        gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12), gpuBufferAsWgBuf(restBuf, capVerts * 12),
+        gpuBufferAsWgBuf(invMassBuf, capVerts), gpuBufferAsWgBuf(stressPeaksBuf, stressPeakChunks() * 8),
+        knitElastaneConfig()
+    );
     let bSpec = skirtBoundSpec();
-    let wgSkin      = gpuBufferAsWgBuf(skinBuf, capVerts * 12);
-    let wgRest      = gpuBufferAsWgBuf(restBuf, capVerts * 12);
-    let wgLive      = gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12);
-    let wgNbrs      = gpuBufferAsWgBuf(nbrsBuf, capVerts * 4);
-    let wgVel       = gpuBufferAsWgBuf(velBuf, capVerts * 3);
-    let wgPrev      = gpuBufferAsWgBuf(prevPosBuf, capVerts * 3);
-    let wgInvMass   = gpuBufferAsWgBuf(invMassBuf, capVerts);
-    let wgTris      = gpuBufferAsWgBuf(triVertsBuf, fm.capTris * 3);
-    let wgSeam      = gpuBufferAsWgBuf(seamSrcBuf, capVerts);
-    let wgOrigin    = gpuBufferAsWgBuf(originVertBuf, capVerts);
-    let wgLift      = gpuBufferAsWgBuf(liftBuf, capVerts * 2);
-    let wgTearForce = gpuBufferAsWgBuf(tearForceBuf, capVerts * 4);
-    let wgPoseSkin  = gpuBufferAsWgBuf(poseSkinBuf, poseCount * capVerts * 6);
-    let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, poseCount * capVerts * 6);
-    let wgHem       = gpuBufferAsWgBuf(hemBuf, hemProfileBins() * 2);
-    let wgBound     = gpuBufferAsWgBuf(skirtBoundBuf, bSpec.yBins * bSpec.azBins);
-    let wgRun       = gpuBufferAsWgBuf(runBuf, runElems);
-    let wgSplits    = gpuBufferAsWgBuf(splitCopyBuf, 512 * 2);
-    let wgMids      = gpuBufferAsWgBuf(interpMidBuf, 512 * 3);
+    let dummyColK = buildStockingCollideKernel(
+        capVerts, gpuBufferAsWgBuf(restBuf, capVerts * 12), gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12),
+        gpuBufferAsWgBuf(prevPosBuf, capVerts * 3), gpuBufferAsWgBuf(invMassBuf, capVerts),
+        gpuBufferAsWgBuf(skirtBoundBuf, bSpec.yBins * bSpec.azBins),
+        gpuBufferAsWgBuf(legAxisBuf, poseCount * 2 * legColYBins() * 2),
+        gpuBufferAsWgBuf(legRadBuf,  poseCount * 2 * legColYBins() * legColAzBins())
+    );
+    let dummyVelK = xpbdMeshVelSeamKernel(
+        capVerts, gpuBufferAsWgBuf(stockingMesh.vertexBuf, capVerts * 12), gpuBufferAsWgBuf(prevPosBuf, capVerts * 3),
+        gpuBufferAsWgBuf(velBuf, capVerts * 3), gpuBufferAsWgBuf(seamSrcBuf, capVerts), gpuBufferAsWgBuf(invMassBuf, capVerts), 10.0
+    );
 
-    // Reserve generous bucket dispatch headroom so recoloring after local 1->4 refinement never overflows
-    let femMaxBucket = triColoring.maxBucketSize + 4096;
-
-    StockingSim {
-        capVerts: capVerts,
-        capTris: fm.capTris,
+    let sim = StockingSim {
+        skinVertCount: capVerts,
         poseCount: poseCount,
-        nylonPoses: nylonPoses,
-        poseStockBuf: poseStockBuf,
-        restBuf: restBuf,
-        liveBuf: stockingMesh.vertexBuf,
-        indexBuf: stockingMesh.indexBuf,
-        nbrsBuf: nbrsBuf,
-        velBuf: velBuf,
-        prevPosBuf: prevPosBuf,
-        invMassBuf: invMassBuf,
-        triVertsBuf: triVertsBuf,
-        seamSrcBuf: seamSrcBuf,
-        originVertBuf: originVertBuf,
-        liftBuf: liftBuf,
-        rimBuf: rimBuf,
-        tearForceBuf: tearForceBuf,
+        capVerts: cell capVerts,
+        capTris: cell fm.capTris,
+        bufferGen: cell 1,
+        nylonPoses: cell nylonPoses,
+        skinBuf: skinBuf,
+        poseSkinBuf: poseSkinBuf,
+        hemBuf: hemBuf,
+        skirtBoundBuf: skirtBoundBuf,
+        legAxisBuf: legAxisBuf,
+        legRadBuf: legRadBuf,
         runBuf: runBuf,
         splitCopyBuf: splitCopyBuf,
         interpMidBuf: interpMidBuf,
-        fm: fm,
+        stressPeaksBuf: stressPeaksBuf,
+        poseStockBuf: cell poseStockBuf,
+        restBuf: cell restBuf,
+        liveBuf: cell stockingMesh.vertexBuf,
+        indexBuf: cell indexBuf,
+        nbrsBuf: cell nbrsBuf,
+        velBuf: cell velBuf,
+        prevPosBuf: cell prevPosBuf,
+        invMassBuf: cell invMassBuf,
+        triVertsBuf: cell triVertsBuf,
+        seamSrcBuf: cell seamSrcBuf,
+        originVertBuf: cell originVertBuf,
+        liftBuf: cell liftBuf,
+        rimBuf: cell rimBuf,
+        tearForceBuf: cell tearForceBuf,
+        retiredBufs: cell vecNew(),
+        fm: cell fm,
         triColoring: cell triColoring,
         crackTips: cell vecNew(),
-        rimCpu: arrayNewZeroed(capVerts),
-        boundaryForceCpu: arrayNewZeroed(capVerts * 3),
-        pinchWeightCpu: arrayNewZeroed(capVerts),
-        tearForceCpu: arrayNewZeroed(capVerts * 4),
-        seamI32Cpu: seamI32,
-        splitPairsCpu: arrayNewZeroed(512 * 2),
-        interpMidCpu: arrayNewZeroed(512 * 3),
+        rimCpu: cell arrayNewZeroed(capVerts),
+        boundaryForceCpu: cell arrayNewZeroed(capVerts * 3),
+        pinchWeightCpu: cell arrayNewZeroed(capVerts),
+        tearForceCpu: cell arrayNewZeroed(capVerts * 4),
+        seamI32Cpu: cell seamI32,
+        splitPairsCpu: arrayNewZeroed(4096 * 2),
+        interpMidCpu: arrayNewZeroed(4096 * 3),
+        stressPeaksCpu: arrayNewZeroed(stressPeakChunks() * 8),
         pinchTouched: cell vecNew(),
+        fractureCooldownSec: cell 0.0,
         runStampKernel: buildRunStampKernel(wgRun),
-        copySplitKernel: buildCopySplitKernel(wgLive, wgVel, wgSplits),
-        interpMidKernel: buildInterpMidKernel(wgLive, wgVel, wgMids),
-        resetLiveKernel: buildResetLiveKernel(capVerts, wgRest, wgLive, wgVel, wgLift),
-        zeroVelKernel: buildZeroVelKernel(capVerts, wgVel),
-        poseKernel: buildPoseMorphKernel(capVerts, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin),
-        predictKernel: buildStockingPredictKernel(capVerts, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgTearForce),
-        // 100% FULL-STIFFNESS Orthotropic Core-Spun Spandex + Nylon J-Curve XPBD FEM + Rayleigh Damping
-        // (`preHoop = 2.65`, `preVert = 1.45` -> real 3.84x unworn-to-worn area stretch, zero vertical buckling!):
-        //   - Soft spandex plateau (`kHoop = 15800`, `kVert = 24000`): keeps resting tears compact & rounded while
-        //     narrow bridges between tears stay under real positive tension even after 50%+ shrinkage!
-        //   - C0 force-continuous nylon loop lock-up (`lockFactor = 1.02`, `kLockHoop = 160000`, `kLockVert = 140000`):
-        //     inactive at rest/tears, locks up ~11x stiffer the instant you pull outward past worn fit!
-        //   - Exact XPBD Rayleigh constraint damping (`rayleigh = 0.35`): mathematically kills period-2 tear-rim jitter!
-        femTriKernel: xpbdMeshKnitElastaneKernel(
-            femMaxBucket, wgTris, wgLive, wgRest, wgPrev, wgInvMass,
-            KnitElastaneSpec {
-                preHoop: 2.65,
-                preVert: 1.45,
-                kHoop: 15800.0,
-                kVert: 24000.0,
-                lockFactor: 1.02,
-                kLockHoop: 160000.0,
-                kLockVert: 140000.0,
-                kShear: 32000.0,
-                kAreaMin: 40000.0,
-                detMinFrac: 0.28,
-                rayleigh: 0.35,
-                maxStep: 0.014,
-            },
-            (_, _, _, _) -> f32(1.0)
-        ),
-        collideKernel: buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
-        velSeamKernel: xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 10.0),
-        normalKernel: buildRecomputeNormalsKernel(capVerts, wgRest, wgLive, wgNbrs, wgLift),
-    }
+        copySplitKernel: cell dummyIntK,
+        interpMidKernel: cell dummyIntK,
+        resetLiveKernel: cell dummyVoidK,
+        zeroVelKernel: cell dummyVoidK,
+        poseKernel: cell dummyPoseK,
+        predictKernel: cell dummyPredK,
+        femTriKernel: cell dummyFemK,
+        stressPeaksKernel: cell dummyStressK,
+        collideKernel: cell dummyColK,
+        velSeamKernel: cell dummyVelK,
+        normalKernel: cell dummyVoidK,
+    };
+    rebuildStockingKernels(sim);
+    sim
 }
 
-/// Sync CPU `FractureMesh` vertex positions/normals to `poseIdx` (keeps Cauchy hoop forces & picking exact across all 4 poses).
+/// Sync CPU `FractureMesh` vertex positions/normals to `poseIdx`.
 pub def stockingSyncPoseCpu(host: GpuHost, sim: StockingSim, poseIdx: Int): Void = {
-    let fm = sim.fm;
+    let fm = @(sim.fm);
+    let capV = @(sim.capVerts);
+    let poses = @(sim.nylonPoses);
     let activeV = @(fm.activeVertCount);
-    let stridePose = sim.capVerts * 6;
+    let stridePose = capV * 6;
     let i = cell 0;
     while (@i < activeV) {
         let orig = i32ToInt(arrayGet(fm.originVert, @i));
@@ -1305,78 +1566,99 @@ pub def stockingSyncPoseCpu(host: GpuHost, sim: StockingSim, poseIdx: Int): Void
         let vBase = @i * 12;
         let k = cell 0;
         while (@k < 6) {
-            arraySet(fm.mesh.verts, vBase + @k, arrayGet(sim.nylonPoses, pBase + @k));
+            arraySet(fm.mesh.verts, vBase + @k, arrayGet(poses, pBase + @k));
             k <- @k + 1
         };
         i <- @i + 1
     };
-    let tips = fractureComputeBoundary(fm, 0.0, 0.0, sim.rimCpu, sim.boundaryForceCpu);
+    let bfCpu = @(sim.boundaryForceCpu);
+    let tips = fractureComputeBoundary(fm, 0.0, 0.0, @(sim.rimCpu), bfCpu);
     sim.crackTips <- tips;
+    let areaInv: MutArray Float32 = arrayNewZeroed(capV);
+    fractureComputeAreaInvMass(fm, 4.5e-5, 14.0, areaInv);
+    let ai = cell 0;
+    while (@ai < capV) {
+        arraySet(bfCpu, @ai * 3 + 0, arrayGet(areaInv, @ai));
+        ai <- @ai + 1
+    };
     packTearForces(sim);
-    gpuWriteBufferF32(host, sim.tearForceBuf, 0, sim.tearForceCpu, sim.capVerts * 4)
+    gpuWriteBufferF32(host, @(sim.tearForceBuf), 0, @(sim.tearForceCpu), capV * 4)
 }
 
-/// Clear geodesic pinch weights cleanly (touches only previously active ~30 vertices!).
+/// Clear geodesic pinch weights cleanly.
 pub def stockingClearPinch(host: GpuHost, sim: StockingSim): Void = {
     let touched = @(sim.pinchTouched);
     let n = vecLen(touched);
     if (n > 0) {
+        let pw = @(sim.pinchWeightCpu);
+        let tf = @(sim.tearForceCpu);
+        let capV = @(sim.capVerts);
         let i = cell 0;
         while (@i < n) {
             let v = vecGetOr(touched, @i, 0);
-            arraySet(sim.pinchWeightCpu, v, floatToF32(0.0));
-            arraySet(sim.tearForceCpu, v * 4 + 0, floatToF32(0.0));
+            if (v >= 0 && v < capV) {
+                arraySet(pw, v, floatToF32(0.0));
+                arraySet(tf, v * 4 + 0, floatToF32(0.0))
+            };
             i <- @i + 1
         };
         sim.pinchTouched <- vecNew();
-        gpuWriteBufferF32(host, sim.tearForceBuf, 0, sim.tearForceCpu, sim.capVerts * 4)
+        gpuWriteBufferF32(host, @(sim.tearForceBuf), 0, tf, capV * 4)
     }
 }
 
 /// Set exact topological geodesic pinch weights around the vertex nearest `worldPt` on `leg`.
-/// Mathematically impossible to grab across a topological tear seam! Returns picked vertex index.
 pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: Int): Int = {
     stockingClearPinch(host, sim);
-    let seedV = fractureNearestVert(sim.fm, worldPt, v -> vertInTearableZone(sim.fm, v, leg));
+    let fm = @(sim.fm);
+    let pw = @(sim.pinchWeightCpu);
+    let tf = @(sim.tearForceCpu);
+    let capV = @(sim.capVerts);
+    let seedV = fractureNearestVert(fm, worldPt, v -> vertInTearableZone(fm, v, leg));
     if (seedV >= 0) {
-        let touched = fractureGeodesicWeights(sim.fm, seedV, 0.020, 0.011, sim.pinchWeightCpu);
+        // Crisp ~2 cm fingertip pinch cone (tight, responsive elastane peak — never a wide baggy handful!)
+        let touched = fractureGeodesicWeights(fm, seedV, 0.020, 0.011, pw);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
-            arraySet(sim.tearForceCpu, v * 4 + 0, arrayGet(sim.pinchWeightCpu, v));
+            if (v >= 0 && v < capV) {
+                arraySet(tf, v * 4 + 0, arrayGet(pw, v))
+            };
             i <- @i + 1
         };
         sim.pinchTouched <- touched;
-        gpuWriteBufferF32(host, sim.tearForceBuf, 0, sim.tearForceCpu, sim.capVerts * 4)
+        gpuWriteBufferF32(host, @(sim.tearForceBuf), 0, tf, capV * 4)
     };
     seedV
 }
 
-/// Reset mesh & seed starter (1) or rich (5) true topological vertical slits, then settle under Cauchy hoop tension.
+/// Reset mesh & seed starter (1) or rich (5) true topological slits, then settle into rock-still equilibrium.
 pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: Int): Void = {
     stockingClearPinch(host, sim);
-    fractureReset(sim.fm);
-    // Sync reset mesh to active pose before cutting so walks & Cauchy forces match active pose
-    let stridePose = sim.capVerts * 6;
+    let fm = @(sim.fm);
+    fractureReset(fm);
+    sim.fractureCooldownSec <- 0.0;
+    let capV = @(sim.capVerts);
+    let poses = @(sim.nylonPoses);
+    let stridePose = capV * 6;
     let i = cell 0;
-    while (@i < sim.fm.baseVertCount) {
+    while (@i < fm.baseVertCount) {
         let pBase = poseIdx * stridePose + @i * 6;
         let vBase = @i * 12;
         let k = cell 0;
         while (@k < 6) {
-            arraySet(sim.fm.mesh.verts, vBase + @k, arrayGet(sim.nylonPoses, pBase + @k));
+            arraySet(fm.mesh.verts, vBase + @k, arrayGet(poses, pBase + @k));
             k <- @k + 1
         };
         i <- @i + 1
     };
-    // Clear optical ladder & cross-snag buffer
     dispatchKernel(host, sim.runStampKernel, RunStampArgs {
         leg: 0, u: 0.5, v: 0.5, dirU: 0.0, dirV: 1.0,
         runPos: 0.01, runNeg: 0.01, halfW: 0.001, strength: 0.0, clearAll: true,
     });
 
     let cutAndRun = (leg: Int, u: Float, v: Float, angleDeg: Float, halfLen: Float, rUp: Float, rDn: Float, snagH: Float) -> {
-        let vc = findNearestByUv(sim.fm, leg, u, v);
+        let vc = findNearestByUv(@(sim.fm), leg, u, v);
         let (_, tipA, tipB) = cutAngleSlitAtVert(host, sim, leg, vc, angleDeg, halfLen, false);
         if (rUp > 0.01) stampTipRun(host, sim, tipA, rUp, 0.015);
         if (rDn > 0.01) stampTipRun(host, sim, tipB, 0.015, rDn);
@@ -1385,22 +1667,16 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         }
     };
 
-    // Starter tear on right front-outer thigh (opens purely from 1.75x continuum pre-stretch into a taut rounded oval!)
-    cutAndRun(1, 0.562, 0.375, 8.0, 0.013, 0.06, 0.14, 0.07);
+    cutAndRun(1, 0.562, 0.375, 8.0, 0.011, 0.06, 0.14, 0.07);
     if (rich) {
-        // Right outer knee: oblique 34-deg tear
-        cutAndRun(1, 0.592, 0.495, 34.0, 0.012, 0.05, 0.10, 0.09);
-        // Right calf: near-horizontal 82-deg cross-course tear + horizontal snag
-        cutAndRun(1, 0.555, 0.635, 82.0, 0.012, 0.03, 0.07, 0.12);
-        // Left front thigh: compact rounded oval + fine ladder
-        cutAndRun(0, 0.440, 0.335, -14.0, 0.011, 0.05, 0.10, 0.07);
-        // Left calf: diagonal -55-deg tear + horizontal snag
-        cutAndRun(0, 0.438, 0.635, -55.0, 0.012, 0.04, 0.08, 0.10)
+        cutAndRun(1, 0.592, 0.495, 34.0, 0.010, 0.05, 0.10, 0.09);
+        cutAndRun(1, 0.555, 0.635, 82.0, 0.010, 0.03, 0.07, 0.12);
+        cutAndRun(0, 0.440, 0.425, -14.0, 0.010, 0.05, 0.10, 0.07);
+        cutAndRun(0, 0.438, 0.635, -55.0, 0.010, 0.04, 0.08, 0.10)
     };
 
     syncTopologyToGpu(host, sim, vecNew(), false);
 
-    // Pre-settle thoroughly under pure variational pre-stretch + zero velocities so startup is 100% ROCK-STILL!
     let settleP = StockingPullParams {
         active: false, grabWorld: vec3(0.0, 0.5, 0.0), delta: vec3(0.0, 0.0, 0.0), grabLeg: 1, dt: 0.016,
         poseFrom: poseIdx, poseTo: poseIdx, poseAlpha: 1.0,
@@ -1410,155 +1686,271 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         stockingStepCloth(host, sim, settleP);
         s <- @s + 1
     };
-    dispatchKernel(host, sim.zeroVelKernel, ());
-    dispatchKernel(host, sim.normalKernel, ())
+    dispatchKernel(host, @(sim.zeroVelKernel), ());
+    dispatchKernel(host, @(sim.normalKernel), ())
 }
 
-/// Discrete 1-frame Mode-I Griffith topological snap-rip during a hard pull:
-///   - Crack propagates perpendicular to the tangent pull direction (so pulling sideways tears
-///     vertically, pulling up/down tears horizontally/diagonally, and diagonal pulls tear diagonally!).
-///   - Near an existing crack tip (< 5.2 cm) -> controlled 1-edge (~7.5 mm) extension along Mode-I direction.
-///   - Else if `allowNew` -> pops a compact oriented slit + mixed vertical/horizontal knit snags!
-/// Returns `true` iff an actual topological split occurred (so caller only advances rip threshold on real fracture!).
-pub def stockingSnapRip(
-    host: GpuHost, sim: StockingSim, grabWorld: Vec3, pullDelta: Vec3, grabLeg: Int, grabSeedVert: Int, allowNew: Bool
+/// Phase A (MUST run BEFORE `stockingStepCloth` inside `gpuFrame`!):
+/// Consumes the previous frame's completed GPU Cauchy principal stress snapshot (`requestNow = false`).
+/// Running topology splits & `interpMidKernel`/`copySplitKernel` strictly BEFORE `stockingStepCloth` guarantees
+/// WebGPU `queue.writeBuffer` never overwrites topology before the current frame's physics pass sees initialized vertices!
+///   - Frame-rate-invariant `0.24 s` physical cooldown (smooth ~4 Hz progressive unzip on 60Hz & 120Hz iOS, zero lag!);
+///   - Saint-Venant `4.5 cm` stress-shadowing around existing crack tips (extends existing tip smoothly, NEVER shreds overlapping holes!);
+///   - Exact Mode-I plane `n x e1` + `fractureSmoothPathRest` -> smooth organic almond tears, zero mid-air spikes!
+pub def stockingApplyReadyStressFracture(
+    host: GpuHost, sim: StockingSim, grabWorld: Vec3, grabLeg: Int, activePull: Bool, dt: Float
 ): Bool = {
-    let fm = sim.fm;
-    let tips = @(sim.crackTips);
-    let bestTip = cell -1;
-    let bestD2 = cell (0.052 * 0.052);
-    let ti = cell 0;
-    while (@ti < vecLen(tips)) {
-        let v = vecGetOr(tips, @ti, -1);
-        if (v >= 0 && vertInTearableZone(fm, v, grabLeg)) {
-            let vp = vec3(
-                f32ToFloat(arrayGet(fm.mesh.verts, v * 12 + 0)),
-                f32ToFloat(arrayGet(fm.mesh.verts, v * 12 + 1)),
-                f32ToFloat(arrayGet(fm.mesh.verts, v * 12 + 2))
-            );
-            let d2 = len3Sq(vp - grabWorld);
-            if (d2 < @bestD2) { bestD2 <- d2; bestTip <- v }
+    let cd0 = @(sim.fractureCooldownSec);
+    let cd1 = if (cd0 > dt) cd0 - dt else 0.0;
+    sim.fractureCooldownSec <- cd1;
+
+    let nChunks = stressPeakChunks();
+    // Strictly poll already-completed readback WITHOUT encoding a new copy before physics!
+    let got = gpuReadbackF32(host, sim.stressPeaksBuf, 0, sim.stressPeaksCpu, nChunks * 8, false);
+    if (!activePull || got < nChunks * 8 || cd1 > 0.0) false
+    else {
+        let fm0 = @(sim.fm);
+        let actT = @(fm0.activeTriCount);
+        // Tough, resilient nylon-elastane breaking stress calibrated to (preHoop=2.15, preVert=1.38):
+        // resists gentle/moderate pulls cleanly, pops a single compact tear only under deliberate hard yank!
+        let sigmaTip = 740000.0;
+        let sigmaIntact = 860000.0;
+        let tips = @(sim.crackTips);
+        let nTips = vecLen(tips);
+
+        let bestRatio = cell 0.0;
+        let bestTri = cell -1;
+        let bestTip = cell -1;
+        let bestE1 = cell vec3(1.0, 0.0, 0.0);
+
+        let ci = cell 0;
+        while (@ci < nChunks) {
+            let base = @ci * 8;
+            let s1 = f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 0));
+            let tIdx = floatToInt(f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 1)) + 0.5);
+            if (s1 > sigmaTip * 0.9 && tIdx >= 0 && tIdx < actT) {
+                let ib = tIdx * 3;
+                let i0 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
+                let i1 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 1));
+                let i2 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 2));
+                if (vertInTearableZone(fm0, i0, grabLeg)
+                    && vertInTearableZone(fm0, i1, grabLeg)
+                    && vertInTearableZone(fm0, i2, grabLeg)) {
+                    let cRest = (1.0 / 3.0) * (
+                        vec3(f32ToFloat(arrayGet(fm0.mesh.verts, i0 * 12 + 0)), f32ToFloat(arrayGet(fm0.mesh.verts, i0 * 12 + 1)), f32ToFloat(arrayGet(fm0.mesh.verts, i0 * 12 + 2)))
+                      + vec3(f32ToFloat(arrayGet(fm0.mesh.verts, i1 * 12 + 0)), f32ToFloat(arrayGet(fm0.mesh.verts, i1 * 12 + 1)), f32ToFloat(arrayGet(fm0.mesh.verts, i1 * 12 + 2)))
+                      + vec3(f32ToFloat(arrayGet(fm0.mesh.verts, i2 * 12 + 0)), f32ToFloat(arrayGet(fm0.mesh.verts, i2 * 12 + 1)), f32ToFloat(arrayGet(fm0.mesh.verts, i2 * 12 + 2)))
+                    );
+                    // Saint-Venant 4.5 cm crack stress-shadow: any overload within 4.5 cm of an existing tip
+                    // propagates that crack smoothly instead of punching overlapping Swiss-cheese holes!
+                    let nearTip = cell -1;
+                    let nearD2 = cell (0.045 * 0.045);
+                    let ti = cell 0;
+                    while (@ti < nTips) {
+                        let tv = vecGetOr(tips, @ti, -1);
+                        if (tv >= 0 && vertInTearableZone(fm0, tv, grabLeg)) {
+                            if (tv == i0 || tv == i1 || tv == i2) {
+                                nearTip <- tv;
+                                nearD2 <- -1.0
+                            } else if (@nearD2 > 0.0) {
+                                let tp = vec3(
+                                    f32ToFloat(arrayGet(fm0.mesh.verts, tv * 12 + 0)),
+                                    f32ToFloat(arrayGet(fm0.mesh.verts, tv * 12 + 1)),
+                                    f32ToFloat(arrayGet(fm0.mesh.verts, tv * 12 + 2))
+                                );
+                                let d2 = len3Sq(tp - cRest);
+                                if (d2 < @nearD2) { nearD2 <- d2; nearTip <- tv }
+                            }
+                        };
+                        ti <- @ti + 1
+                    };
+                    let thresh = if (@nearTip >= 0) sigmaTip else sigmaIntact;
+                    let ratio = s1 / thresh;
+                    if (ratio > @bestRatio) {
+                        bestRatio <- ratio;
+                        bestTri <- tIdx;
+                        bestTip <- @nearTip;
+                        bestE1 <- vec3(
+                            f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 2)),
+                            f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 3)),
+                            f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 4))
+                        )
+                    }
+                }
+            };
+            ci <- @ci + 1
         };
-        ti <- @ti + 1
-    };
 
-    let mode1CrackDir = (vRef: Int) -> {
-        let n = normalize3(vec3(
-            f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 3)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 4)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 5))
-        ));
-        let tPull = pullDelta - dot3(pullDelta, n) * n;
-        let tLen = len3(tPull);
-        if (tLen > 0.008) {
-            let perp = normalize3(cross3(n, tPull));
-            // Light 15% knit-wale bias so cracks still feel knitted while cleanly honoring horizontal/diagonal pulls!
-            let grainY = if (perp.y >= 0.0) 1.0 else -1.0;
-            normalize3(perp + vec3(0.0, 0.15 * grainY, 0.0))
-        } else vec3(0.0, 1.0, 0.0)
-    };
+        if (@bestRatio < 1.0 || @bestTri < 0) false else {
+            let e1 = @bestE1;
+            let calcCrackDir = (fm: FractureMesh, vRef: Int) -> {
+                let n = normalize3(vec3(
+                    f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 3)),
+                    f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 4)),
+                    f32ToFloat(arrayGet(fm.mesh.verts, vRef * 12 + 5))
+                ));
+                let eTan = e1 - dot3(e1, n) * n;
+                let eLen = len3(eTan);
+                if (eLen > 1.0e-4) {
+                    let perp = normalize3(cross3(n, eTan * (1.0 / eLen)));
+                    let grainY = if (perp.y >= 0.0) 1.0 else -1.0;
+                    normalize3(perp + vec3(0.0, 0.12 * grainY, 0.0))
+                } else vec3(0.0, 1.0, 0.0)
+            };
 
-    if (@bestTip >= 0) {
-        let vTip = @bestTip;
-        let vp = vec3(
-            f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 0)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 1)),
-            f32ToFloat(arrayGet(fm.mesh.verts, vTip * 12 + 2))
-        );
-        let outRaw = vp - grabWorld;
-        let outDir = if (len3(outRaw) > 1.0e-4) normalize3(outRaw) else vec3(0.0, 1.0, 0.0);
-        let m1 = mode1CrackDir(vTip);
-        let m1Aligned = if (dot3(m1, outDir) >= 0.0) m1 else -1.0 * m1;
-        let extDir = normalize3(0.55 * outDir + 0.45 * m1Aligned);
-        refineTearZone(host, sim, vp, vp + 0.014 * extDir, grabLeg, true);
-        let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg);
-        let extPath = fractureWalkEdgePath(fm, vTip, extDir, 2, filt);
-        if (vecLen(extPath) >= 2) {
-            fractureSmoothPathRest(fm, extPath, 2);
-            let splits = fractureSplitCutPath(fm, extPath);
-            if (vecLen(splits) > 0) {
-                let newTip = vecGetOr(extPath, vecLen(extPath) - 1, vTip);
-                if (extDir.y >= 0.0) stampTipRun(host, sim, newTip, 0.08, 0.015)
-                else stampTipRun(host, sim, newTip, 0.015, 0.09);
-                stampCrossSnag(host, sim, newTip, 1.0, extDir.y * 0.20, 0.12, 0.09);
-                syncTopologyToGpu(host, sim, splits, true);
-                let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-                true
-            } else false
-        } else false
-    } else if (allowNew) {
-        let vc = if (grabSeedVert >= 0) grabSeedVert else fractureNearestVert(fm, grabWorld, v -> vertInTearableZone(fm, v, grabLeg));
-        if (vc >= 0) {
-            let slitDir = mode1CrackDir(vc);
-            let (splits, tipA, tipB) = cutOrientedSlitAtVert(host, sim, grabLeg, vc, slitDir, 0.010, true);
-            if (vecLen(splits) > 0) {
-                stampTipRun(host, sim, tipA, 0.06, 0.015);
-                stampTipRun(host, sim, tipB, 0.015, 0.09);
-                stampCrossSnag(host, sim, vc, 1.0, slitDir.y * 0.18, 0.12, 0.09);
-                syncTopologyToGpu(host, sim, splits, true);
-                let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
-                true
-            } else false
-        } else false
-    } else false
+            if (@bestTip >= 0) {
+                // Case 1: Smooth crack-tip extension (~5 mm faired Mode-I step into intact non-rim fabric!)
+                let vTip = @bestTip;
+                let vp = vec3(
+                    f32ToFloat(arrayGet(fm0.mesh.verts, vTip * 12 + 0)),
+                    f32ToFloat(arrayGet(fm0.mesh.verts, vTip * 12 + 1)),
+                    f32ToFloat(arrayGet(fm0.mesh.verts, vTip * 12 + 2))
+                );
+                let perp = calcCrackDir(fm0, vTip);
+                let intactFilt0 = (v: Int) -> vertInTearableZone(fm0, v, grabLeg) && arrayGet(fm0.isTornRim, v) == 0;
+                let pPos0 = fractureWalkEdgePath(fm0, vTip, perp, 1, intactFilt0);
+                let pNeg0 = fractureWalkEdgePath(fm0, vTip, -1.0 * perp, 1, intactFilt0);
+                let outRaw = vp - grabWorld;
+                let crackDir = if (vecLen(pPos0) >= 2 && vecLen(pNeg0) < 2) perp
+                    else if (vecLen(pNeg0) >= 2 && vecLen(pPos0) < 2) -1.0 * perp
+                    else if (dot3(perp, outRaw) >= 0.0) perp else -1.0 * perp;
+
+                refineTearZone(host, sim, vp, vp + 0.010 * crackDir, grabLeg, true);
+                let fm = @(sim.fm);
+                let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg);
+                let intactFilt = (v: Int) -> filt(v) && arrayGet(fm.isTornRim, v) == 0;
+                let extPath = fractureWalkArcPath(fm, vTip, crackDir, 0.0042, 2, intactFilt);
+                if (vecLen(extPath) >= 2) {
+                    fractureSmoothPathRest(fm, extPath, 2);
+                    let splits = fractureSplitCutPath(fm, extPath);
+                    if (vecLen(splits) > 0) {
+                        let newTip = vecGetOr(extPath, vecLen(extPath) - 1, vTip);
+                        if (crackDir.y >= 0.0) stampTipRun(host, sim, newTip, 0.055, 0.012)
+                        else stampTipRun(host, sim, newTip, 0.012, 0.065);
+                        stampCrossSnag(host, sim, newTip, 1.0, crackDir.y * 0.20, 0.07, 0.05);
+                        syncTopologyToGpu(host, sim, splits, true);
+                        let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
+                        sim.fractureCooldownSec <- 0.32;
+                        true
+                    } else false
+                } else false
+            } else {
+                // Case 2: Intact knit nucleation -> smooth faired compact ~8 mm almond slit strictly perpendicular to GPU e1!
+                let ib = @bestTri * 3;
+                let vc = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
+                let pc = vec3(
+                    f32ToFloat(arrayGet(fm0.mesh.verts, vc * 12 + 0)),
+                    f32ToFloat(arrayGet(fm0.mesh.verts, vc * 12 + 1)),
+                    f32ToFloat(arrayGet(fm0.mesh.verts, vc * 12 + 2))
+                );
+                let crackDir = calcCrackDir(fm0, vc);
+                refineTearZone(host, sim, pc - 0.006 * crackDir, pc + 0.006 * crackDir, grabLeg, true);
+                let fm = @(sim.fm);
+                let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg) && arrayGet(fm.isTornRim, v) == 0;
+                let pPos = fractureWalkArcPath(fm, vc, crackDir, 0.0045, 2, filt);
+                let pNeg = fractureWalkArcPath(fm, vc, -1.0 * crackDir, 0.0045, 2, filt);
+                if (vecLen(pPos) >= 2 && vecLen(pNeg) >= 2) {
+                    let full: Vec Int = vecNew();
+                    let k = cell (vecLen(pPos) - 1);
+                    while (@k >= 0) {
+                        vecPush(full, vecGetOr(pPos, @k, vc));
+                        k <- @k - 1
+                    };
+                    k <- 1;
+                    while (@k < vecLen(pNeg)) {
+                        vecPush(full, vecGetOr(pNeg, @k, vc));
+                        k <- @k + 1
+                    };
+                    fractureSmoothPathRest(fm, full, 3);
+                    let tipA = vecGetOr(full, 0, vc);
+                    let tipB = vecGetOr(full, vecLen(full) - 1, vc);
+                    let splits = fractureSplitCutPath(fm, full);
+                    if (vecLen(splits) > 0) {
+                        stampTipRun(host, sim, tipA, 0.055, 0.012);
+                        stampTipRun(host, sim, tipB, 0.012, 0.065);
+                        stampCrossSnag(host, sim, vc, 1.0, crackDir.y * 0.18, 0.08, 0.06);
+                        syncTopologyToGpu(host, sim, splits, true);
+                        let _ = stockingSetPinch(host, sim, grabWorld, grabLeg);
+                        sim.fractureCooldownSec <- 0.32;
+                        true
+                    } else false
+                } else false
+            }
+        }
+    }
 }
 
-/// Interactive topological slashing (`ModeCut`): splits actual mesh edges along the finger's path!
-/// Returns the updated current vertex index on the leg.
-pub def stockingCutSwipe(host: GpuHost, sim: StockingSim, prevVert: Int, targetWorld: Vec3, leg: Int): Int = {
-    let fm = sim.fm;
-    let curV = fractureNearestVert(fm, targetWorld, v -> vertInTearableZone(fm, v, leg));
-    if (curV < 0) prevVert
-    else if (prevVert < 0 || curV == prevVert) curV
-    else {
-        let p0 = vec3(
-            f32ToFloat(arrayGet(fm.mesh.verts, prevVert * 12 + 0)),
-            f32ToFloat(arrayGet(fm.mesh.verts, prevVert * 12 + 1)),
-            f32ToFloat(arrayGet(fm.mesh.verts, prevVert * 12 + 2))
+/// Phase B (MUST run AFTER `stockingStepCloth` inside `gpuFrame`!):
+/// Evaluates real GPU Cauchy principal stress peaks on the freshly stepped mesh and queues an async
+/// 8 KB staging readback ONLY while actively pulling and outside fracture cooldown (0 ms when idle!).
+pub def stockingSampleStressPeaks(host: GpuHost, sim: StockingSim, grabLeg: Int, activePull: Bool): Void = {
+    if (activePull && @(sim.fractureCooldownSec) <= 0.0) {
+        let fm = @(sim.fm);
+        let actT = @(fm.activeTriCount);
+        if (actT > 0) {
+            let lSign = if (grabLeg == 1) 1.0 else -1.0;
+            dispatchKernel(host, @(sim.stressPeaksKernel), StressPeakArgs { triCount: actT, legSign: lSign });
+            let _ = gpuReadbackF32(host, sim.stressPeaksBuf, 0, sim.stressPeaksCpu, stressPeakChunks() * 8, true);
+            ()
+        }
+    }
+}
+
+/// Interactive geometric blade slashing (`ModeCut`): partitions triangles in the front-facing
+/// surface corridor across the exact cutting plane `(pStart, p1, nAvg)` via `fractureSliceByPlane`.
+/// Anchors consecutive stroke chunks at the exact previous tip `prevTip` (`phi(prevTip) == 0`)
+/// so adjacent segments meet cleanly with ZERO parallel double-slits or 1-triangle threads!
+pub def stockingCutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Vec3, p1: Vec3, leg: Int): Int = {
+    let fm0 = @(sim.fm);
+    let filt0 = (v: Int) -> vertInTearableZone(fm0, v, leg);
+    let usePrev = if (prevTip >= 0 && prevTip < @(fm0.activeVertCount) && filt0(prevTip)) {
+        let pt = vec3(
+            f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 0)),
+            f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 1)),
+            f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 2))
         );
-        let p1 = vec3(
-            f32ToFloat(arrayGet(fm.mesh.verts, curV * 12 + 0)),
-            f32ToFloat(arrayGet(fm.mesh.verts, curV * 12 + 1)),
-            f32ToFloat(arrayGet(fm.mesh.verts, curV * 12 + 2))
-        );
-        let dir = normalize3(p1 - p0);
-        refineTearZone(host, sim, p0, p1, leg, true);
-        let seg = fractureShortestPath(fm, prevVert, curV, 12);
-        let full: Vec Int = vecNew();
-        let i = cell 0;
-        while (@i < vecLen(seg)) {
-            vecPush(full, vecGetOr(seg, @i, curV));
-            i <- @i + 1
-        };
-        if (vecLen(full) == 2) {
-            let ext = fractureWalkEdgePath(fm, curV, dir, 2, v -> vertInTearableZone(fm, v, leg));
-            let ei = cell 1;
-            while (@ei < vecLen(ext)) {
-                vecPush(full, vecGetOr(ext, @ei, curV));
-                ei <- @ei + 1
-            }
-        };
-        if (vecLen(full) >= 3) {
-            fractureSmoothPathRest(fm, full, 2);
-            let splits = fractureSplitCutPath(fm, full);
+        len3(pt - p0) <= 0.015
+    } else false;
+    let pStart = if (usePrev) vec3(
+        f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 0)),
+        f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 1)),
+        f32ToFloat(arrayGet(fm0.mesh.verts, prevTip * 12 + 2))
+    ) else p0;
+    let segVec = p1 - pStart;
+    let segLen = len3(segVec);
+    if (segLen < 0.0035) prevTip else {
+        let tDir = (1.0 / segLen) * segVec;
+        refineTearZone(host, sim, pStart, p1, leg, true);
+        let fm = @(sim.fm);
+        let filt = (v: Int) -> vertInTearableZone(fm, v, leg);
+        let refV = fractureNearestVert(fm, 0.5 * (pStart + p1), filt);
+        if (refV < 0) prevTip else {
+            let nAvg = normalize3(vec3(
+                f32ToFloat(arrayGet(fm.mesh.verts, refV * 12 + 3)),
+                f32ToFloat(arrayGet(fm.mesh.verts, refV * 12 + 4)),
+                f32ToFloat(arrayGet(fm.mesh.verts, refV * 12 + 5))
+            ));
+            let pnRaw = cross3(tDir, nAvg);
+            let planeN = if (len3(pnRaw) > 1.0e-4) normalize3(pnRaw) else vec3(0.0, 1.0, 0.0);
+            let padStart = if (usePrev) 0.0014 else 0.0005;
+            let (splits, tipV) = fractureSliceByPlane(fm, pStart, p1, nAvg, planeN, padStart, 0.0065, filt);
             if (vecLen(splits) > 0) {
-                let endTip = vecGetOr(full, vecLen(full) - 1, curV);
-                // Only stamp a delicate tip ladder/snag when slashing steeply or at sparse intervals
-                // (prevents barcode stripes on horizontal swipes!)
-                if (dir.y > 0.55 || dir.y < -0.55) {
-                    stampTipRun(host, sim, endTip, 0.035, 0.045)
-                } else {
-                    stampCrossSnag(host, sim, endTip, 1.0, dir.y * 0.25, 0.06, 0.05)
+                if (tipV >= 0) {
+                    if (tDir.y > 0.55 || tDir.y < -0.55) {
+                        stampTipRun(host, sim, tipV, 0.032, 0.042)
+                    } else {
+                        stampCrossSnag(host, sim, tipV, 1.0, tDir.y * 0.25, 0.045, 0.035)
+                    }
                 };
-                syncTopologyToGpu(host, sim, splits, true)
-            }
-        };
-        curV
+                syncTopologyToGpu(host, sim, splits, true);
+                tipV
+            } else prevTip
+        }
     }
 }
 
 pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, poseTo: Int, alpha: Float): Void =
-    dispatchKernel(host, sim.poseKernel, StockingPoseArgs { poseFrom: poseFrom, poseTo: poseTo, alpha: alpha })
+    dispatchKernel(host, @(sim.poseKernel), StockingPoseArgs { poseFrom: poseFrom, poseTo: poseTo, alpha: alpha })
 
 pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
     let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 3, 6);
@@ -1570,17 +1962,17 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
 
     let sub = cell 0;
     while (@sub < nSub) {
-        dispatchKernel(host, sim.predictKernel, subParams);
+        dispatchKernel(host, @(sim.predictKernel), subParams);
         let c = cell 0;
         while (@c < tc.colorCount) {
             let off = arrayGet(tc.colorOffsets, @c);
             let cnt = arrayGet(tc.colorCounts, @c);
-            dispatchKernel(host, sim.femTriKernel, MeshTriStepArgs { offset: off, count: cnt, invH2: invH2 });
+            dispatchKernel(host, @(sim.femTriKernel), MeshTriStepArgs { offset: off, count: cnt, invH2: invH2 });
             c <- @c + 1
         };
-        dispatchKernel(host, sim.collideKernel, colArgs);
-        dispatchKernel(host, sim.velSeamKernel, velArgs);
+        dispatchKernel(host, @(sim.collideKernel), colArgs);
+        dispatchKernel(host, @(sim.velSeamKernel), velArgs);
         sub <- @sub + 1
     };
-    dispatchKernel(host, sim.normalKernel, ())
+    dispatchKernel(host, @(sim.normalKernel), ())
 }
