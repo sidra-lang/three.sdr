@@ -35,16 +35,28 @@ def padSeamSources(seamSources: MutArray Int, capacity: Int): MutArray Int = {
     out
 }
 
-def padMesh(mesh: MeshData, capacity: Int): MeshData =
-    if (mesh.vertexCount == capacity) mesh else {
+def padMesh(mesh: MeshData, capacity: Int, extraTris: Int): MeshData = {
+    let baseTris = mesh.indexCount / 3;
+    let capTris = baseTris + extraTris;
+    if (mesh.vertexCount == capacity && extraTris == 0) mesh else {
         let verts: MutArray Float32 = arrayNewZeroed(capacity * 12);
         let i = cell 0;
         while (@i < arrayLen(mesh.verts)) {
             arraySet(verts, @i, arrayGet(mesh.verts, @i));
             i <- @i + 1
         };
-        MeshData { verts: verts, indices: mesh.indices, vertexCount: capacity, indexCount: mesh.indexCount }
+        let indices: MutArray Int32 = if (extraTris == 0) mesh.indices else {
+            let out: MutArray Int32 = arrayNewZeroed(capTris * 3);
+            let k = cell 0;
+            while (@k < arrayLen(mesh.indices)) {
+                arraySet(out, @k, arrayGet(mesh.indices, @k));
+                k <- @k + 1
+            };
+            out
+        };
+        MeshData { verts: verts, indices: indices, vertexCount: capacity, indexCount: capTris * 3 }
     }
+}
 
 def padPoses(surface: GeneratedSurface, capacity: Int): MutArray Float32 = {
     let count = surface.neutral.vertexCount;
@@ -77,7 +89,7 @@ def stampLegSign(mesh: MeshData): MeshData = {
 pub def generateModel(): GeneratedModel = {
     let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
     let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
-    let needNylonCap = cloth.neutral.vertexCount + 2500;
+    let needNylonCap = cloth.neutral.vertexCount + 6000;
     let capacity = if (body.neutral.vertexCount > needNylonCap)
         body.neutral.vertexCount else needNylonCap;
     let clothStamped = stampLegSign(cloth.neutral);
@@ -90,8 +102,8 @@ pub def generateModel(): GeneratedModel = {
         i <- @i + 1
     };
     GeneratedModel {
-        skin: stampLegSign(padMesh(body.neutral, capacity)),
-        nylon: padMesh(clothStamped, capacity),
+        skin: stampLegSign(padMesh(body.neutral, capacity, 0)),
+        nylon: padMesh(clothStamped, capacity, 12000),
         nylonBase: clothStamped,
         nylonBaseSeamSources: cloth.seamSources,
         studio: studio,

@@ -1407,7 +1407,9 @@ pub data FractureMesh {
     baseVertCount: Int,
     activeVertCount: Cell Int,
     capVerts: Int,
-    triCount: Int,
+    baseTriCount: Int,
+    activeTriCount: Cell Int,
+    capTris: Int,
     originVert: MutArray Int32,
     seamSources: MutArray Int,
     isTornRim: MutArray Int,
@@ -1424,11 +1426,65 @@ def fCopyVert(verts: MutArray Float32, src: Int, dst: Int): Void = {
     }
 }
 
-/// Create a pre-allocated dynamic `FractureMesh` with `capVerts >= baseMesh.vertexCount`.
+def fInterpMidVert(verts: MutArray Float32, a: Int, b: Int, dst: Int): Void = {
+    let ba = a * 12;
+    let bb = b * 12;
+    let bd = dst * 12;
+    // Position midpoint
+    let k = cell 0;
+    while (@k < 3) {
+        let va = f32ToFloat(arrayGet(verts, ba + @k));
+        let vb = f32ToFloat(arrayGet(verts, bb + @k));
+        arraySet(verts, bd + @k, floatToF32(0.5 * (va + vb)));
+        k <- @k + 1
+    };
+    // Normalized normal midpoint
+    let n = normalize3(vec3(
+        f32ToFloat(arrayGet(verts, ba + 3)) + f32ToFloat(arrayGet(verts, bb + 3)),
+        f32ToFloat(arrayGet(verts, ba + 4)) + f32ToFloat(arrayGet(verts, bb + 4)),
+        f32ToFloat(arrayGet(verts, ba + 5)) + f32ToFloat(arrayGet(verts, bb + 5))
+    ));
+    arraySet(verts, bd + 3, floatToF32(n.x));
+    arraySet(verts, bd + 4, floatToF32(n.y));
+    arraySet(verts, bd + 5, floatToF32(n.z));
+    // Periodic-U safe UV midpoint
+    let ua = f32ToFloat(arrayGet(verts, ba + 6));
+    let ub0 = f32ToFloat(arrayGet(verts, bb + 6));
+    let du = ub0 - ua;
+    let ub = if (du > 0.5) ub0 - 1.0 else if (du < -0.5) ub0 + 1.0 else ub0;
+    let um0 = 0.5 * (ua + ub);
+    let um = if (um0 < 0.0) um0 + 1.0 else if (um0 >= 1.0) um0 - 1.0 else um0;
+    let vm = 0.5 * (f32ToFloat(arrayGet(verts, ba + 7)) + f32ToFloat(arrayGet(verts, bb + 7)));
+    arraySet(verts, bd + 6, floatToF32(um));
+    arraySet(verts, bd + 7, floatToF32(vm));
+    // Normalized tangent midpoint + exact preserved tan.w (leg ID sign!)
+    let t = normalize3(vec3(
+        f32ToFloat(arrayGet(verts, ba + 8)) + f32ToFloat(arrayGet(verts, bb + 8)),
+        f32ToFloat(arrayGet(verts, ba + 9)) + f32ToFloat(arrayGet(verts, bb + 9)),
+        f32ToFloat(arrayGet(verts, ba + 10)) + f32ToFloat(arrayGet(verts, bb + 10))
+    ));
+    arraySet(verts, bd + 8, floatToF32(t.x));
+    arraySet(verts, bd + 9, floatToF32(t.y));
+    arraySet(verts, bd + 10, floatToF32(t.z));
+    arraySet(verts, bd + 11, arrayGet(verts, ba + 11))
+}
+
+def fSegDistSq(q: Vec3, a: Vec3, b: Vec3): Float = {
+    let ab = b - a;
+    let ab2 = dot3(ab, ab);
+    let t0 = if (ab2 > 1.0e-10) dot3(q - a, ab) / ab2 else 0.0;
+    let t = if (t0 < 0.0) 0.0 else if (t0 > 1.0) 1.0 else t0;
+    let proj = a + t * ab;
+    len3Sq(q - proj)
+}
+
+/// Create a pre-allocated dynamic `FractureMesh` with `capVerts >= baseMesh.vertexCount`
+/// and generous pre-allocated triangle headroom for conformal local Red-Green refinement.
 pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, capVerts: Int): FractureMesh = {
     let baseV = baseMesh.vertexCount;
     let cap = if (capVerts > baseV) capVerts else baseV;
-    let triCount = baseMesh.indexCount / 3;
+    let baseTris = baseMesh.indexCount / 3;
+    let capTris = baseTris + 12000;
 
     let verts: MutArray Float32 = arrayNewZeroed(cap * 12);
     let baseVerts: MutArray Float32 = arrayNewZeroed(baseV * 12);
@@ -1440,10 +1496,10 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
         i <- @i + 1
     };
 
-    let indices: MutArray Int32 = arrayNewZeroed(triCount * 3);
-    let baseIndices: MutArray Int32 = arrayNewZeroed(triCount * 3);
+    let indices: MutArray Int32 = arrayNewZeroed(capTris * 3);
+    let baseIndices: MutArray Int32 = arrayNewZeroed(baseTris * 3);
     i <- 0;
-    while (@i < triCount * 3) {
+    while (@i < baseTris * 3) {
         let idx = arrayGet(baseMesh.indices, @i);
         arraySet(indices, @i, idx);
         arraySet(baseIndices, @i, idx);
@@ -1464,14 +1520,16 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
     };
 
     FractureMesh {
-        mesh: MeshData { verts: verts, indices: indices, vertexCount: cap, indexCount: triCount * 3 },
+        mesh: MeshData { verts: verts, indices: indices, vertexCount: cap, indexCount: capTris * 3 },
         baseVerts: baseVerts,
         baseIndices: baseIndices,
         baseSeamSources: baseSeam,
         baseVertCount: baseV,
         activeVertCount: cell baseV,
         capVerts: cap,
-        triCount: triCount,
+        baseTriCount: baseTris,
+        activeTriCount: cell baseTris,
+        capTris: capTris,
         originVert: originVert,
         seamSources: seamSources,
         isTornRim: isTornRim,
@@ -1490,8 +1548,13 @@ pub def fractureReset(fm: FractureMesh): Void = {
         i <- @i + 1
     };
     i <- 0;
-    while (@i < fm.triCount * 3) {
+    while (@i < fm.baseTriCount * 3) {
         arraySet(fm.mesh.indices, @i, arrayGet(fm.baseIndices, @i));
+        i <- @i + 1
+    };
+    let oldEnd = @(fm.activeTriCount) * 3;
+    while (@i < oldEnd) {
+        arraySet(fm.mesh.indices, @i, intToI32(0));
         i <- @i + 1
     };
     i <- 0;
@@ -1501,14 +1564,269 @@ pub def fractureReset(fm: FractureMesh): Void = {
         arraySet(fm.isTornRim, @i, 0);
         i <- @i + 1
     };
-    fm.activeVertCount <- fm.baseVertCount
+    fm.activeVertCount <- fm.baseVertCount;
+    fm.activeTriCount <- fm.baseTriCount
+}
+
+/// Conformal Red-Green 1->4 / 1->2 local triangle refinement around a 3D focus segment `(pA, pB)`
+/// within `radius` (for triangles whose longest edge > `minEdgeLen` and all vertices pass `vertFilter`).
+/// Zero T-junctions, 100% manifold topology, preserves exact UV seam welding & `isTornRim`.
+/// Returns `Vec (Int, Int, Int)` of `(newMidVert, parentA, parentB)` allocated.
+pub def fractureRefineLocal(
+    fm: FractureMesh,
+    pA: Vec3,
+    pB: Vec3,
+    radius: Float,
+    minEdgeLen: Float,
+    vertFilter: (Int) -> Bool
+): Vec (Int, Int, Int) = {
+    let created: Vec (Int, Int, Int) = vecNew();
+    let oldTris = @(fm.activeTriCount);
+    let r2 = radius * radius;
+    let minE2 = minEdgeLen * minEdgeLen;
+    let marked: Map Int Int = mapWithCapacity(512);
+    let markEdge = (u: Int, w: Int) -> {
+        let _ = mapInsert(marked, fEdgeKey(fm.capVerts, u, w), 1);
+        let su = arrayGet(fm.seamSources, u);
+        let sw = arrayGet(fm.seamSources, w);
+        if (su != u || sw != w) {
+            let _ = mapInsert(marked, fEdgeKey(fm.capVerts, su, sw), 1);
+            ()
+        }
+    };
+    let isMarked = (u: Int, w: Int) ->
+        match mapGet(marked, fEdgeKey(fm.capVerts, u, w)) {
+            Some(_) -> true,
+            None -> {
+                let su = arrayGet(fm.seamSources, u);
+                let sw = arrayGet(fm.seamSources, w);
+                if (su != u || sw != w) {
+                    match mapGet(marked, fEdgeKey(fm.capVerts, su, sw)) { Some(_) -> true, None -> false }
+                } else false
+            },
+        };
+
+    // 1. Seed all edges of triangles inside the refinement tube whose max edge exceeds `minEdgeLen`
+    let t = cell 0;
+    while (@t < oldTris) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        if (vertFilter(a) && vertFilter(bI) && vertFilter(c)) {
+            let qA = meshVertPos(fm.mesh, a);
+            let qB = meshVertPos(fm.mesh, bI);
+            let qC = meshVertPos(fm.mesh, c);
+            let ctr = (1.0 / 3.0) * (qA + qB + qC);
+            if (fSegDistSq(ctr, pA, pB) <= r2) {
+                let e0 = len3Sq(qB - qA);
+                let e1 = len3Sq(qC - qB);
+                let e2 = len3Sq(qA - qC);
+                if (e0 > minE2 || e1 > minE2 || e2 > minE2) {
+                    markEdge(a, bI);
+                    markEdge(bI, c);
+                    markEdge(c, a)
+                }
+            }
+        };
+        t <- @t + 1
+    };
+
+    // 2. Red-Green 2-edge closure (any triangle with >= 2 marked edges upgrades to full 1->4 Red split)
+    let pass = cell 0;
+    let changed = cell true;
+    while (@pass < 4 && @changed) {
+        changed <- false;
+        t <- 0;
+        while (@t < oldTris) {
+            let b = @t * 3;
+            let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+            let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+            let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+            let m0 = isMarked(a, bI);
+            let m1 = isMarked(bI, c);
+            let m2 = isMarked(c, a);
+            let cnt = (if (m0) 1 else 0) + (if (m1) 1 else 0) + (if (m2) 1 else 0);
+            if (cnt == 2) {
+                if (!m0) markEdge(a, bI);
+                if (!m1) markEdge(bI, c);
+                if (!m2) markEdge(c, a);
+                changed <- true
+            };
+            t <- @t + 1
+        };
+        pass <- @pass + 1
+    };
+
+    // 3. Dry-run capacity guard so refinement never overflows pre-allocated GPU buffers
+    let addTris = cell 0;
+    let estVerts = cell 0;
+    t <- 0;
+    while (@t < oldTris) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        let cnt = (if (isMarked(a, bI)) 1 else 0)
+                + (if (isMarked(bI, c)) 1 else 0)
+                + (if (isMarked(c, a)) 1 else 0);
+        if (cnt == 3) { addTris <- @addTris + 3; estVerts <- @estVerts + 2 }
+        else if (cnt == 1) { addTris <- @addTris + 1; estVerts <- @estVerts + 1 };
+        t <- @t + 1
+    };
+
+    if (@addTris > 0
+        && @(fm.activeTriCount) + @addTris <= fm.capTris
+        && @(fm.activeVertCount) + @estVerts + 64 <= fm.capVerts) {
+        let edgeMid: Map Int Int = mapWithCapacity(@estVerts * 2 + 32);
+        let getOrMakeMid = (u: Int, w: Int) -> {
+            let key = fEdgeKey(fm.capVerts, u, w);
+            match mapGet(edgeMid, key) {
+                Some(m) -> m,
+                None -> {
+                    let m = @(fm.activeVertCount);
+                    fm.activeVertCount <- m + 1;
+                    fInterpMidVert(fm.mesh.verts, u, w, m);
+                    arraySet(fm.originVert, m, intToI32(m));
+                    arraySet(fm.seamSources, m, m);
+                    let bothRim = arrayGet(fm.isTornRim, u) > 0 && arrayGet(fm.isTornRim, w) > 0;
+                    arraySet(fm.isTornRim, m, if (bothRim) 1 else 0);
+                    let _ = mapInsert(edgeMid, key, m);
+                    vecPush(created, (m, u, w));
+                    m
+                },
+            }
+        };
+
+        let writeTri = (idx: Int, v0: Int, v1: Int, v2: Int) -> {
+            let b = idx * 3;
+            arraySet(fm.mesh.indices, b + 0, intToI32(v0));
+            arraySet(fm.mesh.indices, b + 1, intToI32(v1));
+            arraySet(fm.mesh.indices, b + 2, intToI32(v2))
+        };
+
+        // 4. Emit exact conformal Red (1->4) and Green (1->2) triangles preserving CCW winding
+        t <- 0;
+        while (@t < oldTris) {
+            let b = @t * 3;
+            let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+            let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+            let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+            let m0 = isMarked(a, bI);
+            let m1 = isMarked(bI, c);
+            let m2 = isMarked(c, a);
+            let cnt = (if (m0) 1 else 0) + (if (m1) 1 else 0) + (if (m2) 1 else 0);
+            if (cnt == 3) {
+                let mAB = getOrMakeMid(a, bI);
+                let mBC = getOrMakeMid(bI, c);
+                let mCA = getOrMakeMid(c, a);
+                writeTri(@t, a, mAB, mCA);
+                let t1 = @(fm.activeTriCount);
+                writeTri(t1 + 0, mAB, bI, mBC);
+                writeTri(t1 + 1, mCA, mBC, c);
+                writeTri(t1 + 2, mAB, mBC, mCA);
+                fm.activeTriCount <- t1 + 3
+            } else if (cnt == 1) {
+                let tNew = @(fm.activeTriCount);
+                if (m0) {
+                    let mAB = getOrMakeMid(a, bI);
+                    writeTri(@t, a, mAB, c);
+                    writeTri(tNew, mAB, bI, c)
+                } else if (m1) {
+                    let mBC = getOrMakeMid(bI, c);
+                    writeTri(@t, a, bI, mBC);
+                    writeTri(tNew, a, mBC, c)
+                } else {
+                    let mCA = getOrMakeMid(c, a);
+                    writeTri(@t, a, bI, mCA);
+                    writeTri(tNew, mCA, bI, c)
+                };
+                fm.activeTriCount <- tNew + 1
+            };
+            t <- @t + 1
+        };
+
+        // 5. Link UV-seam duplicate midpoints so periodic wrap stays seamlessly welded
+        let ci = cell 0;
+        while (@ci < vecLen(created)) {
+            let (m, u, w) = match vecGet(created, @ci) { Some(x) -> x, None -> (0, 0, 0) };
+            let su = arrayGet(fm.seamSources, u);
+            let sw = arrayGet(fm.seamSources, w);
+            if (su != u || sw != w) {
+                match mapGet(edgeMid, fEdgeKey(fm.capVerts, su, sw)) {
+                    Some(ms) -> if (ms != m) { arraySet(fm.seamSources, m, ms) },
+                    None -> (),
+                }
+            };
+            ci <- @ci + 1
+        }
+    };
+    created
+}
+
+/// Smooth interior cut-path vertices tangentially along the mesh surface BEFORE splitting
+/// (<= 1.1 mm clamped shift inside each vertex's 1-ring star), removing any discrete edge zig-zag
+/// so every cut opens into a silky C1 curved contour!
+pub def fractureSmoothPathRest(fm: FractureMesh, path: Vec Int, iters: Int): Void = {
+    let n = vecLen(path);
+    if (n >= 3) {
+        let origPos: MutArray Float = arrayNewZeroed(n * 3);
+        let k = cell 0;
+        while (@k < n) {
+            let v = vecGetOr(path, @k, 0);
+            let p = meshVertPos(fm.mesh, v);
+            arraySet(origPos, @k * 3 + 0, p.x);
+            arraySet(origPos, @k * 3 + 1, p.y);
+            arraySet(origPos, @k * 3 + 2, p.z);
+            k <- @k + 1
+        };
+        let it = cell 0;
+        while (@it < iters) {
+            let nextPos: MutArray Float = arrayNewZeroed(n * 3);
+            k <- 1;
+            while (@k + 1 < n) {
+                let vPrev = vecGetOr(path, @k - 1, 0);
+                let vCur  = vecGetOr(path, @k, 0);
+                let vNext = vecGetOr(path, @k + 1, 0);
+                let pPrev = meshVertPos(fm.mesh, vPrev);
+                let pCur  = meshVertPos(fm.mesh, vCur);
+                let pNext = meshVertPos(fm.mesh, vNext);
+                let nrm = normalize3(vec3(
+                    f32ToFloat(arrayGet(fm.mesh.verts, vCur * 12 + 3)),
+                    f32ToFloat(arrayGet(fm.mesh.verts, vCur * 12 + 4)),
+                    f32ToFloat(arrayGet(fm.mesh.verts, vCur * 12 + 5))
+                ));
+                let lap = 0.5 * (pPrev + pNext) - pCur;
+                let lapTan = lap - dot3(lap, nrm) * nrm;
+                let cand = pCur + 0.42 * lapTan;
+                let pOrig = vec3(arrayGet(origPos, @k * 3 + 0), arrayGet(origPos, @k * 3 + 1), arrayGet(origPos, @k * 3 + 2));
+                let totalShift = cand - pOrig;
+                let shLen = len3(totalShift);
+                let clamped = if (shLen > 0.0011) pOrig + (0.0011 / shLen) * totalShift else cand;
+                arraySet(nextPos, @k * 3 + 0, clamped.x);
+                arraySet(nextPos, @k * 3 + 1, clamped.y);
+                arraySet(nextPos, @k * 3 + 2, clamped.z);
+                k <- @k + 1
+            };
+            k <- 1;
+            while (@k + 1 < n) {
+                let vCur = vecGetOr(path, @k, 0);
+                arraySet(fm.mesh.verts, vCur * 12 + 0, floatToF32(arrayGet(nextPos, @k * 3 + 0)));
+                arraySet(fm.mesh.verts, vCur * 12 + 1, floatToF32(arrayGet(nextPos, @k * 3 + 1)));
+                arraySet(fm.mesh.verts, vCur * 12 + 2, floatToF32(arrayGet(nextPos, @k * 3 + 2)));
+                k <- @k + 1
+            };
+            it <- @it + 1
+        }
+    }
 }
 
 def fBuildVertTris(fm: FractureMesh): (MutArray Int, MutArray Int) = {
     let nV = @(fm.activeVertCount);
+    let nT = @(fm.activeTriCount);
     let counts: MutArray Int = arrayNewZeroed(nV);
     let t = cell 0;
-    while (@t < fm.triCount) {
+    while (@t < nT) {
         let b = @t * 3;
         let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
         let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
@@ -1535,7 +1853,7 @@ def fBuildVertTris(fm: FractureMesh): (MutArray Int, MutArray Int) = {
     };
     let list: MutArray Int = arrayNewZeroed(if (@acc > 0) @acc else 1);
     t <- 0;
-    while (@t < fm.triCount) {
+    while (@t < nT) {
         let b = @t * 3;
         let k = cell 0;
         while (@k < 3) {
@@ -1586,8 +1904,9 @@ pub def fractureSplitCutPath(fm: FractureMesh, path: Vec Int): Vec (Int, Int) = 
             let v = vecGetOr(path, @pi, 0);
             // Collect current triangles incident to `v`
             let incTris: Vec Int = vecNew();
+            let nT = @(fm.activeTriCount);
             let t = cell 0;
-            while (@t < fm.triCount) {
+            while (@t < nT) {
                 let b = @t * 3;
                 let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
                 let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
@@ -1833,9 +2152,10 @@ pub def fractureComputeBoundary(
     };
 
     // Count incident triangles per undirected edge (respecting welded UV seamSources!)
-    let edgeCount: Map Int Int = mapWithCapacity(fm.triCount * 4);
+    let nT = @(fm.activeTriCount);
+    let edgeCount: Map Int Int = mapWithCapacity(nT * 4);
     let t = cell 0;
-    while (@t < fm.triCount) {
+    while (@t < nT) {
         let b = @t * 3;
         let a = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 0)));
         let bI = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 1)));
@@ -1909,7 +2229,7 @@ pub def fractureComputeBoundary(
     };
 
     t <- 0;
-    while (@t < fm.triCount) {
+    while (@t < nT) {
         let b = @t * 3;
         let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
         let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
@@ -1920,24 +2240,12 @@ pub def fractureComputeBoundary(
         t <- @t + 1
     };
 
-    // Smooth rim cuff attribute: 1.0 on torn boundary vertices, 0.30 on 1-ring intact neighbors
+    // Crisp rim attribute: 1.0 strictly on torn boundary vertices (0.0 on interior vertices!)
+    // so on refined ~2.4 mm boundary triangles the lip stays razor-thin (< 1 mm) with ZERO blurred halo!
     i <- 0;
     while (@i < nV) {
         if (arrayGet(rimMark, @i) > 0) { arraySet(rimOut, @i, floatToF32(1.0)) };
         i <- @i + 1
-    };
-    t <- 0;
-    while (@t < fm.triCount) {
-        let b = @t * 3;
-        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
-        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
-        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-        if (arrayGet(rimMark, a) > 0 || arrayGet(rimMark, bI) > 0 || arrayGet(rimMark, c) > 0) {
-            if (arrayGet(rimMark, a) == 0)  { arraySet(rimOut, a,  floatToF32(0.30)) };
-            if (arrayGet(rimMark, bI) == 0) { arraySet(rimOut, bI, floatToF32(0.30)) };
-            if (arrayGet(rimMark, c) == 0)  { arraySet(rimOut, c,  floatToF32(0.30)) }
-        };
-        t <- @t + 1
     };
     crackTips
 }
@@ -1981,8 +2289,9 @@ pub def fractureBuildSplitNeighbors(fm: FractureMesh): MutArray Int32 = {
         }
     };
 
+    let nT = @(fm.activeTriCount);
     let t = cell 0;
-    while (@t < fm.triCount) {
+    while (@t < nT) {
         let b = @t * 3;
         let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
         let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
@@ -1990,60 +2299,6 @@ pub def fractureBuildSplitNeighbors(fm: FractureMesh): MutArray Int32 = {
         consider(a, bI); consider(bI, a);
         consider(bI, c); consider(c, bI);
         consider(c, a);  consider(a, c);
-        t <- @t + 1
-    };
-
-    // For torn-boundary lip vertices (`isTornRim == 1`), place their exact two 1D tear-boundary
-    // chain neighbors in slots (2, 3) so GPU rolled-cuff line-tension fairing straightens zigzag edges!
-    let edgeCount: Map Int Int = mapWithCapacity(fm.triCount * 4);
-    t <- 0;
-    while (@t < fm.triCount) {
-        let b = @t * 3;
-        let a = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 0)));
-        let bI = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 1)));
-        let c = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 2)));
-        let inc = (u: Int, w: Int) -> {
-            let key = fEdgeKey(fm.capVerts, u, w);
-            let prev = match mapGet(edgeCount, key) { Some(n) -> n, None -> 0 };
-            let _ = mapInsert(edgeCount, key, prev + 1);
-            ()
-        };
-        inc(a, bI); inc(bI, c); inc(c, a);
-        t <- @t + 1
-    };
-    let rimSlotCount: MutArray Int = arrayNewZeroed(nV);
-    let recordRimEdge = (u: Int, w: Int) -> {
-        if (u < nV && w < nV && u != w) {
-            let cu = arrayGet(fm.seamSources, u);
-            let cw = arrayGet(fm.seamSources, w);
-            let cnt = match mapGet(edgeCount, fEdgeKey(fm.capVerts, cu, cw)) { Some(n) -> n, None -> 0 };
-            if (cnt == 1) {
-                if (arrayGet(fm.isTornRim, u) > 0) {
-                    let s = arrayGet(rimSlotCount, u);
-                    if (s < 2) {
-                        arraySet(nbrs, u * 4 + 2 + s, intToI32(w));
-                        arraySet(rimSlotCount, u, s + 1)
-                    }
-                };
-                if (arrayGet(fm.isTornRim, w) > 0) {
-                    let s = arrayGet(rimSlotCount, w);
-                    if (s < 2) {
-                        arraySet(nbrs, w * 4 + 2 + s, intToI32(u));
-                        arraySet(rimSlotCount, w, s + 1)
-                    }
-                }
-            }
-        }
-    };
-    t <- 0;
-    while (@t < fm.triCount) {
-        let b = @t * 3;
-        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
-        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
-        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-        recordRimEdge(a, bI);
-        recordRimEdge(bI, c);
-        recordRimEdge(c, a);
         t <- @t + 1
     };
     nbrs

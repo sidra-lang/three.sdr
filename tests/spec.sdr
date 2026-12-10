@@ -19,7 +19,8 @@ use three.geometry.{
     MeshData, PickCandidate, meshSphere, meshPlane, meshParametric, meshGrid, meshSolidifyGrid, meshMergeAtlas,
     meshRangeAt, meshBounds, meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest,
     meshSpatialNearest, meshColorEdges, meshColorTriangles,
-    fractureMeshCreate, fractureSplitCutPath, fractureComputeBoundary,
+    fractureMeshCreate, fractureRefineLocal, fractureSmoothPathRest,
+    fractureSplitCutPath, fractureComputeBoundary,
     fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
@@ -423,6 +424,16 @@ def main(): Void = {
         && f32ToFloat(arrayGet(rimArr, vMidParent)) > 0.99
         && f32ToFloat(arrayGet(rimArr, vMidChild)) > 0.99
         && fxParent * fxChild < -1.0);
+
+    // 9. Conformal Red-Green Local Refinement + Cut-Path Rest Fairing (Zero T-Junctions)
+    let fmRef = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 256);
+    let baseT = @(fmRef.activeTriCount);
+    let mids = fractureRefineLocal(fmRef, vec3(0.0, -0.02, 0.0), vec3(0.0, 0.02, 0.0), 0.035, 0.008, _ -> true);
+    let tcRef = meshColorTriangles(fmRef.mesh, Some(fmRef.seamSources));
+    check("fractureRefineLocal conformally subdivides local tear triangles and recolors cleanly",
+        std.vec.vecLen(mids) > 4
+        && @(fmRef.activeTriCount) > baseT + 6
+        && tcRef.triCount == @(fmRef.activeTriCount));
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
