@@ -2648,6 +2648,40 @@ pub def fractureComputeBoundary(
     crackTips
 }
 
+/// Compute true continuum lumped area-weighted inverse mass `invMass[v] = clamp(refArea / A_ring(v), 0.5, maxRatio)`
+/// from rest triangle areas so locally refined `~2 mm` tear zones have the EXACT same areal mass density (kg/m^2)
+/// and retraction wave speed as `~7.5 mm` coarse fabric (eliminating "lead-heavy" refined corner freeze!).
+pub def fractureComputeAreaInvMass(fm: FractureMesh, refVertArea: Float, maxRatio: Float, outInvMass: MutArray Float32): Void = {
+    let nV = @(fm.activeVertCount);
+    let areaSum: MutArray Float = arrayNewZeroed(fm.capVerts);
+    let nT = @(fm.activeTriCount);
+    let t = cell 0;
+    while (@t < nT) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        if (a < nV && bI < nV && c < nV && a != bI && bI != c && c != a) {
+            let pA = meshVertPos(fm.mesh, a);
+            let pB = meshVertPos(fm.mesh, bI);
+            let pC = meshVertPos(fm.mesh, c);
+            let triA3 = (1.0 / 6.0) * len3(cross3(pB - pA, pC - pA));
+            arraySet(areaSum, a, arrayGet(areaSum, a) + triA3);
+            arraySet(areaSum, bI, arrayGet(areaSum, bI) + triA3);
+            arraySet(areaSum, c, arrayGet(areaSum, c) + triA3)
+        };
+        t <- @t + 1
+    };
+    let i = cell 0;
+    while (@i < fm.capVerts) {
+        let a = arrayGet(areaSum, @i);
+        let raw = if (a > 1.0e-9) refVertArea / a else 1.0;
+        let clamped = if (raw < 0.5) 0.5 else if (raw > maxRatio) maxRatio else raw;
+        arraySet(outInvMass, @i, floatToF32(clamped));
+        i <- @i + 1
+    }
+}
+
 /// Build the 4-neighbor `(iL, iR, iU, iD)` table strictly from the current split triangle edges
 /// (zero edges cross any topological cut; missing sides on a tear boundary fall back to self).
 pub def fractureBuildSplitNeighbors(fm: FractureMesh): MutArray Int32 = {

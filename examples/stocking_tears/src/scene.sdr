@@ -236,7 +236,7 @@ data DemoState {
     collidersReady: Cell Bool,
     pendingTearSeed: Cell TearSeed,
     grabSeedVert: Cell Int,
-    cutStrokeActive: Cell Bool,
+    lastCutTip: Cell Int,
     lastCutWorld: Cell (Option (Vec3, Int)),
     pinchDirty: Cell Bool,
     pinchNeedClear: Cell Bool,
@@ -615,7 +615,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         collidersReady: cell false,
         pendingTearSeed: cell SeedStarter,
         grabSeedVert: cell -1,
-        cutStrokeActive: cell false,
+        lastCutTip: cell -1,
         lastCutWorld: cell None,
         pinchDirty: cell false,
         pinchNeedClear: cell false,
@@ -840,11 +840,9 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                         None -> (),
                         Some((p0, p1, cLeg)) -> {
                             st.pendingCutSeg <- None;
-                            let cont = @(st.cutStrokeActive);
-                            if (stockingCutSegment(host, st.stockingSim, p0, p1, cLeg, cont)) {
-                                st.cutStrokeActive <- true;
-                                st.stockingIdleTime <- 0.0
-                            }
+                            let nextTip = stockingCutSegment(host, st.stockingSim, @(st.lastCutTip), p0, p1, cLeg);
+                            st.lastCutTip <- nextTip;
+                            st.stockingIdleTime <- 0.0
                         },
                     };
                     // Strictly causal WebGPU execution order:
@@ -938,7 +936,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
         st.lastPointer <- vec2(px, py);
         st.smoothStockDelta <- vec3(0.0, 0.0, 0.0);
         st.grabSeedVert <- -1;
-        st.cutStrokeActive <- false;
+        st.lastCutTip <- -1;
         st.lastCutWorld <- None;
         st.pendingCutSeg <- None;
         if (button == 2 || (button == 0 && @(st.appearance) == Clay)) {
@@ -1065,7 +1063,7 @@ def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
             _ -> (),
         };
         st.lastCutWorld <- None;
-        match @(st.pendingCutSeg) { None -> st.cutStrokeActive <- false, Some(_) -> () };
+        match @(st.pendingCutSeg) { None -> st.lastCutTip <- -1, Some(_) -> () };
         match @(st.grab) {
             GrabStocking { leg: _, world: _, normal: _, uv: _, target: _, pinned: true } -> (),
             GrabSkirt { world: _, target: _, pinned: true }                              -> (),

@@ -21,7 +21,7 @@ use three.geometry.{
     meshSpatialNearest, meshColorEdges, meshColorTriangles,
     fractureMeshCreate, fractureMeshGrow, fractureRefineLocal, fractureSmoothPathRest,
     fractureSliceByPlane, fractureSplitCutPath, fractureWalkArcPath, fractureComputeBoundary,
-    fractureBuildSplitNeighbors, fractureGeodesicWeights
+    fractureComputeAreaInvMass, fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
     RenderPipelineDesc, renderPipelineIr, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
@@ -503,9 +503,13 @@ def main(): Void = {
         k <- @k + 1
     };
     let cylColors = meshColorTriangles(fmCyl.mesh, Some(fmCyl.seamSources));
+    let cylInvMass: MutArray Float32 = arrayNewZeroed(fmCyl.capVerts);
+    fractureComputeAreaInvMass(fmCyl, 4.5e-5, 14.0, cylInvMass);
+    let wCoarse = f32ToFloat(arrayGet(cylInvMass, 0));
+    let wFine = f32ToFloat(arrayGet(cylInvMass, @(fmCyl.activeVertCount) - 1));
     check("fractureSliceByPlane cuts exact '+' junctions & chains seamlessly on curved cylinders with bounded coloring",
         std.vec.vecLen(vSp) >= 2 && std.vec.vecLen(hSp1) >= 1 && std.vec.vecLen(hSp2) >= 2
-        && @cSplits >= 16 && cylColors.colorCount <= 15);
+        && @cSplits >= 16 && cylColors.colorCount <= 15 && wCoarse >= 0.5 && wFine > wCoarse);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
