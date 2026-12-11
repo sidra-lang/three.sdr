@@ -64,18 +64,71 @@ export class ThreeWebGpuHost {
     this.readbacks = new Map();
     this.pendingReadbacks = [];
 
-    // Shared `kernel.sdr` compute pipeline & per-frame uniform slot ring.
+    // Shared `kernel.sdr` compute pipelines & dynamic-offset uniform/scalar slab ring.
+    this.uniformAlign = Math.max(256, device.limits?.minUniformBufferOffsetAlignment || 256);
+    this.storageAlign = Math.max(256, device.limits?.minStorageBufferOffsetAlignment || 256);
+    this.dimsSlab = this.makeSlab(128 * 1024, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.scSlab = this.makeSlab(512 * 1024, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    this.retiredSlabs = [];
+    this.slabEpoch = 0;
     this.kernelSigToId = new Map();
-    this.kernelSlots = [];
-    this.kernelSlotCursor = 0;
+    this.kernelMeta = new Map();
 
     this.msaaTex = null;
     this.depthTex = null;
     this.targetW = 0;
     this.targetH = 0;
     this.encoder = null;
+    this.computePass = null;
     this.pass = null;
     this.ensureTargets();
+  }
+
+  makeSlab(cap, usage) {
+    return {
+      cap,
+      usage,
+      cursor: 0,
+      cpu: new Uint8Array(cap),
+      gpu: this.device.createBuffer({ size: cap, usage }),
+    };
+  }
+
+  allocSlab(key, needBytes, align) {
+    let slab = this[key];
+    const off = Math.ceil(slab.cursor / align) * align;
+    const end = off + needBytes;
+    if (end <= slab.cap) {
+      slab.cursor = end;
+      return { slab, off };
+    }
+    if (slab.cursor > 0) {
+      this.device.queue.writeBuffer(slab.gpu, 0, slab.cpu, 0, Math.ceil(slab.cursor / 4) * 4);
+    }
+    this.retiredSlabs.push(slab.gpu);
+    const maxBuf = this.device.limits?.maxBufferSize || (256 * 1024 * 1024);
+    const nextCap = Math.min(maxBuf, Math.max(slab.cap * 2, Math.ceil(needBytes / align) * align));
+    slab = this.makeSlab(nextCap, slab.usage);
+    this[key] = slab;
+    this.slabEpoch++;
+    slab.cursor = needBytes;
+    return { slab, off: 0 };
+  }
+
+  flushSlabs() {
+    for (const slab of [this.dimsSlab, this.scSlab]) {
+      if (slab.cursor > 0) {
+        this.device.queue.writeBuffer(slab.gpu, 0, slab.cpu, 0, Math.ceil(slab.cursor / 4) * 4);
+        slab.cursor = 0;
+      }
+    }
+  }
+
+  endComputePass() {
+    if (this.computePass) {
+      this.computePass.end();
+      this.computePass = null;
+    }
   }
 
   ensureTargets() {
@@ -129,6 +182,7 @@ export class ThreeWebGpuHost {
         const dst = self.buffers.get(dstId | 0);
         const sz = byteSize | 0;
         if (self.encoder && !self.pass && src && dst && sz > 0) {
+          self.endComputePass();
           self.encoder.copyBufferToBuffer(src, srcOff | 0, dst, dstOff | 0, sz);
         }
       },
@@ -143,7 +197,7 @@ export class ThreeWebGpuHost {
           slot.staging.destroy();
           self.readbacks.delete(bid);
         }
-        for (const ks of self.kernelSlots) ks?.bgCache?.clear();
+        for (const meta of self.kernelMeta.values()) meta.bgCache.clear();
       },
 
       three_host_readback_poll_f32(id, byteOffset, count, requestNow) {
@@ -174,6 +228,7 @@ export class ThreeWebGpuHost {
           slot.state = "idle";
         }
         if (requestNow && slot.state === "idle" && self.encoder && !self.pass) {
+          self.endComputePass();
           self.encoder.copyBufferToBuffer(src, off, slot.staging, 0, bytes);
           slot.state = "queued";
           self.pendingReadbacks.push(slot);
@@ -304,8 +359,8 @@ export class ThreeWebGpuHost {
 
       three_host_begin_frame() {
         self.ensureTargets();
-        self.kernelSlotCursor = 0;
         self.encoder = self.device.createCommandEncoder();
+        self.computePass = null;
         self.pass = null;
       },
 
@@ -313,6 +368,7 @@ export class ThreeWebGpuHost {
         const pipe = self.computePipelines.get(pipeId | 0);
         const bg = self.bindGroups.get(bgId | 0);
         if (!self.encoder || !pipe || !bg) return;
+        self.endComputePass();
         const cp = self.encoder.beginComputePass();
         cp.setPipeline(pipe);
         cp.setBindGroup(0, bg);
@@ -329,63 +385,99 @@ export class ThreeWebGpuHost {
             if (m.type === "error") console.error(`[kernel.wgsl] line ${m.lineNum}: ${m.message}`);
           }
         });
+        const bglEntries = [];
+        const storageBindings = [];
+        const re = /@group\(0\)\s*@binding\((\d+)\)\s*var<\s*(uniform|storage)(?:\s*,\s*(read_write|read))?\s*>/g;
+        let m;
+        while ((m = re.exec(wgsl)) !== null) {
+          const binding = Number(m[1]);
+          const space = m[2];
+          const access = m[3] || "read";
+          if (binding === 0 && space === "uniform") {
+            bglEntries.push({ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", hasDynamicOffset: true } });
+          } else if (binding === 1 && space === "storage") {
+            bglEntries.push({
+              binding: 1,
+              visibility: GPUShaderStage.COMPUTE,
+              buffer: { type: access === "read_write" ? "storage" : "read-only-storage", hasDynamicOffset: true },
+            });
+          } else if (binding >= 2 && space === "storage") {
+            storageBindings.push(binding);
+            bglEntries.push({
+              binding,
+              visibility: GPUShaderStage.COMPUTE,
+              buffer: { type: access === "read_write" ? "storage" : "read-only-storage" },
+            });
+          }
+        }
+        const bgl = self.device.createBindGroupLayout({ entries: bglEntries });
+        const layout = self.device.createPipelineLayout({ bindGroupLayouts: [bgl] });
         const id = self.allocId();
         self.computePipelines.set(id, self.device.createComputePipeline({
-          layout: "auto", compute: { module: mod, entryPoint: entry || "k_main" },
+          label: `kernel:${sig.slice(0, 8)}`,
+          layout,
+          compute: { module: mod, entryPoint: entry || "k_main" },
         }));
+        self.kernelMeta.set(id, { bgl, storageBindings, bgCache: new Map(), epoch: -1 });
         self.kernelSigToId.set(sig, id);
         return id;
       },
 
       three_host_kernel_dispatch(pipeId, bufIds, scalarBits, gridX, gridY, blockSize, wgX) {
-        const pipe = self.computePipelines.get(pipeId | 0);
-        if (!self.encoder || !pipe) return;
-        const slotIdx = self.kernelSlotCursor++;
-        let slot = self.kernelSlots[slotIdx];
-        const scBytes = Math.max(1, scalarBits.length) * 4;
-        if (!slot) {
-          const cap = Math.max(256, scBytes);
-          slot = {
-            dimsBuf: self.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
-            scBuf: self.device.createBuffer({ size: cap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }),
-            scCap: cap,
-            bgCache: new Map(),
-          };
-          self.kernelSlots[slotIdx] = slot;
-        } else if (scBytes > slot.scCap) {
-          slot.scBuf.destroy();
-          slot.scCap = Math.max(scBytes, slot.scCap * 2);
-          slot.scBuf = self.device.createBuffer({ size: slot.scCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-          slot.bgCache.clear();
-        }
-        self.device.queue.writeBuffer(slot.dimsBuf, 0, new Uint32Array([gridX >>> 0, blockSize >>> 0, gridY >>> 0, 0]));
-        self.device.queue.writeBuffer(slot.scBuf, 0, scalarBits instanceof Int32Array ? scalarBits : new Int32Array(scalarBits));
+        const pid = pipeId | 0;
+        const pipe = self.computePipelines.get(pid);
+        const meta = self.kernelMeta.get(pid);
+        if (!self.encoder || !pipe || !meta) return;
 
-        let bgKey = `${pipeId | 0}:`;
-        for (let i = 0; i < bufIds.length; i++) bgKey += `${bufIds[i] | 0},`;
-        let bg = slot.bgCache.get(bgKey);
+        const scCount = Math.max(1, scalarBits.length);
+        const scBytes = scCount * 4;
+        const dimsAlloc = self.allocSlab("dimsSlab", 16, self.uniformAlign);
+        const scAlloc = self.allocSlab("scSlab", scBytes, self.storageAlign);
+
+        const dimsView = new Uint32Array(dimsAlloc.slab.cpu.buffer, dimsAlloc.off, 4);
+        dimsView[0] = gridX >>> 0;
+        dimsView[1] = blockSize >>> 0;
+        dimsView[2] = gridY >>> 0;
+        dimsView[3] = 0;
+
+        const scView = new Int32Array(scAlloc.slab.cpu.buffer, scAlloc.off, scCount);
+        if (scalarBits.length > 0) scView.set(scalarBits);
+        else scView[0] = 0;
+
+        if (meta.epoch !== self.slabEpoch) {
+          meta.bgCache.clear();
+          meta.epoch = self.slabEpoch;
+        }
+        let bgKey = `${scBytes}:`;
+        for (let i = 0; i < meta.storageBindings.length; i++) {
+          const idx = meta.storageBindings[i] - 2;
+          bgKey += `${idx < bufIds.length ? (bufIds[idx] | 0) : -1},`;
+        }
+        let bg = meta.bgCache.get(bgKey);
         if (!bg) {
           const entries = [
-            { binding: 0, resource: { buffer: slot.dimsBuf } },
-            { binding: 1, resource: { buffer: slot.scBuf } },
+            { binding: 0, resource: { buffer: self.dimsSlab.gpu, offset: 0, size: 16 } },
+            { binding: 1, resource: { buffer: self.scSlab.gpu, offset: 0, size: scBytes } },
           ];
-          for (let i = 0; i < bufIds.length; i++) {
-            const bid = bufIds[i] | 0;
+          for (let i = 0; i < meta.storageBindings.length; i++) {
+            const b = meta.storageBindings[i];
+            const idx = b - 2;
+            const bid = idx < bufIds.length ? (bufIds[idx] | 0) : -1;
             const gb = bid >= 0 ? self.buffers.get(bid) : null;
-            if (gb) entries.push({ binding: i + 2, resource: { buffer: gb } });
+            if (gb) entries.push({ binding: b, resource: { buffer: gb } });
           }
-          bg = self.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
-          slot.bgCache.set(bgKey, bg);
+          bg = self.device.createBindGroup({ layout: meta.bgl, entries });
+          meta.bgCache.set(bgKey, bg);
         }
-        const cp = self.encoder.beginComputePass();
-        cp.setPipeline(pipe);
-        cp.setBindGroup(0, bg);
-        cp.dispatchWorkgroups(Math.max(1, wgX | 0), Math.max(1, gridY | 0), 1);
-        cp.end();
+        if (!self.computePass) self.computePass = self.encoder.beginComputePass();
+        self.computePass.setPipeline(pipe);
+        self.computePass.setBindGroup(0, bg, [dimsAlloc.off, scAlloc.off]);
+        self.computePass.dispatchWorkgroups(Math.max(1, wgX | 0), Math.max(1, gridY | 0), 1);
       },
 
       three_host_begin_render_pass(clearColor, r, g, b, a, clearDepth) {
         if (!self.encoder) return;
+        self.endComputePass();
         self.pass = self.encoder.beginRenderPass({
           colorAttachments: [{
             view: self.msaaTex.createView(),
@@ -439,8 +531,19 @@ export class ThreeWebGpuHost {
 
       three_host_submit_frame() {
         if (self.encoder) {
+          self.endComputePass();
+          self.flushSlabs();
           self.device.queue.submit([self.encoder.finish()]);
           self.encoder = null;
+          if (self.retiredSlabs.length > 0) {
+            const toDestroy = self.retiredSlabs;
+            self.retiredSlabs = [];
+            self.device.queue.onSubmittedWorkDone().then(() => {
+              for (const b of toDestroy) b.destroy();
+            }).catch(() => {
+              for (const b of toDestroy) b.destroy();
+            });
+          }
           if (self.pendingReadbacks.length > 0) {
             const queued = self.pendingReadbacks;
             self.pendingReadbacks = [];
@@ -481,6 +584,17 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   ]);
   onProgress?.(0.85);
 
+  const syncCanvasDims = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(1, rect.width || window.innerWidth);
+    const cssH = Math.max(1, rect.height || window.innerHeight);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    return [cssW, cssH];
+  };
+
+  const [initW, initH] = syncCanvasDims();
   const context = canvas.getContext("webgpu");
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format, alphaMode: "premultiplied" });
@@ -502,17 +616,11 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   };
 
   const syncSize = () => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(1, rect.width || window.innerWidth);
-    const cssH = Math.max(1, rect.height || window.innerHeight);
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
+    const dims = syncCanvasDims();
     host.ensureTargets();
-    return [cssW, cssH];
+    return dims;
   };
 
-  const [initW, initH] = syncSize();
   api.three_init(initW, initH);
 
   const onResize = () => { const [w, h] = syncSize(); api.three_resize?.(w, h); };

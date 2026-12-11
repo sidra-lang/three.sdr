@@ -33,7 +33,7 @@ use three.gpu.{
     GpuHost, BufferId, GpuMesh, bufVertex, bufIndex, bufStorage, bufCopyDst, bufCopySrc,
     gpuCreateBuffer, gpuCreateBufferF32, gpuCreateBufferI32,
     gpuWriteBufferF32, gpuWriteBufferI32, gpuCopyBuffer, gpuDestroyBuffer, gpuReadbackF32,
-    gpuBufferAsWgBuf
+    gpuBufferAsWgBuf, gpuFrame
 }
 use three.compute.{
     Kernel, compileKernel, compileKernelUnit, dispatchKernel,
@@ -1633,49 +1633,52 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
 }
 
 /// Reset mesh & seed starter (1) or rich (5) true topological slits, then settle into rock-still equilibrium.
+/// Runs across bounded `gpuFrame` batches so no single command buffer accumulates thousands of dispatches.
 pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: Int): Void = {
-    stockingClearPinch(host, sim);
-    let fm = @(sim.fm);
-    fractureReset(fm);
-    sim.fractureCooldownSec <- 0.0;
-    let capV = @(sim.capVerts);
-    let poses = @(sim.nylonPoses);
-    let stridePose = capV * 6;
-    let i = cell 0;
-    while (@i < fm.baseVertCount) {
-        let pBase = poseIdx * stridePose + @i * 6;
-        let vBase = @i * 12;
-        let k = cell 0;
-        while (@k < 6) {
-            arraySet(fm.mesh.verts, vBase + @k, arrayGet(poses, pBase + @k));
-            k <- @k + 1
+    gpuFrame(host, () -> {
+        stockingClearPinch(host, sim);
+        let fm = @(sim.fm);
+        fractureReset(fm);
+        sim.fractureCooldownSec <- 0.0;
+        let capV = @(sim.capVerts);
+        let poses = @(sim.nylonPoses);
+        let stridePose = capV * 6;
+        let i = cell 0;
+        while (@i < fm.baseVertCount) {
+            let pBase = poseIdx * stridePose + @i * 6;
+            let vBase = @i * 12;
+            let k = cell 0;
+            while (@k < 6) {
+                arraySet(fm.mesh.verts, vBase + @k, arrayGet(poses, pBase + @k));
+                k <- @k + 1
+            };
+            i <- @i + 1
         };
-        i <- @i + 1
-    };
-    dispatchKernel(host, sim.runStampKernel, RunStampArgs {
-        leg: 0, u: 0.5, v: 0.5, dirU: 0.0, dirV: 1.0,
-        runPos: 0.01, runNeg: 0.01, halfW: 0.001, strength: 0.0, clearAll: true,
+        dispatchKernel(host, sim.runStampKernel, RunStampArgs {
+            leg: 0, u: 0.5, v: 0.5, dirU: 0.0, dirV: 1.0,
+            runPos: 0.01, runNeg: 0.01, halfW: 0.001, strength: 0.0, clearAll: true,
+        });
+
+        let cutAndRun = (leg: Int, u: Float, v: Float, angleDeg: Float, halfLen: Float, rUp: Float, rDn: Float, snagH: Float) -> {
+            let vc = findNearestByUv(@(sim.fm), leg, u, v);
+            let (_, tipA, tipB) = cutAngleSlitAtVert(host, sim, leg, vc, angleDeg, halfLen, false);
+            if (rUp > 0.01) stampTipRun(host, sim, tipA, rUp, 0.015);
+            if (rDn > 0.01) stampTipRun(host, sim, tipB, 0.015, rDn);
+            if (snagH > 0.005) {
+                stampCrossSnag(host, sim, vc, 1.0, 0.04, snagH, snagH * 0.72)
+            }
+        };
+
+        cutAndRun(1, 0.562, 0.375, 8.0, 0.011, 0.06, 0.14, 0.07);
+        if (rich) {
+            cutAndRun(1, 0.592, 0.495, 34.0, 0.010, 0.05, 0.10, 0.09);
+            cutAndRun(1, 0.555, 0.635, 82.0, 0.010, 0.03, 0.07, 0.12);
+            cutAndRun(0, 0.440, 0.425, -14.0, 0.010, 0.05, 0.10, 0.07);
+            cutAndRun(0, 0.438, 0.635, -55.0, 0.010, 0.04, 0.08, 0.10)
+        };
+
+        syncTopologyToGpu(host, sim, vecNew(), false)
     });
-
-    let cutAndRun = (leg: Int, u: Float, v: Float, angleDeg: Float, halfLen: Float, rUp: Float, rDn: Float, snagH: Float) -> {
-        let vc = findNearestByUv(@(sim.fm), leg, u, v);
-        let (_, tipA, tipB) = cutAngleSlitAtVert(host, sim, leg, vc, angleDeg, halfLen, false);
-        if (rUp > 0.01) stampTipRun(host, sim, tipA, rUp, 0.015);
-        if (rDn > 0.01) stampTipRun(host, sim, tipB, 0.015, rDn);
-        if (snagH > 0.005) {
-            stampCrossSnag(host, sim, vc, 1.0, 0.04, snagH, snagH * 0.72)
-        }
-    };
-
-    cutAndRun(1, 0.562, 0.375, 8.0, 0.011, 0.06, 0.14, 0.07);
-    if (rich) {
-        cutAndRun(1, 0.592, 0.495, 34.0, 0.010, 0.05, 0.10, 0.09);
-        cutAndRun(1, 0.555, 0.635, 82.0, 0.010, 0.03, 0.07, 0.12);
-        cutAndRun(0, 0.440, 0.425, -14.0, 0.010, 0.05, 0.10, 0.07);
-        cutAndRun(0, 0.438, 0.635, -55.0, 0.010, 0.04, 0.08, 0.10)
-    };
-
-    syncTopologyToGpu(host, sim, vecNew(), false);
 
     let settleP = StockingPullParams {
         active: false, grabWorld: vec3(0.0, 0.5, 0.0), delta: vec3(0.0, 0.0, 0.0), grabLeg: 1, dt: 0.016,
@@ -1683,11 +1686,19 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
     };
     let s = cell 0;
     while (@s < 64) {
-        stockingStepCloth(host, sim, settleP);
-        s <- @s + 1
+        gpuFrame(host, () -> {
+            let k = cell 0;
+            while (@k < 4 && @s + @k < 64) {
+                stockingStepCloth(host, sim, settleP);
+                k <- @k + 1
+            }
+        });
+        s <- @s + 4
     };
-    dispatchKernel(host, @(sim.zeroVelKernel), ());
-    dispatchKernel(host, @(sim.normalKernel), ())
+    gpuFrame(host, () -> {
+        dispatchKernel(host, @(sim.zeroVelKernel), ());
+        dispatchKernel(host, @(sim.normalKernel), ())
+    })
 }
 
 /// Phase A (MUST run BEFORE `stockingStepCloth` inside `gpuFrame`!):
