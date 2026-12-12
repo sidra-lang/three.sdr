@@ -152,24 +152,11 @@ def kPleatRestAngle(rowsF: Float): (ExprB, ExprI, ExprF) -> ExprF =
     }
 
 def kPleatBendCompliance(isWeft: ExprB, theta0: ExprF, dTheta: ExprF): ExprF = {
-    let isAcuteCrease = selectF(kAbs(theta0) <~ f32(1.5), f32(1.0), f32(0.0));
-    let sign0 = selectF(theta0 >=~ f32(0.0), f32(1.0), f32(-1.0));
-    let isOpening = selectF((dTheta * theta0) >~ f32(0.0), f32(1.0), f32(0.0));
-    let thetaCur = kWrapPi(theta0 + dTheta);
-    // Resist closure as the two legs of a pressed turn approach
-    // one another. Opening the pleat remains compliant.
-    let closingLimit = kClampF(kAbs(theta0), f32(0.12), f32(0.62));
-    let invertW = kSmoothstep(closingLimit, closingLimit * f32(0.55), thetaCur * sign0);
-    let alphaClose = f32(1.0) / (f32(1.0 / 2.2) + f32(65.0) * invertW * invertW);
-    let alphaCrease = alphaClose * (f32(1.0) - isOpening) + f32(13.0) * isOpening;
-    // Thin panels bend easily until adjacent segments approach a
-    // hairpin. Resist a second fold forming inside the pressed pleat.
-    let curvature = kAbs(dTheta);
-    let panel = selectF(isWeft, f32(2.35), f32(6.5));
-    let lock = kSmoothstep(f32(0.60), f32(1.37), curvature);
-    let flex = f32(1.0) / (f32(1.0) / panel + lock * lock * f32(17.0));
-    let crease = selectF(isWeft, isAcuteCrease, f32(0.0));
-    flex * (f32(1.0) - crease) + alphaCrease * crease
+    // A pressed turn opens more easily than it closes. Keep panel
+    // compliance constant through a hairpin. Layer contact handles thickness.
+    let crease = selectF(dTheta * theta0 >~ f32(0.0), f32(13.0), f32(2.2));
+    let weft = selectF(kAbs(theta0) <~ f32(1.5), crease, f32(2.35));
+    selectF(isWeft, weft, f32(6.5))
 }
 
 def kPleatCreaseDu(col: ExprI, vFrac: ExprF, unfold: ExprF, pL: KVec3, p: KVec3, pR: KVec3): KVec3 = {
@@ -230,7 +217,18 @@ def buildSkirtPredictKernel(
         let cn  = kVertNormal(live, tid);
         let rP  = kVertPos(rest, tid);
         kWriteVec3(prev, tid, cur);
-        let v = kReadVec3(vel, tid);
+        // Diffuse relative velocity before prediction. With h fixed, a
+        // weight of 1/5 per neighbor keeps the stencil convex and uniform
+        // translation unchanged. The seam reads its canonical column.
+        let col = kWrapInt(tid - row * i32(stride), spec.topo.cols);
+        let center = row * i32(stride) + col;
+        let left = row * i32(stride) + kWrapInt(col - i32(1), spec.topo.cols);
+        let right = row * i32(stride) + kWrapInt(col + i32(1), spec.topo.cols);
+        let lower = selectI(row >~ i32(0), center - i32(stride), center);
+        let upper = selectI(row <~ i32(spec.topo.rows), center + i32(stride), center);
+        let v0 = kReadVec3(vel, center);
+        let sum = kReadVec3(vel, left) + kReadVec3(vel, right) + kReadVec3(vel, lower) + kReadVec3(vel, upper);
+        let v = v0 + (sum - v0 * f32(4.0)) * f32(0.20);
 
         let ayGrav = f32(spec.gravity) * freeMask;
         let az = kAtan2(rP.x, rP.z - f32(sceneCenterZ()));
@@ -346,7 +344,11 @@ def buildPleatLayerContactKernel(
             let diff = pOut - pIn;
             let sepN = kDot3(diff, nOut);
             let distT = kNorm3(diff - nOut * sepN);
-            let near = f32(1.0) - kSmoothstep(f32(0.010), f32(0.022), distT);
+            // Each fixed pair represents one overlap patch. Once the layers
+            // slide by a full panel edge (~9 mm), that pair no longer
+            // represents contact. Fade from half an edge to avoid coupling
+            // unrelated folds through the rotating contact normal.
+            let near = f32(1.0) - kSmoothstep(f32(0.004), f32(0.009), distT);
 
             let vFrac = i2f(row) / f32(rowsF);
             // Across either turn the stack spans two fabric gaps.
@@ -430,7 +432,7 @@ pub def skirtClothCreate(
         skirtBoundBuf: skirtBoundBuf,
         initWarpKernel: xpbdInitWarpLenKernel(spec.topo, wgRest, wgWarp),
         predictKernel: buildSkirtPredictKernel(spec, wgLive, wgRest, wgVel, wgPrev, isPinnedFn, invMassFn),
-        edgePairKernel: xpbdEdgePairsKernel(spec.topo, wgLive, wgRest, invMassFn, 0.0, 6.5e-6),
+        edgePairKernel: xpbdEdgePairsKernel(spec.topo, wgLive, wgRest, invMassFn, 0.0, 2.0e-6),
         dihedralKernel: xpbdDihedralKernel(spec.topo, wgLive, wgRest, wgPrev, invMassFn, kPleatRestAngle(rowsF), kPleatBendCompliance),
         layerContactKernel: buildPleatLayerContactKernel(spec.topo, wgLive, wgPrev, invMassFn),
         warpSweepKernel: xpbdWarpSweepKernel(spec.topo, wgLive, wgRest, wgWarp, isPinnedFn, invMassFn),

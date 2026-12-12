@@ -49,7 +49,7 @@ use three.compute.{
 }
 use three.xpbd.{
     GridTopo, EdgeStepArgs, MeshEdgeStepArgs, MeshTriStepArgs, StressPeakArgs, VelStepArgs, KnitElastaneSpec,
-    xpbdFixedSubsteps, xpbdEdgePairsKernel, xpbdMeshEdgeColorsKernel,
+    xpbdFixedSubsteps, xpbdEdgePairsKernel, xpbdInitWarpLenKernel, xpbdWarpSweepKernel, xpbdMeshEdgeColorsKernel,
     xpbdMeshNeoHookean2DKernel, xpbdMeshKnitElastaneKernel, xpbdMeshKnitStressPeaksKernel, xpbdMeshVelSeamKernel
 }
 
@@ -284,12 +284,19 @@ def main(): Void = {
         }
     });
 
-    let kEdge = xpbdEdgePairsKernel(
-        GridTopo { cols: 4, rows: 4, vertOffset: 0, periodicU: false },
-        wgVerts, wgVerts,
-        row -> selectF(row <~ i32(4), f32(1.0), f32(0.0)),
-        0.0, 6.5e-6
-    );
+    let grid = GridTopo { cols: 4, rows: 4, vertOffset: 0, periodicU: false };
+    let restMesh = gpuUploadMesh(host, plNear, true);
+    let restVerts = gpuBufferAsWgBuf(restMesh.vertexBuf, restMesh.vertexCount * 12);
+    let warp = gpuBufferAsWgBuf(gpuCreateBufferF32(host, arrayNewZeroed(25), bufStorage()), 25);
+    let invMass = row -> selectF(row <~ i32(4), f32(1.0), f32(0.0));
+    let kEdge = xpbdEdgePairsKernel(grid, wgVerts, restVerts, invMass, 0.0, 6.5e-6);
+    let kLen = xpbdInitWarpLenKernel(grid, restVerts, warp);
+    let kWarp = xpbdWarpSweepKernel(grid, wgVerts, restVerts, warp,
+        row -> selectF(row <~ i32(4), f32(0.0), f32(1.0)), invMass);
+    check("Warp projection lowers to all three compute backends",
+        strContains(kernelWgsl(kWarp), "@compute")
+        && strContains(kernelMsl(kWarp), "kernel void k_main")
+        && arrayGet(kernelSpirv(kWarp), 0) == 119734787i32);
     let (nSub, hSub) = xpbdFixedSubsteps(0.016, 360.0, 2, 10);
 
     // Unstructured-mesh XPBD edge-color & seam-velocity combinators
@@ -356,7 +363,9 @@ def main(): Void = {
 
     gpuFrame(host, () -> {
         dispatchKernel(host, kPush, PushArgs { offset: vec3(0.0, 0.01, 0.0), scale: 2.0 });
+        dispatchKernel(host, kLen, ());
         dispatchKernel(host, kEdge, EdgeStepArgs { mode: 0, invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kWarp, ());
         dispatchKernel(host, kMeshEdge, MeshEdgeStepArgs { offset: arrayGet(coloring.colorOffsets, 0), count: arrayGet(coloring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshFem, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
         dispatchKernel(host, kMeshKnit, MeshTriStepArgs { offset: arrayGet(triColoring.colorOffsets, 0), count: arrayGet(triColoring.colorCounts, 0), invH2: 1.0 / (hSub * hSub) });
@@ -371,7 +380,7 @@ def main(): Void = {
     check("Typed Kernel, MeshVertView, grid + unstructured XPBD/FEM combinators & gpuDrawRange execute headlessly",
         nSub == 6 && approx(hSub, 1.0 / 360.0, 1.0e-6)
         && textureRawId(tid) > 0i32 && samplerRawId(sampId) > 0i32
-        && @(stats.kernelDispatches) == 7 && @(stats.drawCalls) == 2
+        && @(stats.kernelDispatches) == 9 && @(stats.drawCalls) == 2
         && @(stats.framesSubmitted) == 1
         && strContains(kernelWgsl(kPush), "@compute @workgroup_size(64, 1, 1)")
         && strContains(kernelWgsl(kMeshFem), "@compute @workgroup_size(64, 1, 1)")

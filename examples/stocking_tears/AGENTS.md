@@ -37,10 +37,10 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU showc
 
 The skirt solver uses **variational conservative small-step XPBD** at fixed substep `h = 1/360 s`, composed from `three.xpbd` kernels:
 
-1. 2-color symmetric warp/weft/diagonal edge constraints (`xpbdEdgePairsKernel`)
+1. 2-color symmetric weft/diagonal edge constraints (`xpbdEdgePairsKernel`)
 2. 3-color signed dihedral crease bending (`xpbdDihedralKernel`)
 3. Symmetric pleat-layer thickness contact & radial inner bound (`xpbdInnerBoundKernel`, `xpbdHemProfileKernel`)
-4. Inextensible per-column warp sweep + LRA (`xpbdWarpSweepKernel`)
+4. Symmetric over-relaxed warp sweeps + unilateral root reach limit (`xpbdWarpSweepKernel`)
 5. Polar body collision + Coulomb friction (`xpbdCollidePolarKernel` against `PosePolarCollider`)
 6. Synchronized 3D shell normal, lining, and rim updates (`xpbdNormalsShellKernel` using `meshVertSlice` to avoid storage buffer aliasing)
 
