@@ -28,7 +28,7 @@ use three.xpbd.{
     xpbdWarpSweepKernel, xpbdCollidePolarKernel, xpbdVelSeamKernel,
     xpbdNormalsShellKernel, xpbdResetShellKernel, xpbdHemProfileKernel, xpbdInnerBoundKernel
 }
-use scene_config.{sceneCenterZ, skirtBaseHemY, hemProfileBins, skirtBoundSpec}
+use scene_config.{sceneCenterZ, waistLevelY, skirtBaseHemY, hemProfileBins, skirtBoundSpec}
 use studio_model.skirtLiningBaseThick
 
 // ============================================================================
@@ -93,6 +93,13 @@ pub data SkirtClothSim {
     resetKernel: Kernel Void,
 }
 
+// The pick constraint and the material patch rotate about the same
+// point just below the waistband.
+pub def skirtPinchPivot(grab: Vec3): Vec3 = {
+    let z = sceneCenterZ();
+    vec3(grab.x * 0.72, waistLevelY() - 0.006, z + (grab.z - z) * 0.72)
+}
+
 pub def clothPinchNone(): ClothPinch = ClothPinch {
     active: false,
     grab: vec3(0.0, 0.7, 0.0),
@@ -149,13 +156,20 @@ def kPleatBendCompliance(isWeft: ExprB, theta0: ExprF, dTheta: ExprF): ExprF = {
     let sign0 = selectF(theta0 >=~ f32(0.0), f32(1.0), f32(-1.0));
     let isOpening = selectF((dTheta * theta0) >~ f32(0.0), f32(1.0), f32(0.0));
     let thetaCur = kWrapPi(theta0 + dTheta);
-    // Smooth anti-inversion barrier ONLY if crease actually approaches/crosses 0 rad;
-    // gentle compliance (2.2) while closing on the valid side -> zero left-drag chatter!
-    let invertW = kSmoothstep(f32(0.10), f32(-0.12), thetaCur * sign0);
-    let alphaClose = f32(2.20) * (f32(1.0) - invertW) + f32(0.45) * invertW;
-    let alphaCrease = alphaClose * (f32(1.0) - isOpening) + f32(11.0) * isOpening;
-    let alphaWeft = f32(1.6) * (f32(1.0) - isAcuteCrease) + alphaCrease * isAcuteCrease;
-    selectF(isWeft, alphaWeft, f32(4.2))
+    // Resist closure as the two legs of a pressed turn approach
+    // one another. Opening the pleat remains compliant.
+    let closingLimit = kClampF(kAbs(theta0), f32(0.12), f32(0.62));
+    let invertW = kSmoothstep(closingLimit, closingLimit * f32(0.55), thetaCur * sign0);
+    let alphaClose = f32(1.0) / (f32(1.0 / 2.2) + f32(65.0) * invertW * invertW);
+    let alphaCrease = alphaClose * (f32(1.0) - isOpening) + f32(13.0) * isOpening;
+    // Thin panels bend easily until adjacent segments approach a
+    // hairpin. Resist a second fold forming inside the pressed pleat.
+    let curvature = kAbs(dTheta);
+    let panel = selectF(isWeft, f32(2.35), f32(6.5));
+    let lock = kSmoothstep(f32(0.60), f32(1.37), curvature);
+    let flex = f32(1.0) / (f32(1.0) / panel + lock * lock * f32(17.0));
+    let crease = selectF(isWeft, isAcuteCrease, f32(0.0));
+    flex * (f32(1.0) - crease) + alphaCrease * crease
 }
 
 def kPleatCreaseDu(col: ExprI, vFrac: ExprF, unfold: ExprF, pL: KVec3, p: KVec3, pR: KVec3): KVec3 = {
@@ -197,6 +211,7 @@ def buildSkirtPredictKernel(
         let (pAct, pinchAct)  = kParamBool(false);
         let (pGrab, grab)     = kParamVec3(vec3(0.0, 0.65, 0.0));
         let (pTar, target)    = kParamVec3(vec3(0.0, 0.65, 0.0));
+        let (pPivot, pivot)   = kParamVec3(vec3(0.0, 0.742, 0.0));
         let (pRad, grabRad)   = kParamF(0.048);
         let (pWDir, wDir)     = kParamVec3(vec3(0.9, 0.1, 0.4));
         let (pWStr, wStr)     = kParamF(0.0);
@@ -237,13 +252,20 @@ def buildSkirtPredictKernel(
         let r2 = grabRad * grabRad + f32(1.0e-5);
         let grabW = pinchAct * freeW * kExp(-(dist2 / r2) * f32(2.4));
 
-        // Critically-damped heavy wool dissipation + overdamped spring-damper hand grip (ZERO 150G position teleport!)
+        // Local spring grip and fabric drag. Keep the free panels responsive during a drag.
         let h = kClampF(dt, f32(0.0005), f32(0.005));
         let isWind = selectF(wStr >~ f32(0.001), f32(1.0), f32(0.0));
-        let goal = rP + (target - grab);
-        let grabA = (goal - cur) * (grabW * f32(480.0));
-        let cIso = f32(18.0) * (f32(1.0) - isWind * f32(0.80)) + pinchAct * f32(14.0) + grabW * f32(68.0);
-        let cNorm = f32(12.0) * (f32(1.0) - isWind * f32(0.68)) * freeMask;
+        // Carry the captured patch through the same hinge rotation as
+        // the target. Translation alone crushes the warp above a high grip.
+        let fromDir = kNormVec3(grab - pivot);
+        let toDir = kNormVec3(target - pivot);
+        let axis = kCross3(fromDir, toDir);
+        let omega = kCross3(axis, dr);
+        let rot = omega + kCross3(axis, omega) * (f32(1.0) / kMaxF(f32(1.0) + kDot3(fromDir, toDir), f32(0.01)));
+        let goal = target + dr + rot;
+        let grabA = (goal - cur) * (grabW * f32(610.0));
+        let cIso = f32(14.0) * (f32(1.0) - isWind * f32(0.74)) + pinchAct * f32(6.0) + grabW * f32(42.0);
+        let cNorm = f32(9.0) * (f32(1.0) - isWind * f32(0.57)) * freeMask;
         let dragA = cn * (-kDot3(v, cn) * cNorm);
 
         let decay = kExp(-cIso * h);
@@ -256,6 +278,7 @@ def buildSkirtPredictKernel(
             setParamBool(k, pAct, args.pinch.active);
             setParamVec3(k, pGrab, args.pinch.grab);
             setParamVec3(k, pTar, args.pinch.target);
+            setParamVec3(k, pPivot, skirtPinchPivot(args.pinch.grab));
             setParamF(k, pRad, args.pinch.radius);
             setParamVec3(k, pWDir, args.wind.dir);
             setParamF(k, pWStr, args.wind.strength);
@@ -326,13 +349,17 @@ def buildPleatLayerContactKernel(
             let near = f32(1.0) - kSmoothstep(f32(0.010), f32(0.022), distT);
 
             let vFrac = i2f(row) / f32(rowsF);
-            let tMin = f32(0.0028) * kPleatRadScale(vFrac);
-            // Only separate within physical thin-shell contact slab (-7mm..+tMin) -> zero flipped-normal flutter!
-            let slabGate = kSmoothstep(f32(-0.007), f32(-0.002), sepN);
+            // Across either turn the stack spans two fabric gaps.
+            let turn = selectI(isC0, i32(2), i32(0));
+            let tMin = selectF(j ==~ turn, f32(0.0060), f32(0.0035)) * kPleatRadScale(vFrac);
+            // Keep contact through the swept step. A rapidly moving fold
+            // can traverse the whole contact band in a single projection.
+            let prevSep = kDot3(pPrevC - kReadVec3(prev, idxIn), nOut);
+            let slabGate = kSmoothstep(f32(-0.007), f32(-0.002), kMaxF(prevSep, sepN));
             let pen = kMaxF(tMin - sepN, f32(0.0)) * near * slabGate * freeW;
 
             ifThen(pen >~ f32(1.0e-6), () -> {
-                let halfPush = kMinF(pen * f32(0.26), f32(0.0020));
+                let halfPush = kMinF(pen * f32(0.42), f32(0.0020));
                 kSetVertPos(live, idxOut, pOut + nOut * halfPush);
                 kSetVertPos(live, idxIn,  pIn  - nOut * halfPush)
             })
@@ -407,7 +434,7 @@ pub def skirtClothCreate(
         dihedralKernel: xpbdDihedralKernel(spec.topo, wgLive, wgRest, wgPrev, invMassFn, kPleatRestAngle(rowsF), kPleatBendCompliance),
         layerContactKernel: buildPleatLayerContactKernel(spec.topo, wgLive, wgPrev, invMassFn),
         warpSweepKernel: xpbdWarpSweepKernel(spec.topo, wgLive, wgRest, wgWarp, isPinnedFn, invMassFn),
-        collideKernel: xpbdCollidePolarKernel(spec.topo, wgLive, wgPrev, bodyCollider, invMassFn, kPleatCollideMargin, 0.65, 0.45),
+        collideKernel: xpbdCollidePolarKernel(spec.topo, wgLive, wgPrev, bodyCollider, invMassFn, kPleatCollideMargin, 0.47, 0.30),
         velSeamKernel: xpbdVelSeamKernel(spec.topo, wgLive, wgPrev, wgVel, isPinnedFn),
         normalsKernel: xpbdNormalsShellKernel(spec.topo, wgLive, wgRest, shell, kPleatCreaseDu),
         hemKernel: xpbdHemProfileKernel(spec.topo, wgLive, wgHem, nHem, spec.hemAzimuthOffset, sceneCenterZ()),
@@ -438,9 +465,9 @@ pub def skirtClothStep(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): V
             dispatchKernel(host, sim.dihedralKernel, DihedralStepArgs { mode: @dm, invH2: invH2 });
             dm <- @dm + 1
         };
+        dispatchKernel(host, sim.warpSweepKernel, ());
         dispatchKernel(host, sim.layerContactKernel, 0);
         dispatchKernel(host, sim.layerContactKernel, 1);
-        dispatchKernel(host, sim.warpSweepKernel, ());
         dispatchKernel(host, sim.collideKernel, colArgs);
         dispatchKernel(host, sim.velSeamKernel, velArgs);
         sub <- @sub + 1
