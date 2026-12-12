@@ -13,4 +13,4 @@ The control surfaces in `src/model_coefficients.sdr` were fitted to the earlier 
    - Toe landmarks from the shaped mesh guided the spacing and length of the demo's toes. The original mesh topology carries the updated shape through all four demo poses.
 3. **Parametric Anatomical Proportions & Pleated Skirt Surface**:
    - Leg, knee, thigh, pelvis, cropped waist/navel, and 18-pleat double-stripe mini-skirt contours modeled parametrically after the user-supplied reference (`play.liyue.io/filament/`).
-   - Fitted to four articulated GPU-morphable poses (`并拢`, `前后`, `内八`, `踮脚`), back-seam stocking UVs, an offset nylon shell, and four-neighbor topology for `kernel.sdr` GPU normal updates during stretching.
+   - Fitted to four articulated GPU-morphable poses (`并拢`, `前后`, `内八`, `踮脚`), back-seam stocking UVs, an offset nylon shell, and triangle connectivity for `kernel.sdr` GPU surface updates during stretching.

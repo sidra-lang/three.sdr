@@ -23,7 +23,8 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU showc
 | `src/studio_model.sdr` | Studio floor, waist cap (`meshSlicePlaneCap`), and pull gizmo geometry |
 | `src/generated_model.sdr` | 4-pose anatomy + stocking rest mesh assembly |
 | `src/materials.sdr` | Seamless procedural weave/tartan/skin textures via `three.texture` |
-| `src/stocking.sdr` | 20D nylon elastic pull, live 4-neighbor normal/strain recomputation, and 256×512 tear/ladder GPU kernels |
+| `src/stocking.sdr` | Knit membrane simulation, split topology, stress-driven tears and ladder fields |
+| `src/knit_surface.sdr` | GPU render subdivision, incident-face normals, UV tangents and area stretch |
 | `src/cloth.sdr` | Knife-pleat skirt topology, rest state, `PosePolarCollider` baking, and XPBD stepping |
 | `src/shaders.sdr` | All 6 render shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
 | `src/scene.sdr` | Platform-agnostic app state, picking (`three.geometry.pickNearest`), drag/tear/pin state machine, camera framing, and `stockingAppCallbacks` |

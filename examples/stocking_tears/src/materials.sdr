@@ -36,38 +36,39 @@ pub def texWoolFlannel(size: Int): TexImage = {
     })
 }
 
-/// 40D velvety elastic nylon-spandex interlock knit tile:
-///   - `R`: substantial yarn loop coverage with tactile micro-pores
-///   - `G`: vertical wale rib phase (drives stretched tension striations & ladders)
-///   - `B`: raised knit loop micro-height (drives tangent-space micro-normal perturbation)
-///   - `A`: fine organic spun-yarn slub / velvet micro-variation
+// A periodic jersey stitch. Two sloping loop legs meet a crown, then
+// disappear behind the next course at the sinker. Phase jitter is periodic
+// over the tile, so the pattern stays attached to the moving UVs.
+def stitch(x: Float, y: Float): (Float, Float) = {
+    let u = abs(x - floor(x) - 0.5);
+    let v = y - floor(y);
+    let rise = 0.5 - 0.5 * cos(pi() * v);
+    let leg = (u - (0.105 + 0.245 * rise)) / 0.115;
+    let strand = exp(-leg * leg);
+    let join = if (v < 0.5) v else 1.0 - v;
+    let crown = (u / 0.185);
+    let hook = (0.5 - u) / 0.202;
+    let bridge = exp(-join * join * 52.0) * (exp(-crown * crown) + exp(-hook * hook));
+    let cover = 1.0 - (1.0 - strand) * (1.0 - bridge);
+    let h = strand * (0.32 + 0.68 * sin(pi() * v)) + bridge * 0.36;
+    (cover, h)
+}
+
+/// R = yarn coverage, GB = signed relief slopes, A = variation along the
+/// yarn. Mip filtering averages slopes to neutral and conserves coverage.
 pub def texNylonKnit(size: Int): TexImage = {
-    let tau = 2.0 * pi();
+    let eps = 0.055;
     texGenerate(size, size, (u, v) -> {
-        let wales = 10.0;
-        let courses = 14.0;
-        let fx = u * wales;
-        let fy = v * courses;
-        let cx = fx - floor(fx);
-        let cy = fy - floor(fy);
-
-        let needle = abs(cx - 0.5);
-        let yarnPath = 0.12 + 0.25 * sin(cy * pi());
-        let dStrand = abs(needle - yarnPath);
-        let loopStrand = exp(-((dStrand / 0.125) * (dStrand / 0.125)));
-
-        let sinkerY = if (cy < 0.5) cy else 1.0 - cy;
-        let sinker = exp(-((sinkerY / 0.16) * (sinkerY / 0.16))) * exp(-(((needle - 0.41) / 0.155) * ((needle - 0.41) / 0.155)));
-
-        let microTwist = tileValueNoise(u, v, 48, 48, 163);
-        let slub = tileFbm(u, v, 6, 28, 97);
-
-        let coverage = clampF(loopStrand * 0.88 + sinker * 0.62 + (microTwist - 0.5) * 0.10, 0.0, 1.0);
-        let waleRib = 0.5 + 0.5 * cos(fx * tau + 0.18 * sin(fy * tau));
-        let loopArch = sin(cy * pi());
-        let courseH = clampF(loopStrand * (0.38 + 0.62 * loopArch) + sinker * 0.28 + (microTwist - 0.5) * 0.14, 0.0, 1.0);
-
-        vec4(coverage, waleRib, courseH, slub)
+        let x = u * 8.0 + 0.18 * (tileValueNoise(u, v, 7, 4, 117) - 0.5);
+        let y = v * 10.0 + 0.22 * (tileValueNoise(u, v, 3, 9, 91) - 0.5);
+        let (cover, _) = stitch(x, y);
+        let (_, l) = stitch(x - eps, y);
+        let (_, r) = stitch(x + eps, y);
+        let (_, b) = stitch(x, y - eps);
+        let (_, t) = stitch(x, y + eps);
+        let slub = tileFbm(u, v, 12, 4, 97) * 0.62 + tileValueNoise(u, v, 48, 48, 163) * 0.38;
+        vec4(cover, clampF(0.5 + (r - l) * 0.62, 0.0, 1.0),
+            clampF(0.5 + (t - b) * 0.84, 0.0, 1.0), slub)
     })
 }
 
