@@ -68,7 +68,7 @@ def clayColor(n: S3, camera: S3, waist: SF): S4 = {
     sVec4From3F(sVec3(light, light, light * 0.995), 1.0)
 }
 
-def sampleRunField(runBuf: SStorageF32, uv: S2, legId: SF, tw: SF, th: SF): SF = {
+def sampleRunField(runBuf: SStorageF32, uv: S2, legId: SF, tw: SF, th: SF, now: SF): SF = {
     let u = sFract(x2(uv));
     let v = sClampF(y2(uv), 0.0, 0.999);
     let fx = u * tw - 0.5;
@@ -85,10 +85,16 @@ def sampleRunField(runBuf: SStorageF32, uv: S2, legId: SF, tw: SF, th: SF): SF =
     let iy1 = sClampI(y0 + 1, sI(0), ih - 1);
     let legOff = sF2I(legId) * iw * ih;
 
-    let a = sLoadF32(runBuf, legOff + iy0 * iw + ix0);
-    let b = sLoadF32(runBuf, legOff + iy0 * iw + ix1);
-    let c = sLoadF32(runBuf, legOff + iy1 * iw + ix0);
-    let d = sLoadF32(runBuf, legOff + iy1 * iw + ix1);
+    // Evaluate the unravelling front per texel before interpolation.
+    let sample = (x: SI, y: SI) -> {
+        let i = (legOff + y * iw + x) * 2;
+        let age = now - sLoadF32(runBuf, i + 1);
+        sLoadF32(runBuf, i) * sSmoothstepF(0.0, 0.032, age)
+    };
+    let a = sample(ix0, iy0);
+    let b = sample(ix1, iy0);
+    let c = sample(ix0, iy1);
+    let d = sample(ix1, iy1);
     sMix(sMix(a, b, tx), sMix(c, d, tx), ty)
 }
 
@@ -368,8 +374,6 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let worldTan   = sReadVary3(vTan);
                 let isFront    = sFrontFacing();
 
-                let duv = sFwidth2(uv);
-                let fw = sMax(x2(duv), y2(duv));
                 // One continuous stitch lattice. The slower UV distortion
                 // breaks up repeated highlights without a second screen of yarn.
                 let fiberDrift = sValueNoise2(uv * s2(76.0, 173.0)) - 0.5;
@@ -393,8 +397,8 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let nWarp  = sFbm2(sVec2(x2(uv) * 38.0, y2(uv) * 64.0));
                 let nFine  = sValueNoise2(sVec2(x2(uv) * 210.0, y2(uv) * 36.0));
-                let uvSampled = uv + sVec2((nWarp - 0.5) * 0.0016, (nFine - 0.5) * 0.0032);
-                let runVal = sampleRunField(runBuf, uvSampled, legId, tw, th);
+                let uvSampled = uv + sVec2((nWarp - 0.5) * 0.0012, (nFine - 0.5) * 0.0011);
+                let runVal = sampleRunField(runBuf, uvSampled, legId, tw, th, w4(sField4(u, "camPos")));
 
                 let loopCover = x4(knitSample);
                 let slub = w4(knitSample) - 0.5;
@@ -417,21 +421,28 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let wrinkleHighlight = jointWrinkle * (1.0 - liftedTent) * 0.85;
 
-                // Razor-crisp, paper-thin torn nylon edge on our 2.4 mm locally refined mesh:
-                // ZERO Gaussian alpha blur, ZERO dark charcoal soot halo! Only a subtle ~0.5 mm micro-hem
-                // curl catchlight right at the extreme split boundary (`rimAttr in [0.80, 0.99]`).
-                let microLip = sSmoothstepF(0.80, 0.99, rimAttr) * sSelectF(isFront, 1.0, 0.35);
+                // A split exposes fragments of the final course. Vary yarn
+                // coverage over individual stitches, without blurring the cut.
+                let wale = x2(knitUv) * 8.0;
+                let course = y2(knitUv) * 10.0;
+                let ends = sValueNoise2(sVec2(wale * 0.85, course * 0.84));
+                let snag = sValueNoise2(sVec2(wale * 0.24, course * 0.37));
+                let tip = sSmoothstepF(0.57, 0.99, rimAttr);
+                let strand = sSmoothstepF(0.26, 0.71, loopCover + (ends - 0.5) * 0.65);
+                let broken = tip * (1.0 - strand) * (0.40 + 0.59 * snag);
+                let microLip = sSmoothstepF(0.38, 0.86, rimAttr) * (0.4 + 0.6 * strand)
+                    * (0.56 + 0.44 * ends) * sSelectF(isFront, 1.0, 0.35);
 
-                // Delicate tapering vertical ladder tracks (抽丝) & fine cross-course snags (横勾丝):
-                // semi-sheer horizontal weft rungs across a narrow sheer slot, matching real 40D hosiery!
-                let aaLad      = sClampF(1.0 - sSmoothstepF(0.0004, 0.0026, fw), 0.38, 1.0);
-                let ladderMask = sSmoothstepF(0.16, 0.50, runVal);
-                let rungWave   = 0.5 + 0.5 * sSin(y2(uv) * 2050.0 + (nWarp - 0.5) * 1.0);
-                let rungLine   = sSmoothstepF(0.30, 0.80, rungWave);
-                let rungSparse = 0.72 + 0.28 * sValueNoise2(sVec2(x2(uv) * 26.0, y2(uv) * 260.0));
-                let ladderRungs = sMix(sF(0.56), rungLine * rungSparse, aaLad);
-                let runBorder  = sExp(-sq((runVal - 0.24) / 0.10)) * 0.32;
-                let runAlphaScale = 1.0 - ladderMask * (0.64 - 0.34 * ladderRungs);
+                // Dropped stitches follow the same course spacing as the
+                // intact jersey. A few loops remain taut across each run.
+                let courseAA = 1.0 - sSmoothstepF(0.30, 0.85, y2(footprint));
+                let lane = sSmoothstepF(0.18, 0.83, runVal);
+                let ladderMask = lane * (0.60 + 0.40 * snag);
+                let phase = course + 0.27 * (nWarp - 0.5) + 0.13 * (ends - 0.5);
+                let rung = sSmoothstepF(0.42, 0.97, sCos(phase * 6.2831853));
+                let ladderRungs = sMix(sF(0.26), rung, courseAA) * (0.48 + 0.52 * ends);
+                let runBorder = sExp(-sq((runVal - 0.29) / 0.13)) * strand;
+                let runAlphaScale = 1.0 - ladderMask * (0.67 - 0.47 * ladderRungs);
 
                 let nRaw = sNorm3(worldNrm);
                 let n0   = sSelect3(isFront, nRaw, -nRaw);
@@ -459,8 +470,8 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let density = 1.0 - sPow(1.0 - baseDenier, opticalDepth);
                 let backLiftFade = sSmoothstepF(0.002, 0.010, lift);
                 let faceWeight = sSelect(isFront, sF(1.0), 0.66 * backLiftFade);
-                let alpha = sClampF((density * runAlphaScale + microLip * 0.18
-                    + runBorder * 0.04 + wrinkleHighlight * 0.09) * faceWeight, 0.0, 0.96);
+                let alpha = sClampF((density * runAlphaScale + microLip * 0.22
+                    + runBorder * 0.055 + wrinkleHighlight * 0.09) * (1.0 - broken) * faceWeight, 0.0, 0.96);
                 sIf(sLtF(alpha, 0.018), () -> sDiscard());
 
                 // Anisotropic yarn highlights follow the deformed courses.

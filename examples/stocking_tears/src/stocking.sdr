@@ -11,7 +11,7 @@ use kernel.edsl.{
     kMaxF, kMinF, kClampF, kAbs, i2f,
     selectF, selectI, (<~), (>~), (==~), (@), kWrite, ifThen
 }
-use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
 use three.math.{Vec2, Vec3, vec2, vec3, dot3, cross3, len3, len3Sq, normalize3, tau}
 use three.geometry.{
@@ -45,6 +45,7 @@ use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
 pub def tearW(): Int = 384
 pub def tearH(): Int = 640
 def stressPeakChunks(): Int = 256
+def knitHz(): Float = 360.0
 
 /// Single-source-of-truth orthotropic knitted elastane + nylon J-curve constitutive spec
 /// shared identically by the 360 Hz XPBD FEM solver AND the GPU Cauchy stress-peak fracture kernel.
@@ -91,6 +92,7 @@ data RunStampArgs {
     halfW: Float,
     strength: Float,
     clearAll: Bool,
+    startTime: Float,
 }
 
 pub data StockingSim {
@@ -108,6 +110,7 @@ pub data StockingSim {
     legAxisBuf: BufferId,
     legRadBuf: BufferId,
     runBuf: BufferId,
+    runClock: Cell Float,
     splitCopyBuf: BufferId,
     interpMidBuf: BufferId,
     stressPeaksBuf: BufferId,
@@ -183,6 +186,7 @@ def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let (pHW, halfW)     = kParamF(0.0014);
         let (pStr, strength) = kParamF(0.85);
         let (pClr, clearAll) = kParamBool(false);
+        let (pStart, startTime) = kParamF(0.0);
 
         let tid = threadId();
         let perLeg = i32(tw * th);
@@ -191,7 +195,8 @@ def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let ty = rem / i32(tw);
         let tx = rem - ty * i32(tw);
 
-        let curR = (hRun @ tid) * (f32(1.0) - clearAll);
+        let slot = tid * i32(2);
+        let curR = (hRun @ slot) * (f32(1.0) - clearAll);
         let legOk = selectF(kAbs(i2f(leg) - tLeg) <~ f32(0.5), f32(1.0), f32(0.0));
         let u = (i2f(tx) + f32(0.5)) / f32(intToFloat(tw));
         let v = (i2f(ty) + f32(0.5)) / f32(intToFloat(th));
@@ -210,11 +215,19 @@ def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let env = selectF(along >~ f32(0.0),
             selectF(along <~ runPos, posT * kSqrt(posT + f32(0.01)), f32(0.0)),
             selectF(along >~ (runNeg * f32(-1.0)), negT * kSqrt(negT + f32(0.01)), f32(0.0)));
-        let w0 = halfW * (f32(0.75) + f32(1.15) * env);
+        let w0 = halfW * (f32(0.65) + f32(0.95) * env);
         let rx = perp / kMaxF(w0, f32(0.0005));
         let track = kExp(-(rx * rx) * (rx * rx)) * (f32(0.20) + f32(0.80) * env)
             * selectF(env >~ f32(0.01), strength, f32(0.0)) * legOk * (f32(1.0) - clearAll);
-        kWrite(hRun, tid, kClampF(kMaxF(curR, track), f32(0.0), f32(1.0)));
+        // A run unravels from its split tip. Store the optical arrival
+        // time beside coverage, so existing snags never disappear or
+        // restart when a new run crosses them. Distances use fabric UVs.
+        let arrival = startTime + kAbs(along) / f32(0.32);
+        let oldTime = hRun @ (slot + i32(1));
+        let onset = selectF(curR >~ f32(0.001), kMinF(oldTime, arrival), arrival);
+        let stampTime = selectF(track >~ f32(0.001), onset, oldTime);
+        kWrite(hRun, slot, kClampF(kMaxF(curR, track), f32(0.0), f32(1.0)));
+        kWrite(hRun, slot + i32(1), stampTime * (f32(1.0) - clearAll));
 
         (k, a: RunStampArgs) -> {
             setParamF(k, pLeg, intToFloat(a.leg));
@@ -226,7 +239,8 @@ def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
             setParamF(k, pNeg, a.runNeg);
             setParamF(k, pHW, a.halfW);
             setParamF(k, pStr, a.strength);
-            setParamBool(k, pClr, a.clearAll)
+            setParamBool(k, pClr, a.clearAll);
+            setParamF(k, pStart, a.startTime)
         }
     })
 }
@@ -435,13 +449,10 @@ def buildStockingPredictKernel(
             let curLift = kMaxF(f32(0.0), kDot3(off, rn));
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
-            let airBiasW = kSmoothstep(f32(0.002), f32(0.016), curLift);
-            let totalA = rn * (f32(-26.0) * airBiasW);
-
             // Light skin viscous drag (`10.0`) paired with realistic skin-on-nylon static Coulomb friction:
             // holds far-field stocking anchored so small tears stay realistically compact while sharp corners retract!
             let cIso = f32(10.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(10.0);
-            let nv = (v + totalA * h) * kExp(-cIso * h);
+            let nv = v * kExp(-cIso * h);
             let pFree = cp + kClampStep(nv * h, f32(0.014));
 
             let goal = rp + delta;
@@ -734,8 +745,21 @@ def buildStockingCollideKernel(
         ifThen(w >~ f32(1.0e-5), () -> {
             let rp = kVertPos(rest, tid);
             let rn = kVertNormal(rest, tid);
-            let p0 = kVertPos(live, tid);
+            let pTrial = kVertPos(live, tid);
             let pPrev = kReadVec3(prev, tid);
+
+            // The membrane supplies the restoring force. Air venting through
+            // the knit dissipates normal motion across the gap. Solve
+            // (1 + h*c(gap))*s + k*s^2 = normal displacement magnitude for s >= 0.
+            // This contraction cannot reverse velocity or apply static suction.
+            let gap = kMaxF(f32(0.0), kDot3(pPrev - rp, rn));
+            let dn = kDot3(pTrial - pPrev, rn);
+            let free = kSmoothstep(f32(0.001), f32(0.004), gap);
+            let g = gap / f32(0.010);
+            let linear = f32(1.0) + f32(54.0 / knitHz()) * free / (f32(1.0) + g * g);
+            let root = kSqrt(linear * linear + f32(4.0 * 105.0) * free * kAbs(dn));
+            let travel = f32(2.0) * dn / (linear + root);
+            let p0 = pTrial + rn * (travel - dn);
             let legIdx = selectI(kVertTangentW(rest, tid) >~ f32(0.0), i32(1), i32(0));
 
             // 1. Live skirt inner containment (stocking never pokes through outer pleated skirt)
@@ -1217,13 +1241,13 @@ def stampOrientedRun(
         let nv = if (mag > 1.0e-5) dirV / mag else 1.0;
         dispatchKernel(host, sim.runStampKernel, RunStampArgs {
             leg: leg, u: u, v: v, dirU: nu, dirV: nv,
-            runPos: runPos, runNeg: runNeg, halfW: halfW, strength: strength, clearAll: false,
+            runPos: runPos, runNeg: runNeg, halfW: halfW, strength: strength, clearAll: false, startTime: @(sim.runClock),
         })
     }
 }
 
 def stampTipRun(host: GpuHost, sim: StockingSim, vTip: Int, runUp: Float, runDown: Float): Void = {
-    stampOrientedRun(host, sim, vTip, 0.0, 1.0, runDown, runUp, 0.0012, 0.85)
+    stampOrientedRun(host, sim, vTip, 0.0, 1.0, runDown, runUp, 0.00086, 0.78)
 }
 
 def stampCrossSnag(host: GpuHost, sim: StockingSim, vTip: Int, dirU: Float, dirV: Float, lenPos: Float, lenNeg: Float): Void = {
@@ -1363,7 +1387,7 @@ pub def stockingSimCreate(
     let liftBuf        = gpuCreateBuffer(host, drawCap * 8, bufStorage() | bufCopyDst() | bufCopySrc());
     let rimBuf         = gpuCreateBuffer(host, drawCap * 4, bufStorage() | bufCopyDst());
     let tearForceBuf   = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 4),    bufStorage() | bufCopyDst());
-    let runElems       = 2 * tearW() * tearH();
+    let runElems       = 2 * tearW() * tearH() * 2;
     let runBuf         = gpuCreateBuffer(host, runElems * 4, bufStorage() | bufCopyDst());
     let splitCopyBuf   = gpuCreateBufferI32(host, arrayNewZeroed(4096 * 2),         bufStorage() | bufCopyDst());
     let interpMidBuf   = gpuCreateBufferI32(host, arrayNewZeroed(4096 * 3),         bufStorage() | bufCopyDst());
@@ -1424,6 +1448,7 @@ pub def stockingSimCreate(
         legAxisBuf: legAxisBuf,
         legRadBuf: legRadBuf,
         runBuf: runBuf,
+        runClock: cell 0.0,
         splitCopyBuf: splitCopyBuf,
         interpMidBuf: interpMidBuf,
         stressPeaksBuf: stressPeaksBuf,
@@ -1558,6 +1583,8 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         stockingClearPinch(host, sim);
         let fm = @(sim.fm);
         fractureReset(fm);
+        // Presets show already-settled damage on their first frame.
+        sim.runClock <- -1.0;
         sim.fractureCooldownSec <- 0.0;
         let capV = @(sim.capVerts);
         let poses = @(sim.nylonPoses);
@@ -1575,7 +1602,7 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         };
         dispatchKernel(host, sim.runStampKernel, RunStampArgs {
             leg: 0, u: 0.5, v: 0.5, dirU: 0.0, dirV: 1.0,
-            runPos: 0.01, runNeg: 0.01, halfW: 0.001, strength: 0.0, clearAll: true,
+            runPos: 0.01, runNeg: 0.01, halfW: 0.001, strength: 0.0, clearAll: true, startTime: 0.0,
         });
 
         let cutAndRun = (leg: Int, u: Float, v: Float, angleDeg: Float, halfLen: Float, rUp: Float, rDn: Float, snagH: Float) -> {
@@ -1896,7 +1923,7 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
 }
 
 def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
-    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 3, 6);
+    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, knitHz(), 3, 6);
     let invH2 = 1.0 / (hSafe * hSafe);
     let subParams = StockingPullParams { ..p, dt: hSafe };
     let colArgs = CollidePoseArgs { poseFrom: p.poseFrom, poseTo: p.poseTo, poseAlpha: p.poseAlpha };
