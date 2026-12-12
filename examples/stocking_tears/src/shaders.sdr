@@ -68,7 +68,7 @@ def clayColor(n: S3, camera: S3, waist: SF): S4 = {
     sVec4From3F(sVec3(light, light, light * 0.995), 1.0)
 }
 
-def sampleRunField(runBuf: SStorageF32, uv: S2, legId: SF, tw: SF, th: SF): SF = {
+def sampleRunField(runBuf: SStorageF32, uv: S2, legId: SF, tw: SF, th: SF, now: SF): SF = {
     let u = sFract(x2(uv));
     let v = sClampF(y2(uv), 0.0, 0.999);
     let fx = u * tw - 0.5;
@@ -85,10 +85,16 @@ def sampleRunField(runBuf: SStorageF32, uv: S2, legId: SF, tw: SF, th: SF): SF =
     let iy1 = sClampI(y0 + 1, sI(0), ih - 1);
     let legOff = sF2I(legId) * iw * ih;
 
-    let a = sLoadF32(runBuf, legOff + iy0 * iw + ix0);
-    let b = sLoadF32(runBuf, legOff + iy0 * iw + ix1);
-    let c = sLoadF32(runBuf, legOff + iy1 * iw + ix0);
-    let d = sLoadF32(runBuf, legOff + iy1 * iw + ix1);
+    // Evaluate the unravelling front per texel before interpolation.
+    let sample = (x: SI, y: SI) -> {
+        let i = (legOff + y * iw + x) * 2;
+        let age = now - sLoadF32(runBuf, i + 1);
+        sLoadF32(runBuf, i) * sSmoothstepF(0.0, 0.032, age)
+    };
+    let a = sample(ix0, iy0);
+    let b = sample(ix1, iy0);
+    let c = sample(ix0, iy1);
+    let d = sample(ix1, iy1);
     sMix(sMix(a, b, tx), sMix(c, d, tx), ty)
 }
 
@@ -368,14 +374,13 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let worldTan   = sReadVary3(vTan);
                 let isFront    = sFrontFacing();
 
-                let duv = sFwidth2(uv);
-                let fw = sMax(x2(duv), y2(duv));
-                let knitUv = uv * s2(42.0, 74.0);
-                let knitFw = sMax(sLen2(sFwidth2(knitUv)), sF(0.001));
+                // One continuous stitch lattice. The slower UV distortion
+                // breaks up repeated highlights without a second screen of yarn.
+                let fiberDrift = sValueNoise2(uv * s2(76.0, 173.0)) - 0.5;
+                let knitUv = uv * s2(44.0, 88.0) + sVec2(fiberDrift * 0.032, fiberDrift * 0.044);
                 let knitSample = sSample2D(knitTex, texSampler, knitUv);
-                let knitR      = sSample2D(knitTex, texSampler, knitUv + s2(1.0 / 128.0, 0.0));
-                let knitU      = sSample2D(knitTex, texSampler, knitUv + s2(0.0, 1.0 / 128.0));
-                let knitFine   = sSample2D(knitTex, texSampler, knitUv * 1.95 + s2(0.13, 0.27));
+                let footprint = sFwidth2(knitUv) * s2(8.0, 10.0);
+                let resolve = 1.0 - sSmoothstepF(0.42, 1.4, sMax(x2(footprint), y2(footprint)));
 
                 sIf(sGtF(y3(worldPos), stockingTopY()), () -> sDiscard());
 
@@ -383,7 +388,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let tw = x4(extra);
                 let th = y4(extra);
                 let lift   = x3(liftStrain);
-                let strain = sClampF(y3(liftStrain), 0.0, 2.2);
+                let strain = sClampF(y3(liftStrain), 0.0, 4.0);
                 let rimAttr = sClampF(z3(liftStrain), 0.0, 1.0);
                 let lightKey = sField4(u, "lightKey");
                 let isWhite = sGtF(w4(lightKey), 0.5);
@@ -392,18 +397,17 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let nWarp  = sFbm2(sVec2(x2(uv) * 38.0, y2(uv) * 64.0));
                 let nFine  = sValueNoise2(sVec2(x2(uv) * 210.0, y2(uv) * 36.0));
-                let uvSampled = uv + sVec2((nWarp - 0.5) * 0.0016, (nFine - 0.5) * 0.0032);
-                let runVal = sampleRunField(runBuf, uvSampled, legId, tw, th);
+                let uvSampled = uv + sVec2((nWarp - 0.5) * 0.0012, (nFine - 0.5) * 0.0011);
+                let runVal = sampleRunField(runBuf, uvSampled, legId, tw, th, w4(sField4(u, "camPos")));
 
-                let loopCover  = sMix(x4(knitSample), x4(knitFine), sF(0.28));
-                let waleRib    = y4(knitSample);
-                let loopHeight = z4(knitSample);
-                let slub       = w4(knitSample) - 0.5;
-
-                let liftedTent = sSmoothstepF(0.003, 0.032, lift);
-                let stretchVis = sClampF(liftedTent * 0.72 + strain * (0.48 + 0.52 * liftedTent), 0.0, 1.0);
-                let pullLoad   = sClampF(strain * 0.95 + liftedTent * 0.65, 0.0, 2.8);
-                let retained   = 1.0 / (1.0 + 0.44 * pullLoad);
+                let loopCover = x4(knitSample);
+                let slub = w4(knitSample) - 0.5;
+                let liftedTent = sSmoothstepF(0.002, 0.020, lift);
+                // Optical depth scales with yarn length per unit area. A
+                // stretched loop opens pores while its two legs straighten.
+                let retained = 1.0 / sSqrt(1.0 + strain);
+                let stretchVis = 1.0 - retained;
+                let yarn = (loopCover - 0.45) * (0.24 + 0.76 * resolve);
 
                 let legAngle   = (x2(uv) - 0.5) * 6.2831853;
                 let frontFace  = sSmoothstepF(0.16, 0.76, sCos(legAngle));
@@ -415,37 +419,40 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let ankleFold  = sPowF(0.5 + 0.5 * sSin(ankleFoldV * 638.0 + nWarp * 3.5), 6.0);
                 let jointWrinkle = kneeZone * 0.26 * (wrA * 0.65 + wrB * 0.35) + ankleZone * 0.34 * ankleFold;
 
-                let pullCrease = liftedTent * sSmoothstepF(0.06, 0.55, strain + liftedTent * 0.28)
-                    * (0.5 + 0.5 * sSin(y2(uv) * 360.0 + x2(uv) * 110.0 + nWarp * 4.0));
-                let wrinkleHighlight = sClampF(jointWrinkle * 0.85 + pullCrease * 0.35, 0.0, 1.0);
+                let wrinkleHighlight = jointWrinkle * (1.0 - liftedTent) * 0.85;
 
-                // Razor-crisp, paper-thin torn nylon edge on our 2.4 mm locally refined mesh:
-                // ZERO Gaussian alpha blur, ZERO dark charcoal soot halo! Only a subtle ~0.5 mm micro-hem
-                // curl catchlight right at the extreme split boundary (`rimAttr in [0.80, 0.99]`).
-                let microLip = sSmoothstepF(0.80, 0.99, rimAttr) * sSelectF(isFront, 1.0, 0.35);
+                // A split exposes fragments of the final course. Vary yarn
+                // coverage over individual stitches, without blurring the cut.
+                let wale = x2(knitUv) * 8.0;
+                let course = y2(knitUv) * 10.0;
+                let ends = sValueNoise2(sVec2(wale * 0.85, course * 0.84));
+                let snag = sValueNoise2(sVec2(wale * 0.24, course * 0.37));
+                let tip = sSmoothstepF(0.57, 0.99, rimAttr);
+                let strand = sSmoothstepF(0.26, 0.71, loopCover + (ends - 0.5) * 0.65);
+                let broken = tip * (1.0 - strand) * (0.40 + 0.59 * snag);
+                let microLip = sSmoothstepF(0.38, 0.86, rimAttr) * (0.4 + 0.6 * strand)
+                    * (0.56 + 0.44 * ends) * sSelectF(isFront, 1.0, 0.35);
 
-                // Delicate tapering vertical ladder tracks (抽丝) & fine cross-course snags (横勾丝):
-                // semi-sheer horizontal weft rungs across a narrow sheer slot, matching real 40D hosiery!
-                let aaLad      = sClampF(1.0 - sSmoothstepF(0.0004, 0.0026, fw), 0.38, 1.0);
-                let ladderMask = sSmoothstepF(0.16, 0.50, runVal);
-                let rungWave   = 0.5 + 0.5 * sSin(y2(uv) * 2050.0 + (nWarp - 0.5) * 1.0);
-                let rungLine   = sSmoothstepF(0.30, 0.80, rungWave);
-                let rungSparse = 0.72 + 0.28 * sValueNoise2(sVec2(x2(uv) * 26.0, y2(uv) * 260.0));
-                let ladderRungs = sMix(sF(0.56), rungLine * rungSparse, aaLad);
-                let runBorder  = sExp(-sq((runVal - 0.24) / 0.10)) * 0.32;
-                let runAlphaScale = 1.0 - ladderMask * (0.64 - 0.34 * ladderRungs);
+                // Dropped stitches follow the same course spacing as the
+                // intact jersey. A few loops remain taut across each run.
+                let courseAA = 1.0 - sSmoothstepF(0.30, 0.85, y2(footprint));
+                let lane = sSmoothstepF(0.18, 0.83, runVal);
+                let ladderMask = lane * (0.60 + 0.40 * snag);
+                let phase = course + 0.27 * (nWarp - 0.5) + 0.13 * (ends - 0.5);
+                let rung = sSmoothstepF(0.42, 0.97, sCos(phase * 6.2831853));
+                let ladderRungs = sMix(sF(0.26), rung, courseAA) * (0.48 + 0.52 * ends);
+                let runBorder = sExp(-sq((runVal - 0.29) / 0.13)) * strand;
+                let runAlphaScale = 1.0 - ladderMask * (0.67 - 0.47 * ladderRungs);
 
                 let nRaw = sNorm3(worldNrm);
                 let n0   = sSelect3(isFront, nRaw, -nRaw);
                 let tDir = sNorm3(worldTan - n0 * sDot3(worldTan, n0));
                 let bDir = sNorm3(sCross3(n0, tDir));
 
-                // Tangent-space micro-knit normal perturbation
-                let microFade = sClampF(1.0 - sSmoothstepF(0.18, 1.35, knitFw), 0.16, 1.0);
-                let hGx = (z4(knitR) - z4(knitSample)) * (0.55 + 0.35 * stretchVis);
-                let hGy = (z4(knitU) - z4(knitSample)) * (0.55 + 0.25 * stretchVis);
-                let slubGx = (nFine - 0.5) * 0.09;
-                let n = sNorm3(n0 - tDir * ((hGx + slubGx) * 0.42 * microFade) - bDir * (hGy * 0.42 * microFade));
+                let relief = resolve * (0.48 - 0.20 * stretchVis);
+                let sx = (y4(knitSample) - 0.5) * relief;
+                let sy = (z4(knitSample) - 0.5) * relief;
+                let n = sNorm3(n0 - tDir * sx + bDir * sy);
 
                 let vDir  = sNorm3(xyz4(sField4(u, "camPos")) - worldPos);
                 let lDir  = sNorm3(xyz4(lightKey));
@@ -455,67 +462,61 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let ndv    = sClampF(sDot3(n, vDir), 0.0, 1.0);
                 let ndvGeo = sClampF(sDot3(n0, vDir), 0.0, 1.0);
                 let toePad = sSmoothstepF(0.895, 0.992, y2(uv));
-                let baseDenier  = sSelectF(isWhite, 0.575, 0.545);
-                let opticalPath = 1.0 / sSqrt(ndvGeo * ndvGeo + 0.12);
-                let sheerD = 1.0 - sPow(1.0 - baseDenier, opticalPath);
-                let beerDensity = sMix(sheerD, sSelectF(isWhite, 0.80, 0.78), toePad * 0.42);
+                let baseDenier = sSelectF(isWhite, 0.54, 0.50);
+                let path = 1.0 / sSqrt(ndvGeo * ndvGeo + 0.085);
+                let coverage = 1.0 + yarn * (0.32 + 1.16 * stretchVis)
+                    + slub * 0.14 + fiberDrift * 0.042;
+                let opticalDepth = path * retained * coverage * (1.0 + toePad * 0.27);
+                let density = 1.0 - sPow(1.0 - baseDenier, opticalDepth);
+                let backLiftFade = sSmoothstepF(0.002, 0.010, lift);
+                let faceWeight = sSelect(isFront, sF(1.0), 0.66 * backLiftFade);
+                let alpha = sClampF((density * runAlphaScale + microLip * 0.22
+                    + runBorder * 0.055 + wrinkleHighlight * 0.09) * (1.0 - broken) * faceWeight, 0.0, 0.96);
+                sIf(sLtF(alpha, 0.018), () -> sDiscard());
+
+                // Anisotropic yarn highlights follow the deformed courses.
+                // Tilt the microframe together with the local loop normal.
                 let edgeSoft = sPowF(1.0 - ndvGeo, 1.35);
-
-                // Broad muted matte-satin woven yarn sheen
                 let hVec = sNorm3(lDir + vDir);
-                let hT = sDot3(hVec, tDir) / 0.42;
-                let hB = sDot3(hVec, bDir) / 0.92;
-                let yarnSatin = sExp(-(hT * hT + hB * hB)) * sSmoothstepF(-0.06, 0.42, sDot3(n, lDir)) * sSmoothstepF(0.14, 0.72, sDot3(n, hVec));
-
-                let hT2 = sDot3(hVec, tDir) / 0.68;
-                let hB2 = sDot3(hVec, bDir) / 1.05;
-                let yarnBroad = sExp(-(hT2 * hT2 + hB2 * hB2)) * sSmoothstepF(-0.08, 0.38, sDot3(n, lDir)) * sSmoothstepF(0.10, 0.65, sDot3(n, hVec));
-
+                let yarnT = sNorm3(tDir - n * sDot3(n, tDir));
+                let yarnB = sCross3(n, yarnT);
+                let hT = sDot3(hVec, yarnT);
+                let hB = sDot3(hVec, yarnB);
+                let lit = sSmoothstepF(-0.16, 0.42, sDot3(n, lDir)) * sSmoothstepF(0.12, 0.70, sDot3(n, hVec));
+                let yarnSatin = sExp(-sq(hT / (0.26 + 0.09 * stretchVis)) - sq(hB / 0.78)) * lit;
+                let yarnBroad = sExp(-sq(hT / 0.60) - sq(hB / 0.94)) * lit;
                 let velvetEdge = sPowF(1.0 - ndv, 2.6) * sSmoothstepF(-0.12, 0.55, sDot3(n, lDir));
                 let rim = sPowF(1.0 - ndv, 3.2) * sPowF(sMax(sDot3(n, lRim), sF(0.0)), 2.2);
-                let tentRim = sPowF(1.0 - ndvGeo, 2.2) * liftedTent;
-
-                let d0 = 1.0 - sPow(1.0 - sClampF(beerDensity, 0.01, 0.92), retained);
-                let stretchedKnit = sMix(loopCover, waleRib, 0.48 * sSmoothstepF(0.22, 1.15, pullLoad));
-                let d1 = d0 + 0.052 * (loopCover - 0.5) + 0.038 * slub + 0.085 * stretchedKnit * (1.0 - retained) * sSqrt(retained);
-                let density = sClampF(d1 + microLip * 0.14 + runBorder * 0.04, 0.0, 0.94);
-                let poreContrast = sMix(sF(0.14), sF(0.48), stretchVis);
-                let a0 = density * runAlphaScale * (1.0 - poreContrast + poreContrast * stretchedKnit);
-
-                let backLiftFade = sSmoothstepF(0.0025, 0.014, lift);
-                let faceWeight = sSelect(isFront, sF(1.0), 0.46 * backLiftFade);
-                let alpha = sClampF((a0 + microLip * 0.06 + wrinkleHighlight * 0.09) * faceWeight, 0.0, 0.94);
-                sIf(sLtF(alpha, 0.018), () -> sDiscard());
+                let yarnTexture = sClampF(1.0 + 0.55 * yarn + 0.34 * slub + 0.14 * fiberDrift, 0.46, 1.60);
 
                 let ndl = sClampF((sDot3(n, lDir) + 0.24) / 1.24, 0.0, 1.0);
                 let fillLit = sClampF((sDot3(n, lFill) + 0.32) / 1.32, 0.0, 1.0) * 0.24;
                 let skirtAO = sampleSkirtHemLight(hemBuf, worldPos);
                 let litLip = sClampF(ndl * 0.8 + 0.2, 0.0, 1.0);
-                let yarnTexture = sClampF(0.84 + 0.28 * loopHeight + 0.24 * (loopCover - 0.5) + 0.16 * slub, 0.62, 1.34);
                 let interiorShade = sSelectF(isFront, 1.0, 0.72);
 
                 let skinWarmTerm = sExp(-sq((sDot3(n0, lDir) + 0.08) / 0.42)) * (1.0 - edgeSoft) * skirtAO * interiorShade;
                 let colV = sVar3(s3(0.0, 0.0, 0.0));
                 sIfElse(isWhite, () -> {
-                    let weaveShade = 0.91 + 0.13 * loopCover + 0.06 * slub;
+                    let weaveShade = 0.98 + 0.15 * yarn + 0.09 * slub;
                     let c0 = sMix3(s3(0.92, 0.875, 0.848), s3(0.958, 0.950, 0.955), edgeSoft)
                         * (weaveShade * (0.50 + 0.50 * ndl + fillLit * 0.38) * skirtAO * interiorShade);
                     let c1 = c0
                         + s3(0.98, 0.95, 0.92) * (((yarnSatin * 0.115 + yarnBroad * 0.062) * yarnTexture + velvetEdge * 0.065 + rim * 0.048 + wrinkleHighlight * 0.085) * skirtAO)
                         + s3(0.040, 0.016, 0.010) * skinWarmTerm
-                        + s3(0.055, 0.052, 0.054) * (liftedTent * (0.35 + 0.65 * stretchedKnit) * (0.45 + 0.55 * ndl));
+                        + s3(0.055, 0.052, 0.054) * (liftedTent * (0.6 + 0.55 * yarn) * (0.45 + 0.55 * ndl));
                     let c2 = c1 + s3(0.08, 0.08, 0.09) * (microLip * sClampF(litLip, 0.0, 1.0) * yarnTexture);
                     sSet3(colV, c2)
                 }, () -> {
                     let c0 = sMix3(s3(0.018, 0.015, 0.018), s3(0.008, 0.007, 0.010), edgeSoft)
                         * ((0.46 + 0.54 * ndl + fillLit * 0.30) * skirtAO * interiorShade);
-                    let tentYarnGlow = liftedTent * (0.045 * tentRim + 0.042 * stretchVis * stretchedKnit) * (0.42 + 0.58 * ndl);
+                    let tentYarnGlow = liftedTent * (0.038 + 0.065 * edgeSoft) * yarnTexture * (0.45 + 0.55 * ndl);
                     let c1 = c0
                         + s3(0.036, 0.022, 0.017) * ((1.0 - edgeSoft) * (0.40 + 0.60 * ndl) * skirtAO * interiorShade)
                         + s3(0.024, 0.010, 0.007) * skinWarmTerm
-                        + s3(0.036, 0.035, 0.038) * (yarnBroad * yarnTexture * skirtAO)
-                        + s3(0.068, 0.065, 0.070) * (yarnSatin * yarnTexture * skirtAO)
-                        + s3(0.028, 0.026, 0.029) * ((loopCover - 0.45) * (0.40 + 0.60 * ndl) * skirtAO)
+                        + s3(0.032, 0.032, 0.037) * (yarnBroad * yarnTexture * skirtAO)
+                        + s3(0.094, 0.091, 0.098) * (yarnSatin * yarnTexture * skirtAO)
+                        + s3(0.028, 0.026, 0.029) * (yarn * (0.40 + 0.60 * ndl) * skirtAO)
                         + s3(0.052, 0.048, 0.052) * (velvetEdge * (0.65 + 0.35 * yarnTexture) * skirtAO)
                         + s3(0.24, 0.22, 0.21) * (rim * 0.075 * skirtAO)
                         + s3(0.78, 0.76, 0.79) * (tentYarnGlow * skirtAO)

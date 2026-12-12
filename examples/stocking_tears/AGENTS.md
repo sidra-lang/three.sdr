@@ -23,7 +23,8 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU showc
 | `src/studio_model.sdr` | Studio floor, waist cap (`meshSlicePlaneCap`), and pull gizmo geometry |
 | `src/generated_model.sdr` | 4-pose anatomy + stocking rest mesh assembly |
 | `src/materials.sdr` | Seamless procedural weave/tartan/skin textures via `three.texture` |
-| `src/stocking.sdr` | 20D nylon elastic pull, live 4-neighbor normal/strain recomputation, and 256×512 tear/ladder GPU kernels |
+| `src/stocking.sdr` | Knit membrane simulation, split topology, stress-driven tears and ladder fields |
+| `src/knit_surface.sdr` | GPU render subdivision, incident-face normals, UV tangents and area stretch |
 | `src/cloth.sdr` | Knife-pleat skirt topology, rest state, `PosePolarCollider` baking, and XPBD stepping |
 | `src/shaders.sdr` | All 6 render shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
 | `src/scene.sdr` | Platform-agnostic app state, picking (`three.geometry.pickNearest`), drag/tear/pin state machine, camera framing, and `stockingAppCallbacks` |
@@ -36,10 +37,10 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU showc
 
 The skirt solver uses **variational conservative small-step XPBD** at fixed substep `h = 1/360 s`, composed from `three.xpbd` kernels:
 
-1. 2-color symmetric warp/weft/diagonal edge constraints (`xpbdEdgePairsKernel`)
+1. 2-color symmetric weft/diagonal edge constraints (`xpbdEdgePairsKernel`)
 2. 3-color signed dihedral crease bending (`xpbdDihedralKernel`)
 3. Symmetric pleat-layer thickness contact & radial inner bound (`xpbdInnerBoundKernel`, `xpbdHemProfileKernel`)
-4. Inextensible per-column warp sweep + LRA (`xpbdWarpSweepKernel`)
+4. Symmetric over-relaxed warp sweeps + unilateral root reach limit (`xpbdWarpSweepKernel`)
 5. Polar body collision + Coulomb friction (`xpbdCollidePolarKernel` against `PosePolarCollider`)
 6. Synchronized 3D shell normal, lining, and rim updates (`xpbdNormalsShellKernel` using `meshVertSlice` to avoid storage buffer aliasing)
 

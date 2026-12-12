@@ -386,9 +386,9 @@ For fast cloth/hair collision against articulated surfaces, bake polar height/ra
   - `kCollideLocalQuadric` — unilateral surface obstacle using local osculating quadric curvature
 - **Structured grid cloth (`GridTopo`)**:
   - `xpbdInitWarpLenKernel` — rest warp column lengths
-  - `xpbdEdgePairsKernel` — 2-color symmetric warp/weft/diagonal edge constraints
+  - `xpbdEdgePairsKernel` — 2-color symmetric weft/diagonal edge constraints
   - `xpbdDihedralKernel` — 3-color signed dihedral crease bending
-  - `xpbdWarpSweepKernel` — inextensible per-column warp sweep + LRA
+  - `xpbdWarpSweepKernel` — symmetric over-relaxed warp sweeps using precomputed rest arc lengths, followed by a unilateral root reach limit
   - `xpbdCollidePolarKernel` — `PosePolarCollider` contact + Coulomb friction
   - `xpbdVelSeamKernel` — velocity update, damping & periodic-U seam closure
   - `xpbdNormalsShellKernel` / `xpbdResetShellKernel` — synchronized 3D shell normal, lining, and rim updates

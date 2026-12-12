@@ -367,7 +367,7 @@ pub def xpbdDihedralKernel(
 }
 
 // ============================================================================
-// 4. Per-Column Symmetric Gauss-Seidel Inextensible Warp Sweep + LRA
+// 4. Per-Column Symmetric Over-Relaxation + Unilateral Long-Range Attachment
 // ============================================================================
 
 pub def xpbdWarpSweepKernel(
@@ -390,64 +390,40 @@ pub def xpbdWarpSweepKernel(
         let col = threadId();
         let anchor = kVertPos(rest, i32(rows * stride) + col);
 
-        forRange(0, 2, (_rep) -> {
-            forRange(0, rows, (step) -> {
-                let rHi = i32(rows) - step;
-                let rLo = rHi - i32(1);
-                let idxHi = rHi * i32(stride) + col;
-                let idxLo = rLo * i32(stride) + col;
-                let wHi = invMassFn(rHi);
-                let wLo = invMassFn(rLo);
-                let wSum = wHi + wLo;
-                ifThen(wSum >~ f32(1.0e-5), () -> {
-                    let pHi = kVertPos(live, idxHi);
-                    let pLo = kVertPos(live, idxLo);
-                    let restLen = kNorm3(kVertPos(rest, idxLo) - kVertPos(rest, idxHi));
-                    let d = pLo - pHi;
-                    let curLen = kNorm3(d) + f32(1.0e-7);
-                    let corr = (curLen - restLen) / (curLen * wSum);
-                    kSetVertPos(live, idxHi, pHi + d * (wHi * corr));
-                    kSetVertPos(live, idxLo, pLo - d * (wLo * corr))
-                })
-            });
-            forRange(0, rows, (step) -> {
-                let rLo = step;
-                let rHi = rLo + i32(1);
-                let idxHi = rHi * i32(stride) + col;
-                let idxLo = rLo * i32(stride) + col;
-                let wHi = invMassFn(rHi);
-                let wLo = invMassFn(rLo);
-                let wSum = wHi + wLo;
-                ifThen(wSum >~ f32(1.0e-5), () -> {
-                    let pHi = kVertPos(live, idxHi);
-                    let pLo = kVertPos(live, idxLo);
-                    let restLen = kNorm3(kVertPos(rest, idxLo) - kVertPos(rest, idxHi));
-                    let d = pLo - pHi;
-                    let curLen = kNorm3(d) + f32(1.0e-7);
-                    let corr = (curLen - restLen) / (curLen * wSum);
-                    kSetVertPos(live, idxHi, pHi + d * (wHi * corr));
-                    kSetVertPos(live, idxLo, pLo - d * (wLo * corr))
-                })
+        // A single mass-weighted pair update for both directions. The
+        // difference of consecutive rest arc lengths is the rest edge.
+        // Symmetric over-relaxation propagates tension along a column
+        // without a final one-sided pass that pumps velocity into the tip.
+        let project = (lo: ExprI) -> {
+            let hi = lo + i32(1);
+            let i = lo * i32(stride) + col;
+            let j = i + i32(stride);
+            let wi = invMassFn(lo);
+            let wj = invMassFn(hi);
+            let sum = wi + wj;
+            ifThen(sum >~ f32(1.0e-5), () -> {
+                let a = kVertPos(live, i);
+                let b = kVertPos(live, j);
+                let d = a - b;
+                let len = kNorm3(d) + f32(1.0e-7);
+                let restLen = (hWarp @ i) - (hWarp @ j);
+                let corr = f32(1.4) * (len - restLen) / (len * sum);
+                kSetVertPos(live, j, b + d * (wj * corr));
+                kSetVertPos(live, i, a - d * (wi * corr))
             })
+        };
+        forRange(0, 2, _rep -> {
+            forRange(0, rows, step -> project(i32(rows - 1) - step));
+            forRange(0, rows, step -> project(step))
         });
 
-        // Root-to-tip inextensible warp projection + unilateral LRA
-        forRange(0, rows, (step) -> {
-            let rHi = i32(rows) - step;
-            let rLo = rHi - i32(1);
-            let idxHi = rHi * i32(stride) + col;
-            let idxLo = rLo * i32(stride) + col;
-            let freeLo = f32(1.0) - isPinnedFn(rLo);
-            ifThen(freeLo >~ f32(0.5), () -> {
-                let pHi = kVertPos(live, idxHi);
-                let pLo = kVertPos(live, idxLo);
-                let restLen = kNorm3(kVertPos(rest, idxLo) - kVertPos(rest, idxHi));
-                let d = pLo - pHi;
-                let curLen = kNorm3(d) + f32(1.0e-7);
-                let pExact = pHi + d * (restLen / curLen);
-                let maxWarp = (hWarp @ idxLo) * f32(1.001);
-                let pSafe = kEnforceLra(pExact, anchor, kMaxF(maxWarp, f32(0.002)));
-                kSetVertPos(live, idxLo, pSafe)
+        // Only limit reach from the fixed root. A folded column can have
+        // a shorter chord than its rest arc without any loss of length.
+        forRange(0, rows, row -> {
+            let i = row * i32(stride) + col;
+            ifThen(isPinnedFn(row) <~ f32(0.5), () -> {
+                let bound = kMaxF((hWarp @ i) * f32(1.001), f32(0.002));
+                kSetVertPos(live, i, kEnforceLra(kVertPos(live, i), anchor, bound))
             })
         })
     })

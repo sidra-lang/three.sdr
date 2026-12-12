@@ -1,0 +1,310 @@
+// A render surface over the split FEM mesh. All gathers follow live triangle
+// indices. Only topology edits rebuild the stencils, never an ordinary drag.
+use kernel.edsl.{
+    ExprF, ExprI, f32, i32, threadId, kMaxF, kClampF, i2f,
+    kVar, val, (:=), forRangeStep, selectF, selectI, (==~), (<~), (>~), (@), kWrite, ifThen
+}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3, cross3, norm3, normalize3}
+use kernel.webgpu.{WgBuf, WgHandleF, WgHandleI, useWgBufF, useWgBufI}
+use three.geometry.{FractureMesh, loopPlanBuild}
+use three.gpu.{
+    GpuHost, BufferId, gpuCreateBuffer, gpuWriteBufferI32, gpuBufferAsWgBuf,
+    bufStorage, bufCopyDst, bufVertex, bufIndex
+}
+use three.compute.{
+    Kernel, compileKernel, compileKernelUnit, kParamI, setParamI, dispatchKernel,
+    useMeshVerts, kSetVertPos, kVertPos, kVertNormal, kVertTangent, kVertTangentW, kVertUv, kSmoothstep
+}
+
+pub data KnitSurface {
+    vertices: BufferId,
+    indices: BufferId,
+    rings: BufferId,
+    edges: BufferId,
+    indexCount: Cell Int,
+    edgeCount: Cell Int,
+    smooth: Kernel Void,
+    controls: Kernel Void,
+    midpoints: Kernel Int,
+}
+
+// The mesh view has read-only UVs. Emit all 12 fields together, including
+// material coordinates and the immutable leg sign, into the draw-only buffer.
+def writeVertex(dst: WgHandleF, id: ExprI, p: KVec3, n: KVec3, u: ExprF, v: ExprF, t: KVec3, sign: ExprF): Void = {
+    let b = id * i32(12);
+    kWrite(dst, b, p.x); kWrite(dst, b + i32(1), p.y); kWrite(dst, b + i32(2), p.z);
+    kWrite(dst, b + i32(3), n.x); kWrite(dst, b + i32(4), n.y); kWrite(dst, b + i32(5), n.z);
+    kWrite(dst, b + i32(6), u); kWrite(dst, b + i32(7), v);
+    kWrite(dst, b + i32(8), t.x); kWrite(dst, b + i32(9), t.y); kWrite(dst, b + i32(10), t.z);
+    kWrite(dst, b + i32(11), sign)
+}
+
+// Follow one edge on the same split boundary. Stop at a branch or seam.
+def nextLip(ring: WgHandleI, cap: Int, v: ExprI, prior: ExprI): ExprI = {
+    let off = i32(2 * cap + 1) + v * i32(2);
+    let first = ring @ off;
+    let other = selectI(first ==~ prior, ring @ (off + i32(1)), first);
+    let regular = (ring @ (i32(cap + 1) + v)) ==~ i32(2);
+    selectI(regular, other, v)
+}
+
+// Smooth the displacement field before evaluating derivatives. The two
+// dispatches share no mutable input with the solver. Store the intermediate
+// positions in the unused edge region of the draw buffer.
+def buildSmooth(cap: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf): Kernel Void =
+    compileKernelUnit("knit_smooth", cap, () -> {
+        let rest = useMeshVerts(restBuf, 0);
+        let live = useMeshVerts(liveBuf, 0);
+        let ring = useWgBufI(ringBuf);
+        let draw = useMeshVerts(drawBuf, 0);
+        let i = threadId();
+        let start = ring @ i;
+        let end = ring @ (i + i32(1));
+        let p = kVertPos(live, i);
+        let r = kVertPos(rest, i);
+        let delta = p - r;
+        let rn = kVertNormal(rest, i);
+        let lift = dot3(delta, rn);
+        let closed = kVar(1.0);
+        let dx = kVar(0.0); let dy = kVar(0.0); let dz = kVar(0.0);
+        forRangeStep(start, end, i32(2), j -> {
+            let a = ring @ j;
+            let d = kVertPos(live, a) - kVertPos(rest, a) - delta;
+            let neighborKind = ring @ (i32(cap + 1) + a);
+            closed := selectF(neighborKind ==~ i32(1), val(closed), f32(0.0));
+            dx := val(dx) + d.x; dy := val(dy) + d.y; dz := val(dz) + d.z
+        });
+        // At contact, fair tangential displacement but leave the gap
+        // intact. This keeps shear in the one-ring from creasing the
+        // visible surface when a stretched lip comes back to rest.
+        let kind = ring @ (i32(cap + 1) + i);
+        let interior = selectF(kind ==~ i32(1), f32(1.0), f32(0.0));
+        let degree = kMaxF(f32(1.0), i2f(end - start) * f32(0.5));
+        let beta = selectF(degree <~ f32(3.5), f32(0.5625), f32(0.375));
+        let w = kSmoothstep(f32(0.0005), f32(0.003), lift);
+        let avg = kVec3(val(dx), val(dy), val(dz)) * (interior / degree);
+        let normal = rn * dot3(avg, rn);
+        // Keep the first course next to an open lip from folding over it.
+        let shear = f32(0.65) * (f32(1.0) - w) * val(closed);
+        let dp = (avg - normal) * shear + avg * (beta * w);
+        kSetVertPos(draw, i + i32(cap), p + dp);
+        // A tear lip is a curve. Corner-cut along that curve, never
+        // across the gap or the duplicated seam. Keep junctions fixed.
+        ifThen(kind ==~ i32(2), () -> {
+            let j = i32(2 * cap + 1) + i * i32(2);
+            let a = ring @ j;
+            let b = ring @ (j + i32(1));
+            let outer = (v: ExprI) -> kVertPos(live, nextLip(ring, cap, v, i));
+            // Two binomial passes in one gather. The weights sum to one.
+            let lip = p * f32(0.375) + (kVertPos(live, a) + kVertPos(live, b)) * f32(0.25)
+                + (outer(a) + outer(b)) * f32(0.0625);
+            kSetVertPos(draw, i + i32(cap), lip)
+        })
+    })
+
+def buildControls(cap: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, liftBuf: WgBuf): Kernel Void =
+    compileKernelUnit("knit_control_surface", cap, () -> {
+        let rest = useMeshVerts(restBuf, 0);
+        let ring = useWgBufI(ringBuf);
+        let draw = useWgBufF(drawBuf);
+        let optical = useWgBufF(liftBuf);
+        let i = threadId();
+        let start = ring @ i;
+        let end = ring @ (i + i32(1));
+        let position = (v: ExprI) -> {
+            let b = (v + i32(cap)) * i32(12);
+            kVec3(draw @ b, draw @ (b + i32(1)), draw @ (b + i32(2)))
+        };
+        let p = position(i);
+        let r = kVertPos(rest, i);
+        let rn = kVertNormal(rest, i);
+        let (u, v) = kVertUv(rest, i);
+        let lift = kMaxF(f32(0.0), dot3(p - r, rn));
+        let nx = kVar(0.0); let ny = kVar(0.0); let nz = kVar(0.0);
+        let tx = kVar(0.0); let ty = kVar(0.0); let tz = kVar(0.0);
+        let area = kVar(0.0); let area0 = kVar(0.0);
+        // Each incident face contributes its oriented area and UV derivative.
+        // A sum of unsigned areas measures stretch even across a tight fold.
+        forRangeStep(start, end, i32(2), j -> {
+            let a = ring @ j;
+            let b = ring @ (j + i32(1));
+            let e = position(a) - p;
+            let f = position(b) - p;
+            let e0 = kVertPos(rest, a) - r;
+            let f0 = kVertPos(rest, b) - r;
+            let face = cross3(e, f);
+            nx := val(nx) + face.x; ny := val(ny) + face.y; nz := val(nz) + face.z;
+            area := val(area) + norm3(face);
+            area0 := val(area0) + norm3(cross3(e0, f0));
+            let (ua, va) = kVertUv(rest, a);
+            let (ub, vb) = kVertUv(rest, b);
+            let det = (ua - u) * (vb - v) - (ub - u) * (va - v);
+            let t = (e * (vb - v) - f * (va - v)) * selectF(det <~ f32(0.0), f32(-1.0), f32(1.0));
+            tx := val(tx) + t.x; ty := val(ty) + t.y; tz := val(tz) + t.z
+        });
+        let lifted = kSmoothstep(f32(0.0008), f32(0.0055), lift);
+        let faceSum = kVec3(val(nx), val(ny), val(nz));
+        let nWeight = selectF(norm3(faceSum) >~ f32(1.0e-9), lifted, f32(0.0));
+        let n = normalize3(rn * (f32(1.0) - nWeight) + normalize3(faceSum * f32(10000.0)) * nWeight);
+        let du = kVec3(val(tx), val(ty), val(tz)) * f32(10000.0);
+        let fallback = kVertTangent(rest, i);
+        let t = normalize3(du + fallback * selectF(norm3(du) <~ f32(0.0001), f32(1.0), f32(0.0)));
+        writeVertex(draw, i, p, n, u, v, t, kVertTangentW(rest, i));
+        let ratio = val(area) / kMaxF(val(area0), f32(1.0e-9));
+        kWrite(optical, i * i32(2), lift);
+        kWrite(optical, i * i32(2) + i32(1), kClampF(ratio - f32(1.0), f32(0.0), f32(4.0)) * lifted)
+    })
+
+// One cubic Hermite midpoint per shared edge. Project both endpoint
+// derivatives into their tangent planes. UV seams stay straight. Tear
+// edges alternate the smoothed control samples with their edge samples.
+def buildMidpoints(cap: Int, maxEdges: Int, edgeBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, liftBuf: WgBuf, rimBuf: WgBuf): Kernel Int =
+    compileKernel("knit_edge_samples", maxEdges, () -> {
+        let edges = useWgBufI(edgeBuf);
+        let ring = useWgBufI(ringBuf);
+        let draw = useWgBufF(drawBuf);
+        let optical = useWgBufF(liftBuf);
+        let rim = useWgBufF(rimBuf);
+        let (pCount, count) = kParamI(0);
+        let id = threadId();
+        ifThen(id <~ count, () -> {
+            let a = edges @ (id * i32(3));
+            let b = edges @ (id * i32(3) + i32(1));
+            let kind = edges @ (id * i32(3) + i32(2));
+            let interior = selectF(kind ==~ i32(1), f32(1.0), f32(0.0));
+            let m = i32(cap) + id;
+            let read3 = (i: ExprI, off: Int) -> {
+                let j = i * i32(12) + i32(off);
+                kVec3(draw @ j, draw @ (j + i32(1)), draw @ (j + i32(2)))
+            };
+            let avg = (off: Int) -> ((draw @ (a * i32(12) + i32(off))) + (draw @ (b * i32(12) + i32(off)))) * f32(0.5);
+            let pa = read3(a, 0); let pb = read3(b, 0);
+            let na = read3(a, 3); let nb = read3(b, 3);
+            let lift = ((optical @ (a * i32(2))) + (optical @ (b * i32(2)))) * f32(0.5);
+            let w = interior * kSmoothstep(f32(0.001), f32(0.005), lift);
+            let chord = pb - pa;
+            let bend = (nb * dot3(chord, nb) - na * dot3(chord, na)) * (f32(0.125) * w);
+            writeVertex(draw, m, (pa + pb) * f32(0.5) + bend, normalize3(na + nb),
+                avg(6), avg(7), normalize3(read3(a, 8) + read3(b, 8)), avg(11));
+            ifThen(kind ==~ i32(2), () -> {
+                // Sample the cubic through this arc with endpoint tangents
+                // from its two adjacent lip segments.
+                let outer = (v: ExprI, exclude: ExprI) -> read3(nextLip(ring, cap, v, exclude), 0);
+                let mid = (pa + pb) * f32(0.5625) - (outer(a, b) + outer(b, a)) * f32(0.0625);
+                kWrite(draw, m * i32(12), mid.x);
+                kWrite(draw, m * i32(12) + i32(1), mid.y);
+                kWrite(draw, m * i32(12) + i32(2), mid.z)
+            });
+            kWrite(optical, m * i32(2), lift);
+            kWrite(optical, m * i32(2) + i32(1), ((optical @ (a * i32(2) + i32(1))) + (optical @ (b * i32(2) + i32(1)))) * f32(0.5));
+            kWrite(rim, m, ((rim @ a) + (rim @ b)) * f32(0.5))
+        });
+        (k, n: Int) -> setParamI(k, pCount, n)
+    })
+
+// At most three independent edges per face. The edge slots double as
+// temporary storage for the smoothed control positions.
+pub def knitSurfaceCapacity(cap: Int, tris: Int): Int =
+    cap + (if (tris * 3 > cap) tris * 3 else cap)
+
+pub def createKnitSurface(host: GpuHost, cap: Int, tris: Int, rest: BufferId, live: BufferId, lift: BufferId, rim: BufferId): KnitSurface = {
+    let maxEdges = tris * 3;
+    let n = knitSurfaceCapacity(cap, tris);
+    let ringSize = cap * 4 + 1 + tris * 6;
+    let rings = gpuCreateBuffer(host, ringSize * 4, bufStorage() | bufCopyDst());
+    let edges = gpuCreateBuffer(host, maxEdges * 12, bufStorage() | bufCopyDst());
+    let vertices = gpuCreateBuffer(host, n * 48, bufVertex() | bufStorage());
+    let indices = gpuCreateBuffer(host, tris * 48, bufIndex() | bufCopyDst());
+    let draw = gpuBufferAsWgBuf(vertices, n * 12);
+    let optical = gpuBufferAsWgBuf(lift, n * 2);
+    KnitSurface {
+        vertices: vertices, indices: indices, rings: rings, edges: edges,
+        indexCount: cell 0, edgeCount: cell 0,
+        smooth: buildSmooth(cap, gpuBufferAsWgBuf(rest, cap * 12), gpuBufferAsWgBuf(live, cap * 12),
+            gpuBufferAsWgBuf(rings, ringSize), draw),
+        controls: buildControls(cap, gpuBufferAsWgBuf(rest, cap * 12),
+            gpuBufferAsWgBuf(rings, ringSize), draw, optical),
+        midpoints: buildMidpoints(cap, maxEdges, gpuBufferAsWgBuf(edges, maxEdges * 3),
+            gpuBufferAsWgBuf(rings, ringSize), draw, optical, gpuBufferAsWgBuf(rim, n)),
+    }
+}
+
+pub def syncKnitSurface(host: GpuHost, surface: KnitSurface, fm: FractureMesh): Void = {
+    let cap = fm.capVerts;
+    let count = @(fm.activeTriCount) * 3;
+    let ids: MutArray Int = arrayNewZeroed(count);
+    // Packed table: offsets, vertex kind (0 fixed, 1 interior, 2 tear),
+    // lip neighbors, then opposite pairs for each incident triangle.
+    let cursor: MutArray Int = arrayNewZeroed(cap);
+    let ring: MutArray Int32 = arrayNewZeroed(cap * 4 + 1 + count * 2);
+    let i = cell 0;
+    while (@i < count) {
+        let v = i32ToInt(arrayGet(fm.mesh.indices, @i));
+        arraySet(ids, @i, v);
+        arraySet(cursor, v, arrayGet(cursor, v) + 2);
+        i <- @i + 1
+    };
+    let offset = cell (cap * 4 + 1);
+    i <- 0;
+    while (@i < cap) {
+        let size = arrayGet(cursor, @i);
+        arraySet(ring, @i, intToI32(@offset));
+        arraySet(ring, cap + 1 + @i, intToI32(1));
+        arraySet(cursor, @i, @offset);
+        offset <- @offset + size;
+        i <- @i + 1
+    };
+    arraySet(ring, cap, intToI32(@offset));
+    let corner = (v: Int, a: Int, b: Int) -> {
+        let j = arrayGet(cursor, v);
+        arraySet(ring, j, intToI32(a));
+        arraySet(ring, j + 1, intToI32(b));
+        arraySet(cursor, v, j + 2)
+    };
+    i <- 0;
+    while (@i < count) {
+        let a = arrayGet(ids, @i); let b = arrayGet(ids, @i + 1); let c = arrayGet(ids, @i + 2);
+        corner(a, b, c); corner(b, c, a); corner(c, a, b);
+        i <- @i + 3
+    };
+    let degree: MutArray Int = arrayNewZeroed(cap);
+    let link = (a: Int, b: Int) -> {
+        let n = arrayGet(degree, a);
+        if (n < 2) { arraySet(ring, 2 * cap + 1 + 2 * a + n, intToI32(b)) };
+        arraySet(degree, a, n + 1)
+    };
+    let plan = loopPlanBuild(cap, ids);
+    let edges: MutArray Int32 = arrayNewZeroed(plan.edgeCount * 3);
+    i <- 0;
+    while (@i < plan.edgeCount) {
+        let a = arrayGet(plan.edges, @i * 4);
+        let b = arrayGet(plan.edges, @i * 4 + 1);
+        let boundary = arrayGet(plan.edges, @i * 4 + 3) < 0;
+        let torn = boundary && (arrayGet(fm.isTornRim, a) > 0 || arrayGet(fm.isTornRim, b) > 0);
+        if (torn) { link(a, b); link(b, a) };
+        if (boundary) {
+            arraySet(ring, cap + 1 + a, intToI32(0));
+            arraySet(ring, cap + 1 + b, intToI32(0))
+        };
+        arraySet(edges, @i * 3, intToI32(a));
+        arraySet(edges, @i * 3 + 1, intToI32(b));
+        arraySet(edges, @i * 3 + 2, intToI32(if (torn) 2 else if (boundary) 0 else 1));
+        i <- @i + 1
+    };
+    i <- 0;
+    while (@i < @(fm.activeVertCount)) {
+        if (arrayGet(degree, @i) == 2) { arraySet(ring, cap + 1 + @i, intToI32(2)) };
+        i <- @i + 1
+    };
+    gpuWriteBufferI32(host, surface.rings, 0, ring, arrayLen(ring));
+    gpuWriteBufferI32(host, surface.edges, 0, edges, arrayLen(edges));
+    gpuWriteBufferI32(host, surface.indices, 0, plan.faces, arrayLen(plan.faces));
+    surface.indexCount <- arrayLen(plan.faces);
+    surface.edgeCount <- plan.edgeCount
+}
+
+pub def updateKnitSurface(host: GpuHost, surface: KnitSurface): Void = {
+    dispatchKernel(host, surface.smooth, ());
+    dispatchKernel(host, surface.controls, ());
+    dispatchKernel(host, surface.midpoints, @(surface.edgeCount))
+}

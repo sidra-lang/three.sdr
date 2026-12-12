@@ -46,11 +46,11 @@ use studio_model.{skirtColumns, skirtRows}
 use materials.{texWoolFlannel, texNylonKnit, texSkinMicroGrain}
 use cloth.{
     SkirtClothSpec, ClothPinch, ClothWind, SkirtStepParams, SkirtClothSim,
-    clothPinchNone, skirtClothCreate, skirtClothStep, skirtClothReset
+    clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtClothStep, skirtClothReset
 }
 use stocking.{
     StockingSim, StockingPullParams, tearW, tearH,
-    stockingIndexCount, stockingCapVerts, stockingLiveBuf, stockingIndexBuf,
+    stockingIndexCount, stockingDrawVerts, stockingDrawBuf, stockingIndexBuf,
     stockingLiftBuf, stockingRimBuf, stockingBufferGen,
     stockingSimCreate, stockingFlushRetiredBuffers, stockingSeedTears,
     stockingSetPinch, stockingClearPinch,
@@ -165,7 +165,7 @@ def nylonHyperelasticDelta(raw: Vec3, grabNormal: Vec3): Vec3 = {
     }
 }
 
-/// Hinged-arc outward target guidance locked to exact inextensible warp length (0% stretch).
+/// Keep the grip within the rest reach of its waistband pivot.
 def skirtHingedPinch(world: Vec3, target: Vec3): ClothPinch = {
     let cz = sceneCenterZ();
     let raw = target - world;
@@ -176,9 +176,9 @@ def skirtHingedPinch(world: Vec3, target: Vec3): ClothPinch = {
     let wDx = world.x;
     let wDz = world.z - cz;
     let rWorld = sqrt(wDx * wDx + wDz * wDz + 1.0e-8);
-    let hinge = vec3(wDx * 0.72, 0.742, cz + wDz * 0.72);
+    let hinge = skirtPinchPivot(world);
     let restLen = len3(world - hinge);
-    let gy = clampF(goal0.y, 0.495, 0.742);
+    let gy = clampF(goal0.y, 0.495, hinge.y);
     let liftY = if (gy > world.y) gy - world.y else 0.0;
     let latDx = goal0.x - world.x;
     let latDz = goal0.z - world.z;
@@ -190,11 +190,20 @@ def skirtHingedPinch(world: Vec3, target: Vec3): ClothPinch = {
     let rFinal = if (rGoal < rMinOut) rMinOut else rGoal;
     let ux = if (rGoal > 1.0e-4) gDx / rGoal else wDx / rWorld;
     let uz = if (rGoal > 1.0e-4) gDz / rGoal else wDz / rWorld;
-    let guided0 = vec3(ux * rFinal, gy, cz + uz * rFinal);
-    let fromHinge = guided0 - hinge;
-    let hDist = len3(fromHinge);
-    let maxArc = restLen * 1.001;
-    let guided = if (hDist > maxArc && hDist > 1.0e-6) hinge + (maxArc / hDist) * fromHinge else guided0;
+    // Project upward pulls onto the available arc. Leave a little slack
+    // for the panels to drape between the grip and waistband.
+    let planar = vec3(ux * rFinal - hinge.x, 0.0, cz + uz * rFinal - hinge.z);
+    let reach = len3(planar);
+    let dy = gy - hinge.y;
+    let available = sqrt(clampF(restLen * restLen - dy * dy, 0.0, 1.0));
+    let arc = if (reach > available) available else reach + (available - reach) * 0.80;
+    let guided = if (liftY > 0.0) {
+        hinge + vec3(0.0, dy, 0.0) + (if (reach > 1.0e-6) arc / reach else 0.0) * planar
+    } else {
+        let offset = planar + vec3(0.0, dy, 0.0);
+        let length = len3(offset);
+        hinge + (if (length > restLen) restLen / length else 1.0) * offset
+    };
     ClothPinch { active: true, grab: world, target: guided, radius: 0.048 }
 }
 
@@ -453,7 +462,6 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let stockingMesh = gpuUploadMesh(host, model.nylon, true);
     let studioMesh = gpuUploadMesh(host, studio.atlas.mesh, true);
     let restBuf = gpuCreateBufferF32(host, model.nylon.verts, bufStorage() | bufCopyDst());
-    let nbrsBuf = gpuCreateBufferI32(host, model.nylonNeighbors, bufStorage() | bufCopyDst());
     let studioRestBuf = gpuCreateBufferF32(host, studio.atlas.mesh.verts, bufStorage());
     let contacts = gpuCreateBufferI32(host, model.skinContacts, bufStorage());
     let poseCount = modelPoseCount();
@@ -508,7 +516,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         host, stockingMesh.vertexCount, poseCount,
         model.skin, model.skinPoses,
         model.nylonBase, model.nylonBaseSeamSources, model.nylonPoses,
-        skinMesh.vertexBuf, restBuf, stockingMesh, nbrsBuf,
+        skinMesh.vertexBuf, restBuf, stockingMesh,
         poseSkinBuf, poseStockBuf,
         skirtCloth.hemProfileBuf, skirtCloth.skirtBoundBuf
     );
@@ -545,9 +553,9 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let stockingBackBg   = gpuBindSpecs(host, stockingBackPipe, 0, stockSpecs);
     let stockingBg       = gpuBindSpecs(host, stockingPipe, 0, stockSpecs);
     let activeStockMesh = GpuMesh {
-        vertexBuf: stockingLiveBuf(stockingSim),
+        vertexBuf: stockingDrawBuf(stockingSim),
         indexBuf: stockingIndexBuf(stockingSim),
-        vertexCount: stockingCapVerts(stockingSim),
+        vertexCount: stockingDrawVerts(stockingSim),
         indexCount: stockingIndexCount(stockingSim),
     };
 
@@ -815,6 +823,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             },
         };
 
+        st.stockingSim.runClock <- tNow;
         gpuFrame(host, () -> {
 
             if (@(st.pinchNeedClear)) {
@@ -874,9 +883,9 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 let rimB = stockingRimBuf(st.stockingSim);
                 let liftB = stockingLiftBuf(st.stockingSim);
                 st.stockingMesh <- GpuMesh {
-                    vertexBuf: stockingLiveBuf(st.stockingSim),
+                    vertexBuf: stockingDrawBuf(st.stockingSim),
                     indexBuf: stockingIndexBuf(st.stockingSim),
-                    vertexCount: stockingCapVerts(st.stockingSim),
+                    vertexCount: stockingDrawVerts(st.stockingSim),
                     indexCount: stockingIndexCount(st.stockingSim),
                 };
                 st.skinBg <- gpuBindSpecs(host, st.skinPipe, 0, [
@@ -913,7 +922,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 if (!clay) {
                     let stockRange = SubMeshRange {
                         vertOffset: 0,
-                        vertCount: stockingCapVerts(st.stockingSim),
+                        vertCount: stockingDrawVerts(st.stockingSim),
                         indexOffset: 0,
                         indexCount: stockingIndexCount(st.stockingSim),
                     };
