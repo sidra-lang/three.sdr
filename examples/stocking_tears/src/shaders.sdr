@@ -5,6 +5,7 @@
 //     waist cross-section cap, and pull gizmo) are written in typed `three.shader_ir` and
 //     lower identically to WGSL (WebGPU), MSL (Apple Metal), and SPIR-V.
 
+use photometry.keyRadiance
 use lighting.{boxDiffuse, boxSpec, keyVisibility, keyRay, diffuseSky, reflection, incoming, curvature, dx3, dy3, projectLight}
 use three.shader_ir.{
     ShaderProgram, compileShader,
@@ -210,12 +211,13 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 let mottleBroad = sFbm2(sVec2(x2(uv) * 7.5 + legId * 2.3, y2(uv) * 14.0)) - 0.5;
                 let perf = (z4(skinBroad) - 0.5) * 0.042 + mottleBroad * 0.032;
                 let melaninWarm = (z4(skinMicro) - 0.5) * 0.022;
-                let alb0 = s3(0.952, 0.738, 0.654)
+                // Linear pigment reflectance, shared by key and sky.
+                let alb0 = s3(0.724, 0.435, 0.354)
                     + sVec3(perf + melaninWarm * 0.6, -perf * 0.55 - melaninWarm * 0.25, -perf * 0.42 - melaninWarm * 0.45);
                 let bonyPallor = sClampF(shinCrest * 0.24 + kneeCap * 0.14 + ankleBone * 0.22, 0.0, 0.35);
-                let albBone = sMix3(alb0, s3(0.985, 0.825, 0.745), bonyPallor);
+                let albBone = sMix3(alb0, s3(0.762, 0.498, 0.410), bonyPallor);
                 let blushW = sClampF(kneeEdgeBlush * 0.14 + kneeCap * 0.10 + thighWarm * 0.06 + ankleWarm * 0.10 + heelWarm * 0.12 + toeBlush * 0.18, 0.0, 0.24);
-                let albBlush = sMix3(albBone, s3(0.955, 0.625, 0.565), blushW);
+                let albBlush = sMix3(albBone, s3(0.740, 0.286, 0.255), blushW);
 
                 let veinZone = sClampF(
                     sExp(-sq((y2(uv) - 0.64) / 0.14)) * sSmoothstepF(0.20, 0.80, medial) * 0.75
@@ -227,7 +229,7 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 sIf(sGtF(veinZone, 0.0), () -> {
                     let veinWarp = sFbm2(sVec2(x2(uv) * 16.0 + legId * 3.1, y2(uv) * 28.0));
                     let veinLine = sExp(-sq((sAbs(sSin(x2(uv) * 24.0 + veinWarp * 3.8 + y2(uv) * 5.0))) / 0.14));
-                    sSet3(albedoV, sMix3(albBlush, s3(0.62, 0.73, 0.76), veinZone * veinLine * 0.036))
+                    sSet3(albedoV, sMix3(albBlush, s3(0.32, 0.38, 0.42), veinZone * veinLine * 0.036))
                 });
                 let albedo = sGet3(albedoV);
 
@@ -249,11 +251,11 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 // Add only the curvature-dependent residual to the finite light.
                 let rect = boxDiffuse(u,worldPos,n0);
                 let delta = scatter - s3All(1.0)*sMax(ndl0,sF(0.0));
-                let soft = sClamp3(s3All(1.0)*rect+delta*0.72,s3All(0.0),s3All(3.0));
+                let soft = sClamp3(s3All(1.0)*rect+delta*(0.06*keyRadiance()),s3All(0.0),s3All(3.0));
                 let pore = w4(skinMicro);
-                let wide = 0.46+0.16*pore;
-                let fine = 0.34+0.065*pore;
-                let oil = 0.32-0.16*pore;
+                let wide = 0.46+0.10*pore;
+                let fine = 0.34+0.024*pore;
+                let oil = 0.65-0.21*pore;
                 let (broadSky,br) = reflection(env,dfg,clampSampler,n,vDir,wide);
                 let (fineSky,fr) = reflection(env,dfg,clampSampler,n,vDir,fine);
                 let interfaceLoss = sMix(br,fr,oil);
@@ -264,8 +266,7 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 let sky = diffuseSky(n0)*ao;
                 let fuzz = sPowF(1.0-ndv,3.4)*0.022;
                 let light = s3(1.0,0.956,0.91)*direct;
-                let skin = albedo*s3(0.65,0.55,0.49);
-                let col = skin*((soft*light+sky)*((1.0-interfaceLoss)*0.972))
+                let col = albedo*((soft*light+sky)*((1.0-interfaceLoss)*0.972))
                     + sMix3(broadSky,fineSky,oil)*ao + light*spec + (sky+light*rect)*fuzz;
                 // Contact occlusion and perfusion follow the compressed skin.
                 let calf = sGtF(x4(f), 0.5);
@@ -286,6 +287,13 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
 // ============================================================================
 // Pass 2: 50D Velvety Elastic Micro-Knit Stocking Shader
 // ============================================================================
+
+// Mass-scaled sheet transmission in linear space, shared by the view and
+// the emitter. Reduced grazing leakage for the absorbing black yarn.
+def knitTransmission(cosine: SF, white: SF, mass: SF): SF = {
+    let path = 1.0/sSqrt(cosine*cosine + 0.032 + 0.053*white);
+    sPow(0.465 - 0.005*white,path*mass)
+}
 
 pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
     compileShader("stocking_sheer", () -> {
@@ -436,12 +444,11 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let ndv    = sClampF(sDot3(n, vDir), 0.0, 1.0);
                 let ndvGeo = sClampF(sDot3(n0, vDir), 0.0, 1.0);
                 let toePad = sSmoothstepF(0.895, 0.992, y2(uv));
-                let baseDenier = sSelectF(isWhite, 0.54, 0.50);
-                let path = 1.0 / sSqrt(ndvGeo * ndvGeo + 0.085);
+                let white = w4(lightKey);
                 let coverage = 1.0 + yarn * (0.32 + 1.16 * stretchVis)
                     + slub * 0.14 + fiberDrift * 0.042;
-                let opticalDepth = path * retained * coverage * (1.0 + toePad * 0.27);
-                let density = 1.0 - sPow(1.0 - baseDenier, opticalDepth);
+                let opticalDepth = retained * coverage * (1.0 + toePad * 0.27);
+                let density = 1.0 - knitTransmission(ndvGeo,white,opticalDepth);
                 let backLiftFade = sSmoothstepF(0.0004, 0.0022, lift);
                 let faceWeight = sSelect(isFront, sF(1.0), 0.72 * backLiftFade);
                 let alpha = sClampF((density * runAlphaScale + microLip * 0.09
@@ -460,17 +467,17 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let yarnBroad = sExp(-sq(hT / 0.60) - sq(hB / 0.94)) * lit;
                 let velvetEdge = sPowF(1.0 - ndv, 2.6) * sSmoothstepF(-0.12, 0.55, sDot3(n, lDir));
                 let yarnTexture = sClampF(1.0+0.55*yarn+0.34*slub+0.14*fiberDrift,0.46,1.60);
-                let albedo = sSelect3(isWhite,s3(0.82,0.79,0.77),s3(0.025,0.019,0.023));
+                let albedo = sSelect3(isWhite,s3(0.82,0.79,0.77),s3(0.010,0.014,0.021));
                 let interior = sSelectF(isFront,1.0,0.72);
                 let ao = 0.94+0.06*sampleSkirtHemLight(hemBuf,localPos);
                 let sky = diffuseSky(n)*ao;
                 let visibility = keyVisibility(u,sm,worldPos,n0);
                 let key = s3(1.0,0.956,0.91)*(visibility*boxDiffuse(u,worldPos,n));
                 let thread = sClampF(ladderMask*ladderRungs*0.42,0.0,1.0);
-                let fibres = (0.082*yarnSatin+0.034*yarnBroad+0.053*velvetEdge)*yarnTexture
+                let fibres = (0.065*yarnSatin+0.023*yarnBroad+0.015*velvetEdge)*yarnTexture
                     + 0.035*wrinkleHighlight + 0.065*microLip + 0.04*thread + 0.019*yarnBroad*toePad;
                 let diffuse = albedo*((0.96+0.16*yarn+0.09*slub)*interior*(1.0-0.08*runBorder));
-                let reflected = diffuse*(sky+key) + key*fibres + sky*(0.038*edgeSoft);
+                let reflected = diffuse*(sky+key) + key*fibres + sky*(0.012*edgeSoft);
                 // Small forward lobe for a lifted, backlit knit. Both terms
                 // are per covered area. Premultiply exactly once for source-over.
                 let forward = sPowF(sMax(sDot3(-lDir,vDir),sF(0.0)),3.0)*liftedTent;
@@ -492,17 +499,17 @@ def bandMask(t: SF, a: Float, b: Float, fw: SF): SF = {
 
 def tartanYarn(coord: SF, fw: SF): S3 = {
     let t = sFract(coord);
-    let c0 = sMix3(s3(0.032, 0.038, 0.052), s3(0.064, 0.086, 0.126), bandMask(t, 0.08, 0.44, fw));
+    let c0 = sMix3(s3(0.008, 0.011, 0.015), s3(0.013, 0.022, 0.041), bandMask(t, 0.08, 0.44, fw));
     let darkTrack = sClampF(bandMask(t, 0.17, 0.22, fw) + bandMask(t, 0.30, 0.35, fw), 0.0, 1.0);
-    let c1 = sMix3(c0, s3(0.020, 0.025, 0.036), darkTrack);
+    let c1 = sMix3(c0, s3(0.004, 0.006, 0.012), darkTrack);
     let blueTwin = sClampF(
         bandMask(t, 0.10, 0.124, fw) + bandMask(t, 0.246, 0.270, fw) + bandMask(t, 0.392, 0.416, fw),
         0.0, 1.0
     );
-    let c2 = sMix3(c1, s3(0.118, 0.168, 0.252), blueTwin);
+    let c2 = sMix3(c1, s3(0.032, 0.070, 0.133), blueTwin);
     let overCheck = sClampF(bandMask(t, 0.678, 0.698, fw) + bandMask(t, 0.742, 0.762, fw), 0.0, 1.0);
-    let c3 = sMix3(c2, s3(0.116, 0.160, 0.236), overCheck);
-    sMix3(c3, s3(0.195, 0.238, 0.305), bandMask(t, 0.715, 0.725, fw))
+    let c3 = sMix3(c2, s3(0.038, 0.069, 0.125), overCheck);
+    sMix3(c3, s3(0.132, 0.170, 0.226), bandMask(t, 0.715, 0.725, fw))
 }
 
 pub def skirtShader(uSample: FrameUniforms): ShaderProgram =
@@ -590,10 +597,10 @@ pub def skirtShader(uSample: FrameUniforms): ShaderProgram =
                 let direct = boxDiffuse(u,worldPos,nWool)*vis;
                 let nh = sClampF(sDot3(nWool,sNorm3(lDir+vDir)),0.0,1.0);
                 // Charlie distribution for short pressed wool fibres.
-                let sheen = 0.573*sPowF(1.0-nh*nh,0.8)*(0.009+0.006*pressedCrest);
-                let ambient = diffuseSky(nWool)*(0.64+0.36*grooveAO);
+                let sheen = 0.573*sPowF(1.0-nh*nh,0.8)*(0.006+0.004*pressedCrest);
+                let ambient = diffuseSky(nWool)*(0.50+0.50*grooveAO);
                 let clothLight = ambient + s3(1.0,0.96,0.92)*direct;
-                let colV = sVar3((woolCol*0.47+s3(0.48,0.51,0.58)*sheen)*clothLight);
+                let colV = sVar3((woolCol+s3(0.48,0.51,0.58)*sheen)*clothLight);
                 sIf(sAnd(sNot(isLining), sNot(isWaistband)), () -> {
                     let hemTurn     = sExp(-sq((d - 0.034) / 0.0040));
                     let hemShadow   = sExp(-sq((d - 0.042) / 0.0055));
@@ -643,7 +650,7 @@ pub def floorShader(uSample: FrameUniforms): ShaderProgram =
                 let grain = 0.93 + 0.09 * sFbm2(xz3(wp) * 22.0);
                 let up = s3(0.0,1.0,0.0);
                 let direct = boxDiffuse(u,wp,up)*keyVisibility(u,sm,wp,up);
-                let floorLit = s3(0.245,0.255,0.279) * (grain*(0.22*footShadow+direct));
+                let floorLit = s3(0.126,0.148,0.178) * (grain*(0.165*footShadow+direct));
                 sVec4From3F(sMix3(s3v(bgStudioColor()), floorLit, spotPool * 0.90), 1.0)
             }
         )
@@ -752,9 +759,8 @@ pub def veilShader(frame: FrameUniforms): ShaderProgram =
             let q = projectLight(u,p);
             let gap = sReadVary2(opt);
             let nl = sDot3(sNorm3(sReadVary3(normal)),sNorm3(keyRay(u,p)));
-            let path = 1.0/sSqrt(nl*nl+0.085);
             let j = sClampF(1.0+y2(gap),0.24,4.5);
-            let density = 1.0-sPow(0.50-0.04*w4(sField4(u,"lightKey")),path/sSqrt(j));
+            let density = 1.0-knitTransmission(nl,w4(sField4(u,"lightKey")),1.0/sSqrt(j));
             sVec4From3F(sVec3(density,z4(q)/w4(q),x2(gap)),1.0)
         })
     })
