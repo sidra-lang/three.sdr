@@ -42,7 +42,7 @@ use stocking_kernels.{
     StockingPoseArgs, StockingPullParams, StressPeakArgs, RunStampArgs,
     buildKnitElastaneKernel, buildKnitStressPeaksKernel, buildRunStampKernel,
     buildCopySplitKernel, buildInterpMidKernel, buildZeroVelKernel, buildResetLiveKernel,
-    buildPoseMorphKernel, buildStockingPredictKernel, buildStockingCollideKernel
+    buildLipKernel, buildPoseMorphKernel, buildStockingPredictKernel, buildStockingCollideKernel
 }
 
 /// Fixed-size GPU resources that never reallocate across fracture growth.
@@ -87,6 +87,7 @@ data StockingGpu {
     zeroVelKernel: Kernel Void,
     poseKernel: Kernel StockingPoseArgs,
     predictKernel: Kernel StockingPullParams,
+    lipKernel: Kernel Float,
     femTriKernel: Kernel MeshTriStepArgs,
     stressPeaksKernel: Kernel StressPeakArgs,
     collideKernel: Kernel CollidePoseArgs,
@@ -183,6 +184,7 @@ def buildStockingGpu(
     let spec = knitElastaneConfig();
     let femMaxBucket = capTris / 2 + 4096;
 
+    let surface = createKnitSurface(host, capVerts, capTris, restBuf, liveBuf, liftBuf, rimBuf);
     StockingGpu {
         capVerts: capVerts,
         capTris: capTris,
@@ -190,7 +192,9 @@ def buildStockingGpu(
         restBuf: restBuf,
         liveBuf: liveBuf,
         indexBuf: indexBuf,
-        surface: createKnitSurface(host, capVerts, capTris, restBuf, liveBuf, liftBuf, rimBuf),
+        surface: surface,
+        lipKernel: buildLipKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass,
+            gpuBufferAsWgBuf(surface.lips, capVerts * 3)),
         velBuf: velBuf,
         prevPosBuf: prevPosBuf,
         invMassBuf: invMassBuf,
@@ -304,6 +308,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         vecPush(ret, gpu0.surface.indices);
         vecPush(ret, gpu0.surface.rings);
         vecPush(ret, gpu0.surface.edges);
+        vecPush(ret, gpu0.surface.lips);
         vecPush(ret, gpu0.velBuf);
         vecPush(ret, gpu0.prevPosBuf);
         vecPush(ret, gpu0.invMassBuf);
@@ -348,6 +353,12 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         rebindKernelBuf(gpu0.predictKernel, gpu0.velBuf, newVelBuf);
         rebindKernelBuf(gpu0.predictKernel, gpu0.invMassBuf, newInvMassBuf);
         rebindKernelBuf(gpu0.predictKernel, gpu0.pinchAreaBuf, newPABuf);
+
+        rebindKernelBuf(gpu0.lipKernel, gpu0.liveBuf, newLiveBuf);
+        rebindKernelBuf(gpu0.lipKernel, gpu0.restBuf, newRestBuf);
+        rebindKernelBuf(gpu0.lipKernel, gpu0.prevPosBuf, newPrevBuf);
+        rebindKernelBuf(gpu0.lipKernel, gpu0.invMassBuf, newInvMassBuf);
+        rebindKernelBuf(gpu0.lipKernel, gpu0.surface.lips, newSurface.lips);
 
         rebindKernelBuf(gpu0.femTriKernel, gpu0.triVertsBuf, newTriVertsBuf);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.liveBuf, newLiveBuf);
@@ -405,6 +416,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             zeroVelKernel: gpu0.zeroVelKernel,
             poseKernel: gpu0.poseKernel,
             predictKernel: gpu0.predictKernel,
+            lipKernel: gpu0.lipKernel,
             femTriKernel: gpu0.femTriKernel,
             stressPeaksKernel: gpu0.stressPeaksKernel,
             collideKernel: gpu0.collideKernel,
@@ -924,6 +936,7 @@ def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void
     let sub = cell 0;
     while (@sub < nSub) {
         dispatchKernelCount(host, gpu.predictKernel, subParams, activeV);
+        dispatchKernelCount(host, gpu.lipKernel, hSafe * hSafe, @(gpu.surface.lipCount));
         let c = cell 0;
         while (@c < nColors) {
             let cnt = arrayGet(tc.bucketCnt, @c);

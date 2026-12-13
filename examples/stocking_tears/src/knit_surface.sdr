@@ -20,7 +20,7 @@ use three.compute.{
 
 // Fixed cache-line-aligned per-vertex ring layout (32 Int32 = 128 bytes):
 //   [0] = cornerCount (0..14), [1] = kind (0=boundary, 1=interior, 2=tornLip),
-//   [2] = lipNbr0, [3] = lipNbr1, [4..31] = up to 14 CCW incident corner pairs `(a, b)`.
+//   [2] = outgoing lip, [3] = incoming lip, [4..31] = up to 14 CCW incident corner pairs `(a, b)`.
 def kRingMaxCorners(): Int = 14
 def kRingStride(): Int = 32
 
@@ -42,6 +42,12 @@ pub data KnitSurface {
     controls: Kernel Int,
     midpoints: Kernel MidpointArgs,
     // Persistent CPU incremental topology tables
+    // Each split lip has one writer. Rows hold oriented coarse neighbors
+    // [vertex, outgoing slot, incoming slot] for conservative edge tension.
+    lips: BufferId,
+    lipCount: Cell Int,
+    lipSlot: MutArray Int,
+    lipCpu: MutArray Int32,
     ringCpu: MutArray Int32,
     edgesCpu: MutArray Int32,
     facesCpu: MutArray Int32,
@@ -559,6 +565,8 @@ pub def createKnitSurface(host: GpuHost, cap: Int, tris: Int, rest: BufferId, li
             gpuBufferAsWgBuf(rings, ringSize), draw, optical),
         midpoints: buildMidpoints(cap, maxEdges, gpuBufferAsWgBuf(edges, maxEdges * 3),
             gpuBufferAsWgBuf(rings, ringSize), draw, optical, gpuBufferAsWgBuf(rim, n)),
+        lips: gpuCreateBuffer(host, cap * 12, bufStorage() | bufCopyDst()),
+        lipCount: cell 0, lipSlot: arrayNew(cap, -1), lipCpu: arrayNewZeroed(cap * 3),
         ringCpu: arrayNewZeroed(ringSize),
         edgesCpu: arrayNewZeroed(maxEdges * 3),
         facesCpu: arrayNewZeroed(tris * 12),
@@ -627,6 +635,8 @@ pub def growKnitSurface(
         smooth: old.smooth,
         controls: old.controls,
         midpoints: old.midpoints,
+        lips: gpuCreateBuffer(host, newCap * 12, bufStorage() | bufCopyDst()),
+        lipCount: cell 0, lipSlot: arrayNew(newCap, -1), lipCpu: arrayNewZeroed(newCap * 3),
         ringCpu: arrayNewZeroed(ringSize),
         edgesCpu: arrayNewZeroed(maxEdges * 3),
         facesCpu: arrayNewZeroed(newTris * 12),
@@ -745,19 +755,17 @@ def ksRebuildVertRing(s: KnitSurface, fm: FractureMesh, v: Int): Void = {
     let nC = cell 0;
     let hasBoundary = cell false;
     let tornDeg = cell 0;
-    let lip0 = cell 0;
-    let lip1 = cell 0;
+    let lip0 = cell (-1);
+    let lip1 = cell (-1);
 
-    let checkEdge = (eid: Int, other: Int) -> {
+    let checkEdge = (eid: Int, other: Int, outgoing: Bool) -> {
         if (eid >= 0) {
             let cnt = arrayGet(s.edgeCnt, eid);
             if (cnt == 1) {
                 hasBoundary <- true;
                 if (arrayGet(s.edgeKind, eid) == 2) {
-                    let td = @tornDeg;
-                    if (td == 0) { lip0 <- other }
-                    else if (td == 1) { lip1 <- other };
-                    tornDeg <- td + 1
+                    if (outgoing) lip0 <- other else lip1 <- other;
+                    tornDeg <- @tornDeg + 1
                 }
             }
         }
@@ -779,15 +787,74 @@ def ksRebuildVertRing(s: KnitSurface, fm: FractureMesh, v: Int): Void = {
             arraySet(s.ringCpu, base + 4 + @nC * 2 + 1, intToI32(o2));
             nC <- @nC + 1
         };
-        checkEdge(e1, o1);
-        checkEdge(e2, o2);
+        checkEdge(e1, o1, true);
+        checkEdge(e2, o2, false);
         c <- arrayGet(fm.cNext, @c)
     };
-    let kind = if (@tornDeg == 2) 2 else if (@hasBoundary) 0 else 1;
+    let kind = if (@tornDeg == 2 && @lip0 >= 0 && @lip1 >= 0) 2 else if (@hasBoundary) 0 else 1;
     arraySet(s.ringCpu, base + 0, intToI32(@nC));
     arraySet(s.ringCpu, base + 1, intToI32(kind));
-    arraySet(s.ringCpu, base + 2, intToI32(@lip0));
-    arraySet(s.ringCpu, base + 3, intToI32(@lip1))
+    arraySet(s.ringCpu, base + 2, intToI32(if (kind == 2) @lip0 else 0));
+    arraySet(s.ringCpu, base + 3, intToI32(if (kind == 2) @lip1 else 0));
+    // Stable slots until repair or capacity growth. Invalidate reused
+    // storage so even a first row for vertex zero gets uploaded.
+    if (arrayGet(s.lipSlot, v) < 0 && ksFreeLip(s, fm, v)) {
+        let slot = @(s.lipCount);
+        arraySet(s.lipSlot, v, slot);
+        arraySet(s.lipCpu, slot * 3, intToI32(v));
+        arraySet(s.lipCpu, slot * 3 + 1, -1i32);
+        s.lipCount <- slot + 1
+    }
+}
+
+/// Measure turns over several stitches, above the zigzag of the refined
+/// triangle grid. Stop at intact crack tips, seam aliases and branches.
+def lipSpan(): Int = 10
+def lipTipMargin(): Int = 2
+
+def ksFreeLip(s: KnitSurface, fm: FractureMesh, v: Int): Bool =
+    arrayGet(fm.isTornRim, v) > 0 && arrayGet(fm.seamSources, v) == v
+        && arrayGet(s.ringCpu, v * kRingStride() + 1) == 2i32
+
+def ksLipNeighbor(s: KnitSurface, v: Int, side: Int): Int =
+    i32ToInt(arrayGet(s.ringCpu, v * kRingStride() + 2 + side))
+
+// Require reciprocal, consistently oriented edges. No chord may cross
+// an unsplit tip or transfer tension between the two sides of a slit.
+def ksLipWalk(s: KnitSurface, fm: FractureMesh, v: Int, side: Int, steps: Int): Int = {
+    let u = cell v;
+    let n = cell 0;
+    while (@u >= 0 && @n < steps) {
+        let w = ksLipNeighbor(s, @u, side);
+        u <- if (w != v && ksFreeLip(s, fm, w) && ksLipNeighbor(s, w, 1 - side) == @u) w else -1;
+        n <- @n + 1
+    };
+    @u
+}
+
+// Missing endpoints point to self, so a broken path has zero weight.
+// Reserve the final two refined edges before each tip for the membrane.
+def ksLipRow(s: KnitSurface, fm: FractureMesh, v: Int): Int = {
+    let slot = arrayGet(s.lipSlot, v);
+    if (slot < 0) -1
+    else {
+        let endpoint = (side: Int) -> {
+            let u = if (ksFreeLip(s, fm, v)) ksLipWalk(s, fm, v, side, lipSpan()) else -1;
+            if (u >= 0 && ksLipWalk(s, fm, v, 1 - side, lipTipMargin()) >= 0
+                    && ksLipWalk(s, fm, u, side, lipTipMargin()) >= 0)
+                intToI32(arrayGet(s.lipSlot, u))
+            else intToI32(slot)
+        };
+        let base = slot * 3;
+        let a = endpoint(0);
+        let b = endpoint(1);
+        if (arrayGet(s.lipCpu, base + 1) == a && arrayGet(s.lipCpu, base + 2) == b) -1
+        else {
+            arraySet(s.lipCpu, base + 1, a);
+            arraySet(s.lipCpu, base + 2, b);
+            slot
+        }
+    }
 }
 
 /// Full O(V + T) rebuild & upload of `KnitSurface` (used on startup, reset, and rare 2x growth).
@@ -798,7 +865,12 @@ pub def syncKnitSurface(host: GpuHost, s: KnitSurface, fm: FractureMesh): Void =
 
     // Clear persistent edge pool
     let i = cell 0;
-    while (@i < cap) { arraySet(s.outHead, @i, -1); i <- @i + 1 };
+    s.lipCount <- 0;
+    while (@i < cap) {
+        arraySet(s.outHead, @i, -1);
+        arraySet(s.lipSlot, @i, -1);
+        i <- @i + 1
+    };
     let oldE = @(s.edgeCount);
     i <- 0;
     while (@i < oldE) {
@@ -853,7 +925,14 @@ pub def syncKnitSurface(host: GpuHost, s: KnitSurface, fm: FractureMesh): Void =
         i <- @i + 1
     };
 
+    i <- 0;
+    while (@i < @(s.lipCount)) {
+        let _ = ksLipRow(s, fm, i32ToInt(arrayGet(s.lipCpu, @i * 3)));
+        i <- @i + 1
+    };
+
     // 4. Upload exact active slices (avoid marshaling full cap arrays in WasmGC)
+    uploadI32Range(host, s.lips, s.lipCpu, 0, @(s.lipCount) * 3);
     uploadI32Range(host, s.rings, s.ringCpu, 0, activeV * kRingStride());
     uploadI32Range(host, s.edges, s.edgesCpu, 0, nEdges * 3);
     uploadI32Range(host, s.indices, s.facesCpu, 0, activeT * 12);
@@ -965,10 +1044,32 @@ pub def syncKnitSurfaceIncremental(
         ksRebuildVertRing(s, fm, v)
     };
 
-    // 6. Single-dispatch GPU scatter uploads (~15 KB total, 6 writeBuffer calls instead of 100+!)
+    // 6. Scatter the changed render records before extending the worklist.
     scatterDirtyI32(host, sc, s.rings, s.ringCpu, dVerts, kRingStride());
     scatterDirtyI32(host, sc, s.edges, s.edgesCpu, dEdges, 3);
     scatterDirtyI32(host, sc, s.indices, s.facesCpu, dTris, 12);
+    // A changed edge can affect a chord and its tip margin. Both
+    // ends of a severed edge are dirty, so walk only the new adjacency.
+    let first = cell 0;
+    let depth = cell 0;
+    while (@depth < lipSpan() + lipTipMargin() && @first < vecLen(dVerts)) {
+        let end = vecLen(dVerts);
+        while (@first < end) {
+            let v = vecGetOr(dVerts, @first, 0);
+            if (arrayGet(s.ringCpu, v * kRingStride() + 1) == 2i32) {
+                markV(ksLipNeighbor(s, v, 0));
+                markV(ksLipNeighbor(s, v, 1))
+            };
+            first <- @first + 1
+        };
+        depth <- @depth + 1
+    };
+    let rows: Vec Int = vecNew();
+    for v in dVerts {
+        let slot = ksLipRow(s, fm, v);
+        if (slot >= 0) vecPush(rows, slot)
+    };
+    scatterDirtyI32(host, sc, s.lips, s.lipCpu, rows, 3);
     s.indexCount <- activeT * 12
 }
 

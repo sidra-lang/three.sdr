@@ -24,6 +24,7 @@ use fracture.{
     fractureGeodesicWeights
 }
 use knit_surface.{createKnitSurface, createGpuScatter, resetGpuScatter, syncKnitSurface, syncKnitSurfaceIncremental}
+use stocking_kernels.buildLipKernel
 use tri_coloring.{triColorTotalSlots, triColorCreate, triColorBuildFull, triColorApplyDirty}
 
 def gFailed: Cell Int = cell 0
@@ -62,6 +63,14 @@ def main(): Void = {
 
     let kEdgeOpen = xpbdEdgePairsKernel(openTopo, wgVerts, restVerts, invMass, 0.0, 6.5e-6);
     let gridPrevBuf = gpuCreateBufferF32(host, arrayNewZeroed(gpuMesh.vertexCount * 3), bufStorage());
+    let lipBuf = gpuCreateBufferI32(host, arrayNewZeroed(gpuMesh.vertexCount * 3), bufStorage());
+    let kLip = buildLipKernel(gpuMesh.vertexCount, restVerts, wgVerts,
+        gpuBufferAsWgBuf(gridPrevBuf, gpuMesh.vertexCount * 3), warpBuf,
+        gpuBufferAsWgBuf(lipBuf, gpuMesh.vertexCount * 3));
+    check("Free-edge tension lowers to all three compute backends",
+        strContains(kernelWgsl(kLip), "@compute")
+        && strContains(kernelMsl(kLip), "kernel void k_main")
+        && arrayGet(kernelSpirv(kLip), 0) == 119734787i32);
     let kDihOpen = xpbdDihedralKernel(
         openTopo, wgVerts, restVerts, gpuBufferAsWgBuf(gridPrevBuf, gpuMesh.vertexCount * 3),
         invMass,
@@ -380,6 +389,66 @@ def main(): Void = {
     };
     check("Incremental rim, tips, KnitSurface rings & bitmask TriColorTable match full rebuild with 0 conflicts",
         @rimMatches && @tipCntInc == vecLen(tipsRef) && @ringMatches && @dirtyAlias && @colorOk && @colorTris == actT);
+
+    // A regular cut has two straight lips. Crossing it splits the same
+    // material point into four distinct corners with independent reactions.
+    let patch = meshParametric(48, 48, false, (u, v) -> vec3(u * 0.048, v * 0.048, 0.0));
+    let identity: MutArray Int = arrayNewZeroed(patch.vertexCount);
+    j <- 0;
+    while (@j < patch.vertexCount) { arraySet(identity, @j, @j); j <- @j + 1 };
+    let cross = fractureMeshCreate(patch, identity, patch.vertexCount + 256);
+    let surface = createKnitSurface(hInc, cross.capVerts, cross.capTris, restB, liveB, liftB, rimB);
+    let rebuilt = createKnitSurface(hInc, cross.capVerts, cross.capTris, restB, liveB, liftB, rimB);
+    syncKnitSurface(hInc, surface, cross);
+    let linksOk = cell true;
+    let probe = (a: Vec3, b: Vec3) -> {
+        fractureBeginEdit(cross);
+        let _ = fractureSliceByPlane(cross, a, b, shN, cross3(b - a, shN), 0.0001, 0.003, _ -> true);
+        resetGpuScatter(scInc);
+        syncKnitSurfaceIncremental(hInc, scInc, surface, cross, @(cross.dirtyTris), @(cross.dirtyVerts));
+        syncKnitSurface(hInc, rebuilt, cross);
+        let corners = cell 0;
+        let refIndex = cell 0;
+        while (@refIndex < @(rebuilt.lipCount)) {
+            let v = i32ToInt(arrayGet(rebuilt.lipCpu, @refIndex * 3));
+            if (arrayGet(surface.lipSlot, v) < 0) linksOk <- false;
+            refIndex <- @refIndex + 1
+        };
+        let count = cell 0;
+        let slot = cell 0;
+        while (@slot < @(surface.lipCount)) {
+            let row = @slot * 3;
+            let v = i32ToInt(arrayGet(surface.lipCpu, row));
+            let refSlot = arrayGet(rebuilt.lipSlot, v);
+            if (arrayGet(surface.lipSlot, v) != @slot || arrayGet(cross.seamSources, v) != v) linksOk <- false;
+            let neighbor = (side: Int) -> {
+                let other = i32ToInt(arrayGet(surface.lipCpu, row + side));
+                let w = i32ToInt(arrayGet(surface.lipCpu, other * 3));
+                if (w != v && (arrayGet(surface.lipCpu, other * 3 + 3 - side) != intToI32(@slot)
+                        || arrayGet(cross.isTornRim, w) == 0)) linksOk <- false;
+                if (refSlot >= 0) {
+                    let ref = i32ToInt(arrayGet(rebuilt.lipCpu, refSlot * 3 + side));
+                    if (arrayGet(rebuilt.lipCpu, ref * 3) != intToI32(w)) linksOk <- false
+                } else if (w != v) linksOk <- false;
+                meshVertPos(cross.mesh, w) - meshVertPos(cross.mesh, v)
+            };
+            let x = neighbor(1);
+            let y = neighbor(2);
+            if (len3Sq(x) > 0.000025 && len3Sq(y) > 0.000025) {
+                count <- @count + 1;
+                if (dot3(normalize3(x), normalize3(y)) > -0.16 && dot3(cross3(x, y), shN) > 0.0)
+                    corners <- @corners + 1
+            };
+            slot <- @slot + 1
+        };
+        (@count, @corners)
+    };
+    let (supported, straight) = probe(vec3(0.003, 0.024, 0.0), vec3(0.045, 0.024, 0.0));
+    let (_, turned) = probe(vec3(0.024, 0.003, 0.0), vec3(0.024, 0.045, 0.0));
+    check("Free-edge tension selects convex crossing flaps and spares a straight slit",
+        supported > 0 && straight == 0 && turned >= 4);
+    let _ = probe(vec3(0.009, 0.017, 0.0), vec3(0.041, 0.033, 0.0));
+    check("Incremental lip chords match rebuild, stay reciprocal and stop at intact tips", @linksOk);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

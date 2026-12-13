@@ -832,3 +832,53 @@ pub def buildStockingCollideKernel(
         }
     })
 }
+
+/// Coarse free-edge line energy, E = gamma sum_i w_i (|x_i-x_L| + |x_i-x_R|).
+/// Rest turns select convex flaps even once the stretched membrane goes slack.
+/// Each pair gets both endpoint weights, with equal and opposite reactions.
+/// Read only the pre-predict snapshot across vertices, then let the usual
+/// membrane and contact constraints resolve the grip-weighted displacement.
+/// The edge length is quadratic below 0.5 mm to bound its gradient at zero.
+pub def buildLipKernel(
+    count: Int, restBuf: WgBuf, liveBuf: WgBuf, prevBuf: WgBuf, massBuf: WgBuf, lips: WgBuf
+): Kernel Float =
+    compileKernel("knit_free_edge", count, () -> {
+        let rest = useMeshVerts(restBuf, 0);
+        let live = useMeshVerts(liveBuf, 0);
+        let prev = useVec3Buf(prevBuf);
+        let invMass = useWgBufF(massBuf);
+        let rows = useWgBufI(lips);
+        let (ph, h2) = kParamF(0.0);
+        let base = threadId() * i32(3);
+        let i = rows @ base;
+        let left = (rows @ (base + i32(1))) * i32(3);
+        let right = (rows @ (base + i32(2))) * i32(3);
+        let a = rows @ left;
+        let b = rows @ right;
+        // Ignore grid-scale zigzags. Ramp the response from a ~52 degree
+        // material turn to ~81 degrees, with two resolved arms (>= 5 mm).
+        let turn = (v: ExprI, l: ExprI, r: ExprI) -> {
+            let p = kVertPos(rest, v);
+            let x = kVertPos(rest, l) - p;
+            let y = kVertPos(rest, r) - p;
+            let d = kNorm3(x);
+            let e = kNorm3(y);
+            let cos = kDot3(x, y) / kMaxF(d * e, f32(1.0e-10));
+            let convex = kDot3(kCross3(x, y), kVertNormal(rest, v)) >~ f32(0.0);
+            let support = kSmoothstep(f32(0.0045), f32(0.005), kMinF(d, e));
+            selectF(convex, support * kSmoothstep(f32(-0.62), f32(-0.16), cos), f32(0.0))
+        };
+        let w = turn(i, a, b);
+        let wa = turn(a, rows @ ((rows @ (left + i32(1))) * i32(3)), i);
+        let wb = turn(b, i, rows @ ((rows @ (right + i32(2))) * i32(3)));
+        let p = kReadVec3(prev, i);
+        let tangent = (v: ExprI) -> {
+            let d = kReadVec3(prev, v) - p;
+            d * (f32(1.0) / kMaxF(kNorm3(d), f32(0.0005)))
+        };
+        // Effective line tension in the solver's area-normalized mass units.
+        let gamma = f32(0.55);
+        let force = (tangent(a) * (w + wa) + tangent(b) * (w + wb)) * gamma;
+        kSetVertPos(live, i, kVertPos(live, i) + force * ((invMass @ i) * h2));
+        (k, dt2: Float) -> setParamF(k, ph, dt2)
+    })
