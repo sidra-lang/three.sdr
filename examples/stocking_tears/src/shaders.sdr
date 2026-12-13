@@ -25,6 +25,7 @@ use three.shader_ir.{
     sIf, sIfElse, sDiscard, sReturn4,
     sAcesToneMap, sValueNoise2, sFbm2, sOrenNayarDiffuse, sGgxNdf
 }
+use stance.{ankleLow, ankleHigh, kneeLow, kneeHigh, hipLow, hipHigh, hemLow, hemHigh}
 use scene_config.{
     FrameUniforms, sceneCenterZ, pelvisDrop, bodyCropY, stockingTopY,
     bgStudioColor, bgClayColor, hemProfileBins
@@ -36,20 +37,21 @@ use scene_config.{
 
 def sq(x: SF): SF = x * x
 
-/// Floor-anchored natural human breathing & subtle postural weight-transfer sway.
-/// Strictly zero at foot soles (`y = 0`), ramping smoothly up toward knees/thighs/hips so feet stay
-/// planted solidly on the studio floor while skin, stocking, skirt, and pinch gizmo breathe in 1:1 lockstep.
-def applyLivingBreath(p: S3, t: SF): S3 = {
-    let hNorm = sClampF(y3(p) / 0.78, 0.0, 1.0);
-    let swayW = hNorm * hNorm;
-    let breathW = sSmoothstepF(0.24, 0.78, y3(p));
-    // Natural asymmetric breathing (~4.3 s cycle) + slow multi-harmonic postural weight shift (~7.8 s / 13.1 s)
-    let breath = sSin(t * 1.46) + 0.18 * sSin(t * 2.92 - 0.65);
-    let sway   = sSin(t * 0.805) * 0.72 + sSin(t * 0.48 + 1.4) * 0.28;
-    let dx = sway * swayW * 0.0036;
-    let dy = breath * breathW * 0.0018;
-    let dz = (breath * 0.0020 + sCos(t * 0.805) * 0.0012) * swayW;
-    p + sVec3(dx, dy, dz)
+// Apply the same skinning palette to skin, torn knit and its shading frame.
+// tan.w holds the original leg even when a lifted vertex crosses the midline.
+def skinLeg(u: SUniform, v: S3, w: Float, h: SF, leg: SF): S3 = {
+    let p = sVec4From3F(v, w);
+    let right = sGtF(leg, 0.5);
+    let shin = sSelect3(right, xyz4(sFieldM4(u, "rightShin") * p), xyz4(sFieldM4(u, "leftShin") * p));
+    let thigh = sSelect3(right, xyz4(sFieldM4(u, "rightThigh") * p), xyz4(sFieldM4(u, "leftThigh") * p));
+    let lower = sMix3(v, shin, sSmoothstepF(ankleLow(), ankleHigh(), h));
+    let upper = sMix3(lower, thigh, sSmoothstepF(kneeLow(), kneeHigh(), h));
+    sMix3(upper, xyz4(sFieldM4(u, "pelvis") * p), sSmoothstepF(hipLow(), hipHigh(), h))
+}
+
+def skinSkirt(u: SUniform, p: S3): S3 = {
+    let hip = xyz4(sFieldM4(u, "pelvis") * sVec4From3F(p, 1.0));
+    hip + xyz4(sField4(u, "hemMotion")) * (1.0 - sSmoothstepF(hemLow(), hemHigh(), y3(p)))
 }
 
 def navelOcclusion(p: S3, normal: S3): SF = {
@@ -139,6 +141,7 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
         let vUv         = sVary2("uv");
         let vLiftAndLeg = sVary3("liftLegRim");
         let vTan        = sVary3("worldTan");
+        let vLocal      = sVary3("localPos");
         (
             () -> {
                 let inp = sStdVertIn();
@@ -152,13 +155,14 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                     sF(0.0),
                     1.0 - sSmoothstepF(topY - 0.025, topY, y3(inp.pos))
                 );
-                let tNow = w4(sField4(u, "camPos"));
-                let bp = applyLivingBreath(inp.pos, tNow);
+                let h = y3(inp.pos);
+                let bp = skinLeg(u, inp.pos, 1.0, h, legId);
                 sWriteVary3(vPos, bp);
-                sWriteVary3(vNrm, inp.nrm);
+                sWriteVary3(vLocal, inp.pos);
+                sWriteVary3(vNrm, skinLeg(u, inp.nrm, 0.0, h, legId));
                 sWriteVary2(vUv, inp.uv);
                 sWriteVary3(vLiftAndLeg, sVec3(clothContact * lift, legId, clothContact * rimV));
-                sWriteVary3(vTan, xyz4(inp.tan));
+                sWriteVary3(vTan, skinLeg(u, xyz4(inp.tan), 0.0, h, legId));
                 sFieldM4(u, "viewProj") * sVec4From3F(bp, 1.0)
             },
             () -> {
@@ -172,12 +176,13 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 let skinMicro = sSample2D(skinTex, texSampler, grainUv);
                 let skinBroad = sSample2D(skinTex, texSampler, uv * s2(4.5, 9.0));
 
-                sIf(sGtF(y3(worldPos), bodyCropY()), () -> sDiscard());
+                let localPos = sReadVary3(vLocal);
+                sIf(sGtF(y3(localPos), bodyCropY()), () -> sDiscard());
 
                 let lightKey = sField4(u, "lightKey");
                 let camPos   = xyz4(sField4(u, "camPos"));
                 sIf(sGtF(w4(lightKey), 1.5), () -> {
-                    let p = worldPos + s3(0.0, pelvisDrop(), 0.0);
+                    let p = localPos + s3(0.0, pelvisDrop(), 0.0);
                     let waist = sSmoothstepF(0.677, 0.829, y3(p)) * 0.42;
                     let normal = sNorm3(worldNrm);
                     let color = clayColor(normal, camPos, waist);
@@ -192,7 +197,7 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                     let bandY = sMix(sF(0.845), sF(0.836), anterior) + 0.012 * sSmoothstepF(0.009, 0.087, sAbs(x3(p)));
                     let bandDist = y3(p) - bandY;
                     let waistband = 0.032 * sExp(-sq(bandDist / 0.0012)) + 0.023 * sExp(-sq((bandDist + 0.022) / 0.0011));
-                    let navel = 0.062 * navelOcclusion(worldPos, normal);
+                    let navel = 0.062 * navelOcclusion(localPos, normal);
                     let delta = bevel - cuff - innerRelief - navel - waistband;
                     sReturn4(sVec4From3F(xyz4(color) + sVec3(delta, delta, delta), 1.0))
                 });
@@ -310,9 +315,9 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 // Subtle upward studio floor bounce light so ankles & under-knee contours feel grounded in photography
                 let floorBounce = sClampF(-y3(n) * 0.5 + 0.5, 0.0, 1.0) * s3(0.052, 0.048, 0.048);
 
-                let skirtAO = sampleSkirtHemLight(hemBuf, worldPos);
-                let innerAO = 1.0 - 0.24 * (1.0 - sSmoothstepF(0.008, 0.085, sAbs(x3(worldPos)))) * (1.0 - sSmoothstepF(0.62, 0.715, y3(worldPos)));
-                let navelAO = 1.0 - 0.30 * navelOcclusion(worldPos, n0);
+                let skirtAO = sampleSkirtHemLight(hemBuf, localPos);
+                let innerAO = 1.0 - 0.24 * (1.0 - sSmoothstepF(0.008, 0.085, sAbs(x3(localPos)))) * (1.0 - sSmoothstepF(0.62, 0.715, y3(worldPos)));
+                let navelAO = 1.0 - 0.30 * navelOcclusion(localPos, n0);
                 let ao = skirtAO * innerAO * navelAO * tentShadow * (1.0 - 0.13 * kneeHollow - backKneeAO) * (1.0 - edgeShadow * 0.24);
 
                 let ambient = (s3(0.155, 0.148, 0.152) + floorBounce) * albedo;
@@ -347,6 +352,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
         let vLiftStrain = sVary3("liftStrainRim");
         let vLegId      = sVary1("legId");
         let vTan        = sVary3("worldTan");
+        let vLocal      = sVary3("localPos");
         (
             () -> {
                 let inp = sStdVertIn();
@@ -355,14 +361,15 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let lift   = sLoadF32(liftBuf, vid * 2);
                 let strain = sLoadF32(liftBuf, vid * 2 + 1);
                 let rimV   = sLoadF32(rimBuf, vid);
-                let tNow = w4(sField4(u, "camPos"));
-                let bp = applyLivingBreath(inp.pos, tNow);
+                let h = y3(inp.pos);
+                let bp = skinLeg(u, inp.pos, 1.0, h, legId);
                 sWriteVary3(vPos, bp);
-                sWriteVary3(vNrm, inp.nrm);
+                sWriteVary3(vLocal, inp.pos);
+                sWriteVary3(vNrm, skinLeg(u, inp.nrm, 0.0, h, legId));
                 sWriteVary2(vUv, inp.uv);
                 sWriteVary3(vLiftStrain, sVec3(lift, strain, rimV));
                 sWriteVary1(vLegId, legId);
-                sWriteVary3(vTan, xyz4(inp.tan));
+                sWriteVary3(vTan, skinLeg(u, xyz4(inp.tan), 0.0, h, legId));
                 sFieldM4(u, "viewProj") * sVec4From3F(bp, 1.0)
             },
             () -> {
@@ -382,7 +389,8 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let footprint = sFwidth2(knitUv) * s2(8.0, 10.0);
                 let resolve = 1.0 - sSmoothstepF(0.42, 1.4, sMax(x2(footprint), y2(footprint)));
 
-                sIf(sGtF(y3(worldPos), stockingTopY()), () -> sDiscard());
+                let localPos = sReadVary3(vLocal);
+                sIf(sGtF(y3(localPos), stockingTopY()), () -> sDiscard());
 
                 let extra = sField4(u, "extra");
                 let tw = x4(extra);
@@ -491,7 +499,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let ndl = sClampF((sDot3(n, lDir) + 0.24) / 1.24, 0.0, 1.0);
                 let fillLit = sClampF((sDot3(n, lFill) + 0.32) / 1.32, 0.0, 1.0) * 0.24;
-                let skirtAO = sampleSkirtHemLight(hemBuf, worldPos);
+                let skirtAO = sampleSkirtHemLight(hemBuf, localPos);
                 let litLip = sClampF(ndl * 0.8 + 0.2, 0.0, 1.0);
                 let interiorShade = sSelectF(isFront, 1.0, 0.72);
 
@@ -572,9 +580,9 @@ pub def skirtShader(uSample: FrameUniforms): ShaderProgram =
         (
             () -> {
                 let inp = sStdVertIn();
-                let bp = applyLivingBreath(inp.pos, w4(sField4(u, "camPos")));
+                let bp = skinSkirt(u, inp.pos);
                 sWriteVary3(vPos, bp);
-                sWriteVary3(vNrm, inp.nrm);
+                sWriteVary3(vNrm, xyz4(sFieldM4(u, "pelvis") * sVec4From3F(inp.nrm, 0.0)));
                 sWriteVary2(vUv, inp.uv);
                 sWriteVary1(vUnfold, w4(inp.tan));
                 sFieldM4(u, "viewProj") * sVec4From3F(bp, 1.0)
@@ -739,8 +747,8 @@ pub def waistCapShader(uSample: FrameUniforms): ShaderProgram =
         (
             () -> {
                 let inp = sStdVertIn();
-                let bp = applyLivingBreath(inp.pos, w4(sField4(u, "camPos")));
-                sWriteVary3(vNrm, inp.nrm);
+                let bp = skinSkirt(u, inp.pos);
+                sWriteVary3(vNrm, xyz4(sFieldM4(u, "pelvis") * sVec4From3F(inp.nrm, 0.0)));
                 sFieldM4(u, "viewProj") * sVec4From3F(bp, 1.0)
             },
             () -> {
@@ -770,7 +778,7 @@ pub def gizmoShader(uSample: FrameUniforms): ShaderProgram =
                 let inp = sStdVertIn();
                 let pullInfo = sField4(u, "pullInfo");
                 let scale = sSelectF(sGtF(w4(pullInfo), 0.5), 1.0, 0.0);
-                let wp = applyLivingBreath(xyz4(pullInfo), w4(sField4(u, "camPos"))) + inp.pos * scale;
+                let wp = xyz4(pullInfo) + inp.pos * scale;
                 sWriteVary3(vNrm, inp.nrm);
                 sWriteVary3(vPos, wp);
                 sFieldM4(u, "viewProj") * sVec4From3F(wp, 1.0)
