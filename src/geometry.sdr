@@ -498,39 +498,63 @@ pub data MeshTriColoring {
 /// strictly vertex-disjoint batches for race-free parallel GPU triangle-element XPBD.
 pub def meshColorTriangles(mesh: MeshData, seamSources: Option (MutArray Int)): MeshTriColoring = {
     let vCount = mesh.vertexCount;
-    let canon = (idx: Int) -> match seamSources {
-        Some(src) -> if (idx >= 0 && idx < arrayLen(src)) arrayGet(src, idx) else idx,
-        None      -> idx,
-    };
+    let maxTris = mesh.indexCount / 3;
+    let rawA: MutArray Int = arrayNewZeroed(if (maxTris > 0) maxTris else 1);
+    let rawB: MutArray Int = arrayNewZeroed(if (maxTris > 0) maxTris else 1);
+    let rawC: MutArray Int = arrayNewZeroed(if (maxTris > 0) maxTris else 1);
+    let triCountCell = cell 0;
 
-    let rawA: Vec Int = vecNew();
-    let rawB: Vec Int = vecNew();
-    let rawC: Vec Int = vecNew();
     let ti = cell 0;
-    while (@ti + 2 < mesh.indexCount) {
-        let a = canon(i32ToInt(arrayGet(mesh.indices, @ti + 0)));
-        let b = canon(i32ToInt(arrayGet(mesh.indices, @ti + 1)));
-        let c = canon(i32ToInt(arrayGet(mesh.indices, @ti + 2)));
-        if (a != b && b != c && c != a) {
-            vecPush(rawA, a);
-            vecPush(rawB, b);
-            vecPush(rawC, c)
-        };
-        ti <- @ti + 3
+    match seamSources {
+        Some(src) -> {
+            let srcLen = arrayLen(src);
+            while (@ti + 2 < mesh.indexCount) {
+                let a0 = i32ToInt(arrayGet(mesh.indices, @ti + 0));
+                let b0 = i32ToInt(arrayGet(mesh.indices, @ti + 1));
+                let c0 = i32ToInt(arrayGet(mesh.indices, @ti + 2));
+                let a = if (a0 >= 0 && a0 < srcLen) arrayGet(src, a0) else a0;
+                let b = if (b0 >= 0 && b0 < srcLen) arrayGet(src, b0) else b0;
+                let c = if (c0 >= 0 && c0 < srcLen) arrayGet(src, c0) else c0;
+                if (a != b && b != c && c != a) {
+                    let k = @triCountCell;
+                    arraySet(rawA, k, a);
+                    arraySet(rawB, k, b);
+                    arraySet(rawC, k, c);
+                    triCountCell <- k + 1
+                };
+                ti <- @ti + 3
+            }
+        },
+        None -> {
+            while (@ti + 2 < mesh.indexCount) {
+                let a = i32ToInt(arrayGet(mesh.indices, @ti + 0));
+                let b = i32ToInt(arrayGet(mesh.indices, @ti + 1));
+                let c = i32ToInt(arrayGet(mesh.indices, @ti + 2));
+                if (a != b && b != c && c != a) {
+                    let k = @triCountCell;
+                    arraySet(rawA, k, a);
+                    arraySet(rawB, k, b);
+                    arraySet(rawC, k, c);
+                    triCountCell <- k + 1
+                };
+                ti <- @ti + 3
+            }
+        },
     };
 
-    let triCount = vecLen(rawA);
-    let triColors: MutArray Int = arrayNewZeroed(triCount);
-    let usedMask: MutArray Int = arrayNewZeroed(vCount);
+    let triCount = @triCountCell;
+    let triColors: MutArray Int = arrayNewZeroed(if (triCount > 0) triCount else 1);
+    let usedMask: MutArray Int = arrayNewZeroed(if (vCount > 0) vCount else 1);
     let numColors = cell 0;
+    let col = cell 0;
 
     let i = cell 0;
     while (@i < triCount) {
-        let a = vecGetOr(rawA, @i, 0);
-        let b = vecGetOr(rawB, @i, 0);
-        let c = vecGetOr(rawC, @i, 0);
+        let a = arrayGet(rawA, @i);
+        let b = arrayGet(rawB, @i);
+        let c = arrayGet(rawC, @i);
         let mask = arrayGet(usedMask, a) | arrayGet(usedMask, b) | arrayGet(usedMask, c);
-        let col = cell 0;
+        col <- 0;
         while (@col < 60 && ((mask & (1 << @col)) != 0)) {
             col <- @col + 1
         };
@@ -545,16 +569,16 @@ pub def meshColorTriangles(mesh: MeshData, seamSources: Option (MutArray Int)): 
     };
 
     let cCount = @numColors;
-    let colorCounts: MutArray Int = arrayNewZeroed(cCount);
+    let colorCounts: MutArray Int = arrayNewZeroed(if (cCount > 0) cCount else 1);
     i <- 0;
     while (@i < triCount) {
-        let col = arrayGet(triColors, @i);
-        arraySet(colorCounts, col, arrayGet(colorCounts, col) + 1);
+        let c = arrayGet(triColors, @i);
+        arraySet(colorCounts, c, arrayGet(colorCounts, c) + 1);
         i <- @i + 1
     };
 
-    let colorOffsets: MutArray Int = arrayNewZeroed(cCount);
-    let cursor: MutArray Int = arrayNewZeroed(cCount);
+    let colorOffsets: MutArray Int = arrayNewZeroed(if (cCount > 0) cCount else 1);
+    let cursor: MutArray Int = arrayNewZeroed(if (cCount > 0) cCount else 1);
     let maxBucket = cell 0;
     let acc = cell 0;
     let ci = cell 0;
@@ -567,15 +591,15 @@ pub def meshColorTriangles(mesh: MeshData, seamSources: Option (MutArray Int)): 
         ci <- @ci + 1
     };
 
-    let triVerts: MutArray Int32 = arrayNewZeroed(triCount * 3);
+    let triVerts: MutArray Int32 = arrayNewZeroed(if (triCount > 0) triCount * 3 else 3);
     i <- 0;
     while (@i < triCount) {
-        let col = arrayGet(triColors, @i);
-        let pos = arrayGet(cursor, col);
-        arraySet(cursor, col, pos + 1);
-        arraySet(triVerts, pos * 3 + 0, intToI32(vecGetOr(rawA, @i, 0)));
-        arraySet(triVerts, pos * 3 + 1, intToI32(vecGetOr(rawB, @i, 0)));
-        arraySet(triVerts, pos * 3 + 2, intToI32(vecGetOr(rawC, @i, 0)));
+        let c = arrayGet(triColors, @i);
+        let pos = arrayGet(cursor, c);
+        arraySet(cursor, c, pos + 1);
+        arraySet(triVerts, pos * 3 + 0, intToI32(arrayGet(rawA, @i)));
+        arraySet(triVerts, pos * 3 + 1, intToI32(arrayGet(rawB, @i)));
+        arraySet(triVerts, pos * 3 + 2, intToI32(arrayGet(rawC, @i)));
         i <- @i + 1
     };
 
