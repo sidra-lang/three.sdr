@@ -15,14 +15,23 @@ use three.gpu.{
 }
 use three.compute.{
     Kernel, compileKernel, kParamI, setParamI, dispatchKernelCount, rebindKernelBuf,
-    useMeshVerts, kSetVertPos, kVertPos, kVertNormal, kVertTangent, kVertTangentW, kVertUv, kSmoothstep
+    useMeshVerts, kSetVertPos, kSetVertNormal, kVertPos, kVertNormal, kVertTangent, kVertTangentW, kVertUv, kSmoothstep
 }
 
 // Fixed cache-line-aligned per-vertex ring layout (32 Int32 = 128 bytes):
 //   [0] = cornerCount (0..14), [1] = kind (0=boundary, 1=interior, 2=tornLip),
 //   [2] = lipNbr0, [3] = lipNbr1, [4..31] = up to 14 CCW incident corner pairs `(a, b)`.
 def kRingMaxCorners(): Int = 14
-def kRingStride(): Int = 32
+pub def kRingStride(): Int = 32
+
+// Shared by the membrane pass. A lip has one incident triangle, so
+// summing its oriented edge energy over faces counts it exactly once.
+pub def kIsLipEdge(ring: WgHandleI, a: ExprI, b: ExprI): ExprF = {
+    let h = a * i32(kRingStride());
+    let neighbor = selectF((ring @ (h + i32(2))) ==~ b, f32(1.0),
+        selectF((ring @ (h + i32(3))) ==~ b, f32(1.0), f32(0.0)));
+    selectF((ring @ (h + i32(1))) ==~ i32(2), neighbor, f32(0.0))
+}
 
 data MidpointArgs {
     cap: Int,
@@ -406,9 +415,16 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let rn = kVertNormal(rest, i);
         let lift = dot3(delta, rn);
         let closed = kVar(1.0);
+        // Integrate material mass and deformed area on the FEM mesh,
+        // before lip and displacement smoothing change the render positions.
+        let area = kVar(0.0);
+        let mass = kVar(0.0);
         let dx = kVar(0.0); let dy = kVar(0.0); let dz = kVar(0.0);
         forRangeStep(start, end, i32(2), j -> {
             let a = ring @ j;
+            let b = ring @ (j + i32(1));
+            area := val(area) + norm3(cross3(kVertPos(live, a) - p, kVertPos(live, b) - p));
+            mass := val(mass) + norm3(cross3(kVertPos(rest, a) - r, kVertPos(rest, b) - r));
             let d = kVertPos(live, a) - kVertPos(rest, a) - delta;
             let neighborKind = ring @ (a * i32(32) + i32(1));
             closed := selectF(neighborKind ==~ i32(1), val(closed), f32(0.0));
@@ -424,6 +440,9 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let shear = f32(0.65) * (f32(1.0) - w) * val(closed);
         let dp = (avg - normal) * shear + avg * (beta * w);
         kSetVertPos(draw, i + cap, p + dp);
+        // The scratch normal is unused by the position stencil. Divide by
+        // valence to distribute each measure equally to incident faces.
+        kSetVertNormal(draw, i + cap, kVec3(val(area), val(mass), f32(0.0)) * (f32(1.0) / degree));
         ifThen(kind ==~ i32(2), () -> {
             let a = ring @ (base + i32(2));
             let b = ring @ (base + i32(3));
@@ -450,6 +469,14 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
             let b = (v + cap) * i32(12);
             kVec3(draw @ b, draw @ (b + i32(1)), draw @ (b + i32(2)))
         };
+        // Gather both extensive quantities over the same dual support.
+        // Their common factors cancel. Averaging per-face ratios would
+        // give an arbitrarily small cut triangle the weight of a full cell.
+        let measures = (v: ExprI) -> {
+            let j = (v + cap) * i32(12) + i32(3);
+            kVec3(draw @ j, draw @ (j + i32(1)), f32(0.0))
+        };
+        let own = measures(i);
         let p = position(i);
         let r = kVertPos(rest, i);
         let rn = kVertNormal(rest, i);
@@ -463,19 +490,18 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
             let b = ring @ (j + i32(1));
             let e = position(a) - p;
             let f = position(b) - p;
-            let e0 = kVertPos(rest, a) - r;
-            let f0 = kVertPos(rest, b) - r;
             let face = cross3(e, f);
             nx := val(nx) + face.x; ny := val(ny) + face.y; nz := val(nz) + face.z;
-            area := val(area) + norm3(face);
-            area0 := val(area0) + norm3(cross3(e0, f0));
+            let sum = own + measures(a) + measures(b);
+            area := val(area) + sum.x;
+            area0 := val(area0) + sum.y;
             let (ua, va) = kVertUv(rest, a);
             let (ub, vb) = kVertUv(rest, b);
             let det = (ua - u) * (vb - v) - (ub - u) * (va - v);
             let t = (e * (vb - v) - f * (va - v)) * selectF(det <~ f32(0.0), f32(-1.0), f32(1.0));
             tx := val(tx) + t.x; ty := val(ty) + t.y; tz := val(tz) + t.z
         });
-        let lifted = kSmoothstep(f32(0.0008), f32(0.0055), lift);
+        let lifted = kSmoothstep(f32(0.0008), f32(0.0045), lift);
         let faceSum = kVec3(val(nx), val(ny), val(nz));
         let nWeight = selectF(norm3(faceSum) >~ f32(1.0e-9), lifted, f32(0.0));
         let n = normalize3(rn * (f32(1.0) - nWeight) + normalize3(faceSum * f32(10000.0)) * nWeight);
@@ -483,9 +509,11 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
         let fallback = kVertTangent(rest, i);
         let t = normalize3(du + fallback * selectF(norm3(du) <~ f32(0.0001), f32(1.0), f32(0.0)));
         writeVertex(draw, i, p, n, u, v, t, kVertTangentW(rest, i));
-        let ratio = val(area) / kMaxF(val(area0), f32(1.0e-9));
+        let hasRestArea = val(area0) >~ f32(1.0e-9);
+        let areaRatio = kClampF(val(area) / kMaxF(val(area0), f32(1.0e-9)), f32(0.24), f32(4.5));
+        let areaStrain = selectF(hasRestArea, areaRatio - f32(1.0), f32(0.0));
         kWrite(optical, i * i32(2), lift);
-        kWrite(optical, i * i32(2) + i32(1), kClampF(ratio - f32(1.0), f32(0.0), f32(4.0)) * lifted);
+        kWrite(optical, i * i32(2) + i32(1), areaStrain);
         (k, c: Int) -> setParamI(k, pCap, c)
     })
 
@@ -821,20 +849,27 @@ pub def syncKnitSurface(host: GpuHost, s: KnitSurface, fm: FractureMesh): Void =
         let a = i32ToInt(arrayGet(fm.mesh.indices, tb + 0));
         let b = i32ToInt(arrayGet(fm.mesh.indices, tb + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, tb + 2));
-        let e0 = ksAcquireEdge(s, a, b);
-        let e1 = ksAcquireEdge(s, b, c);
-        let e2 = ksAcquireEdge(s, c, a);
-        arraySet(s.triEdgeIds, tb + 0, e0);
-        arraySet(s.triEdgeIds, tb + 1, e1);
-        arraySet(s.triEdgeIds, tb + 2, e2);
-        let ab = cap + e0;
-        let bc = cap + e1;
-        let ca = cap + e2;
         let fb = @t * 12;
-        writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
-        writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
-        writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
-        writeSubTri(s.facesCpu, fb + 9, ab, bc, ca);
+        if (a == b || b == c || c == a) {
+            writeSubTri(s.facesCpu, fb + 0, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 3, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 6, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 9, 0, 0, 0)
+        } else {
+            let e0 = ksAcquireEdge(s, a, b);
+            let e1 = ksAcquireEdge(s, b, c);
+            let e2 = ksAcquireEdge(s, c, a);
+            arraySet(s.triEdgeIds, tb + 0, e0);
+            arraySet(s.triEdgeIds, tb + 1, e1);
+            arraySet(s.triEdgeIds, tb + 2, e2);
+            let ab = cap + e0;
+            let bc = cap + e1;
+            let ca = cap + e2;
+            writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
+            writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
+            writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
+            writeSubTri(s.facesCpu, fb + 9, ab, bc, ca)
+        };
         t <- @t + 1
     };
 
@@ -920,22 +955,29 @@ pub def syncKnitSurfaceIncremental(
         let a = i32ToInt(arrayGet(fm.mesh.indices, tb + 0));
         let b = i32ToInt(arrayGet(fm.mesh.indices, tb + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, tb + 2));
-        let e0 = ksAcquireEdge(s, a, b);
-        let e1 = ksAcquireEdge(s, b, c);
-        let e2 = ksAcquireEdge(s, c, a);
-        arraySet(s.triEdgeIds, tb + 0, e0);
-        arraySet(s.triEdgeIds, tb + 1, e1);
-        arraySet(s.triEdgeIds, tb + 2, e2);
-        markE(e0); markE(e1); markE(e2);
-        markV(a); markV(b); markV(c);
-        let ab = cap + e0;
-        let bc = cap + e1;
-        let ca = cap + e2;
         let fb = t * 12;
-        writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
-        writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
-        writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
-        writeSubTri(s.facesCpu, fb + 9, ab, bc, ca)
+        if (a == b || b == c || c == a) {
+            writeSubTri(s.facesCpu, fb + 0, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 3, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 6, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 9, 0, 0, 0)
+        } else {
+            let e0 = ksAcquireEdge(s, a, b);
+            let e1 = ksAcquireEdge(s, b, c);
+            let e2 = ksAcquireEdge(s, c, a);
+            arraySet(s.triEdgeIds, tb + 0, e0);
+            arraySet(s.triEdgeIds, tb + 1, e1);
+            arraySet(s.triEdgeIds, tb + 2, e2);
+            markE(e0); markE(e1); markE(e2);
+            markV(a); markV(b); markV(c);
+            let ab = cap + e0;
+            let bc = cap + e1;
+            let ca = cap + e2;
+            writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
+            writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
+            writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
+            writeSubTri(s.facesCpu, fb + 9, ab, bc, ca)
+        }
     };
 
     // 3. Any vertex whose `isTornRim` changed may reclassify its incident boundary edges

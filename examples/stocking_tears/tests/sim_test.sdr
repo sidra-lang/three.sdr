@@ -3,10 +3,10 @@
 use std.option.{Option, Some, None}
 use std.math.{abs, sin, cos}
 use std.str.{intToStr, strContains}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
 use kernel.edsl.{f32, i32, selectF, (<~)}
-use three.math.{vec3, cross3, normalize3}
-use three.geometry.{meshSphere, meshParametric, meshGrid, meshColorTriangles}
+use three.math.{Vec3, vec3, cross3, dot3, len3Sq, normalize3}
+use three.geometry.{meshVertPos, meshVertNormal, meshSphere, meshParametric, meshGrid, meshColorTriangles}
 use three.gpu.{
     bufStorage, headlessGpuHost, gpuCreateBufferF32, gpuCreateBufferI32,
     gpuUploadMesh, gpuBufferAsWgBuf, gpuFrame
@@ -25,6 +25,8 @@ use fracture.{
 }
 use knit_surface.{createKnitSurface, createGpuScatter, resetGpuScatter, syncKnitSurface, syncKnitSurfaceIncremental}
 use tri_coloring.{triColorTotalSlots, triColorCreate, triColorBuildFull, triColorApplyDirty}
+use hinge_coloring.{hingeColorTotalSlots, hingeColorCreate, hingeColorBuildFull, hingeColorApplyDirty}
+use stocking_kernels.{knitElastaneConfig, buildKnitBendKernel, buildKnitElastaneKernel, buildInterpMidKernel}
 
 def gFailed: Cell Int = cell 0
 
@@ -62,6 +64,24 @@ def main(): Void = {
 
     let kEdgeOpen = xpbdEdgePairsKernel(openTopo, wgVerts, restVerts, invMass, 0.0, 6.5e-6);
     let gridPrevBuf = gpuCreateBufferF32(host, arrayNewZeroed(gpuMesh.vertexCount * 3), bufStorage());
+    let hingeBuf = gpuCreateBufferI32(host, arrayNewZeroed(64 * 4), bufStorage());
+    let kBend = buildKnitBendKernel(64, gpuBufferAsWgBuf(hingeBuf, 64 * 4), wgVerts, restVerts,
+        gpuBufferAsWgBuf(gridPrevBuf, gpuMesh.vertexCount * 3), warpBuf, knitElastaneConfig());
+    check("Kirchhoff-Love spontaneous-curvature thin-shell bend kernel lowers to all 3 compute backends",
+        strContains(kernelWgsl(kBend), "@compute")
+        && strContains(kernelMsl(kBend), "kernel void k_main")
+        && arrayGet(kernelSpirv(kBend), 0) == 119734787i32);
+    let parents = gpuCreateBufferI32(host, arrayNewZeroed(64 * 3), bufStorage());
+    let rings = gpuCreateBufferI32(host, arrayNewZeroed(64 * 32), bufStorage());
+    let mid = buildInterpMidKernel(64, wgVerts, gpuBufferAsWgBuf(gridPrevBuf, gpuMesh.vertexCount * 3),
+        gpuBufferAsWgBuf(parents, 64 * 3));
+    let membrane = buildKnitElastaneKernel(64, gpuBufferAsWgBuf(parents, 64 * 3), wgVerts, restVerts,
+        gpuBufferAsWgBuf(gridPrevBuf, gpuMesh.vertexCount * 3), warpBuf, gpuBufferAsWgBuf(rings, 64 * 32), knitElastaneConfig());
+    check("Destination-indexed interpolation and free-edge membrane lower to WGSL, MSL and SPIR-V",
+        strContains(kernelWgsl(mid), "@compute") && strContains(kernelMsl(mid), "kernel void k_main")
+        && arrayGet(kernelSpirv(mid), 0) == 119734787i32
+        && strContains(kernelWgsl(membrane), "@compute") && strContains(kernelMsl(membrane), "kernel void k_main")
+        && arrayGet(kernelSpirv(membrane), 0) == 119734787i32);
     let kDihOpen = xpbdDihedralKernel(
         openTopo, wgVerts, restVerts, gpuBufferAsWgBuf(gridPrevBuf, gpuMesh.vertexCount * 3),
         invMass,
@@ -151,16 +171,16 @@ def main(): Void = {
         f32ToFloat(arrayGet(sheet.verts, 4)),
         f32ToFloat(arrayGet(sheet.verts, 5))
     );
-    let (vSp, _) = fractureSliceByPlane(fmCut, vec3(0.0, -0.035, 0.0), vec3(0.0, 0.035, 0.0), shN, vec3(1.0, 0.0, 0.0), 0.001, 0.012, _ -> true);
-    let (hSp1, _) = fractureSliceByPlane(fmCut, vec3(-0.04, 0.0, 0.0), vec3(-0.01, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.001, 0.012, _ -> true);
-    let (hSp2, _) = fractureSliceByPlane(fmCut, vec3(-0.01, 0.0, 0.0), vec3(0.04, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.004, 0.012, _ -> true);
+    let (_, vSp, _) = fractureSliceByPlane(fmCut, vec3(0.0, -0.035, 0.0), vec3(0.0, 0.035, 0.0), shN, vec3(1.0, 0.0, 0.0), 0.001, 0.012, _ -> true);
+    let (_, hSp1, _) = fractureSliceByPlane(fmCut, vec3(-0.04, 0.0, 0.0), vec3(-0.01, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.001, 0.012, _ -> true);
+    let (_, hSp2, _) = fractureSliceByPlane(fmCut, vec3(-0.01, 0.0, 0.0), vec3(0.04, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.004, 0.012, _ -> true);
     let cyl = meshParametric(72, 24, true, (u, v) -> {
         let ang = (u - 0.5) * 6.2831853;
         vec3(0.06 * sin(ang), 0.40 + (1.0 - v) * 0.16, 0.06 * cos(ang))
     });
     let cylSeam: MutArray Int = arrayNewZeroed(cyl.vertexCount);
     let ci = cell 0;
-    while (@ci < cyl.vertexCount) { arraySet(cylSeam, @ci, @ci); ci <- @ci + 1 };
+    while (@ci < cyl.vertexCount) { arraySet(cylSeam, @ci, if (@ci % 73 == 72) @ci - 72 else @ci); ci <- @ci + 1 };
     let fmCyl = fractureMeshCreate(cyl, cylSeam, cyl.vertexCount + 2048);
     let ptAt = (ang: Float) -> vec3(0.06 * sin(ang), 0.48, 0.06 * cos(ang));
     let cSplits = cell 0;
@@ -175,7 +195,7 @@ def main(): Void = {
         let _ = fractureRefineLocal(fmCyl, p0, p1, 0.010, 0.0030, _ -> true);
         let nA = normalize3(vec3(p0.x + p1.x, 0.0, p0.z + p1.z));
         let pN = normalize3(cross3(tD, nA));
-        let (sp2, _) = fractureSliceByPlane(fmCyl, p0, p1, nA, pN, if (@k > 0) 0.003 else 0.001, 0.0065, _ -> true);
+        let (_, sp2, _) = fractureSliceByPlane(fmCyl, p0, p1, nA, pN, if (@k > 0) 0.003 else 0.001, 0.0065, _ -> true);
         cSplits <- @cSplits + vecLen(sp2);
         k <- @k + 1
     };
@@ -188,7 +208,164 @@ def main(): Void = {
         vecLen(vSp) >= 2 && vecLen(hSp1) >= 1 && vecLen(hSp2) >= 2
         && @cSplits >= 16 && cylColors.colorCount <= 15 && wCoarse >= 0.5 && wFine > wCoarse);
 
-    // 5. Incremental Rim, Area-Mass, KnitSurface & TriColorTable Exact Equivalence
+    // 4b. Exact Plane Splitting: conformal zero-T-junction, well-conditioned FEM rest areas, no scraps
+    let fine = meshParametric(8, 8, false, (u, v) -> vec3(u * 0.016, v * 0.016, 0.0));
+    let ids: MutArray Int = arrayNewZeroed(fine.vertexCount);
+    let fj = cell 0;
+    while (@fj < fine.vertexCount) { arraySet(ids, @fj, @fj); fj <- @fj + 1 };
+    let blade = fractureMeshCreate(fine, ids, 1024);
+    let _ = fractureRefineLocal(blade, vec3(0.002, 0.008, 0.0), vec3(0.014, 0.008, 0.0), 0.012, 0.0015, _ -> true);
+    let nv0 = @(blade.activeVertCount);
+    let rest0: MutArray Vec3 = arrayNew(nv0, vec3(0.0, 0.0, 0.0));
+    fj <- 0;
+    while (@fj < nv0) { arraySet(rest0, @fj, meshVertPos(blade.mesh, @fj)); fj <- @fj + 1 };
+    let slashExact = (ax: Float, ay: Float, bx: Float, by: Float) -> {
+        let a = vec3(ax, ay, 0.0);
+        let b = vec3(bx, by, 0.0);
+        fractureBeginEdit(blade);
+        let (eSp, fSp, _) = fractureSliceByPlane(blade, a, b, shN, cross3(b - a, shN), 0.0005, 0.0065, _ -> true);
+        (vecLen(eSp), vecLen(fSp))
+    };
+    let (e1, f1) = slashExact(0.003, 0.004, 0.013, 0.011);
+    let (_, _) = slashExact(0.003, 0.0046, 0.013, 0.0116);
+    let (_, f3) = slashExact(0.004, 0.012, 0.012, 0.004);
+    let origPreserved = cell true;
+    fj <- 0;
+    while (@fj < nv0) {
+        if (len3Sq(meshVertPos(blade.mesh, @fj) - arrayGet(rest0, @fj)) > 1.0e-18) origPreserved <- false;
+        fj <- @fj + 1
+    };
+    let ntB = @(blade.activeTriCount);
+    let liveTrisB = cell 0;
+    let firstLiveB = cell -1;
+    let areasSafe = cell true;
+    let conforming = cell true;
+    let allVerts = @(blade.activeVertCount);
+    fj <- 0;
+    while (@fj < ntB) {
+        if (arrayGet(blade.triGridCell, @fj) >= 0) {
+            liveTrisB <- @liveTrisB + 1;
+            if (@firstLiveB < 0) firstLiveB <- @fj;
+            if (arrayGet(blade.triArea3, @fj) * 6.0 <= 1.0e-8) areasSafe <- false;
+            let corner = (idx: Int) -> meshVertPos(blade.mesh, i32ToInt(arrayGet(blade.mesh.indices, @fj * 3 + idx % 3)));
+            let eIdx = cell 0;
+            while (@eIdx < 3) {
+                let aP = corner(@eIdx);
+                let dP = corner(@eIdx + 1) - aP;
+                let d2 = len3Sq(dP);
+                let vi2 = cell 0;
+                while (@vi2 < allVerts) {
+                    if (arrayGet(blade.vTriHead, @vi2) >= 0) {
+                        let pV = meshVertPos(blade.mesh, @vi2);
+                        let s = dot3(pV - aP, dP) / d2;
+                        if (s > 0.001 && s < 0.999 && len3Sq(pV - aP - s * dP) < 1.0e-14) conforming <- false
+                    };
+                    vi2 <- @vi2 + 1
+                };
+                eIdx <- @eIdx + 1
+            }
+        };
+        fj <- @fj + 1
+    };
+    let seenB: MutArray Bool = arrayNew(ntB, false);
+    let qB: Vec Int = vecNew();
+    if (@firstLiveB >= 0) {
+        vecPush(qB, @firstLiveB);
+        arraySet(seenB, @firstLiveB, true)
+    };
+    fj <- 0;
+    while (@fj < vecLen(qB)) {
+        let t = vecGetOr(qB, @fj, 0);
+        let k2 = cell 0;
+        while (@k2 < 3) {
+            let v = i32ToInt(arrayGet(blade.mesh.indices, t * 3 + @k2));
+            let c = cell arrayGet(blade.vTriHead, v);
+            while (@c >= 0) {
+                let u = @c / 3;
+                if (!arrayGet(seenB, u)) { arraySet(seenB, u, true); vecPush(qB, u) };
+                c <- arrayGet(blade.cNext, @c)
+            };
+            k2 <- @k2 + 1
+        };
+        fj <- @fj + 1
+    };
+    check("Exact plane splitting preserves original rest vertices, leaves 0 T-junctions, safe FEM areas & 0 floating scraps",
+        e1 >= 4 && f1 >= 4 && f3 >= 4 && @origPreserved && @areasSafe && @conforming && vecLen(qB) == @liveTrisB && @liveTrisB > 0);
+
+    // One 20 x 20 cell swatch is already 800 triangles. The last stroke
+    // changes only the swatch and its boundary, even on a much larger sheet.
+    let patch = meshParametric(48, 48, false, (u, v) -> vec3(u * 0.096, v * 0.096, 0.0));
+    let sources: MutArray Int = arrayNewZeroed(patch.vertexCount);
+    fj <- 0;
+    while (@fj < patch.vertexCount) { arraySet(sources, @fj, @fj); fj <- @fj + 1 };
+    let box = fractureMeshCreate(patch, sources, patch.vertexCount + 2048);
+    let cutBox = (a: Vec3, b: Vec3) -> {
+        fractureBeginEdit(box);
+        let _ = fractureSliceByPlane(box, a, b, shN, cross3(b - a, shN), 0.0005, 0.0065, _ -> true);
+        ()
+    };
+    cutBox(vec3(0.025, 0.028, 0.0), vec3(0.071, 0.028, 0.0));
+    cutBox(vec3(0.068, 0.025, 0.0), vec3(0.068, 0.071, 0.0));
+    cutBox(vec3(0.071, 0.068, 0.0), vec3(0.025, 0.068, 0.0));
+    let center = 24 * 49 + 24;
+    let joined = arrayGet(box.vTriHead, center) >= 0;
+    cutBox(vec3(0.028, 0.071, 0.0), vec3(0.028, 0.025, 0.0));
+    let retired = cell 0;
+    for t in @(box.dirtyTris) {
+        if (arrayGet(box.triGridCell, t) < 0 && arrayGet(box.triArea3, t) == 0.0
+            && arrayGet(box.mesh.indices, t * 3) == 0i32
+            && arrayGet(box.mesh.indices, t * 3 + 1) == 0i32
+            && arrayGet(box.mesh.indices, t * 3 + 2) == 0i32) retired <- @retired + 1
+    };
+    check("Closed blade loop retires a >500-face island only on closure and dirties only local faces",
+        joined && arrayGet(box.vTriHead, center) < 0 && arrayGet(box.vTriHead, 0) >= 0
+        && @retired >= 790 && vecLen(@(box.dirtyTris)) < 1200);
+
+    // Strike 0.3 mm into a 2 mm cell, outside vertex snap but inside the
+    // old 20% clamp. Both parent interpolation and CPU rest data must agree.
+    let offAxis = fractureMeshCreate(patch, sources, patch.vertexCount + 512);
+    let (hits, _, _) = fractureSliceByPlane(offAxis, vec3(0.0403, 0.030, 0.0), vec3(0.0403, 0.060, 0.0),
+        shN, vec3(1.0, 0.0, 0.0), 0.0005, 0.0065, _ -> true);
+    let exact = cell true;
+    for hit in hits {
+        let (m, a, b, t) = hit;
+        let x = meshVertPos(offAxis.mesh, m);
+        let interp = (1.0 - t) * meshVertPos(offAxis.mesh, a) + t * meshVertPos(offAxis.mesh, b);
+        if (x.x < 0.0402999 || x.x > 0.0403001 || len3Sq(x - interp) > 1.0e-14) exact <- false
+    };
+    check("Off-centre blade hits preserve the material plane and interpolation weights", vecLen(hits) > 10 && @exact);
+
+    // A strip only one element wide can have two interior neighbours
+    // throughout. Neither a component count nor the ear test detects it.
+    let strip = fractureMeshCreate(patch, sources, patch.vertexCount + 512);
+    let slashRow = (y: Float) -> {
+        fractureBeginEdit(strip);
+        let _ = fractureSliceByPlane(strip, vec3(0.020, y, 0.0), vec3(0.076, y, 0.0),
+            shN, vec3(0.0, 1.0, 0.0), 0.0005, 0.0065, _ -> true);
+        ()
+    };
+    slashRow(0.046);
+    let lower = 23 * 49 + 24;
+    let upper = 24 * 49 + 24;
+    let spans = () -> {
+        let found = cell false;
+        let t = cell 0;
+        while (@t < @(strip.activeTriCount)) {
+            if (arrayGet(strip.triGridCell, @t) >= 0) {
+                let p = (j: Int) -> meshVertPos(strip.mesh, i32ToInt(arrayGet(strip.mesh.indices, @t * 3 + j)));
+                let ctr = (1.0 / 3.0) * (p(0) + p(1) + p(2));
+                if (ctr.x > 0.040 && ctr.x < 0.056 && ctr.y > 0.046 && ctr.y < 0.048) found <- true
+            };
+            t <- @t + 1
+        };
+        @found
+    };
+    let intact = spans();
+    slashRow(0.048);
+    check("Adjacent cuts unravel a single-cell ribbon and retain the supported sheet",
+        intact && !spans() && arrayGet(strip.vTriHead, lower - 49) >= 0 && arrayGet(strip.vTriHead, upper + 49) >= 0);
+
+    // 5. Incremental Rim, Area-Mass, KnitSurface, TriColorTable & HingeColorTable Exact Equivalence
     let fmInc = fractureMeshCreate(cyl, cylSeam, cyl.vertexCount + 2048);
     let (hInc, _) = headlessGpuHost();
     let restB = gpuCreateBufferF32(hInc, fmInc.mesh.verts, bufStorage());
@@ -196,9 +373,11 @@ def main(): Void = {
     let liftB = gpuCreateBufferF32(hInc, arrayNewZeroed((fmInc.capVerts + fmInc.capTris * 3) * 2), bufStorage());
     let rimB  = gpuCreateBufferF32(hInc, arrayNewZeroed(fmInc.capVerts + fmInc.capTris * 3), bufStorage());
     let triVB = gpuCreateBufferI32(hInc, arrayNewZeroed(triColorTotalSlots(fmInc.capTris) * 3), bufStorage());
+    let hingeVB = gpuCreateBufferI32(hInc, arrayNewZeroed(hingeColorTotalSlots(fmInc.capTris) * 4), bufStorage());
     let ksInc = createKnitSurface(hInc, fmInc.capVerts, fmInc.capTris, restB, liveB, liftB, rimB);
     let scInc = createGpuScatter(hInc);
     let tcInc = triColorCreate(fmInc.capVerts, fmInc.capTris);
+    let hcInc = hingeColorCreate(fmInc.capVerts, fmInc.capTris);
     let rimInc: MutArray Float32 = arrayNewZeroed(fmInc.capVerts);
     let paInc: MutArray Float32 = arrayNewZeroed(fmInc.capVerts * 2);
     let tipSlotInc: MutArray Int = arrayNew(fmInc.capVerts, -1);
@@ -206,6 +385,7 @@ def main(): Void = {
     let tipCntInc = cell 0;
     syncKnitSurface(hInc, ksInc, fmInc);
     triColorBuildFull(hInc, triVB, tcInc, fmInc);
+    hingeColorBuildFull(hInc, hingeVB, hcInc, fmInc);
     let areaInit: MutArray Float32 = arrayNewZeroed(fmInc.capVerts);
     fractureComputeAreaInvMass(fmInc, 4.5e-5, 14.0, areaInit);
     let ai = cell 0;
@@ -213,7 +393,7 @@ def main(): Void = {
 
     let stepI = cell 0;
     while (@stepI < 5) {
-        let a0 = -0.55 + intToFloat(@stepI) * 0.20;
+        let a0 = if (@stepI == 4) 3.04 else -0.55 + intToFloat(@stepI) * 0.20;
         let a1 = a0 + 0.20;
         let p0 = ptAt(a0);
         let p1 = ptAt(a1);
@@ -229,6 +409,7 @@ def main(): Void = {
         resetGpuScatter(scInc);
         syncKnitSurfaceIncremental(hInc, scInc, ksInc, fmInc, @(fmInc.dirtyTris), @(fmInc.dirtyVerts));
         triColorApplyDirty(hInc, scInc, triVB, tcInc, fmInc, @(fmInc.dirtyTris));
+        hingeColorApplyDirty(hInc, scInc, hingeVB, hcInc, fmInc, @(fmInc.dirtyTris));
         stepI <- @stepI + 1
     };
 
@@ -288,8 +469,83 @@ def main(): Void = {
         };
         cIdx <- @cIdx + 1
     };
-    check("Incremental rim, tips, KnitSurface rings & bitmask TriColorTable match full rebuild with 0 conflicts",
-        @rimMatches && @tipCntInc == vecLen(tipsRef) && @ringMatches && @colorOk && @colorTris == actT);
+
+    // Verify incremental HingeColorTable matches full rebuild, has 0 4-vertex conflicts & outward CCW orientation
+    let hcRef = hingeColorCreate(fmInc.capVerts, fmInc.capTris);
+    hingeColorBuildFull(hInc, hingeVB, hcRef, fmInc);
+    let hingeCntInc = cell 0;
+    let hingeCntRef = cell 0;
+    let hingeOk = cell true;
+    let hingeConflict = cell 0;
+    let hingeSeamBad = cell 0;
+    let hingeNormBad = cell 0;
+    let seenH: MutArray Int = arrayNewZeroed(fmInc.capVerts);
+    cIdx <- 0;
+    while (@cIdx < @(hcRef.usedColors)) {
+        hingeCntRef <- @hingeCntRef + arrayGet(hcRef.bucketCnt, @cIdx);
+        cIdx <- @cIdx + 1
+    };
+    cIdx <- 0;
+    while (@cIdx < @(hcInc.usedColors)) {
+        let off = arrayGet(hcInc.bucketOff, @cIdx);
+        let cnt = arrayGet(hcInc.bucketCnt, @cIdx);
+        let stamp = @cIdx + 1;
+        hingeCntInc <- @hingeCntInc + cnt;
+        let j = cell 0;
+        while (@j < cnt) {
+            let slot = off + @j;
+            let v0 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 0));
+            let v1 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 1));
+            let v2 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 2));
+            let v3 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 3));
+            if (v0 != arrayGet(fmInc.seamSources, v0) || v1 != arrayGet(fmInc.seamSources, v1)
+                || v2 != arrayGet(fmInc.seamSources, v2) || v3 != arrayGet(fmInc.seamSources, v3)) {
+                hingeSeamBad <- @hingeSeamBad + 1;
+                hingeOk <- false
+            };
+            if (arrayGet(seenH, v0) == stamp || arrayGet(seenH, v1) == stamp
+                || arrayGet(seenH, v2) == stamp || arrayGet(seenH, v3) == stamp) {
+                hingeConflict <- @hingeConflict + 1;
+                hingeOk <- false
+            };
+            let p0 = meshVertPos(fmInc.mesh, v0);
+            let p1 = meshVertPos(fmInc.mesh, v1);
+            let p2 = meshVertPos(fmInc.mesh, v2);
+            let p3 = meshVertPos(fmInc.mesh, v3);
+            let n0 = meshVertNormal(fmInc.mesh, v0);
+            let nL = cross3(p1 - p0, p2 - p0);
+            let nR = cross3(p3 - p0, p1 - p0);
+            if (dot3(nL, n0) <= 0.0 || dot3(nR, n0) <= 0.0) {
+                hingeNormBad <- @hingeNormBad + 1;
+                hingeOk <- false
+            };
+            arraySet(seenH, v0, stamp);
+            arraySet(seenH, v1, stamp);
+            arraySet(seenH, v2, stamp);
+            arraySet(seenH, v3, stamp);
+            j <- @j + 1
+        };
+        cIdx <- @cIdx + 1
+    };
+    let liveT = cell 0;
+    let ti5 = cell 0;
+    while (@ti5 < actT) {
+        if (arrayGet(fmInc.triGridCell, @ti5) >= 0) liveT <- @liveT + 1;
+        ti5 <- @ti5 + 1
+    };
+    let incAllOk = @rimMatches && @tipCntInc == vecLen(tipsRef) && @ringMatches
+        && @colorOk && @colorTris == @liveT
+        && @hingeOk && @hingeCntInc == @hingeCntRef && @hingeCntInc > 0;
+    if (!incAllOk) {
+        printLn("  inc dbg: rim=" + (if (@rimMatches) "ok" else "BAD")
+            + " tips=" + intToStr(@tipCntInc) + "/" + intToStr(vecLen(tipsRef))
+            + " ring=" + (if (@ringMatches) "ok" else "BAD")
+            + " colorOk=" + (if (@colorOk) "ok" else "BAD")
+            + " colorTris=" + intToStr(@colorTris) + "/" + intToStr(@liveT) + "(actT=" + intToStr(actT) + ")"
+            + " hingeOk=" + (if (@hingeOk) "ok" else "BAD")
+            + " hingeCnt=" + intToStr(@hingeCntInc) + "/" + intToStr(@hingeCntRef))
+    };
+    check("Incremental rim, tips, KnitSurface rings, TriColorTable & HingeColorTable match rebuild with 0 conflicts", incAllOk);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");

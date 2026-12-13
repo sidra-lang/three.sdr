@@ -28,7 +28,7 @@ use three.compute.{Kernel, dispatchKernel, dispatchKernelCount, rebindKernelBuf}
 use xpbd.{MeshTriStepArgs, VelStepArgs, xpbdFixedSubsteps, xpbdMeshVelSeamKernel}
 use collider.{CollidePoseArgs, bakeLegPolarCollider, legColYBins, legColAzBins}
 use knit_surface.{
-    KnitSurface, GpuScatter, knitSurfaceCapacity, createKnitSurface, growKnitSurface,
+    KnitSurface, GpuScatter, kRingStride, knitSurfaceCapacity, createKnitSurface, growKnitSurface,
     syncKnitSurface, syncKnitSurfaceIncremental, updateKnitSurface,
     createGpuScatter, resetGpuScatter, scatterDirtyI32, scatterDirtyF32,
     uploadF32Range, uploadI32Range
@@ -36,12 +36,15 @@ use knit_surface.{
 use tri_coloring.{
     TriColorTable, triColorTotalSlots, triColorCreate, triColorBuildFull, triColorApplyDirty
 }
+use hinge_coloring.{
+    HingeColorTable, hingeColorTotalSlots, hingeColorCreate, hingeColorBuildFull, hingeColorApplyDirty
+}
 use scene_config.{tearW, tearH, hemProfileBins, skirtBoundSpec}
 use stocking_kernels.{
-    batchCap, stressPeakChunks, knitHz, knitElastaneConfig,
+    stressPeakChunks, knitHz, knitElastaneConfig,
     StockingPoseArgs, StockingPullParams, StressPeakArgs, RunStampArgs,
-    buildKnitElastaneKernel, buildKnitStressPeaksKernel, buildRunStampKernel,
-    buildCopySplitKernel, buildInterpMidKernel, buildZeroVelKernel, buildResetLiveKernel,
+    buildKnitElastaneKernel, buildKnitBendKernel, buildKnitStressPeaksKernel, buildRunStampKernel,
+    buildInterpMidKernel, buildZeroVelKernel, buildResetLiveKernel,
     buildPoseMorphKernel, buildStockingPredictKernel, buildStockingCollideKernel
 }
 
@@ -56,8 +59,6 @@ data StockingFixed {
     legAxisBuf: BufferId,
     legRadBuf: BufferId,
     runBuf: BufferId,
-    splitCopyBuf: BufferId,
-    interpMidBuf: BufferId,
     stressPeaksBuf: BufferId,
     runStampKernel: Kernel RunStampArgs,
     scatter: GpuScatter,
@@ -68,6 +69,7 @@ data StockingGpu {
     capVerts: Int,
     capTris: Int,
     poseStockBuf: BufferId,
+    interpMidBuf: BufferId,
     restBuf: BufferId,
     liveBuf: BufferId,
     indexBuf: BufferId,
@@ -76,18 +78,19 @@ data StockingGpu {
     prevPosBuf: BufferId,
     invMassBuf: BufferId,
     triVertsBuf: BufferId,
+    hingeVertsBuf: BufferId,
     seamSrcBuf: BufferId,
     originVertBuf: BufferId,
     liftBuf: BufferId,
     rimBuf: BufferId,
     pinchAreaBuf: BufferId,
-    copySplitKernel: Kernel Int,
-    interpMidKernel: Kernel Int,
+    interpMidKernel: Kernel (Int, Int),
     resetLiveKernel: Kernel Void,
     zeroVelKernel: Kernel Void,
     poseKernel: Kernel StockingPoseArgs,
     predictKernel: Kernel StockingPullParams,
     femTriKernel: Kernel MeshTriStepArgs,
+    bendHingeKernel: Kernel MeshTriStepArgs,
     stressPeaksKernel: Kernel StressPeakArgs,
     collideKernel: Kernel CollidePoseArgs,
     velSeamKernel: Kernel VelStepArgs,
@@ -104,6 +107,7 @@ data StockingCpu {
     tipBuf: MutArray Int,
     tipCount: Cell Int,
     triColor: TriColorTable,
+    hingeColor: HingeColorTable,
 }
 
 pub data StockingSim {
@@ -115,8 +119,6 @@ pub data StockingSim {
     retiredBufs: Cell (Vec BufferId),
     pinchTouched: Cell (Vec Int),
     fractureCooldownSec: Cell Float,
-    splitPairsCpu: MutArray Int32,
-    interpMidCpu: MutArray Int32,
     stressPeaksCpu: MutArray Float32,
 }
 
@@ -143,6 +145,7 @@ def buildStockingGpu(
     capVerts: Int,
     capTris: Int,
     poseStockBuf: BufferId,
+    interpMidBuf: BufferId,
     restBuf: BufferId,
     liveBuf: BufferId,
     indexBuf: BufferId,
@@ -150,6 +153,7 @@ def buildStockingGpu(
     prevPosBuf: BufferId,
     invMassBuf: BufferId,
     triVertsBuf: BufferId,
+    hingeVertsBuf: BufferId,
     seamSrcBuf: BufferId,
     originVertBuf: BufferId,
     liftBuf: BufferId,
@@ -163,10 +167,9 @@ def buildStockingGpu(
     let wgBound     = gpuBufferAsWgBuf(fixed.skirtBoundBuf, bSpec.yBins * bSpec.azBins);
     let wgLegAxis   = gpuBufferAsWgBuf(fixed.legAxisBuf, fixed.poseCount * 2 * legColYBins() * 2);
     let wgLegRad    = gpuBufferAsWgBuf(fixed.legRadBuf,  fixed.poseCount * 2 * legColYBins() * legColAzBins());
-    let wgSplits    = gpuBufferAsWgBuf(fixed.splitCopyBuf, batchCap() * 2);
-    let wgMids      = gpuBufferAsWgBuf(fixed.interpMidBuf, batchCap() * 3);
     let wgPeaks     = gpuBufferAsWgBuf(fixed.stressPeaksBuf, stressPeakChunks() * 8);
 
+    let wgMids      = gpuBufferAsWgBuf(interpMidBuf, capVerts * 3);
     let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, fixed.poseCount * capVerts * 6);
     let wgRest      = gpuBufferAsWgBuf(restBuf, capVerts * 12);
     let wgLive      = gpuBufferAsWgBuf(liveBuf, capVerts * 12);
@@ -175,6 +178,7 @@ def buildStockingGpu(
     let wgPrev      = gpuBufferAsWgBuf(prevPosBuf, capVerts * 3);
     let wgInvMass   = gpuBufferAsWgBuf(invMassBuf, capVerts);
     let wgTris      = gpuBufferAsWgBuf(triVertsBuf, triColorTotalSlots(capTris) * 3);
+    let wgHinges    = gpuBufferAsWgBuf(hingeVertsBuf, hingeColorTotalSlots(capTris) * 4);
     let wgSeam      = gpuBufferAsWgBuf(seamSrcBuf, capVerts);
     let wgOrigin    = gpuBufferAsWgBuf(originVertBuf, capVerts);
     let wgLift      = gpuBufferAsWgBuf(liftBuf, capVerts * 2);
@@ -183,30 +187,34 @@ def buildStockingGpu(
     let spec = knitElastaneConfig();
     let femMaxBucket = capTris / 2 + 4096;
 
+    let surface = createKnitSurface(host, capVerts, capTris, restBuf, liveBuf, liftBuf, rimBuf);
+    let wgRings = gpuBufferAsWgBuf(surface.rings, capVerts * kRingStride());
     StockingGpu {
         capVerts: capVerts,
         capTris: capTris,
         poseStockBuf: poseStockBuf,
+        interpMidBuf: interpMidBuf,
         restBuf: restBuf,
         liveBuf: liveBuf,
         indexBuf: indexBuf,
-        surface: createKnitSurface(host, capVerts, capTris, restBuf, liveBuf, liftBuf, rimBuf),
+        surface: surface,
         velBuf: velBuf,
         prevPosBuf: prevPosBuf,
         invMassBuf: invMassBuf,
         triVertsBuf: triVertsBuf,
+        hingeVertsBuf: hingeVertsBuf,
         seamSrcBuf: seamSrcBuf,
         originVertBuf: originVertBuf,
         liftBuf: liftBuf,
         rimBuf: rimBuf,
         pinchAreaBuf: pinchAreaBuf,
-        copySplitKernel:   buildCopySplitKernel(wgLive, wgVel, wgSplits),
-        interpMidKernel:   buildInterpMidKernel(wgLive, wgVel, wgMids),
+        interpMidKernel:   buildInterpMidKernel(capVerts, wgLive, wgVel, wgMids),
         resetLiveKernel:   buildResetLiveKernel(capVerts, wgRest, wgLive, wgVel, wgLift),
         zeroVelKernel:     buildZeroVelKernel(capVerts, wgVel),
         poseKernel:        buildPoseMorphKernel(fixed.skinVertCount, capVerts, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin),
         predictKernel:     buildStockingPredictKernel(capVerts, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgPinchArea),
-        femTriKernel:      buildKnitElastaneKernel(femMaxBucket, wgTris, wgLive, wgRest, wgPrev, wgInvMass, spec),
+        femTriKernel:      buildKnitElastaneKernel(femMaxBucket, wgTris, wgLive, wgRest, wgPrev, wgInvMass, wgRings, spec),
+        bendHingeKernel:   buildKnitBendKernel(femMaxBucket, wgHinges, wgLive, wgRest, wgPrev, wgInvMass, spec),
         stressPeaksKernel: buildKnitStressPeaksKernel(stressPeakChunks(), wgIdx, wgLive, wgRest, wgInvMass, wgPeaks, spec),
         collideKernel:     buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
         velSeamKernel:     xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 10.0),
@@ -272,6 +280,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         };
 
         let drawCap = knitSurfaceCapacity(newCapV, newCapT);
+        let newInterpBuf = gpuCreateBuffer(host, newCapV * 12, bufStorage() | bufCopyDst());
         let newPoseStockBuf = gpuCreateBufferF32(host, newPoses, bufStorage() | bufCopyDst());
         let newRestBuf      = gpuCreateBuffer(host, newCapV * 48, bufStorage() | bufCopyDst());
         let newLiveBuf      = gpuCreateBuffer(host, newCapV * 48, bufVertex() | bufStorage() | bufCopyDst() | bufCopySrc());
@@ -280,6 +289,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         let newPrevBuf      = gpuCreateBuffer(host, newCapV * 12, bufStorage() | bufCopyDst() | bufCopySrc());
         let newInvMassBuf   = gpuCreateBuffer(host, newCapV * 4,  bufStorage() | bufCopyDst());
         let newTriVertsBuf  = gpuCreateBuffer(host, triColorTotalSlots(newCapT) * 12, bufStorage() | bufCopyDst());
+        let newHingeVertsBuf = gpuCreateBuffer(host, hingeColorTotalSlots(newCapT) * 16, bufStorage() | bufCopyDst());
         let newSeamSrcBuf   = gpuCreateBuffer(host, newCapV * 4,  bufStorage() | bufCopyDst());
         let newOriginBuf    = gpuCreateBuffer(host, newCapV * 4,  bufStorage() | bufCopyDst());
         let newLiftBuf      = gpuCreateBuffer(host, drawCap * 8,  bufStorage() | bufCopyDst() | bufCopySrc());
@@ -297,6 +307,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
 
         let ret = @(sim.retiredBufs);
         vecPush(ret, gpu0.poseStockBuf);
+        vecPush(ret, gpu0.interpMidBuf);
         vecPush(ret, gpu0.restBuf);
         vecPush(ret, gpu0.liveBuf);
         vecPush(ret, gpu0.indexBuf);
@@ -308,6 +319,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         vecPush(ret, gpu0.prevPosBuf);
         vecPush(ret, gpu0.invMassBuf);
         vecPush(ret, gpu0.triVertsBuf);
+        vecPush(ret, gpu0.hingeVertsBuf);
         vecPush(ret, gpu0.seamSrcBuf);
         vecPush(ret, gpu0.originVertBuf);
         vecPush(ret, gpu0.liftBuf);
@@ -322,10 +334,9 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             gpu0.rimBuf, newRimBuf
         );
 
-        // Rebind all 10 existing solver kernels in place: zero IR rebuild, zero GPU shader compilation!
-        rebindKernelBuf(gpu0.copySplitKernel, gpu0.liveBuf, newLiveBuf);
-        rebindKernelBuf(gpu0.copySplitKernel, gpu0.velBuf, newVelBuf);
+        // Rebind the existing kernels without recompiling.
 
+        rebindKernelBuf(gpu0.interpMidKernel, gpu0.interpMidBuf, newInterpBuf);
         rebindKernelBuf(gpu0.interpMidKernel, gpu0.liveBuf, newLiveBuf);
         rebindKernelBuf(gpu0.interpMidKernel, gpu0.velBuf, newVelBuf);
 
@@ -350,10 +361,17 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         rebindKernelBuf(gpu0.predictKernel, gpu0.pinchAreaBuf, newPABuf);
 
         rebindKernelBuf(gpu0.femTriKernel, gpu0.triVertsBuf, newTriVertsBuf);
+        rebindKernelBuf(gpu0.femTriKernel, gpu0.surface.rings, newSurface.rings);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.liveBuf, newLiveBuf);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.restBuf, newRestBuf);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.prevPosBuf, newPrevBuf);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.invMassBuf, newInvMassBuf);
+
+        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.hingeVertsBuf, newHingeVertsBuf);
+        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.liveBuf, newLiveBuf);
+        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.restBuf, newRestBuf);
+        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.prevPosBuf, newPrevBuf);
+        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.invMassBuf, newInvMassBuf);
 
         rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.indexBuf, newIndexBuf);
         rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.liveBuf, newLiveBuf);
@@ -381,11 +399,13 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             tipBuf: arrayNewZeroed(newCapV),
             tipCount: cell 0,
             triColor: triColorCreate(newCapV, newCapT),
+            hingeColor: hingeColorCreate(newCapV, newCapT),
         };
         sim.gpu <- StockingGpu {
             capVerts: newCapV,
             capTris: newCapT,
             poseStockBuf: newPoseStockBuf,
+            interpMidBuf: newInterpBuf,
             restBuf: newRestBuf,
             liveBuf: newLiveBuf,
             indexBuf: newIndexBuf,
@@ -394,18 +414,19 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             prevPosBuf: newPrevBuf,
             invMassBuf: newInvMassBuf,
             triVertsBuf: newTriVertsBuf,
+            hingeVertsBuf: newHingeVertsBuf,
             seamSrcBuf: newSeamSrcBuf,
             originVertBuf: newOriginBuf,
             liftBuf: newLiftBuf,
             rimBuf: newRimBuf,
             pinchAreaBuf: newPABuf,
-            copySplitKernel: gpu0.copySplitKernel,
             interpMidKernel: gpu0.interpMidKernel,
             resetLiveKernel: gpu0.resetLiveKernel,
             zeroVelKernel: gpu0.zeroVelKernel,
             poseKernel: gpu0.poseKernel,
             predictKernel: gpu0.predictKernel,
             femTriKernel: gpu0.femTriKernel,
+            bendHingeKernel: gpu0.bendHingeKernel,
             stressPeaksKernel: gpu0.stressPeaksKernel,
             collideKernel: gpu0.collideKernel,
             velSeamKernel: gpu0.velSeamKernel,
@@ -476,8 +497,15 @@ def syncRimAndAreaMassFull(sim: StockingSim): Void = {
     }
 }
 
-def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, Int), cloneLive: Bool): Void = {
-    let nM = vecLen(mids);
+// Refinement and fan splitting both append contiguous vertex ranges.
+// A duplicate is the degenerate interpolant with both parents equal.
+def initLiveRange(host: GpuHost, gpu: StockingGpu, parents: MutArray Int32, first: Int, count: Int): Void = {
+    gpuWriteBufferI32(host, gpu.interpMidBuf, first * 12, parents, count * 3);
+    dispatchKernelCount(host, gpu.interpMidKernel, (first, count), count)
+}
+
+def syncInterpVerts(host: GpuHost, sim: StockingSim, items: Vec (Int, Int, Int, Float), cloneLive: Bool): Void = {
+    let nM = vecLen(items);
     if (nM > 0) {
         let cpu = @(sim.cpu);
         let gpu = @(sim.gpu);
@@ -489,7 +517,9 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
         let maxV = cell 0;
         let i = cell 0;
         while (@i < nM) {
-            let (m, a, b) = match vecGet(mids, @i) { Some(x) -> x, None -> (0, 0, 0) };
+            let (m, a, b, t) = match vecGet(items, @i) { Some(x) -> x, None -> (0, 0, 0, 0.5) };
+            let w0 = 1.0 - t;
+            let w1 = t;
             let oa = i32ToInt(arrayGet(fm.originVert, a));
             let ob = i32ToInt(arrayGet(fm.originVert, b));
             if (m < @minV) { minV <- m };
@@ -504,13 +534,13 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
                 while (@k < 3) {
                     let va = f32ToFloat(arrayGet(poses, ba + @k));
                     let vb = f32ToFloat(arrayGet(poses, bb + @k));
-                    arraySet(poses, bm + @k, floatToF32(0.5 * (va + vb)));
+                    arraySet(poses, bm + @k, floatToF32(w0 * va + w1 * vb));
                     k <- @k + 1
                 };
                 let n = normalize3(vec3(
-                    f32ToFloat(arrayGet(poses, ba + 3)) + f32ToFloat(arrayGet(poses, bb + 3)),
-                    f32ToFloat(arrayGet(poses, ba + 4)) + f32ToFloat(arrayGet(poses, bb + 4)),
-                    f32ToFloat(arrayGet(poses, ba + 5)) + f32ToFloat(arrayGet(poses, bb + 5))
+                    w0 * f32ToFloat(arrayGet(poses, ba + 3)) + w1 * f32ToFloat(arrayGet(poses, bb + 3)),
+                    w0 * f32ToFloat(arrayGet(poses, ba + 4)) + w1 * f32ToFloat(arrayGet(poses, bb + 4)),
+                    w0 * f32ToFloat(arrayGet(poses, ba + 5)) + w1 * f32ToFloat(arrayGet(poses, bb + 5))
                 ));
                 arraySet(poses, bm + 3, floatToF32(n.x));
                 arraySet(poses, bm + 4, floatToF32(n.y));
@@ -541,39 +571,49 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
                     j <- @j + 1
                 };
                 gpuWriteBufferF32(host, gpu.liveBuf, @minV * 48, sliceV, span * 12);
-                let bCap = batchCap();
-                let off = cell 0;
-                while (@off < nM) {
-                    let rem = nM - @off;
-                    let batch = if (rem > bCap) bCap else rem;
-                    let k = cell 0;
-                    while (@k < batch) {
-                        let (m, a, b) = match vecGet(mids, @off + @k) { Some(x) -> x, None -> (0, 0, 0) };
-                        arraySet(sim.interpMidCpu, @k * 3 + 0, intToI32(m));
-                        arraySet(sim.interpMidCpu, @k * 3 + 1, intToI32(a));
-                        arraySet(sim.interpMidCpu, @k * 3 + 2, intToI32(b));
-                        k <- @k + 1
-                    };
-                    uploadI32Range(host, sim.fixed.interpMidBuf, sim.interpMidCpu, 0, batch * 3);
-                    dispatchKernelCount(host, gpu.interpMidKernel, batch, batch);
-                    off <- @off + batch
-                }
+                // Queue writes precede command submission. Each refinement level
+                // and the subsequent cut must own a disjoint range even though
+                // later dispatches interpolate the earlier dispatches' results.
+                let parents: MutArray Int32 = arrayNewZeroed(span * 3);
+                for item in items {
+                    let (dst, a, b, t) = item;
+                    let j = (dst - @minV) * 3;
+                    arraySet(parents, j, intToI32(a));
+                    arraySet(parents, j + 1, intToI32(b));
+                    arraySet(parents, j + 2, intToI32(floatToInt(t * 65536.0 + 0.5)))
+                };
+                initLiveRange(host, gpu, parents, @minV, span)
             }
         }
     }
 }
 
+def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, Int), cloneLive: Bool): Void = {
+    if (vecLen(mids) > 0) {
+        let items: Vec (Int, Int, Int, Float) = vecNew();
+        for item in mids {
+            let (m, a, b) = item;
+            vecPush(items, (m, a, b, 0.5))
+        };
+        syncInterpVerts(host, sim, items, cloneLive)
+    }
+}
+
 /// Locally refine triangles around `(pA, pB)` in 2 conformal Red-Green passes.
 /// Returns `(changed, grew)` so callers know whether a full resize sync is needed.
-def refineTearZone(host: GpuHost, sim: StockingSim, pA: Vec3, pB: Vec3, leg: Int, cloneLive: Bool): (Bool, Bool) = {
+def refineTearZone(host: GpuHost, sim: StockingSim, pA: Vec3, pB: Vec3, leg: Int, cloneLive: Bool, blade: Bool): (Bool, Bool) = {
+    // A blade inserts its own conforming edge samples after these two
+    // passes. Stress cracks still need fine resolution before path finding.
+    let outer = if (blade) 0.0075 else 0.0052;
+    let inner = if (blade) 0.0052 else 0.0030;
     let grew1 = stockingEnsureCapacity(host, sim, 700, 1400, cloneLive);
     let fm1 = (@(sim.cpu)).fm;
-    let m1 = fractureRefineLocal(fm1, pA, pB, 0.018, 0.0052, v -> vertInTearableZone(fm1, v, leg));
+    let m1 = fractureRefineLocal(fm1, pA, pB, 0.018, outer, v -> vertInTearableZone(fm1, v, leg));
     syncRefinedMidpoints(host, sim, m1, cloneLive);
 
     let grew2 = stockingEnsureCapacity(host, sim, 700, 1400, cloneLive);
     let fm2 = (@(sim.cpu)).fm;
-    let m2 = fractureRefineLocal(fm2, pA, pB, 0.010, 0.0030, v -> vertInTearableZone(fm2, v, leg));
+    let m2 = fractureRefineLocal(fm2, pA, pB, 0.010, inner, v -> vertInTearableZone(fm2, v, leg));
     syncRefinedMidpoints(host, sim, m2, cloneLive);
     let grew = grew1 || grew2;
     (grew || vecLen(m1) > 0 || vecLen(m2) > 0, grew)
@@ -594,6 +634,7 @@ def syncTopologyToGpu(
         syncRimAndAreaMassFull(sim);
         syncKnitSurface(host, gpu.surface, fm);
         triColorBuildFull(host, gpu.triVertsBuf, cpu.triColor, fm);
+        hingeColorBuildFull(host, gpu.hingeVertsBuf, cpu.hingeColor, fm);
 
         let i = cell 0;
         while (@i < activeV) {
@@ -623,6 +664,7 @@ def syncTopologyToGpu(
         let sc = sim.fixed.scatter;
         syncKnitSurfaceIncremental(host, sc, gpu.surface, fm, dTris, dVerts);
         triColorApplyDirty(host, sc, gpu.triVertsBuf, cpu.triColor, fm, dTris);
+        hingeColorApplyDirty(host, sc, gpu.hingeVertsBuf, cpu.hingeColor, fm, dTris);
 
         scatterDirtyF32(host, sc, gpu.restBuf, fm.mesh.verts, dRest, 12);
         scatterDirtyI32(host, sc, gpu.indexBuf, fm.mesh.indices, dTris, 3);
@@ -640,22 +682,14 @@ def syncTopologyToGpu(
         if (baseNew >= 0) {
             uploadF32Range(host, gpu.liveBuf, fm.mesh.verts, baseNew * 12, nSp * 12)
         };
-        let bCap = batchCap();
-        let off = cell 0;
-        while (@off < nSp) {
-            let rem = nSp - @off;
-            let count = if (rem > bCap) bCap else rem;
-            let k = cell 0;
-            while (@k < count) {
-                let (pIdx, cIdx) = match vecGet(splits, @off + @k) { Some(pr) -> pr, None -> (0, 0) };
-                arraySet(sim.splitPairsCpu, @k * 2 + 0, intToI32(pIdx));
-                arraySet(sim.splitPairsCpu, @k * 2 + 1, intToI32(cIdx));
-                k <- @k + 1
-            };
-            uploadI32Range(host, sim.fixed.splitCopyBuf, sim.splitPairsCpu, 0, count * 2);
-            dispatchKernelCount(host, gpu.copySplitKernel, count, count);
-            off <- @off + count
-        }
+        let parents: MutArray Int32 = arrayNewZeroed(nSp * 3);
+        for split in splits {
+            let (src, dst) = split;
+            let j = (dst - baseNew) * 3;
+            arraySet(parents, j, intToI32(src));
+            arraySet(parents, j + 1, intToI32(src))
+        };
+        initLiveRange(host, gpu, parents, baseNew, nSp)
     } else if (!cloneLive) {
         uploadF32Range(host, gpu.liveBuf, fm.mesh.verts, 0, activeV * 12);
         dispatchKernelCount(host, gpu.resetLiveKernel, (), activeV)
@@ -717,7 +751,7 @@ def cutAngleSlitAtVert(
         let tVert  = normalize3(cross3(n, tHoriz));
         let rad = angleDeg * 0.0174532925;
         let dir = normalize3(sin(rad) * tHoriz + cos(rad) * tVert);
-        let _ = refineTearZone(host, sim, pc - halfLen * dir, pc + halfLen * dir, leg, cloneLive);
+        let _ = refineTearZone(host, sim, pc - halfLen * dir, pc + halfLen * dir, leg, cloneLive, false);
 
         let fm = (@(sim.cpu)).fm;
         let filt = (v: Int) -> vertInTearableZone(fm, v, leg);
@@ -763,8 +797,6 @@ pub def stockingSimCreate(
 
     let runElems       = 2 * tearW() * tearH() * 2;
     let runBuf         = gpuCreateBuffer(host, runElems * 4, bufStorage() | bufCopyDst());
-    let splitCopyBuf   = gpuCreateBufferI32(host, arrayNewZeroed(batchCap() * 2), bufStorage() | bufCopyDst());
-    let interpMidBuf   = gpuCreateBufferI32(host, arrayNewZeroed(batchCap() * 3), bufStorage() | bufCopyDst());
     let stressPeaksBuf = gpuCreateBufferF32(host, arrayNewZeroed(stressPeakChunks() * 8), bufStorage() | bufCopySrc());
 
     let fixed = StockingFixed {
@@ -777,8 +809,6 @@ pub def stockingSimCreate(
         legAxisBuf: legAxisBuf,
         legRadBuf: legRadBuf,
         runBuf: runBuf,
-        splitCopyBuf: splitCopyBuf,
-        interpMidBuf: interpMidBuf,
         stressPeaksBuf: stressPeaksBuf,
         runStampKernel: buildRunStampKernel(gpuBufferAsWgBuf(runBuf, runElems)),
         scatter: createGpuScatter(host),
@@ -792,20 +822,24 @@ pub def stockingSimCreate(
     let prevPosBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 3), bufStorage() | bufCopyDst() | bufCopySrc());
     let invMassBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts),     bufStorage());
     let triVertsBuf   = gpuCreateBuffer(host, triColorTotalSlots(fm.capTris) * 12, bufStorage() | bufCopyDst());
+    let hingeVertsBuf = gpuCreateBuffer(host, hingeColorTotalSlots(fm.capTris) * 16, bufStorage() | bufCopyDst());
     let seamSrcBuf    = gpuCreateBufferI32(host, seamI32,                      bufStorage() | bufCopyDst());
     let originVertBuf = gpuCreateBufferI32(host, fm.originVert,                bufStorage() | bufCopyDst());
     let liftBuf       = gpuCreateBuffer(host, drawCap * 8,                     bufStorage() | bufCopyDst() | bufCopySrc());
     let rimBuf        = gpuCreateBuffer(host, drawCap * 4,                     bufStorage() | bufCopyDst());
     let pinchAreaBuf  = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 2), bufStorage() | bufCopyDst());
 
+    let interpMidBuf = gpuCreateBuffer(host, capVerts * 12, bufStorage() | bufCopyDst());
     let gpu = buildStockingGpu(
         host, fixed, capVerts, fm.capTris,
-        poseStockBuf, restBuf, liveBuf, indexBuf,
-        velBuf, prevPosBuf, invMassBuf, triVertsBuf, seamSrcBuf,
+        poseStockBuf, interpMidBuf, restBuf, liveBuf, indexBuf,
+        velBuf, prevPosBuf, invMassBuf, triVertsBuf, hingeVertsBuf, seamSrcBuf,
         originVertBuf, liftBuf, rimBuf, pinchAreaBuf
     );
     let triColor = triColorCreate(capVerts, fm.capTris);
     triColorBuildFull(host, triVertsBuf, triColor, fm);
+    let hingeColor = hingeColorCreate(capVerts, fm.capTris);
+    hingeColorBuildFull(host, hingeVertsBuf, hingeColor, fm);
     let cpu = StockingCpu {
         fm: fm,
         nylonPoses: nylonPoses,
@@ -816,6 +850,7 @@ pub def stockingSimCreate(
         tipBuf: arrayNewZeroed(capVerts),
         tipCount: cell 0,
         triColor: triColor,
+        hingeColor: hingeColor,
     };
     StockingSim {
         fixed: fixed,
@@ -826,8 +861,6 @@ pub def stockingSimCreate(
         retiredBufs: cell vecNew(),
         pinchTouched: cell vecNew(),
         fractureCooldownSec: cell 0.0,
-        splitPairsCpu: arrayNewZeroed(batchCap() * 2),
-        interpMidCpu: arrayNewZeroed(batchCap() * 3),
         stressPeaksCpu: arrayNewZeroed(stressPeakChunks() * 8),
     }
 }
@@ -920,6 +953,8 @@ def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void
     let activeV = @(cpu.fm.activeVertCount);
     let tc = cpu.triColor;
     let nColors = @(tc.usedColors);
+    let hc = cpu.hingeColor;
+    let nHingeColors = @(hc.usedColors);
 
     let sub = cell 0;
     while (@sub < nSub) {
@@ -932,6 +967,18 @@ def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void
                 dispatchKernelCount(host, gpu.femTriKernel, MeshTriStepArgs { offset: off, count: cnt, invH2: invH2 }, cnt)
             };
             c <- @c + 1
+        };
+        if ((@sub & 1) == 1 || @sub + 1 == nSub) {
+            let invH2Bend = invH2 * 0.25;
+            let hb = cell 0;
+            while (@hb < nHingeColors) {
+                let cnt = arrayGet(hc.bucketCnt, @hb);
+                if (cnt > 0) {
+                    let off = arrayGet(hc.bucketOff, @hb);
+                    dispatchKernelCount(host, gpu.bendHingeKernel, MeshTriStepArgs { offset: off, count: cnt, invH2: invH2Bend }, cnt)
+                };
+                hb <- @hb + 1
+            }
         };
         dispatchKernelCount(host, gpu.collideKernel, colArgs, activeV);
         dispatchKernelCount(host, gpu.velSeamKernel, velArgs, activeV);
@@ -1109,7 +1156,7 @@ pub def stockingApplyReadyStressFracture(
                     else if (dot3(perp, outRaw) >= 0.0) perp else -1.0 * perp;
 
                 fractureBeginEdit(fm0);
-                let (refined, grew) = refineTearZone(host, sim, vp, vp + 0.010 * crackDir, grabLeg, true);
+                let (refined, grew) = refineTearZone(host, sim, vp, vp + 0.010 * crackDir, grabLeg, true, false);
                 let fm = (@(sim.cpu)).fm;
                 let intactFilt = (v: Int) -> vertInTearableZone(fm, v, grabLeg) && arrayGet(fm.isTornRim, v) == 0;
                 let extPath = fractureWalkArcPath(fm, vTip, crackDir, 0.0042, 2, intactFilt);
@@ -1135,7 +1182,7 @@ pub def stockingApplyReadyStressFracture(
                 let pc = meshVertPos(fm0.mesh, vc);
                 let crackDir = calcCrackDir(fm0, vc);
                 fractureBeginEdit(fm0);
-                let (refined, grew) = refineTearZone(host, sim, pc - 0.006 * crackDir, pc + 0.006 * crackDir, grabLeg, true);
+                let (refined, grew) = refineTearZone(host, sim, pc - 0.006 * crackDir, pc + 0.006 * crackDir, grabLeg, true, false);
                 let fm = (@(sim.cpu)).fm;
                 let filt = (v: Int) -> vertInTearableZone(fm, v, grabLeg) && arrayGet(fm.isTornRim, v) == 0;
                 let pPos = fractureWalkArcPath(fm, vc, crackDir, 0.0045, 2, filt);
@@ -1184,22 +1231,25 @@ pub def stockingCutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Ve
     let pStart = if (usePrev) meshVertPos(fm0.mesh, prevTip) else p0;
     let segVec = p1 - pStart;
     let segLen = len3(segVec);
-    if (segLen < 0.0035) prevTip else {
+    if (segLen < 0.00025) prevTip else {
         let tDir = (1.0 / segLen) * segVec;
         fractureBeginEdit(fm0);
-        let (refined, grew) = refineTearZone(host, sim, pStart, p1, leg, true);
+        let (refined, grewRef) = refineTearZone(host, sim, pStart, p1, leg, true, true);
+        let grewSlice = stockingEnsureCapacity(host, sim, 400, 800, true);
+        let grew = grewRef || grewSlice;
         let fm = (@(sim.cpu)).fm;
         let filt = (v: Int) -> vertInTearableZone(fm, v, leg);
         let refV = fractureNearestVert(fm, 0.5 * (pStart + p1), filt);
         if (refV < 0) {
-            if (refined) syncTopologyToGpu(host, sim, vecNew(), true, grew);
+            if (refined || grew) syncTopologyToGpu(host, sim, vecNew(), true, grew);
             prevTip
         } else {
             let nAvg = normalize3(meshVertNormal(fm.mesh, refV));
             let pnRaw = cross3(tDir, nAvg);
             let planeN = if (len3(pnRaw) > 1.0e-4) normalize3(pnRaw) else vec3(0.0, 1.0, 0.0);
             let padStart = if (usePrev) 0.0014 else 0.0005;
-            let (splits, tipV) = fractureSliceByPlane(fm, pStart, p1, nAvg, planeN, padStart, 0.0065, filt);
+            let (edgeSplits, splits, tipV) = fractureSliceByPlane(fm, pStart, p1, nAvg, planeN, padStart, 0.0065, filt);
+            syncInterpVerts(host, sim, edgeSplits, true);
             if (vecLen(splits) > 0) {
                 if (tipV >= 0) {
                     if (tDir.y > 0.55 || tDir.y < -0.55) {
@@ -1211,7 +1261,7 @@ pub def stockingCutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Ve
                 syncTopologyToGpu(host, sim, splits, true, grew);
                 tipV
             } else {
-                if (refined) syncTopologyToGpu(host, sim, vecNew(), true, grew);
+                if (refined || vecLen(edgeSplits) > 0 || grew) syncTopologyToGpu(host, sim, vecNew(), true, grew);
                 prevTip
             }
         }
