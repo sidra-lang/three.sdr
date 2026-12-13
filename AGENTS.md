@@ -12,9 +12,8 @@ For API usage patterns and examples, see [`docs/usage-guide.md`](docs/usage-guid
 | --- | --- | --- |
 | `src/math.sdr` | L0 | `Vec2`/`Vec3`/`Vec4`, column-major `Mat4` (WebGPU `[0, 1]` depth), `Aabb`, `Ray`, analytic intersections, Z3-verified `alignUp`/`clampInt` |
 | `src/camera.sdr` | L1 | Pure-value `OrbitState` + `OrbitLimits`, optical framing helpers (`cameraHalfExtentAt`, `orbitFitDistance`, `orbitFitBox`), `cameraScreenRay` |
-| `src/geometry.sdr` | L1 | 48-byte `MeshData`, `SubMeshRange`/`meshMergeAtlas`, `meshGrid`/`meshParametric`/`meshSolidifyGrid`/`meshSlicePlaneCap`, Loop subdivision & periodic-U seam unwrap, `meshSpatialNearest`, `meshColorTriangles`, `.obj` parser |
+| `src/geometry.sdr` | L1 | 48-byte `MeshData`, `SubMeshRange`/`meshMergeAtlas`, `meshGrid`/`meshParametric`/`meshSphere`/`meshPlane`, Loop subdivision (`loopPlanBuild`/`loopSubdivideChannels`), `meshSpatialNearest`, `meshColorTriangles`, `.obj` parser |
 | `src/bvh.sdr` | L1 | SAH `MeshBvh`, `meshRaycast`, `bvhRaycast`, stateless `PickCandidate`/`pickNearest` |
-| `src/fracture.sdr` | L1 | Dynamic `FractureMesh` topological vertex splitting, conformal Red-Green local refinement, plane-partition slicing, geodesic weights, rim/boundary computation |
 | `src/gpu.sdr` | L0 | `pub opaque data` GPU handles, `GpuBackend`, `ShaderSource` (`ShaderIr`/`ShaderWgsl`/`ShaderMsl`), `VertexLayout` ADT, `std.generic` `ShaderStruct` + `Std140Pack` typed `Uniform a`, `BindEntry`/`gpuBindGroup`, `gpuDrawRange`, `headlessGpuHost()`, `kernel.webgpu` buffer interop |
 | `src/shader_ir.sdr` | L1 | Pure-Sidra typed render shader eDSL & structured SSA IR (`compileShader`, `ShaderStruct`, Open-Concept `SF`/`S2`/`S3`/`S4`/`SM4`/`SI` ops, lexically-scoped `SVary1..4`, `sSample2D`/`sFwidth`/`sDiscard`, pure shading helpers) |
 | `src/codegen_text.sdr` | L1 | Shared parameterized text-shader IR emitter (`TextShaderTarget`, `emitTextStmts`) used by WGSL and MSL backends |
@@ -23,7 +22,6 @@ For API usage patterns and examples, see [`docs/usage-guide.md`](docs/usage-guid
 | `src/codegen_spirv.sdr` | L1 | Zero-dependency binary SPIR-V 1.3 emitter for `ShaderProgram` (Vertex/Fragment) and `KernelIR` (Compute) |
 | `src/texture.sdr` | L1 | Seamless periodic procedural textures (`texGenerate`, `tileValueNoise`, `tileFbm`) and pure-Sidra 2×2 mipmap generation (`texDownsample2x`) |
 | `src/compute.sdr` | L1 | Multi-backend typed `Kernel a` (`KernelIR` -> WGSL / MSL / SPIR-V), opaque shift-proof `Param*` handles, Z3-verified `workgroupCount`, `MeshVertView`/`meshVertSlice`/`Vec3BufView` |
-| `src/xpbd.sdr` | L1 | Composable staged variational conservative XPBD grid cloth & mesh seam velocity kernels (`GridTopo`, `xpbdFixedSubsteps`, 2-color edges, 3-color dihedral, warp sweep, `xpbdMeshVelSeamKernel`, `kApplyCoulombFriction`) |
 | `src/app.sdr` | L1 | `AppCallbacks`, `mountApp`, pure-Sidra multi-touch pinch/orbit pointer router |
 | `src/host.sdr` | Bridge | Thin private `extern "three_host_*"` WasmGC WebGPU host FFI (`webGpuHost()`, opt-in) |
 | `src/host_metal.sdr` | Bridge | Zero-C ARM64 `objc_msgSend` Apple Metal GPU host shared by macOS & iOS (`metalOffscreenHost`, `metalLayerHost`, `metalSavePpm`, opt-in) |
@@ -38,14 +36,14 @@ Do **not** add engine bloat or app-specific orchestration into `src/`:
 
 - No scene graph, ECS, transform hierarchy, or opaque material system (typed shaders stay first-class and unconstrained).
 - No interaction state machines (`DragController`, `ScenePicker`, `InteractionMode`, gizmo controllers). Apps compose pure primitives (`cameraScreenRay`, `pickNearest`, `orbitDrag`, `orbitFitBox`) in their own state.
-- No demo-specific physics solvers, mannequin colliders, or hardcoded scene presets/constants. Put reusable kernel combinators in `three.compute`/`three.xpbd` and scene assembly in `examples/*`.
+- No domain-specific physics solvers (XPBD cloth, membrane fracture, mannequin colliders), shell/garment conventions, or hardcoded scene presets/constants. Keep `src/` strictly L0+L1 graphics/compute primitives and put domain simulation & scene assembly in `examples/*`.
 
 ---
 
 ## 2. Core Architectural Invariants
 
 1. **Zero Host FFI in Core Modules (`src/three.sdr` Umbrella)**:
-   - Every core module (`math`, `camera`, `geometry`, `bvh`, `fracture`, `gpu`, `shader_ir`, `codegen_text`, `codegen_wgsl`, `codegen_msl`, `codegen_spirv`, `texture`, `compute`, `xpbd`, `app`) must stay 100% pure Sidra with zero FFI.
+   - Every core module (`math`, `camera`, `geometry`, `bvh`, `gpu`, `shader_ir`, `codegen_text`, `codegen_wgsl`, `codegen_msl`, `codegen_spirv`, `texture`, `compute`, `app`) must stay 100% pure Sidra with zero FFI.
    - All platform hosts (`host`, `host_metal`, `host_macos`, `host_ios`) are **opt-in modules never imported by `src/three.sdr`**, so `wasm-gc` never sees `objc_msgSend`, Linux never links Metal, and `sidra check`/`verify`/`test` run headlessly on every OS.
    - Multi-platform apps keep shared logic in `src/` (importing zero `three.host*`) and place thin platform entrypoints in `web/main.sdr` and `native/main_macos.sdr`.
 2. **Opaque GPU Resource Handles**:
@@ -104,5 +102,5 @@ make site
 ```
 
 - `make site` compiles both `examples/stocking_tears` and `examples/shader_lab` to `wasm-gc` and assembles `dist/`. Do not rely on `make showcase` alone — CI runs `make site`.
-- **Browser WebGPU Validation Required**: Whenever you edit `shader_ir`/codegen, `src/gpu.sdr`, `src/compute.sdr`, `src/xpbd.sdr`, or `host/web/three.js`, run the built demo(s) in a real WebGPU browser (e.g., Chrome with Metal/Dawn) and confirm **zero** console errors, WGSL compilation errors, or WebGPU validation errors. Headless `sidra test` only mocks GPU calls.
+- **Browser WebGPU Validation Required**: Whenever you edit `shader_ir`/codegen, `src/gpu.sdr`, `src/compute.sdr`, or `host/web/three.js`, run the built demo(s) in a real WebGPU browser (e.g., Chrome with Metal/Dawn) and confirm **zero** console errors, WGSL compilation errors, or WebGPU validation errors. Headless `sidra test` only mocks GPU calls.
 - Never commit generated build outputs or `sidra.lock` files.

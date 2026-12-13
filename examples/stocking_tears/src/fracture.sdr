@@ -1,9 +1,9 @@
-// Topological Mesh Fracture, Conformal Red-Green Refinement & Plane Slicing (`three.fracture`).
+// Topological Mesh Fracture, Conformal Red-Green Refinement & Plane Slicing (`fracture`).
 //
-// Dynamic cloth/membrane fracture on an arbitrary triangle mesh with growable vertex/triangle buffers:
+// Dynamic stocking membrane fracture with growable vertex/triangle buffers:
 //   - Conformal Rivara + Red-Green 1->4 / 1->2 local refinement (zero T-junctions).
 //   - Connected-component fan vertex splitting across cut paths and geometric cutting planes.
-//   - Geodesic Dijkstra weights, split 4-neighbor tables, area-weighted inverse mass & boundary tractions.
+//   - Geodesic Dijkstra weights, split 4-neighbor tables, area-weighted inverse mass & rim marking.
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
@@ -903,25 +903,12 @@ pub def fractureSliceByPlane(
     }
 }
 
-def fractureScanBoundary(
-    fm: FractureMesh,
-    hoopTension: Float,
-    vertTension: Float,
-    rimOut: MutArray Float32,
-    forceOutOpt: Option (MutArray Float32)
-): Vec Int = {
+/// Mark crisp torn boundary rim vertices (`1.0` on torn boundary, `0.0` elsewhere) and return crack-tip hinges.
+pub def fractureComputeRim(fm: FractureMesh, rimOut: MutArray Float32): Vec Int = {
     let nV = @(fm.activeVertCount);
     let i = cell 0;
     while (@i < fm.capVerts) {
         arraySet(rimOut, @i, floatToF32(0.0));
-        match forceOutOpt {
-            Some(forceOut) -> {
-                arraySet(forceOut, @i * 3 + 0, floatToF32(0.0));
-                arraySet(forceOut, @i * 3 + 1, floatToF32(0.0));
-                arraySet(forceOut, @i * 3 + 2, floatToF32(0.0))
-            },
-            None -> (),
-        };
         i <- @i + 1
     };
 
@@ -946,7 +933,7 @@ def fractureScanBoundary(
     let tipSeen: Map Int Int = mapWithCapacity(64);
     let rimMark: MutArray Int = arrayNewZeroed(nV);
 
-    let recordEdge = (a: Int, b: Int, c: Int) -> {
+    let recordEdge = (a: Int, b: Int) -> {
         let ca = arrayGet(fm.seamSources, a);
         let cb = arrayGet(fm.seamSources, b);
         let cnt = match mapGet(edgeCount, fEdgeKey(fm.capVerts, ca, cb)) { Some(n) -> n, None -> 0 };
@@ -966,41 +953,6 @@ def fractureScanBoundary(
                     Some(_) -> (),
                     None -> { mapInsert(tipSeen, a, 1); vecPush(crackTips, a) },
                 }
-            };
-            match forceOutOpt {
-                None -> (),
-                Some(forceOut) -> {
-                    let pA = meshVertPos(fm.mesh, a);
-                    let pB = meshVertPos(fm.mesh, b);
-                    let pC = meshVertPos(fm.mesh, c);
-                    let e = pB - pA;
-                    let eLen = len3(e);
-                    if (eLen > 1.0e-5) {
-                        let eDir = (1.0 / eLen) * e;
-                        let toC = pC - pA;
-                        let inRaw = toC - dot3(toC, eDir) * eDir;
-                        let inLen = len3(inRaw);
-                        if (inLen > 1.0e-5) {
-                            let nIn = (1.0 / inLen) * inRaw;
-                            let nSurf = normalize3(cross3(e, toC));
-                            let uRaw = cross3(vec3(0.0, 1.0, 0.0), nSurf);
-                            let uLen = len3(uRaw);
-                            let uHat = if (uLen > 1.0e-4) (1.0 / uLen) * uRaw else vec3(1.0, 0.0, 0.0);
-                            let vHat = normalize3(cross3(nSurf, uHat));
-                            let fVec = (0.5 * eLen) * (
-                                (hoopTension * dot3(nIn, uHat)) * uHat
-                                + (vertTension * dot3(nIn, vHat)) * vHat
-                            );
-                            let addF = (idx: Int) -> {
-                                arraySet(forceOut, idx * 3 + 0, floatToF32(f32ToFloat(arrayGet(forceOut, idx * 3 + 0)) + fVec.x));
-                                arraySet(forceOut, idx * 3 + 1, floatToF32(f32ToFloat(arrayGet(forceOut, idx * 3 + 1)) + fVec.y));
-                                arraySet(forceOut, idx * 3 + 2, floatToF32(f32ToFloat(arrayGet(forceOut, idx * 3 + 2)) + fVec.z))
-                            };
-                            if (rimA) addF(a);
-                            if (rimB) addF(b)
-                        }
-                    }
-                },
             }
         }
     };
@@ -1011,9 +963,9 @@ def fractureScanBoundary(
         let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
         let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-        recordEdge(a, bI, c);
-        recordEdge(bI, c, a);
-        recordEdge(c, a, bI);
+        recordEdge(a, bI);
+        recordEdge(bI, c);
+        recordEdge(c, a);
         t <- @t + 1
     };
 
@@ -1024,21 +976,6 @@ def fractureScanBoundary(
     };
     crackTips
 }
-
-/// Mark crisp torn boundary rim vertices (`1.0` on torn boundary, `0.0` elsewhere) and return crack-tip hinges.
-pub def fractureComputeRim(fm: FractureMesh, rimOut: MutArray Float32): Vec Int =
-    fractureScanBoundary(fm, 0.0, 0.0, rimOut, None)
-
-/// Compute Cauchy free-boundary traction along torn rim edges, mark crisp `rimOut` (`1.0` on torn boundary,
-/// `0.0` on interior), and return active crack-tip hinge vertices.
-pub def fractureComputeBoundary(
-    fm: FractureMesh,
-    hoopTension: Float,
-    vertTension: Float,
-    rimOut: MutArray Float32,
-    forceOut: MutArray Float32
-): Vec Int =
-    fractureScanBoundary(fm, hoopTension, vertTension, rimOut, Some(forceOut))
 
 /// Compute lumped area-weighted inverse mass `clamp(refVertArea / A_ring(v), 0.5, maxRatio)`
 /// from rest triangle areas so locally refined regions keep uniform areal mass density.

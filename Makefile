@@ -8,6 +8,7 @@ verify:
 
 test:
 	MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+	cd examples/stocking_tears && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 
 showcase:
 	cd examples/stocking_tears && sidra build --target wasm-gc -o build/web/stocking_tears.wasm

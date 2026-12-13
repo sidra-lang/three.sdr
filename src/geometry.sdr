@@ -1,4 +1,4 @@
-// Pure-Sidra 3D Mesh Builder, Procedural Lofting, Loop Subdivision, Shell Solidification,
+// Pure-Sidra 3D Mesh Builder, Procedural Lofting, Loop Subdivision,
 // Spatial Matching, Triangle Coloring & Wavefront OBJ Parser (`three.geometry`).
 //
 // Standard interleaved vertex layout (12 floats = 48 bytes/vertex):
@@ -11,10 +11,10 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
 use std.map.{Map, mapGet, mapInsert, mapWithCapacity}
 use std.str.{strSplitChar, strTrim, strStartsWith, parseFloat, parseInt}
-use std.math.{sin, cos, floor, atan2}
+use std.math.{sin, cos, floor}
 use three.math.{
     Vec2, Vec3, Aabb, vec2, vec3, vec3Zero, dot3, cross3, normalize3,
-    len3, len3Sq, lerp3, pi, aabbEmpty, aabbExpand
+    len3, len3Sq, pi, aabbEmpty, aabbExpand
 }
 
 pub data MeshData {
@@ -254,105 +254,6 @@ pub def meshPlane(width: Float, depth: Float, segX: Int, segZ: Int): MeshData =
         vec3((u - 0.5) * width, 0.0, (v - 0.5) * depth)
     )
 
-/// Solidify a structured `(cols+1) x (rows+1)` outer shell into a reversed-winding inner lining
-/// (offset along `-normal` by `thicknessAt(vFrac)` with negative `uv.y`) plus a closed bottom edge rim cap.
-pub def meshSolidifyGrid(
-    outer: MeshData,
-    cols: Int,
-    rows: Int,
-    thicknessAt: (Float) -> Float
-): (MeshData, MeshData) = {
-    let stride = cols + 1;
-    let count = stride * (rows + 1);
-    let inVerts: MutArray Float32 = arrayNewZeroed(count * 12);
-    let inFaces: MutArray Int32 = arrayNewZeroed(cols * rows * 6);
-    let inner = MeshData { verts: inVerts, indices: inFaces, vertexCount: count, indexCount: arrayLen(inFaces) };
-    let j = cell 0;
-    while (@j <= rows) {
-        let v = intToFloat(@j) / intToFloat(rows);
-        let thick = thicknessAt(v);
-        let i = cell 0;
-        while (@i <= cols) {
-            let a = @j * stride + @i;
-            let u = intToFloat(@i) / intToFloat(cols);
-            let p = meshVertPos(outer, a);
-            let n = meshVertNormal(outer, a);
-            meshSetVert(inner, a, p - n * thick, -n, vec2(u, -(0.001 + v * 0.999)), 1.0, 0.0, 0.0, 1.0);
-            if (@j < rows && @i < cols) {
-                let k = (@j * cols + @i) * 6;
-                writeTri(inFaces, k, a, a + stride + 1, a + 1);
-                writeTri(inFaces, k + 3, a, a + stride, a + stride + 1)
-            };
-            i <- @i + 1
-        };
-        j <- @j + 1
-    };
-
-    let rimCount = stride * 2;
-    let rimVerts: MutArray Float32 = arrayNewZeroed(rimCount * 12);
-    let rimFaces: MutArray Int32 = arrayNewZeroed(cols * 6);
-    let rim = MeshData { verts: rimVerts, indices: rimFaces, vertexCount: rimCount, indexCount: arrayLen(rimFaces) };
-    let c = cell 0;
-    while (@c <= cols) {
-        let u = intToFloat(@c) / intToFloat(cols);
-        let po = meshVertPos(outer, @c);
-        let pi = meshVertPos(inner, @c);
-        let dn = vec3(0.0, -1.0, 0.0);
-        meshSetVert(rim, @c, po, dn, vec2(u, 0.002), 1.0, 0.0, 0.0, 1.0);
-        meshSetVert(rim, stride + @c, pi, dn, vec2(u, 0.002), 1.0, 0.0, 0.0, 1.0);
-        if (@c < cols) {
-            let k = @c * 6;
-            let a = @c;
-            let b = stride + @c;
-            writeTri(rimFaces, k, a, b, a + 1);
-            writeTri(rimFaces, k + 3, b, b + 1, a + 1)
-        };
-        c <- @c + 1
-    };
-    (inner, rim)
-}
-
-/// Slice `body` with a horizontal plane at `height` and fan-triangulate the resulting cross-section cap.
-pub def meshSlicePlaneCap(body: MeshData, height: Float, center: Vec3, capUv: Vec2): MeshData = {
-    let cutBetween = (a: Vec3, b: Vec3) -> lerp3(a, b, (height - a.y) / (b.y - a.y));
-    let ringSegment = (a: Vec3, b: Vec3, c: Vec3) -> {
-        let first = cutBetween(a, b);
-        let second = cutBetween(b, c);
-        if (b.y < height) (first, second) else (second, first)
-    };
-    let cuts: Vec (Vec3, Vec3) = vecNew();
-    let i = cell 0;
-    while (@i + 2 < body.indexCount) {
-        let a = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i)));
-        let b = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 1)));
-        let c = meshVertPos(body, i32ToInt(arrayGet(body.indices, @i + 2)));
-        if ((a.y < height) != (b.y < height) && (b.y < height) != (c.y < height)) {
-            vecPush(cuts, ringSegment(a, b, c))
-        } else if ((b.y < height) != (c.y < height) && (c.y < height) != (a.y < height)) {
-            vecPush(cuts, ringSegment(b, c, a))
-        } else if ((c.y < height) != (a.y < height) && (a.y < height) != (b.y < height)) {
-            vecPush(cuts, ringSegment(c, a, b))
-        };
-        i <- @i + 3
-    };
-    let nCuts = vecLen(cuts);
-    let verts: MutArray Float32 = arrayNewZeroed((nCuts * 2 + 1) * 12);
-    let ids: MutArray Int32 = arrayNewZeroed(if (nCuts > 0) nCuts * 3 else 3);
-    let mesh = MeshData { verts: verts, indices: ids, vertexCount: nCuts * 2 + 1, indexCount: nCuts * 3 };
-    let normal = vec3(0.0, 1.0, 0.0);
-    meshSetVert(mesh, 0, center, normal, capUv, 1.0, 0.0, 0.0, 1.0);
-    let k = cell 0;
-    while (@k < nCuts) {
-        let (a, b) = vecGetOr(cuts, @k, (center, center));
-        let j = @k * 2 + 1;
-        meshSetVert(mesh, j, a, normal, capUv, 1.0, 0.0, 0.0, 1.0);
-        meshSetVert(mesh, j + 1, b, normal, capUv, 1.0, 0.0, 0.0, 1.0);
-        writeTri(ids, @k * 3, 0, j, j + 1);
-        k <- @k + 1
-    };
-    mesh
-}
-
 /// Merge a list of `MeshData` parts into one combined buffer while preserving each part's `SubMeshRange`.
 pub def meshMergeAtlas(parts: List MeshData): MergedMesh = {
     let totalV = cell 0;
@@ -397,7 +298,7 @@ pub def meshMergeAtlas(parts: List MeshData): MergedMesh = {
 }
 
 // ============================================================================
-// Pure-Sidra Loop Subdivision, Periodic-U Seam Unwrapping & Topology Helpers
+// Pure-Sidra Loop Subdivision & Spatial Matching
 // ============================================================================
 
 pub data LoopPlan {
@@ -519,94 +420,6 @@ pub def loopSubdivideChannels(plan: LoopPlan, values: MutArray Float, channels: 
         v <- @v + 1
     };
     sampled
-}
-
-/// Precomputed UV-seam vertex duplication plan for periodic-U (`cos(u), sin(u)`) surfaces.
-pub data SeamUnwrapPlan {
-    sources: MutArray Int,
-    corners: Int,
-    indices: MutArray Int32,
-    count: Int,
-}
-
-def sampleCircleU(values: MutArray Float, vertex: Int): Float = {
-    let u = atan2(arrayGet(values, vertex * 6 + 4), arrayGet(values, vertex * 6 + 3)) / (2.0 * pi());
-    if (u < 0.0) u + 1.0 else u
-}
-
-/// Split triangles that straddle the periodic `u = 0 / 1` seam by duplicating seam vertices.
-pub def seamUnwrapPlanBuild(corners: Int, triangles: MutArray Int32, values: MutArray Float): SeamUnwrapPlan = {
-    let u: MutArray Float = arrayNewZeroed(corners);
-    let copies: MutArray Int = arrayNew(corners, -1);
-    let source: MutArray Int = arrayNewZeroed(corners * 2);
-    let i = cell 0;
-    while (@i < corners) {
-        arraySet(u, @i, sampleCircleU(values, @i));
-        arraySet(source, @i, @i);
-        i <- @i + 1
-    };
-    let indices: MutArray Int32 = arrayNewZeroed(arrayLen(triangles));
-    let next = cell corners;
-    i <- 0;
-    while (@i + 2 < arrayLen(triangles)) {
-        let a = i32ToInt(arrayGet(triangles, @i));
-        let b = i32ToInt(arrayGet(triangles, @i + 1));
-        let c = i32ToInt(arrayGet(triangles, @i + 2));
-        let ua = arrayGet(u, a);
-        let ub = arrayGet(u, b);
-        let uc = arrayGet(u, c);
-        let wrap = (ua - ub) * (ua - ub) > 0.25 || (ub - uc) * (ub - uc) > 0.25 || (uc - ua) * (uc - ua) > 0.25;
-        let k = cell 0;
-        while (@k < 3) {
-            let point = i32ToInt(arrayGet(triangles, @i + @k));
-            let index = if (wrap && arrayGet(u, point) < 0.5) {
-                if (arrayGet(copies, point) < 0) {
-                    arraySet(copies, point, @next);
-                    arraySet(source, @next, point);
-                    next <- @next + 1
-                };
-                arrayGet(copies, point)
-            } else point;
-            arraySet(indices, @i + @k, intToI32(index));
-            k <- @k + 1
-        };
-        i <- @i + 3
-    };
-    SeamUnwrapPlan { sources: source, corners: corners, indices: indices, count: @next }
-}
-
-/// Materialize a `MeshData` from 6-channel `[x, y, z, cos(u), sin(u), v]` samples and a `SeamUnwrapPlan`,
-/// averaging normals across duplicated UV-seam vertices.
-pub def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float): MeshData = {
-    let verts: MutArray Float32 = arrayNewZeroed(plan.count * 12);
-    let mesh = MeshData {
-        verts: verts, indices: plan.indices, vertexCount: plan.count, indexCount: arrayLen(plan.indices),
-    };
-    let i = cell 0;
-    while (@i < plan.count) {
-        let src = arrayGet(plan.sources, @i);
-        let u = sampleCircleU(values, src) + (if (@i >= plan.corners) 1.0 else 0.0);
-        let v = arrayGet(values, src * 6 + 5);
-        let p = vec3(arrayGet(values, src * 6), arrayGet(values, src * 6 + 1), arrayGet(values, src * 6 + 2));
-        meshSetVert(mesh, @i, p, vec3(0.0, 1.0, 0.0), vec2(u, v), 1.0, 0.0, 0.0, 1.0);
-        i <- @i + 1
-    };
-    meshRecomputeNormalsAndTangents(mesh);
-    i <- plan.corners;
-    while (@i < plan.count) {
-        let src = arrayGet(plan.sources, @i);
-        let n = normalize3(meshVertNormal(mesh, src) + meshVertNormal(mesh, @i));
-        let a = src * 12 + 3;
-        let b = @i * 12 + 3;
-        arraySet(verts, a + 0, floatToF32(n.x));
-        arraySet(verts, a + 1, floatToF32(n.y));
-        arraySet(verts, a + 2, floatToF32(n.z));
-        arraySet(verts, b + 0, floatToF32(n.x));
-        arraySet(verts, b + 1, floatToF32(n.y));
-        arraySet(verts, b + 2, floatToF32(n.z));
-        i <- @i + 1
-    };
-    mesh
 }
 
 /// Map each vertex in `src` to the nearest vertex index in `dst` using a 3D spatial hash grid.

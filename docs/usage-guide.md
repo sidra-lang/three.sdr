@@ -128,10 +128,10 @@ Every `MeshData` stores vertices in a flat `MutArray Float32` with stride **12 f
 ### Procedural Mesh Builders & Atlases
 
 - Built-in primitives: `meshSphere`, `meshPlane`, `meshParametric`, `meshGrid`, `meshParseObj`.
-- Shell & cap utilities:
-  - `meshSolidifyGrid(outerMesh, cols, rows, thicknessFn)` generates inner lining + bottom rim meshes from a grid surface.
-  - `meshSlicePlaneCap(mesh, yPlane, center, uv)` builds a planar cap along a horizontal cut.
-  - `loopPlanBuild` / `loopSubdivideChannels` and `seamUnwrapPlanBuild` / `meshFromCircleUvSamples` support smooth Loop subdivision with periodic-U seam preservation.
+- Topology & subdivision utilities:
+  - `loopPlanBuild` / `loopSubdivideChannels` run smooth Loop subdivision over arbitrary N-channel vertex attributes.
+  - `meshSpatialNearest` maps nearest vertices between meshes via a 3D spatial hash grid.
+  - `meshColorTriangles` computes vertex-disjoint triangle color buckets for race-free parallel GPU passes.
 - **Single-Buffer Atlases (`SubMeshRange` + `gpuDrawRange`)**:
 
 ```sidra
@@ -366,33 +366,14 @@ Calling `useMeshVerts(liveBuf, ...)` more than once in the same kernel binds the
 
 ---
 
-## 7. Staged Conservative XPBD Cloth & Topological Fracture (`three.xpbd`, `three.fracture`)
+## 7. Headless Testing & Cross-Platform Targets
 
-- **`three.xpbd`**:
-  - `xpbdFixedSubsteps(dt, targetHz, minSub, maxSub)` — deterministic fixed-step substeps `(nSub, hSub)`
-  - `kApplyCoulombFriction` — static/kinetic Coulomb surface friction (eDSL helper)
-  - `xpbdEdgePairsKernel` — 2-color symmetric weft/diagonal edge constraints (supports `periodicU: true` and `false`)
-  - `xpbdDihedralKernel` — 3-color signed dihedral crease bending (supports `periodicU: true` and `false`)
-  - `xpbdWarpSweepKernel` — symmetric over-relaxed warp sweeps using precomputed rest arc lengths + unilateral root reach limit
-  - `xpbdVelSeamKernel` / `xpbdMeshVelSeamKernel` — XPBD velocity derivation, damping & seam mirroring
-- **`three.fracture`**:
-  - `fractureMeshCreate` / `fractureMeshGrow` / `fractureReset` — dynamic capacity-backed fracture mesh
-  - `fractureRefineLocal` — conformal Red-Green local subdivision (zero T-junctions)
-  - `fractureSplitCutPath` / `fractureSliceByPlane` — vertex splitting along paths or cutting planes
-  - `fractureGeodesicWeights` / `fractureComputeRim` / `fractureComputeBoundary` / `fractureComputeAreaInvMass` / `fractureBuildSplitNeighbors`
-
-See [`examples/stocking_tears/src/cloth.sdr`](../examples/stocking_tears/src/cloth.sdr) and [`examples/stocking_tears/src/stocking.sdr`](../examples/stocking_tears/src/stocking.sdr) for complete assemblies.
-
----
-
-## 8. Headless Testing & Cross-Platform Targets
-
-Use `headlessGpuHost()` in `sidra test` suites to verify math, camera framing, geometry/BVH/fracture, `ShaderStruct`/`Std140Pack`, WGSL/MSL/SPIR-V codegen, textures, `Kernel a` compilation, and draw-call recording without a browser:
+Use `headlessGpuHost()` in `sidra test` suites to verify math, camera framing, geometry/BVH, `ShaderStruct`/`Std140Pack`, WGSL/MSL/SPIR-V codegen, textures, `Kernel a` compilation, and draw-call recording without a browser:
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
-MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+MACOSX_DEPLOYMENT_TARGET=14.0 make test
 make site
 ```
 

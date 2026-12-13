@@ -19,14 +19,16 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | --- | --- |
 | `src/scene_config.sdr` | Shared physical, rendering, polar grid, and `FrameUniforms` (`ShaderStruct` + `Std140Pack`) definitions |
 | `src/model_coefficients.sdr` | Parametric pose, body/nylon surface, and waistband coefficients |
-| `src/surface_model.sdr` | Loop subdivision + periodic-U seam unwrapping (`three.geometry.LoopPlan`, `SeamUnwrapPlan`) |
-| `src/studio_model.sdr` | Knife-pleat skirt, waistband, studio floor, waist cap (`meshSlicePlaneCap`), and pull gizmo geometry |
+| `src/surface_model.sdr` | Loop subdivision (`three.geometry.LoopPlan`) + demo 6-channel periodic-U seam unwrapping |
+| `src/studio_model.sdr` | Knife-pleat skirt (outer/lining/hem rim), waistband, studio floor, waist crop cap, and pull gizmo geometry |
 | `src/generated_model.sdr` | 4-pose anatomy + stocking rest mesh & contact table assembly |
 | `src/materials.sdr` | Seamless procedural weave/tartan/skin textures via `three.texture` |
+| `src/xpbd.sdr` | Staged variational conservative cloth XPBD combinators (`GridTopo`, 2-color edges, 3-color dihedral, warp sweep, Coulomb friction, seam velocity) |
+| `src/fracture.sdr` | Dynamic `FractureMesh` topological vertex splitting, conformal Red-Green refinement, plane-partition slicing, geodesic weights, and rim marking |
 | `src/collider.sdr` | GPU-baked cylindrical `PosePolarCollider` (skirt) and CPU-baked C2 dual-leg polar envelope collider (stocking) |
-| `src/cloth.sdr` | Knife-pleat skirt XPBD assembly (`three.xpbd` + skirt-specific shell/hem/bound kernels) |
+| `src/cloth.sdr` | Knife-pleat skirt XPBD assembly (`xpbd` + skirt-specific shell/hem/bound kernels) |
 | `src/stocking_kernels.sdr` | 50D orthotropic knit elastane CST XPBD FEM, Cauchy stress-peak reduction, `384×640` ladder/snag stamping, pose morph, and dual-leg collision compute kernels |
-| `src/stocking.sdr` | Dynamic `three.fracture.FractureMesh` lifecycle, GPU buffer growth, stress-driven Mode-I crack propagation, blade slashing, and 360 Hz stepping |
+| `src/stocking.sdr` | Dynamic `fracture.FractureMesh` lifecycle, GPU buffer growth, stress-driven Mode-I crack propagation, blade slashing, and 360 Hz stepping |
 | `src/knit_surface.sdr` | GPU render subdivision, incident-face normals, UV tangents, and area stretch over split FEM indices |
 | `src/stance.sdr` | Planted weight-transfer stance skinning, footwork transitions, and cursor local/world transforms |
 | `src/shaders.sdr` | All 6 render shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
@@ -38,7 +40,7 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 
 ## 3. Pleated Skirt Physics Invariants (`src/cloth.sdr`)
 
-The skirt solver uses **variational conservative small-step XPBD** at fixed substep `h = 1/360 s`, composed from `three.xpbd` + skirt kernels:
+The skirt solver uses **variational conservative small-step XPBD** at fixed substep `h = 1/360 s`, composed from `src/xpbd.sdr` + skirt kernels:
 
 1. 2-color symmetric weft/diagonal edge constraints (`xpbdEdgePairsKernel`)
 2. 3-color signed dihedral crease bending (`xpbdDihedralKernel`)

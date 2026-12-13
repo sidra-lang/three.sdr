@@ -1,12 +1,13 @@
 // Tessellate fitted triangular control surfaces for all four articulated poses (`surface_model`).
 //
-// Delegates Loop subdivision and periodic-U seam unwrapping to `three.geometry`.
+// Delegates generic Loop subdivision to `three.geometry` and owns the demo's 6-channel
+// `[x, y, z, cos(u), sin(u), v]` cylindrical UV-seam unwrapping.
 
-use std.math.{sin, cos}
-use three.math.pi
+use std.math.{sin, cos, atan2}
+use three.math.{vec2, vec3, normalize3, pi}
 use three.geometry.{
-    MeshData, loopPlanBuild, loopSubdivideChannels,
-    seamUnwrapPlanBuild, meshFromCircleUvSamples
+    MeshData, meshVertNormal, meshSetVert, meshRecomputeNormalsAndTangents,
+    loopPlanBuild, loopSubdivideChannels
 }
 
 pub def modelPoseCount(): Int = 4
@@ -75,6 +76,90 @@ def writePoseSlice(out: MutArray Float32, mesh: MeshData, pose: Int, stride: Int
         };
         i <- @i + 1
     }
+}
+
+data SeamUnwrapPlan {
+    sources: MutArray Int,
+    corners: Int,
+    indices: MutArray Int32,
+    count: Int,
+}
+
+def sampleCircleU(values: MutArray Float, vertex: Int): Float = {
+    let u = atan2(arrayGet(values, vertex * 6 + 4), arrayGet(values, vertex * 6 + 3)) / (2.0 * pi());
+    if (u < 0.0) u + 1.0 else u
+}
+
+def seamUnwrapPlanBuild(corners: Int, triangles: MutArray Int32, values: MutArray Float): SeamUnwrapPlan = {
+    let u: MutArray Float = arrayNewZeroed(corners);
+    let copies: MutArray Int = arrayNew(corners, -1);
+    let source: MutArray Int = arrayNewZeroed(corners * 2);
+    let i = cell 0;
+    while (@i < corners) {
+        arraySet(u, @i, sampleCircleU(values, @i));
+        arraySet(source, @i, @i);
+        i <- @i + 1
+    };
+    let indices: MutArray Int32 = arrayNewZeroed(arrayLen(triangles));
+    let next = cell corners;
+    i <- 0;
+    while (@i + 2 < arrayLen(triangles)) {
+        let a = i32ToInt(arrayGet(triangles, @i));
+        let b = i32ToInt(arrayGet(triangles, @i + 1));
+        let c = i32ToInt(arrayGet(triangles, @i + 2));
+        let ua = arrayGet(u, a);
+        let ub = arrayGet(u, b);
+        let uc = arrayGet(u, c);
+        let wrap = (ua - ub) * (ua - ub) > 0.25 || (ub - uc) * (ub - uc) > 0.25 || (uc - ua) * (uc - ua) > 0.25;
+        let k = cell 0;
+        while (@k < 3) {
+            let point = i32ToInt(arrayGet(triangles, @i + @k));
+            let index = if (wrap && arrayGet(u, point) < 0.5) {
+                if (arrayGet(copies, point) < 0) {
+                    arraySet(copies, point, @next);
+                    arraySet(source, @next, point);
+                    next <- @next + 1
+                };
+                arrayGet(copies, point)
+            } else point;
+            arraySet(indices, @i + @k, intToI32(index));
+            k <- @k + 1
+        };
+        i <- @i + 3
+    };
+    SeamUnwrapPlan { sources: source, corners: corners, indices: indices, count: @next }
+}
+
+def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float): MeshData = {
+    let verts: MutArray Float32 = arrayNewZeroed(plan.count * 12);
+    let mesh = MeshData {
+        verts: verts, indices: plan.indices, vertexCount: plan.count, indexCount: arrayLen(plan.indices),
+    };
+    let i = cell 0;
+    while (@i < plan.count) {
+        let src = arrayGet(plan.sources, @i);
+        let u = sampleCircleU(values, src) + (if (@i >= plan.corners) 1.0 else 0.0);
+        let v = arrayGet(values, src * 6 + 5);
+        let p = vec3(arrayGet(values, src * 6), arrayGet(values, src * 6 + 1), arrayGet(values, src * 6 + 2));
+        meshSetVert(mesh, @i, p, vec3(0.0, 1.0, 0.0), vec2(u, v), 1.0, 0.0, 0.0, 1.0);
+        i <- @i + 1
+    };
+    meshRecomputeNormalsAndTangents(mesh);
+    i <- plan.corners;
+    while (@i < plan.count) {
+        let src = arrayGet(plan.sources, @i);
+        let n = normalize3(meshVertNormal(mesh, src) + meshVertNormal(mesh, @i));
+        let a = src * 12 + 3;
+        let b = @i * 12 + 3;
+        arraySet(verts, a + 0, floatToF32(n.x));
+        arraySet(verts, a + 1, floatToF32(n.y));
+        arraySet(verts, a + 2, floatToF32(n.z));
+        arraySet(verts, b + 0, floatToF32(n.x));
+        arraySet(verts, b + 1, floatToF32(n.y));
+        arraySet(verts, b + 2, floatToF32(n.z));
+        i <- @i + 1
+    };
+    mesh
 }
 
 pub data GeneratedSurface {

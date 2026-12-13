@@ -15,15 +15,13 @@ Lightweight **Cross-Platform L0 + L1 3D Rendering & Fine Shader Library** for [S
 | --- | --- |
 | `three.math` | Pure-Sidra 3D math (`Vec2`/`Vec3`/`Vec4`, column-major `Mat4` with WebGPU `[0, 1]` depth projection, `Aabb`, `Ray`, analytic triangle/plane/sphere/AABB intersection, Z3-verified `alignUp`/`clampInt`) |
 | `three.camera` | Pure-value `OrbitState` + configurable `OrbitLimits`, optical projection helpers (`cameraHalfExtentAt`, `orbitFitDistance`, `orbitFitBox`), and screen-to-world unprojection rays |
-| `three.geometry` | Standard 48-byte interleaved `MeshData`, `SubMeshRange`/`meshMergeAtlas`, `meshGrid`/`meshParametric`/`meshSphere`/`meshPlane`, `meshSolidifyGrid`, `meshSlicePlaneCap`, Loop subdivision & periodic-U seam unwrapping, spatial nearest-neighbor matching, triangle graph coloring, and Wavefront `.obj` parser |
+| `three.geometry` | Standard 48-byte interleaved `MeshData`, `SubMeshRange`/`meshMergeAtlas`, `meshGrid`/`meshParametric`/`meshSphere`/`meshPlane`, Loop subdivision (`loopPlanBuild`/`loopSubdivideChannels`), spatial nearest-neighbor matching, triangle graph coloring, and Wavefront `.obj` parser |
 | `three.bvh` | Surface-Area-Heuristic `MeshBvh` builder, raycasting (`meshRaycast`, `bvhRaycast`), and stateless tagged `pickNearest` |
-| `three.fracture` | Dynamic `FractureMesh` topological vertex splitting, conformal Red-Green local refinement, plane-partition slicing, geodesic Dijkstra isolation, and rim/boundary traction |
 | `three.gpu` | `pub opaque data` GPU handles, `GpuBackend`, `ShaderSource` (`ShaderIr`/`ShaderWgsl`/`ShaderMsl`), `VertexLayout` ADT, `std.generic` `ShaderStruct` + `Std140Pack` typed `Uniform a`, `BindEntry`/`gpuBindGroup`, `gpuDrawRange`, `headlessGpuHost()`, and `kernel.webgpu` interop |
 | `three.shader_ir` | Pure-Sidra typed render shader eDSL & SSA IR (`compileShader`, `ShaderStruct`, Open-Concept `SF`/`S2`/`S3`/`S4`/`SM4` math, typed varyings, `sSample2D`/`sFwidth`/`sDiscard`, pure shading library) |
 | `three.codegen_*` | Shared text emitter (`codegen_text`) + three zero-dependency pure-Sidra shader backends: `codegen_wgsl` (WebGPU), `codegen_msl` (Apple Metal with std140-exact `packed_float3`), and `codegen_spirv` (binary SPIR-V 1.3 Vertex/Fragment/Compute) |
 | `three.texture` | Pure-Sidra seamless periodic procedural texture combinators (`texGenerate`, `tileValueNoise`, `tileFbm`) and pure-Sidra 2×2 mipmap chain generation (`texDownsample2x`) |
 | `three.compute` | Multi-backend typed `Kernel a` (`KernelIR` -> WGSL / MSL / SPIR-V), shift-proof opaque `Param*` handles, Z3-verified `workgroupCount`, and `MeshVertView`/`meshVertSlice`/`Vec3BufView` |
-| `three.xpbd` | Staged conservative variational small-step XPBD grid cloth & seam velocity combinators (2-color symmetric edges, 3-color signed dihedral bending, inextensible warp sweep + LRA, Coulomb friction) |
 | `three.app` | Platform-agnostic `AppCallbacks` / `mountApp` lifecycle & pure-Sidra multi-touch pinch/orbit router |
 | `three.host*` | Opt-in platform hosts: `host` + `host/web/three.js` (~680-LOC WebGPU bridge), `host_metal` + `host_macos` + `host_ios` (Zero-C Apple Metal) |
 
@@ -120,5 +118,5 @@ See [`docs/usage-guide.md`](docs/usage-guide.md) for the complete `sidra.toml`, 
 ## Examples & Showcase Site
 
 - **`examples/shader_lab/`** — Minimal reference app (~395 LOC): procedural fluted `(3,2)` torus-knot (`meshParametric`), real-time zero-copy `three.compute.Kernel` vertex/normal wave deformation, 4 interactive shader modes, and dual-target WebGPU + Zero-C macOS Metal entrypoints. **Start here when building a new app.**
-- **`examples/stocking_tears/`** — Full-scale procedural WebGPU & Metal showcase: Loop-subdivided 4-pose articulated legs/hips, `SubMeshRange` atlas rendering, staged variational small-step (`h = 1/360 s`) `three.xpbd` pleated skirt cloth simulation, and 50D orthotropic knit elastane FEM + topological `three.fracture` tearing.
+- **`examples/stocking_tears/`** — Full-scale procedural WebGPU & Metal showcase built on top of `three.sdr`: Loop-subdivided 4-pose articulated legs/hips, `SubMeshRange` atlas rendering, staged variational small-step (`h = 1/360 s`) XPBD pleated skirt cloth simulation, and 50D orthotropic knit elastane FEM + topological fracture tearing.
 - **`site/`** — Landing page and demo gallery deployed to GitHub Pages via `make site` (`.github/workflows/pages.yml`).
