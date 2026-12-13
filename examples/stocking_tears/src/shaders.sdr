@@ -26,7 +26,7 @@ use three.shader_ir.{
     sDepth2D, sSampleLevel, sDpdx, sDpdy, s4, sLog2, s3All, sClamp3, sAcesToneMap, sValueNoise2, sFbm2
 }
 use fabric.{fabricOffset, contactNormal, ribCount, knitLight}
-use stance.{ankleLow, ankleHigh, kneeLow, kneeHigh, hipLow, hipHigh, hemLow, hemHigh}
+use stance.{hemLow, hemHigh}
 use scene_config.{
     FrameUniforms, tearW, tearH, sceneCenterZ, pelvisDrop, bodyCropY, stockingTopY,
     bgStudioColor, hemProfileBins
@@ -43,17 +43,7 @@ def tangentFrame(n0: S3, worldTan: S3): (S3, S3) = {
     (tDir, sNorm3(sCross3(n0, tDir)))
 }
 
-// Apply the same skinning palette to skin, torn knit and its shading frame.
-def skinLeg(u: SUniform, v: S3, w: Float, h: SF, leg: SF): S3 = {
-    let p = sVec4From3F(v, w);
-    let right = sGtF(leg, 0.5);
-    let shin = sSelect3(right, xyz4(sFieldM4(u, "rightShin") * p), xyz4(sFieldM4(u, "leftShin") * p));
-    let thigh = sSelect3(right, xyz4(sFieldM4(u, "rightThigh") * p), xyz4(sFieldM4(u, "leftThigh") * p));
-    let lower = sMix3(v, shin, sSmoothstepF(ankleLow(), ankleHigh(), h));
-    let upper = sMix3(lower, thigh, sSmoothstepF(kneeLow(), kneeHigh(), h));
-    sMix3(upper, xyz4(sFieldM4(u, "pelvis") * p), sSmoothstepF(hipLow(), hipHigh(), h))
-}
-
+// Leg meshes have already been transported and embedded in world space.
 def skinSkirt(u: SUniform, p: S3): S3 = {
     let hip = xyz4(sFieldM4(u, "pelvis") * sVec4From3F(p, 1.0));
     hip + xyz4(sField4(u, "hemMotion")) * (1.0 - sSmoothstepF(hemLow(), hemHigh(), y3(p)))
@@ -138,29 +128,31 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
         let vUv         = sVary2("uv");
         let vLeg = sVary1("leg");
         let vTan        = sVary3("worldTan");
+        let vSlide = sVary1("clothSlide");
         let vLocal      = sVary3("localPos");
         (
             () -> {
                 let inp = sStdVertIn();
                 let legId = sSelectF(sGtF(w4(inp.tan), 0.0), 1.0, 0.0);
                 let fabric = sField4(u, "fabric");
-                let h = y3(inp.pos);
                 let offset = sVarF(sF(0.0));
-                sIf(sGtF(z4(fabric), 0.0), () -> sSetF(offset, fabricOffset(fabric, inp.uv, legId)));
+                sIf(sGtF(z4(fabric), 0.0), () -> sSetF(offset, fabricOffset(fabric, inp.uv)));
                 let surface = inp.pos + inp.nrm * sGetF(offset);
-                let bp = skinLeg(u, surface, 1.0, h, legId);
+                sWriteVary1(vSlide,sAbs(w4(inp.tan))-1.0);
+                let bp = surface;
                 sWriteVary3(vPos, bp);
                 sWriteVary3(vLocal, inp.pos);
-                sWriteVary3(vNrm, skinLeg(u, inp.nrm, 0.0, h, legId));
+                sWriteVary3(vNrm, inp.nrm);
                 sWriteVary2(vUv, inp.uv);
                 sWriteVary1(vLeg, legId);
-                sWriteVary3(vTan, skinLeg(u, xyz4(inp.tan), 0.0, h, legId));
+                sWriteVary3(vTan, xyz4(inp.tan));
                 sFieldM4(u, "viewProj") * sVec4From3F(bp, 1.0)
             },
             () -> {
                 let worldPos = sReadVary3(vPos);
                 let worldNrm = sReadVary3(vNrm);
-                let uv       = sReadVary2(vUv);
+                let clothUv = sReadVary2(vUv);
+                let uv = sVec2(x2(clothUv),y2(clothUv)+sReadVary1(vSlide));
                 let legId = sReadVary1(vLeg);
                 let worldTan = sReadVary3(vTan);
                 let localPos = sReadVary3(vLocal);
@@ -169,23 +161,23 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 let skinBroad = sSample2D(skinTex, texSampler, uv * s2(4.5, 9.0));
 
                 let f = sField4(u, "fabric");
-                let d = y2(uv) - x4(f);
+                let d = y2(clothUv) - x4(f);
                 let cuff = sGtF(x4(f), 0.0);
                 let welt = sAnd(cuff, sLtF(w4(f), 0.5));
                 let yarnScale = sMix2(s2(56.0, 114.0), s2(26.0, 60.0), w4(f));
                 let yarn = sVar4(sVec4From3F(s3(0.5, 0.5, 0.5), 0.5));
-                sIf(sGtF(z4(f), 0.0), () -> sSet4(yarn, sSample2D(yarnTex, texSampler, uv * yarnScale)));
+                sIf(sGtF(z4(f), 0.0), () -> sSet4(yarn, sSample2D(yarnTex, texSampler, clothUv * yarnScale)));
                 let ribAA = 1.0 - sSmoothstepF(0.32, 0.88, sFwidth(x2(uv)) * ribCount(f));
                 let fw = sMax(sF(0.00012), sFwidth(d) * 0.55);
                 let top = sSmoothstep(-fw, fw, d);
-                let bottom = 1.0 - sSmoothstep(-fw, fw + 0.001, y2(uv) - y4(f));
+                let bottom = 1.0 - sSmoothstep(-fw, fw + 0.001, y2(clothUv) - y4(f) - 0.0025);
                 let coverage = sSelect(cuff, top * sSelect(welt, bottom, sF(1.0)),
                     sSelectF(sAnd(sGtF(z4(f), 0.0), sLtF(y3(localPos), stockingTopY())), 1.0, 0.0));
                 sIf(sGtF(y3(localPos), bodyCropY()), () -> sDiscard());
 
                 let baseN = sNorm3(worldNrm);
                 let (tDir, bDir) = tangentFrame(baseN, worldTan);
-                let n0 = contactNormal(f, uv, legId, baseN, bDir);
+                let n0 = contactNormal(f, clothUv, baseN, bDir);
                 let dermalSlope = (xy4(skinMicro) - s2(0.5, 0.5)) * 0.105;
                 let n = sNorm3(n0 - tDir * x2(dermalSlope) - bDir * y2(dermalSlope));
 
@@ -275,7 +267,7 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 let epidermis = (col + s3(0.019, -0.012, -0.009) * flush) * (1.0 - edge);
                 let result = sVar3(epidermis);
                 sIf(sGtF(coverage, 0.0), () -> {
-                    let cloth = knitLight(f, uv, sGet4(yarn), ribAA, n0, tDir, bDir, vDir, lDir, sky, light*rect,
+                    let cloth = knitLight(f, clothUv, sGet4(yarn), ribAA, n0, tDir, bDir, vDir, lDir, sky, light*rect,
                         w4(sField4(u, "lightKey")));
                     sSet3(result, sMix3(epidermis, cloth, coverage))
                 });
@@ -321,15 +313,14 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let lift   = sLoadF32(liftBuf, vid * 2);
                 let strain = sLoadF32(liftBuf, vid * 2 + 1);
                 let rimV   = sLoadF32(rimBuf, vid);
-                let h = y3(inp.pos);
-                let bp = skinLeg(u, inp.pos, 1.0, h, legId);
+                let bp = inp.pos;
                 sWriteVary3(vPos, bp);
                 sWriteVary3(vLocal, inp.pos);
-                sWriteVary3(vNrm, skinLeg(u, inp.nrm, 0.0, h, legId));
+                sWriteVary3(vNrm, inp.nrm);
                 sWriteVary2(vUv, inp.uv);
                 sWriteVary3(vLiftStrain, sVec3(lift, strain, rimV));
                 sWriteVary1(vLegId, legId);
-                sWriteVary3(vTan, skinLeg(u, xyz4(inp.tan), 0.0, h, legId));
+                sWriteVary3(vTan, xyz4(inp.tan));
                 sFieldM4(u, "viewProj") * sVec4From3F(bp, 1.0)
             },
             () -> {
@@ -722,10 +713,9 @@ pub def depthShader(frame: FrameUniforms, skirt: Bool): ShaderProgram =
         (() -> {
             let i = sStdVertIn();
             let p = if (skirt) skinSkirt(u,i.pos) else {
-                let leg = sSelectF(sGtF(w4(i.tan),0.0),1.0,0.0);
                 let f = sField4(u,"fabric");
-                let offset = sSelect(sGtF(z4(f),0.0),fabricOffset(f,i.uv,leg),sF(0.0));
-                skinLeg(u,i.pos+i.nrm*offset,1.0,y3(i.pos),leg)
+                let offset = sSelect(sGtF(z4(f),0.0),fabricOffset(f,i.uv),sF(0.0));
+                i.pos+i.nrm*offset
             };
             projectLight(u,p)
         }, () -> s4(0.0,0.0,0.0,1.0))
@@ -744,11 +734,10 @@ pub def veilShader(frame: FrameUniforms): ShaderProgram =
         (() -> {
             let i = sStdVertIn();
             let k = sVertexId()*2;
-            let leg = sSelectF(sGtF(w4(i.tan),0.0),1.0,0.0);
             let h = y3(i.pos);
-            let wp = skinLeg(u,i.pos,1.0,h,leg);
+            let wp = i.pos;
             sWriteVary3(pos,wp);
-            sWriteVary3(normal,skinLeg(u,i.nrm,0.0,h,leg));
+            sWriteVary3(normal,i.nrm);
             sWriteVary2(opt,sVec2(sLoadF32(lift,k),sLoadF32(lift,k+1)));
             sWriteVary2(material,sVec2(h,y2(i.uv)));
             projectLight(u,wp)

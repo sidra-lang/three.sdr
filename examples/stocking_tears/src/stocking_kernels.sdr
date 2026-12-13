@@ -705,7 +705,7 @@ pub def buildResetLiveKernel(capVerts: Int, restBuf: WgBuf, liveBuf: WgBuf, velB
     })
 
 // Skin and rest knit follow the same swing trajectory with inverse-transpose normal bending.
-def stepVertex(
+pub def stepVertex(
     poses: WgHandleF, a: ExprI, b: ExprI, neutral: ExprI, leg: ExprI,
     progress: KVec3, left: KVec3, right: KVec3
 ): (KVec3, KVec3) = {
@@ -728,9 +728,16 @@ def stepVertex(
     let t = foot + (progress.z - foot) * hip;
     let aPos = read(a);
     let bPos = read(b);
-    let p = aPos * (f32(1.0) - t) + bPos * t + arc * (f32(1.0) - shin) + bend * knee;
+    // During single support the swing knee clears the planted calf.
+    // The offset and its derivative vanish at both fixed stance endpoints.
+    let (raise,dr) = ramp(0.065,0.25);
+    let (lower,dl) = ramp(0.54,0.67);
+    let lateral = kVec3(selectF(isRight,f32(0.0055),f32(-0.0055))*(kAbs(progress.x-progress.y)+f32(1.4)*progress.z*(f32(1.0)-progress.z)),f32(0.0),f32(0.0));
+    let offset = lateral*(raise*(f32(1.0)-lower));
+    let derivative = lateral*(dr*(f32(1.0)-lower)-raise*dl);
+    let p = offset + aPos * (f32(1.0) - t) + bPos * t + arc * (f32(1.0) - shin) + bend * knee;
     let n = read(a + i32(3)) * (f32(1.0) - t) + read(b + i32(3)) * t;
-    let slope = (bPos - aPos) * ((progress.z - foot) * dHip) + bend * dKnee - arc * dShin;
+    let slope = derivative + (bPos - aPos) * ((progress.z - foot) * dHip) + bend * dKnee - arc * dShin;
     let ny = n.y - kDot3(n, slope) / kMaxF(f32(0.1), f32(1.0) + slope.y);
     (p, kNormVec3(kVec3(n.x, ny, n.z)))
 }

@@ -24,7 +24,7 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/generated_model.sdr` | 4-pose anatomy and stocking rest mesh assembly |
 | `src/hosiery.sdr` | Style ADT, physical gauges, material coordinates and shared tear limits |
 | `src/cuff_mesh.sdr` | Pose-invariant subdivision at welt and skin compression courses |
-| `src/fabric.sdr` | Typed shader IR for soft-tissue displacement, ribbed cotton, velvet, folds and welt relief |
+| `src/fabric.sdr` | Typed shader IR for thickness, ribbed cotton, velvet, folds and welt relief |
 | `src/materials.sdr` | Seamless procedural weave/tartan/skin textures via `three.texture` |
 | `src/xpbd.sdr` | Staged variational conservative cloth XPBD combinators (`GridTopo`, 2-color edges, 3-color dihedral, warp sweep, Coulomb friction, seam velocity) |
 | `src/fracture.sdr` | Dynamic `FractureMesh` topological vertex splitting, conformal Red-Green refinement, exact conformal plane splitting, geodesic weights, and rim marking |
@@ -38,6 +38,8 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/stance.sdr` | Planted weight-transfer stance skinning, footwork transitions, and cursor local/world transforms |
 | `src/lighting.sdr`, `src/photometry.sdr` | Rectangular emitter, PCF, studio SH, prefiltered octahedron, DFG and diffusion tables |
 | `src/passes.sdr` | Offscreen target ownership, resize, bindings and pass descriptors |
+| `src/fascia.sdr` | Material atlas, regional compliance, bone packets, anatomical landmarks and tick accumulator |
+| `src/tissue.sdr` | GPU shallow layer, sliding pressure band, knit and leg contacts, regional volume projection and world-space mesh embedding |
 | `src/cuff_trial.sdr` | Isolated axisymmetric contact patch and analytic equilibrium reference |
 | `src/shaders.sdr` | Surface, depth, transmission and display shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
 | `src/scene.sdr` | Platform-agnostic app state, BVH picking (`three.bvh.pickNearest`), drag/tear/pin state machine, camera framing, and `stockingAppCallbacks` |

@@ -1,0 +1,158 @@
+// Rest atlas of the shallow layer. Each sample has a fixed material address,
+// four pre-equilibrated bone targets, and at most one owned FEM quadrature site.
+use std.math.{floor, sin, cos, exp, abs}
+use three.math.{minF as min, maxF as max, tau, clampF, smoothstep, Mat4}
+use three.geometry.{MeshData, meshVertUv}
+use stance.Stance
+
+pub def columns(): Int = 24
+pub def rows(): Int = 100
+pub def samples(): Int = rows()*columns()
+pub def nodes(): Int = 2*samples()
+pub def firstV(): Float = 0.274
+pub def pitch(): Float = 0.006
+pub def stepSeconds(): Float = 1.0/360.0
+
+// Preserve the fractional tick. Drop elapsed time only on long UI stalls.
+pub def ticks(dt: Float, carry: Float): (Int,Float) = {
+    let q = carry+360.0*clampF(dt,0.0,0.05);
+    let n = floatToInt(floor(q+0.0000001));
+    (n,q-intToFloat(n))
+}
+
+def bell(x: Float): Float = exp(-x*x)
+
+pub def softness(v: Float, u: Float, side: Float): Float = {
+    let a = tau()*(u-0.5);
+    let front = cos(a);
+    let medial = -side*sin(a);
+    let thigh = 1.0+0.36*smoothstep(0.0,0.85,medial)+0.35*smoothstep(0.0,0.90,-front);
+    let calf = 0.72+0.45*smoothstep(0.0,0.80,-front);
+    let bone = clampF(bell((v-0.48)/0.028)*smoothstep(0.42,0.91,front)
+        +smoothstep(0.50,0.54,v)*smoothstep(0.86,0.995,front)
+        +smoothstep(0.745,0.81,v),0.0,1.0);
+    let soft = thigh+(calf-thigh)*smoothstep(0.45,0.535,v);
+    soft+(0.12-soft)*bone
+}
+
+// Millimetre-scale landmarks over the subdivided surface. The same operation
+// on the last and the skin preserves the fitted offset and toe topology.
+def relief(u: Float, v: Float, side: Float, active: Float): Float = {
+    let a = tau()*(u-0.5);
+    let m = -side*sin(a);
+    let f = cos(a);
+    let knee = (v-0.478)/0.025;
+    let r = knee*knee+4.2*m*m;
+    let cap = smoothstep(0.3,0.8,f)*(0.00105*bell(r)-0.00042*bell((r-1.0)/0.38));
+    let crest = 0.00068*bell((m-0.08)/0.19)*bell((v-0.614)/0.109)*smoothstep(0.6,0.9,f);
+    let head = bell((m-0.36)/0.32)*bell((v-0.605+0.009*active)/0.061)
+             +0.81*bell((m+0.35)/0.32)*bell((v-0.58+0.010*active)/0.056);
+    let heel = 0.00087*bell((abs(m)-0.43)/0.22)*bell((v-0.79)/0.052);
+    let ankle = 0.00115*bell((v-0.831+0.011*m)/0.015)*bell(f/0.39);
+    cap+crest+ankle+smoothstep(0.32,0.78,-f)*((0.00095+0.0013*active)*head-heel)
+}
+
+pub def sculpt(mesh: MeshData, neutral: MutArray Float, sources: MutArray Int, pose: Int): Void = {
+    let i = cell 0;
+    while (@i < mesh.vertexCount) {
+        let uv = meshVertUv(mesh,@i);
+        let j = @i*12;
+        let side = if (arrayGet(neutral,arrayGet(sources,@i)*6) > 0.0) 1.0 else -1.0;
+        if (uv.y > 0.34 && uv.y < 0.867) {
+            let active = if ((pose == 2 && side < 0.0) || (pose == 3 && side > 0.0)) 1.0 else 0.0;
+            let h = relief(uv.x,uv.y,side,active)*smoothstep(0.34,0.4,uv.y)*(1.0-smoothstep(0.854,0.867,uv.y));
+            let k = cell 0;
+            while (@k < 3) {
+                let read = (q: Int) -> f32ToFloat(arrayGet(mesh.verts,j+q));
+                arraySet(mesh.verts,j+ @k,floatToF32(read(@k)+h*read(@k+3)));
+                k <- @k+1
+            }
+        };
+        i <- @i+1
+    }
+}
+
+pub def atlas(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray Float32 = {
+    let n = nodes();
+    let data0: MutArray Float32 = arrayNewZeroed(n*26);
+    let quality: MutArray Float32 = arrayNewZeroed(n);
+    let write = (i: Int,x: Float) -> arraySet(data0,i,floatToF32(x));
+    let count = columns();
+    let corner = (i: Int) -> i32ToInt(arrayGet(mesh.indices,i));
+    let t = cell 0;
+    while (@t < mesh.indexCount) {
+        let a = corner(@t);
+        let b = corner(@t+1);
+        let c = corner(@t+2);
+        let x = meshVertUv(mesh,a);
+        let y = meshVertUv(mesh,b);
+        let z = meshVertUv(mesh,c);
+        let du = y-x;
+        let dv = z-x;
+        let det = du.x*dv.y-du.y*dv.x;
+        let leg = if (f32ToFloat(arrayGet(mesh.verts,a*12+11)) > 0.0) samples() else 0;
+        let col = (u: Float) -> floatToInt(floor(u*intToFloat(count)));
+        let row = (v: Float) -> floatToInt(floor((v-firstV())/pitch()));
+        if (abs(det) > 1.0e-10 && abs(du.x)+abs(dv.x) < 0.45) {
+            let j = cell row(min(x.y,min(y.y,z.y)));
+            while (@j <= row(max(x.y,max(y.y,z.y)))+1) {
+                let k = cell col(min(x.x,min(y.x,z.x)));
+                while (@k <= col(max(x.x,max(y.x,z.x)))+1) {
+                    let u = intToFloat(@k)/intToFloat(count)-x.x;
+                    let v = firstV()+intToFloat(@j)*pitch()-x.y;
+                    let r = (u*dv.y-v*dv.x)/det;
+                    let s = (du.x*v-du.y*u)/det;
+                    if (@j >= 0 && @j < rows() && min(r,min(s,1.0-r-s)) >= -0.00001) {
+                        let i = leg+ @j*count+(@k+count)%count;
+                        let f = cell 0;
+                        while (@f < 24) {
+                            let read = (q: Int) -> f32ToFloat(arrayGet(poses,(@f/6*mesh.vertexCount+q)*6+ @f%6));
+                            write((@f/6*n+i)*6+ @f%6, (1.0-r-s)*read(a)+r*read(b)+s*read(c));
+                            f <- @f+1
+                        }
+                    };
+                    k <- @k+1
+                };
+                j <- @j+1
+            }
+        };
+        t <- @t+3
+    };
+    let i = cell 0;
+    while (@i < n) {
+        let uv = intToFloat(@i%count)/intToFloat(count);
+        let v = firstV()+intToFloat(@i%samples()/count)*pitch();
+        write(24*n+ @i,softness(v,uv,if (@i < samples()) -1.0 else 1.0));
+        write(25*n+ @i,-1.0);
+        i <- @i+1
+    };
+    i <- 0;
+    while (@i < knit.vertexCount) {
+        let uv = meshVertUv(knit,@i);
+        let u = uv.x*intToFloat(count);
+        let v = (uv.y-firstV())/pitch();
+        let x = floatToInt(floor(u+0.5));
+        let y = floatToInt(floor(v+0.5));
+        let leg = if (f32ToFloat(arrayGet(knit.verts,@i*12+11)) > 0.0) samples() else 0;
+        let q = 1.0-abs(u-intToFloat(x))-abs(v-intToFloat(y));
+        let id = leg+y*count+(x+count)%count;
+        if (y >= 0 && y < rows() && q > f32ToFloat(arrayGet(quality,id))) {
+            arraySet(quality,id,floatToF32(q));
+            write(25*n+id,intToFloat(@i))
+        };
+        i <- @i+1
+    };
+    data0
+}
+
+// One immutable transform packet per tick. Queue writes happen before
+// execution of an entire command buffer, never between its dispatches.
+pub def writeBones(dst: MutArray Float32, tick: Int, s: Stance): Void = {
+    let bone = (i: Int,m: Mat4) -> {
+        let put = (j: Int,x: Float) -> arraySet(dst,tick*60+i*12+j,floatToF32(x));
+        put(0,m.c0x); put(1,m.c1x); put(2,m.c2x); put(3,m.c3x);
+        put(4,m.c0y); put(5,m.c1y); put(6,m.c2y); put(7,m.c3y);
+        put(8,m.c0z); put(9,m.c1z); put(10,m.c2z); put(11,m.c3z)
+    };
+    bone(0,s.leftShin); bone(1,s.rightShin); bone(2,s.leftThigh); bone(3,s.rightThigh); bone(4,s.pelvis)
+}

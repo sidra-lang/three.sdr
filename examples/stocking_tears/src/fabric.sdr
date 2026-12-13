@@ -9,28 +9,6 @@ use three.shader_ir.{
 
 def sq(x: SF): SF = x * x
 
-// Compact C2 displacement and its slope in metres along the leg.
-def lobe(d: SF, radius: SF): (SF, SF) = {
-    let t = sClampF(d / radius, -1.0, 1.0);
-    let q = 1.0 - t * t;
-    (q * q * q, -6.0 * t * q * q / radius)
-}
-
-def profile(f: S4, uv: S2, leg: SF): (SF, SF) = {
-    let angle = (x2(uv) - 0.5) * 6.2831853;
-    let medial = -sSin(angle) * (2.0 * leg - 1.0);
-    let compliance = 0.94 + 0.14 * medial - 0.055 * sq(medial);
-    let calf = sGtF(x4(f), 0.5);
-    let d = (y2(uv) - x4(f)) * sSelectF(calf, 0.88, 1.14);
-    // Thigh pressure peaks under the binding. Spread the small skin return
-    // over 36 mm above it, keeping the lateral contour almost straight.
-    let squeeze = sSelect(calf, sF(0.00085), 0.00115 + 0.00030 * w4(f)) * compliance;
-    let riseScale = sSelect(calf, sF(1.0), 0.19 + 0.12 * medial);
-    let (rise, dr) = lobe(d + 0.0145, sSelectF(calf, 0.019, 0.0215));
-    let (groove, dg) = lobe(d - 0.0045, sSelectF(calf, 0.019, 0.0185));
-    (squeeze * (riseScale * rise - groove), squeeze * (riseScale * dr - dg))
-}
-
 // Rounded return of the doubled edge. The relief reaches the outer wall
 // over just 1.3 mm and tapers back to the body below the binding course.
 def shell(f: S4, v: SF): (SF, SF) = {
@@ -39,7 +17,7 @@ def shell(f: S4, v: SF): (SF, SF) = {
     let end = v - y4(f);
     let t = sClampF((v - x4(f)) / 0.0013, 0.0, 1.0);
     let body = sSelect(high, cotton, sF(1.0));
-    let edge = 1.0 - sSmoothstepF(-0.002, 0.0, end);
+    let edge = 1.0 - sSmoothstepF(-0.005, -0.001, end);
     let depth = z4(f) * sMix(body, 1.0 + 0.30 * cotton, edge);
     (depth * t * t * (3.0 - 2.0 * t), depth * 6.0 * t * (1.0 - t) / 0.0013)
 }
@@ -65,17 +43,15 @@ def folds(uv: S2, cotton: SF): (SF, SF) = {
     (lower * h1 + upper * h2, lower * s1 / 0.80 + upper * s2 / 1.08)
 }
 
-pub def fabricOffset(f: S4, uv: S2, leg: SF): SF = {
-    let (soft, _) = profile(f, uv, leg);
+pub def fabricOffset(f: S4, uv: S2): SF = {
     let (cloth, _) = shell(f, y2(uv));
     let (fold, _) = folds(uv, w4(f));
-    soft + cloth + sSmoothstepF(0.0001, 0.0005, cloth) * fold
+    cloth + sSmoothstepF(0.0001, 0.0005, cloth) * fold
 }
 
-pub def contactNormal(f: S4, uv: S2, leg: SF, n: S3, up: S3): S3 = {
-    let (_, slope) = profile(f, uv, leg);
+pub def contactNormal(f: S4, uv: S2, n: S3, up: S3): S3 = {
     let (_, lip) = shell(f, y2(uv));
-    sNorm3(n + up * (slope + lip))
+    sNorm3(n + up * lip)
 }
 
 // An integer number of ribs around the circumference keeps the UV seam
