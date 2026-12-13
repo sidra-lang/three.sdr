@@ -93,22 +93,24 @@ pub def triColorBuildFull(host: GpuHost, triVertsBuf: BufferId, tc: TriColorTabl
         let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
         let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-        if (a != bI && bI != c && c != a && a < activeV && bI < activeV && c < activeV) {
+        if (a < activeV && bI < activeV && c < activeV) {
             let ca = arrayGet(fm.seamSources, a);
             let cb = arrayGet(fm.seamSources, bI);
             let cc = arrayGet(fm.seamSources, c);
-            let used = arrayGet(tc.vertMask, ca) | arrayGet(tc.vertMask, cb) | arrayGet(tc.vertMask, cc);
-            let col = pickLowestColor(used);
-            let bit = 1 << col;
-            arraySet(tc.vertMask, ca, arrayGet(tc.vertMask, ca) | bit);
-            arraySet(tc.vertMask, cb, arrayGet(tc.vertMask, cb) | bit);
-            arraySet(tc.vertMask, cc, arrayGet(tc.vertMask, cc) | bit);
-            arraySet(tc.triColor, @t, col);
-            arraySet(tc.triCanonA, @t, ca);
-            arraySet(tc.triCanonB, @t, cb);
-            arraySet(tc.triCanonC, @t, cc);
-            arraySet(counts, col, arrayGet(counts, col) + 1);
-            if (col + 1 > @maxUsed) maxUsed <- col + 1
+            if (ca != cb && cb != cc && cc != ca) {
+                let used = arrayGet(tc.vertMask, ca) | arrayGet(tc.vertMask, cb) | arrayGet(tc.vertMask, cc);
+                let col = pickLowestColor(used);
+                let bit = 1 << col;
+                arraySet(tc.vertMask, ca, arrayGet(tc.vertMask, ca) | bit);
+                arraySet(tc.vertMask, cb, arrayGet(tc.vertMask, cb) | bit);
+                arraySet(tc.vertMask, cc, arrayGet(tc.vertMask, cc) | bit);
+                arraySet(tc.triColor, @t, col);
+                arraySet(tc.triCanonA, @t, ca);
+                arraySet(tc.triCanonB, @t, cb);
+                arraySet(tc.triCanonC, @t, cc);
+                arraySet(counts, col, arrayGet(counts, col) + 1);
+                if (col + 1 > @maxUsed) maxUsed <- col + 1
+            }
         };
         t <- @t + 1
     };
@@ -148,10 +150,9 @@ pub def triColorBuildFull(host: GpuHost, triVertsBuf: BufferId, tc: TriColorTabl
         if (col >= 0) {
             let pos = arrayGet(tc.bucketCnt, col);
             let slot = arrayGet(tc.bucketOff, col) + pos;
-            let b = @t * 3;
-            arraySet(tc.triVertsCpu, slot * 3 + 0, arrayGet(fm.mesh.indices, b + 0));
-            arraySet(tc.triVertsCpu, slot * 3 + 1, arrayGet(fm.mesh.indices, b + 1));
-            arraySet(tc.triVertsCpu, slot * 3 + 2, arrayGet(fm.mesh.indices, b + 2));
+            arraySet(tc.triVertsCpu, slot * 3 + 0, intToI32(arrayGet(tc.triCanonA, @t)));
+            arraySet(tc.triVertsCpu, slot * 3 + 1, intToI32(arrayGet(tc.triCanonB, @t)));
+            arraySet(tc.triVertsCpu, slot * 3 + 2, intToI32(arrayGet(tc.triCanonC, @t)));
             arraySet(tc.bucketTriId, slot, @t);
             arraySet(tc.triSlot, @t, pos);
             arraySet(tc.bucketCnt, col, pos + 1)
@@ -231,33 +232,35 @@ pub def triColorApplyDirty(
                 let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
                 let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
                 let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-                if (a != bI && bI != c && c != a && a < activeV && bI < activeV && c < activeV) {
+                if (a < activeV && bI < activeV && c < activeV) {
                     let ca = arrayGet(fm.seamSources, a);
                     let cb = arrayGet(fm.seamSources, bI);
                     let cc = arrayGet(fm.seamSources, c);
-                    let used = arrayGet(tc.vertMask, ca) | arrayGet(tc.vertMask, cb) | arrayGet(tc.vertMask, cc);
-                    let col = pickLowestColor(used);
-                    let pos = arrayGet(tc.bucketCnt, col);
-                    if (pos >= arrayGet(tc.bucketCap, col)) {
-                        overflow <- true
-                    } else {
-                        let bit = 1 << col;
-                        arraySet(tc.vertMask, ca, arrayGet(tc.vertMask, ca) | bit);
-                        arraySet(tc.vertMask, cb, arrayGet(tc.vertMask, cb) | bit);
-                        arraySet(tc.vertMask, cc, arrayGet(tc.vertMask, cc) | bit);
-                        let slot = arrayGet(tc.bucketOff, col) + pos;
-                        arraySet(tc.triVertsCpu, slot * 3 + 0, intToI32(a));
-                        arraySet(tc.triVertsCpu, slot * 3 + 1, intToI32(bI));
-                        arraySet(tc.triVertsCpu, slot * 3 + 2, intToI32(c));
-                        arraySet(tc.bucketTriId, slot, t);
-                        arraySet(tc.triColor, t, col);
-                        arraySet(tc.triSlot, t, pos);
-                        arraySet(tc.triCanonA, t, ca);
-                        arraySet(tc.triCanonB, t, cb);
-                        arraySet(tc.triCanonC, t, cc);
-                        arraySet(tc.bucketCnt, col, pos + 1);
-                        if (col + 1 > @(tc.usedColors)) tc.usedColors <- col + 1;
-                        vecPush(dirtySlots, slot)
+                    if (ca != cb && cb != cc && cc != ca) {
+                        let used = arrayGet(tc.vertMask, ca) | arrayGet(tc.vertMask, cb) | arrayGet(tc.vertMask, cc);
+                        let col = pickLowestColor(used);
+                        let pos = arrayGet(tc.bucketCnt, col);
+                        if (pos >= arrayGet(tc.bucketCap, col)) {
+                            overflow <- true
+                        } else {
+                            let bit = 1 << col;
+                            arraySet(tc.vertMask, ca, arrayGet(tc.vertMask, ca) | bit);
+                            arraySet(tc.vertMask, cb, arrayGet(tc.vertMask, cb) | bit);
+                            arraySet(tc.vertMask, cc, arrayGet(tc.vertMask, cc) | bit);
+                            let slot = arrayGet(tc.bucketOff, col) + pos;
+                            arraySet(tc.triVertsCpu, slot * 3 + 0, intToI32(ca));
+                            arraySet(tc.triVertsCpu, slot * 3 + 1, intToI32(cb));
+                            arraySet(tc.triVertsCpu, slot * 3 + 2, intToI32(cc));
+                            arraySet(tc.bucketTriId, slot, t);
+                            arraySet(tc.triColor, t, col);
+                            arraySet(tc.triSlot, t, pos);
+                            arraySet(tc.triCanonA, t, ca);
+                            arraySet(tc.triCanonB, t, cb);
+                            arraySet(tc.triCanonC, t, cc);
+                            arraySet(tc.bucketCnt, col, pos + 1);
+                            if (col + 1 > @(tc.usedColors)) tc.usedColors <- col + 1;
+                            vecPush(dirtySlots, slot)
+                        }
                     }
                 }
             }
