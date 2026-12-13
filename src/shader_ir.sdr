@@ -5,8 +5,7 @@
 // shading functions — then lower identically to WGSL (WebGPU), MSL (Apple Metal), or SPIR-V (Vulkan).
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
-use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecToList}
 use std.generic.{
     Unit, Prod, Field, Datatype, Proxy,
     labelName, proxyOf, proxyField, proxyFieldLabel, proxyDatatype, proxyDatatypeLabel,
@@ -115,19 +114,6 @@ instance (ShaderFields a, ShaderFields b) => ShaderFields (Prod a b) {
 /// Derivable backend-neutral uniform struct reflection (`data MyUniforms : ShaderStruct, ...`).
 pub concept ShaderStruct a {
     def shaderStructMeta(p: Proxy a): SStructMeta
-}
-
-def vecToList(v: Vec a): List a = {
-    let out: Cell (List a) = cell [];
-    let i = cell (vecLen(v) - 1);
-    while (@i >= 0) {
-        match vecGet(v, @i) {
-            Some(x) -> out <- Cons(x, @out),
-            None -> (),
-        };
-        i <- @i - 1
-    };
-    @out
 }
 
 instance (KnownLabel l, ShaderFields a) => ShaderStruct (Datatype l a) {
@@ -334,22 +320,11 @@ def sEmit(ty: SValTy, rv: SRVal): Int = {
 def stagePushBlock(s: SStageCtx, blk: Vec SStmt): Void =
     vecPush(@(s.blocks), blk)
 
-def stagePopBlock(s: SStageCtx): Void = {
-    let st = @(s.blocks);
-    let n = vecLen(st);
-    if (n > 1) {
-        let next: Vec (Vec SStmt) = vecNew();
-        let i = cell 0;
-        while (@i < n - 1) {
-            match vecGet(st, @i) {
-                Some(b) -> vecPush(next, b),
-                None -> (),
-            };
-            i <- @i + 1
-        };
-        s.blocks <- next
-    } else ()
-}
+def stagePopBlock(s: SStageCtx): Void =
+    if (vecLen(@(s.blocks)) > 1) {
+        let _ = vecPop(@(s.blocks));
+        ()
+    }
 
 // ============================================================================
 // Strongly-Typed Shader Value, Variable, Varying & Resource Handles
@@ -363,13 +338,7 @@ pub opaque data S3(Int)
 pub opaque data S4(Int)
 pub opaque data SM4(Int)
 
-pub def sfId(SF(id): SF): Int = id
-pub def siId(SI(id): SI): Int = id
-pub def sbId(SB(id): SB): Int = id
-pub def s2Id(S2(id): S2): Int = id
-pub def s3Id(S3(id): S3): Int = id
-pub def s4Id(S4(id): S4): Int = id
-pub def sm4Id(SM4(id): SM4): Int = id
+def sfId(SF(id): SF): Int = id
 
 pub opaque data SVarF(Int)
 pub opaque data SVar2(Int)
@@ -881,7 +850,7 @@ pub def sValueNoise2(p: S2): SF = {
 /// 3-octave 2D fractional Brownian motion.
 pub def sFbm2(p: S2): SF = {
     let q1 = p * 2.07 + s2(13.7, 7.1);
-    let q2 = p * 2.07 * 2.03 + s2(29.3, 19.4);
+    let q2 = q1 * 2.03 + s2(29.3, 19.4);
     sValueNoise2(p) * 0.55 + sValueNoise2(q1) * 0.275 + sValueNoise2(q2) * 0.1375
 }
 

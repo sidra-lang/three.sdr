@@ -1,43 +1,55 @@
 // Umbrella library module (`three`).
+// Pure Sidra only — never imports platform `host*` modules.
 
 use three.math.{
     Vec2, Vec3, Vec4, Mat4, Aabb, Ray, Lerp, lerp, vec2, vec3, vec4, vec4From3,
-    mat4Identity, mat4Perspective, mat4LookAt, mat4Mul, alignUp, aabbEmpty, aabbExpand, aabbCenter, aabbSize
+    dot3, cross3, len3, len3Sq, normalize3, lerp3, clampF, smoothstep, pi, tau,
+    mat4Identity, mat4Perspective, mat4LookAt, mat4Mul, alignUp,
+    aabbEmpty, aabbExpand, aabbCenter, aabbSize, rayAt, rayPlaneIntersect
 }
 use three.camera.{
     OrbitLimits, OrbitState, orbitLimitsDefault, orbitStateNew, orbitStep, orbitDrag, orbitZoom,
-    orbitSetPreset, orbitSetLimits, orbitSetFov, orbitSetAspect, orbitClamp, orbitSnapGoal,
+    orbitSetTarget, orbitSetPreset, orbitSetLimits, orbitSetFov, orbitSetAspect, orbitClamp,
     cameraHalfExtentAt, orbitFitDistance, orbitFitBox,
     cameraPosition, cameraForward, cameraViewProjMatrix, cameraScreenRay
 }
 use three.geometry.{
-    MeshData, SubMeshRange, MergedMesh, MeshHit, MeshBvh, PickCandidate,
+    MeshData, SubMeshRange, MergedMesh,
+    meshVertPos, meshVertNormal, meshVertUv, meshSetVert, meshRecomputeNormalsAndTangents,
     meshGrid, meshParametric, meshSphere, meshPlane, meshSolidifyGrid, meshSlicePlaneCap,
-    meshMergeAtlas, meshMerge, meshRangeAt, meshBounds, meshSubBounds,
-    meshParseObj, meshRaycast, bvhBuild, bvhRaycast, pickNearest,
-    LoopPlan, SeamUnwrapPlan, MeshEdgeColoring, MeshTriColoring, loopPlanBuild, loopSubdivideChannels,
-    seamUnwrapPlanBuild, meshFromCircleUvSamples, meshBuildUvNeighbors, meshSpatialNearest,
-    meshColorEdges, meshColorTriangles,
-    FractureMesh, fractureMeshCreate, fractureMeshGrow, fractureReset, fractureRefineLocal, fractureSmoothPathRest,
-    fractureSplitCutPath, fractureNearestVert, fractureWalkEdgePath, fractureWalkArcPath, fractureShortestPath,
-    fractureComputeBoundary, fractureBuildSplitNeighbors, fractureGeodesicWeights
+    meshMergeAtlas, meshRangeAt, meshBounds, meshParseObj,
+    LoopPlan, SeamUnwrapPlan, MeshTriColoring,
+    loopPlanBuild, loopSubdivideChannels, seamUnwrapPlanBuild, meshFromCircleUvSamples,
+    meshSpatialNearest, meshColorTriangles
+}
+use three.bvh.{
+    MeshHit, MeshBvh, PickCandidate,
+    meshRaycast, bvhBuild, bvhRaycast, pickNearest
+}
+use three.fracture.{
+    FractureMesh, fractureMeshCreate, fractureMeshGrow, fractureReset,
+    fractureRefineLocal, fractureSmoothPathRest, fractureSplitCutPath, fractureSliceByPlane,
+    fractureNearestVert, fractureWalkEdgePath, fractureWalkArcPath,
+    fractureComputeRim, fractureComputeBoundary, fractureComputeAreaInvMass,
+    fractureBuildSplitNeighbors, fractureGeodesicWeights
 }
 use three.gpu.{
-    BufferId, TextureId, SamplerId, RenderPipelineId, ComputePipelineId, BindGroupId,
+    BufferId, TextureId, SamplerId, RenderPipelineId, BindGroupId,
     GpuBackend, BackendWebGpu, BackendMetal, BackendVulkan, BackendHeadless,
     ShaderSource, ShaderIr, ShaderWgsl, ShaderMsl,
-    TexFormat, FilterMode, WrapMode, SamplerDesc, BlendMode, CullMode, Topology, VertexLayout,
-    StandardMesh, Fullscreen, RenderPipelineDesc, renderPipelineIr, renderPipelineDefaults,
-    WgslType, WgslFields, WgslStruct, Std140Pack, Uniform,
-    gpuUniform, gpuWriteUniform, uniformBufId, wgslStructOf, wgslStructDecl, wgslStructWords,
-    BindEntry, BindSpec, BindUniform, BindStorageRead, BindStorageReadWrite, BindTexture2D, BindSampler2D,
-    wgslBindings, gpuBindSpecs, gpuComputeBindSpecs,
-    GpuHost, GpuMesh,
+    TexFormat, FilterMode, FilterNearest, FilterLinear, WrapMode, WrapClamp, WrapRepeat, SamplerDesc,
+    BlendMode, BlendOpaque, BlendAlpha, BlendPremultiplied, BlendAdditive,
+    CullMode, CullNone, CullBack, CullFront, Topology, TriangleList, LineList,
+    VertexLayout, StandardMesh, Fullscreen, RenderPipelineDesc, renderPipelineIr,
+    Std140Pack, Uniform, gpuUniform, gpuWriteUniform, uniformBufId,
+    BindEntry, BindBuffer, BindTexture, BindSampler,
+    GpuHost, GpuMesh, HeadlessStats,
+    bufVertex, bufIndex, bufUniform, bufStorage, bufCopyDst, bufCopySrc,
     gpuCreateBuffer, gpuCreateBufferF32, gpuCreateBufferI32, gpuWriteBufferF32, gpuWriteBufferI32,
-    gpuCopyBuffer, gpuDestroyBuffer, gpuReadbackF32, gpuCreateTextureRgba8,
-    gpuCreateSamplerDesc, gpuUploadMesh,
-    gpuBindGroup, gpuComputeBindGroup, gpuDraw, gpuDrawRange, gpuRenderPass, gpuFrame,
-    gpuAsKernelHost, gpuDispatchKernel, gpuBufferAsWgBuf, headlessGpuHost
+    gpuCopyBuffer, gpuDestroyBuffer, gpuReadbackF32,
+    gpuCreateTextureRgba8Mips, gpuWriteTextureRgba8Level, gpuCreateSamplerDesc,
+    gpuCreateRenderPipeline, gpuBindGroup, gpuUploadMesh,
+    gpuDraw, gpuDrawRange, gpuRenderPass, gpuFrame, gpuBufferAsWgBuf, headlessGpuHost
 }
 use three.shader_ir.{
     ShaderStruct, structMetaOf, ShaderProgram, compileShader,
@@ -64,30 +76,24 @@ use three.shader_ir.{
 use three.codegen_wgsl.emitWgslShader
 use three.codegen_msl.emitMslShader
 use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment, emitSpirvCompute, spirvWordsToBytes}
-use three.shader.{
-    wgslConstF32, wgslConstI32, wgslConstVec3, wgslJoin,
-    chunkStandardVsIn, chunkAcesToneMap, chunkValueNoise, chunkOrenNayar, chunkGgxNdf
-}
 use three.compute.{
-    ParamF, ParamI, ParamBool, ParamVec3, Kernel, MeshVertView, Vec3BufView,
-    PolarGridSpec, PosePolarCollider,
+    ParamF, ParamI, ParamBool, ParamVec3, KernelParams, Kernel, MeshVertView, Vec3BufView,
     kParamF, kParamI, kParamBool, kParamVec3, setParamF, setParamI, setParamBool, setParamVec3,
-    compileKernel, compileKernelUnit, dispatchKernel, kernelWgsl, kernelMsl, kernelSpirv,
-    useMeshVerts, meshVertSlice, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kVertUv, kVertTangent, kVertTangentW, kSetVertTangent, kSetVertTangentW,
+    workgroupCount, compileKernel, compileKernelUnit, dispatchKernel, kernelWgsl, kernelMsl, kernelSpirv,
+    useMeshVerts, meshVertSlice, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal,
+    kVertUv, kVertTangent, kVertTangentW, kSetVertTangent, kSetVertTangentW,
     useVec3Buf, kReadVec3, kWriteVec3,
-    kSmoothstep, kWrapInt, kWrapPi, kClampStep, kAzimuthU, kSampleGridBilinear, kSampleRingPair0,
-    posePolarColliderCreate, posePolarColliderBakeAll,
-    kSamplePosePolarRadius, kCollidePosePolar, kSamplePolarField
+    kSmoothstep, kWrapInt, kWrapPi, kClampStep
 }
 use three.xpbd.{
-    GridTopo, ShellSyncSpec, EdgeStepArgs, DihedralStepArgs, CollidePoseArgs, VelStepArgs,
-    MeshEdgeStepArgs, MeshTriStepArgs, StressPeakArgs, KnitElastaneSpec,
+    GridTopo, EdgeStepArgs, DihedralStepArgs, VelStepArgs, MeshTriStepArgs,
     xpbdFixedSubsteps, xpbdInitWarpLenKernel, xpbdEdgePairsKernel, xpbdDihedralKernel,
-    xpbdWarpSweepKernel, xpbdCollidePolarKernel, xpbdVelSeamKernel,
-    xpbdNormalsShellKernel, xpbdResetShellKernel, xpbdHemProfileKernel, xpbdInnerBoundKernel,
-    kApplyCoulombFriction, kCollideLocalQuadric,
-    xpbdMeshEdgeColorsKernel, xpbdMeshNeoHookean2DKernel, xpbdMeshNeoHookean2DPreStretchedKernel,
-    xpbdMeshKnitElastaneKernel, xpbdMeshKnitStressPeaksKernel, xpbdMeshVelSeamKernel
+    xpbdWarpSweepKernel, kApplyCoulombFriction, xpbdVelSeamKernel, xpbdMeshVelSeamKernel
 }
 use three.texture.{TexImage, packRgba8, texGenerate, tileValueNoise, tileFbm, gpuUploadTexImage}
-use three.app.{AppCallbacks, mountApp}
+use three.app.{
+    AppCallbacks, mountApp,
+    dispatchInit, dispatchResize, dispatchStep,
+    dispatchPointerDown, dispatchPointerMove, dispatchPointerUp,
+    dispatchWheel, dispatchKeyDown, dispatchAction
+}

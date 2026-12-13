@@ -8,43 +8,49 @@
 // - 4x MSAA `BGRA8Unorm` + `Depth32Float`, matching `host/web/three.js` visually 1:1.
 // - Shares `MTLBuffer` handles zero-copy between `three.compute` (MSL from `kernel.codegen_msl`)
 //   and `three.shader_ir` (MSL from `three.codegen_msl`) in a single `MTLCommandBuffer`.
+// - Supports GPU-to-GPU blit copy (`copyBuffer`), `MTLBuffer` release (`destroyBuffer`),
+//   and shared-memory Float32 readback (`readbackPollF32`/`readbackElemF32`).
 // - Not imported by `three` umbrella so `wasm-gc` and Linux/Windows builds stay 100% pure.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet}
+use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.str.intToStr
-use sys.ffi.{withStack, withForeign, foreignAlloc, foreignBorrowed, readI64Le, writeI64Le, writeI32Le, byteAt, setByte}
+use sys.ffi.{
+    withStack, withForeign, foreignAlloc, foreignBorrowed,
+    readI64Le, readF32Le, writeI64Le, writeI32Le, byteAt, setByte
+}
 use three.gpu.{GpuHost, BackendMetal}
 
 // ============================================================================
 // C ABI Structs & Objective-C Runtime Externs (Zero C / Zero ObjC)
 // ============================================================================
 
-pub extern data MtlClearColor {
+extern data MtlClearColor {
     r: Float,
     g: Float,
     b: Float,
     a: Float,
 }
 
-pub extern data MtlOrigin {
+extern data MtlOrigin {
     x: Int64,
     y: Int64,
     z: Int64,
 }
 
-pub extern data MtlSize {
+extern data MtlSize {
     w: Int64,
     h: Int64,
     d: Int64,
 }
 
-pub extern data MtlRegion {
+extern data MtlRegion {
     origin: MtlOrigin,
     size: MtlSize,
 }
 
-pub extern data MtlViewport {
+extern data MtlViewport {
     ox: Float,
     oy: Float,
     w: Float,
@@ -65,6 +71,7 @@ extern "fclose" def c_fclose(fp: Ptr): Int32
 extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def msg0_opt(obj: Ptr, sel: Ptr): Option Ptr
 extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
+extern "objc_msgSend" def msg0_utf8(obj: Ptr, sel: Ptr): String
 extern "objc_msgSend" def msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
 extern "objc_msgSend" def msg1_p_opt(obj: Ptr, sel: Ptr, a: Ptr): Option Ptr
 extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
@@ -81,9 +88,12 @@ extern "objc_msgSend" def msg2_v_szsz(obj: Ptr, sel: Ptr, a: MtlSize, b: MtlSize
 extern "objc_msgSend" def msg3_pop_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr, c: ScopedPtr): Option Ptr
 extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
-extern "objc_msgSend" def msg3_v_i64i64i64(obj: Ptr, sel: Ptr, a: Int64, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg4_v_reg_i64_sp_i64(obj: Ptr, sel: Ptr, reg: MtlRegion, mip: Int64, bytes: ScopedPtr, bpr: Int64): Void
 extern "objc_msgSend" def msg4_v_sp_i64_reg_i64(obj: Ptr, sel: Ptr, dst: ScopedPtr, bpr: Int64, reg: MtlRegion, mip: Int64): Void
+extern "objc_msgSend" def msg5_v_blit(
+    obj: Ptr, sel: Ptr,
+    srcBuf: Ptr, srcOff: Int64, dstBuf: Ptr, dstOff: Int64, sz: Int64
+): Void
 extern "objc_msgSend" def msg6_v_draw_idx(
     obj: Ptr, sel: Ptr,
     prim: Int64, idxCount: Int64, idxType: Int64, idxBuf: Ptr, idxBufOff: Int64, instCount: Int64
@@ -97,9 +107,14 @@ def mtlNew(clsName: String): Ptr =
 
 def printNsError(prefix: String, errSp: ScopedPtr): Void = {
     let raw = readI64Le(errSp, 0);
-    if (raw != 0) {
-        printLn("[three.host_metal] " + prefix + " (NSError non-null)")
-    } else ()
+    match sys.ffi.ptrFromInt(raw) {
+        Some(errPtr) -> {
+            let desc = msg0(errPtr, c_sel("localizedDescription"));
+            let text = msg0_utf8(desc, c_sel("UTF8String"));
+            printLn("[three.host_metal] " + prefix + ": " + text)
+        },
+        None -> (),
+    }
 }
 
 // ============================================================================
@@ -124,6 +139,12 @@ data MetalBindGroup {
     entries: Vec MetalBindEntry,
 }
 
+data MetalReadbackSlot {
+    pending: Cell Bool,
+    vals: Cell (MutArray Float32),
+    count: Cell Int,
+}
+
 pub data MetalState {
     device: Ptr,
     queue: Ptr,
@@ -136,12 +157,15 @@ pub data MetalState {
     dsTestWrite: Ptr,
     dsTestNoWrite: Ptr,
     dsNone: Ptr,
-    buffers: Vec Ptr,
+    buffers: Vec (Option Ptr),
     textures: Vec Ptr,
     samplers: Vec Ptr,
     renderPipes: Vec MetalRenderPipe,
     computePipes: Vec Ptr,
+    kernelSigMap: Map String Int32,
     bindGroups: Vec MetalBindGroup,
+    readbacks: Map Int MetalReadbackSlot,
+    framePool: Cell (Option Ptr),
     cmdBuf: Cell (Option Ptr),
     renderEnc: Cell (Option Ptr),
     drawable: Cell (Option Ptr),
@@ -231,7 +255,10 @@ def compileMslLibrary(dev: Ptr, src: String, label: String): Option Ptr =
     })
 
 def buildMetalHost(st: MetalState): GpuHost = {
-    let getBuf = (id: Int32) -> vecGet(st.buffers, i32ToInt(id) - 1);
+    let getBuf = (id: Int32) -> match vecGet(st.buffers, i32ToInt(id) - 1) {
+        Some(optPtr) -> optPtr,
+        None -> None,
+    };
     let getTex = (id: Int32) -> vecGet(st.textures, i32ToInt(id) - 1);
     let getSmp = (id: Int32) -> vecGet(st.samplers, i32ToInt(id) - 1);
 
@@ -243,7 +270,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
             let aligned = if (sz < 16) 16 else ((sz + 15) / 16) * 16;
             // MTLResourceStorageModeShared = 0
             let buf = msg2_i64(st.device, c_sel("newBufferWithLength:options:"), aligned, 0);
-            vecPush(st.buffers, buf);
+            vecPush(st.buffers, Some(buf));
             intToI32(vecLen(st.buffers))
         },
 
@@ -282,16 +309,85 @@ def buildMetalHost(st: MetalState): GpuHost = {
             },
         },
 
-        copyBuffer: (_s, _so, _d, _do, _sz) -> (),
-        destroyBuffer: (_id) -> (),
-        readbackPollF32: (_id, _off, _n, _req) -> 0i32,
-        readbackElemF32: (_id, _i) -> 0.0f32,
+        copyBuffer: (srcId, srcOff, dstId, dstOff, byteSize) -> match (@(st.cmdBuf), getBuf(srcId), getBuf(dstId)) {
+            (Some(cb), Some(src), Some(dst)) if (i32ToInt(byteSize) > 0) -> {
+                let blit = msg0(cb, c_sel("blitCommandEncoder"));
+                msg5_v_blit(
+                    blit, c_sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+                    src, i32ToInt(srcOff), dst, i32ToInt(dstOff), i32ToInt(byteSize)
+                );
+                msg0_v(blit, c_sel("endEncoding"))
+            },
+            _ -> (),
+        },
 
-        createTexture2D: (w, h, fmt, mips, storage) -> {
+        destroyBuffer: (id) -> {
+            let idx = i32ToInt(id) - 1;
+            if (idx >= 0 && idx < vecLen(st.buffers)) {
+                match vecGet(st.buffers, idx) {
+                    Some(Some(buf)) -> {
+                        msg0_v(buf, c_sel("release"));
+                        vecSet(st.buffers, idx, None)
+                    },
+                    _ -> (),
+                }
+            }
+        },
+
+        readbackPollF32: (id, byteOffset, count, requestNow) -> {
+            let bid = i32ToInt(id);
+            let n = i32ToInt(count);
+            let base = i32ToInt(byteOffset);
+            match getBuf(id) {
+                None -> 0i32,
+                Some(buf) if (n > 0) -> {
+                    let slot = match mapGet(st.readbacks, bid) {
+                        Some(s) -> s,
+                        None -> {
+                            let s = MetalReadbackSlot {
+                                pending: cell false,
+                                vals: cell arrayNewZeroed(n),
+                                count: cell 0,
+                            };
+                            mapInsert(st.readbacks, bid, s);
+                            s
+                        },
+                    };
+                    let ready = if (@(slot.pending)) {
+                        if (arrayLen(@(slot.vals)) < n) slot.vals <- arrayNewZeroed(n);
+                        let arr = @(slot.vals);
+                        let raw = msg0(buf, c_sel("contents"));
+                        withForeign(foreignBorrowed(raw), (sp) -> {
+                            let i = cell 0;
+                            while (@i < n) {
+                                arraySet(arr, @i, readF32Le(sp, base + @i * 4));
+                                i <- @i + 1
+                            }
+                        });
+                        slot.count <- n;
+                        slot.pending <- false;
+                        n
+                    } else 0;
+                    if (requestNow != 0i32) slot.pending <- true;
+                    intToI32(ready)
+                },
+                _ -> 0i32,
+            }
+        },
+
+        readbackElemF32: (id, idx) -> match mapGet(st.readbacks, i32ToInt(id)) {
+            Some(slot) -> {
+                let i = i32ToInt(idx);
+                let arr = @(slot.vals);
+                if (i >= 0 && i < @(slot.count) && i < arrayLen(arr)) arrayGet(arr, i) else 0.0f32
+            },
+            None -> 0.0f32,
+        },
+
+        createTexture2D: (w, h, _fmt, mips, storage) -> {
             let td = mtlNew("MTLTextureDescriptor");
-            let pxFmt = if (fmt == 1i32) 115 else if (fmt == 2i32) 55 else if (fmt == 3i32) 125 else 70;
             msg1_v_i64(td, c_sel("setTextureType:"), 2);
-            msg1_v_i64(td, c_sel("setPixelFormat:"), pxFmt);
+            msg1_v_i64(td, c_sel("setPixelFormat:"), 70); // RGBA8Unorm
             msg1_v_i64(td, c_sel("setWidth:"), i32ToInt(w));
             msg1_v_i64(td, c_sel("setHeight:"), i32ToInt(h));
             let ml = i32ToInt(mips);
@@ -362,7 +458,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                             msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
                             if (vertexLayout == 0i32) {
                                 msg1_v_p(pd, c_sel("setVertexDescriptor:"), makeStdVertexDesc())
-                            } else ();
+                            };
 
                             let cas = msg0(pd, c_sel("colorAttachments"));
                             let ca0 = msg1_i64(cas, c_sel("objectAtIndexedSubscript:"), 0);
@@ -371,11 +467,12 @@ def buildMetalHost(st: MetalState): GpuHost = {
                                 msg1_v_b(ca0, c_sel("setBlendingEnabled:"), true);
                                 let srcRgb = if (blendMode == 2i32) 1 else 4;
                                 let dstRgb = if (blendMode == 3i32) 1 else 5;
+                                let dstAlpha = if (blendMode == 3i32) 1 else 5;
                                 msg1_v_i64(ca0, c_sel("setSourceRGBBlendFactor:"), srcRgb);
                                 msg1_v_i64(ca0, c_sel("setDestinationRGBBlendFactor:"), dstRgb);
                                 msg1_v_i64(ca0, c_sel("setSourceAlphaBlendFactor:"), 1);
-                                msg1_v_i64(ca0, c_sel("setDestinationAlphaBlendFactor:"), 5)
-                            } else ();
+                                msg1_v_i64(ca0, c_sel("setDestinationAlphaBlendFactor:"), dstAlpha)
+                            };
 
                             let psoOpt = match msg2_po_opt(st.device, c_sel("newRenderPipelineStateWithDescriptor:error:"), pd, None) {
                                 None -> { printLn("[three.host_metal] Render PSO failed: " + label); None },
@@ -398,7 +495,9 @@ def buildMetalHost(st: MetalState): GpuHost = {
                                 },
                             }
                         },
-                        _ -> 0i32,
+                        (Some(vsFn), None) -> { msg0_v(vsFn, c_sel("release")); 0i32 },
+                        (None, Some(fsFn)) -> { msg0_v(fsFn, c_sel("release")); 0i32 },
+                        (None, None) -> 0i32,
                     };
                     msg0_v(lib, c_sel("release"));
                     out
@@ -410,34 +509,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
 
         createRenderPipelineSpirv: (_l, _v, _f, _ve, _fe, _bl, _cu, _dt, _dw, _tp, _vl) -> 0i32,
 
-        createComputePipeline: (label, mslSrc, entry) -> {
-            let pool = c_pool_push();
-            let resId = match compileMslLibrary(st.device, mslSrc, label) {
-                None -> 0i32,
-                Some(lib) -> {
-                    let out = match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(entry)) {
-                        None -> 0i32,
-                        Some(fnObj) -> {
-                            let psoOpt = msg2_po_opt(st.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
-                            msg0_v(fnObj, c_sel("release"));
-                            match psoOpt {
-                                None -> 0i32,
-                                Some(pso) -> {
-                                    vecPush(st.computePipes, pso);
-                                    intToI32(vecLen(st.computePipes))
-                                },
-                            }
-                        },
-                    };
-                    msg0_v(lib, c_sel("release"));
-                    out
-                },
-            };
-            c_pool_pop(pool);
-            resId
-        },
-
-        createBindGroup: (_isCompute, _pid, _gi, entriesArr, entryCount) -> {
+        createBindGroup: (_pid, _gi, entriesArr, entryCount) -> {
             let ents: Vec MetalBindEntry = vecNew();
             let n = i32ToInt(entryCount);
             let i = cell 0;
@@ -455,38 +527,42 @@ def buildMetalHost(st: MetalState): GpuHost = {
         },
 
         beginFrame: () -> {
+            st.framePool <- Some(c_pool_push());
             let cb = msg0(st.queue, c_sel("commandBuffer"));
             let _ = msg0(cb, c_sel("retain"));
             st.cmdBuf <- Some(cb)
         },
 
-        computeDispatch: (_pid, _bg, _x, _y, _z) -> (),
-
-        kernelCompile: (sig, entry, mslSrc) -> {
-            let pool = c_pool_push();
-            let resId = match compileMslLibrary(st.device, mslSrc, sig) {
-                None -> 0i32,
-                Some(lib) -> {
-                    let out = match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(entry)) {
-                        None -> 0i32,
-                        Some(fnObj) -> {
-                            let psoOpt = msg2_po_opt(st.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
-                            msg0_v(fnObj, c_sel("release"));
-                            match psoOpt {
-                                None -> 0i32,
-                                Some(pso) -> {
-                                    vecPush(st.computePipes, pso);
-                                    intToI32(vecLen(st.computePipes))
-                                },
-                            }
-                        },
-                    };
-                    msg0_v(lib, c_sel("release"));
-                    out
-                },
-            };
-            c_pool_pop(pool);
-            resId
+        kernelCompile: (sig, entry, mslSrc) -> match mapGet(st.kernelSigMap, sig) {
+            Some(cached) -> cached,
+            None -> {
+                let pool = c_pool_push();
+                let resId = match compileMslLibrary(st.device, mslSrc, sig) {
+                    None -> 0i32,
+                    Some(lib) -> {
+                        let out = match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(entry)) {
+                            None -> 0i32,
+                            Some(fnObj) -> {
+                                let psoOpt = msg2_po_opt(st.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+                                msg0_v(fnObj, c_sel("release"));
+                                match psoOpt {
+                                    None -> 0i32,
+                                    Some(pso) -> {
+                                        vecPush(st.computePipes, pso);
+                                        let id = intToI32(vecLen(st.computePipes));
+                                        mapInsert(st.kernelSigMap, sig, id);
+                                        id
+                                    },
+                                }
+                            },
+                        };
+                        msg0_v(lib, c_sel("release"));
+                        out
+                    },
+                };
+                c_pool_pop(pool);
+                resId
+            },
         },
 
         kernelCompileSpirv: (_sig, _e, _spv) -> 0i32,
@@ -505,11 +581,11 @@ def buildMetalHost(st: MetalState): GpuHost = {
                     };
                     i <- @i + 1
                 };
-                // Bind sc [[buffer(nb)]] inline via setBytes:length:atIndex: (zero clobbering!)
                 let ns = arrayLen(scalarBits);
                 let scBytes = if (ns < 1) 4 else ns * 4;
                 let scFp = foreignAlloc(scBytes);
                 withForeign(scFp, (sp) -> {
+                    if (ns == 0) writeI32Le(sp, 0, 0);
                     let j = cell 0;
                     while (@j < ns) {
                         writeI32Le(sp, @j * 4, i32ToInt(arrayGet(scalarBits, @j)));
@@ -517,7 +593,6 @@ def buildMetalHost(st: MetalState): GpuHost = {
                     };
                     msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, scBytes, nb)
                 });
-                // Bind dims [[buffer(nb + 1)]] = [gridX, blockSize, gridY, 0]
                 withStack(16, (dsp) -> {
                     writeI32Le(dsp, 0, i32ToInt(gridX));
                     writeI32Le(dsp, 4, i32ToInt(blockSize));
@@ -525,7 +600,8 @@ def buildMetalHost(st: MetalState): GpuHost = {
                     writeI32Le(dsp, 12, 0);
                     msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), dsp, 16, nb + 1)
                 });
-                let tgCount = MtlSize { w: i32ToInt(wgX), h: 1, d: 1 };
+                let gy = i32ToInt(gridY);
+                let tgCount = MtlSize { w: i32ToInt(wgX), h: if (gy > 1) gy else 1, d: 1 };
                 let tgSize  = MtlSize { w: i32ToInt(blockSize), h: 1, d: 1 };
                 msg2_v_szsz(enc, c_sel("dispatchThreadgroups:threadsPerThreadgroup:"), tgCount, tgSize);
                 msg0_v(enc, c_sel("endEncoding"))
@@ -561,7 +637,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                         let da = msg0(rpd, c_sel("depthAttachment"));
                         msg1_v_p(da, c_sel("setTexture:"), depT);
                         msg1_v_i64(da, c_sel("setLoadAction:"), if (clearDepth != 0i32) 2 else 1);
-                        msg1_v_i64(da, c_sel("setStoreAction:"), 0); // DontCare
+                        msg1_v_i64(da, c_sel("setStoreAction:"), 1); // Store
                         let enc = msg1_p(cb, c_sel("renderCommandEncoderWithDescriptor:"), rpd);
                         // WebGPU default: CCW front face = 1
                         msg1_v_i64(enc, c_sel("setFrontFacingWinding:"), 1);
@@ -593,32 +669,27 @@ def buildMetalHost(st: MetalState): GpuHost = {
 
         setBindGroup: (_gi, bgId) -> match (@(st.renderEnc), vecGet(st.bindGroups, i32ToInt(bgId) - 1)) {
             (Some(enc), Some(bg)) -> {
-                let i = cell 0;
-                while (@i < vecLen(bg.entries)) {
-                    match vecGet(bg.entries, @i) {
-                        Some(ent) -> if (ent.kind == 0) {
-                            match getBuf(intToI32(ent.resId)) {
-                                Some(bp) -> {
-                                    let mtlSlot = ent.slot + 1;
-                                    msg3_v_pi64i64(enc, c_sel("setVertexBuffer:offset:atIndex:"), bp, 0, mtlSlot);
-                                    msg3_v_pi64i64(enc, c_sel("setFragmentBuffer:offset:atIndex:"), bp, 0, mtlSlot)
-                                },
-                                None -> (),
-                            }
-                        } else if (ent.kind == 1) {
-                            match getTex(intToI32(ent.resId)) {
-                                Some(tp) -> msg2_v_pi64(enc, c_sel("setFragmentTexture:atIndex:"), tp, ent.slot),
-                                None -> (),
-                            }
-                        } else {
-                            match getSmp(intToI32(ent.resId)) {
-                                Some(sp) -> msg2_v_pi64(enc, c_sel("setFragmentSamplerState:atIndex:"), sp, ent.slot),
-                                None -> (),
-                            }
-                        },
-                        None -> (),
-                    };
-                    i <- @i + 1
+                for ent in bg.entries {
+                    if (ent.kind == 0) {
+                        match getBuf(intToI32(ent.resId)) {
+                            Some(bp) -> {
+                                let mtlSlot = ent.slot + 1;
+                                msg3_v_pi64i64(enc, c_sel("setVertexBuffer:offset:atIndex:"), bp, 0, mtlSlot);
+                                msg3_v_pi64i64(enc, c_sel("setFragmentBuffer:offset:atIndex:"), bp, 0, mtlSlot)
+                            },
+                            None -> (),
+                        }
+                    } else if (ent.kind == 1) {
+                        match getTex(intToI32(ent.resId)) {
+                            Some(tp) -> msg2_v_pi64(enc, c_sel("setFragmentTexture:atIndex:"), tp, ent.slot),
+                            None -> (),
+                        }
+                    } else {
+                        match getSmp(intToI32(ent.resId)) {
+                            Some(sp) -> msg2_v_pi64(enc, c_sel("setFragmentSamplerState:atIndex:"), sp, ent.slot),
+                            None -> (),
+                        }
+                    }
                 }
             },
             _ -> (),
@@ -653,17 +724,6 @@ def buildMetalHost(st: MetalState): GpuHost = {
             _ -> (),
         },
 
-        draw: (vertexCount, _instCount) -> match @(st.renderEnc) {
-            Some(enc) -> {
-                let prim = match @(st.curPipe) {
-                    Some(rp) -> if (rp.topology == 1) 1 else 3,
-                    None -> 3,
-                };
-                msg3_v_i64i64i64(enc, c_sel("drawPrimitives:vertexStart:vertexCount:"), prim, 0, i32ToInt(vertexCount))
-            },
-            None -> (),
-        },
-
         endRenderPass: () -> match @(st.renderEnc) {
             Some(enc) -> {
                 msg0_v(enc, c_sel("endEncoding"));
@@ -672,24 +732,30 @@ def buildMetalHost(st: MetalState): GpuHost = {
             None -> (),
         },
 
-        submitFrame: () -> match @(st.cmdBuf) {
-            None -> (),
-            Some(cb) -> {
-                match @(st.drawable) {
-                    Some(dr) -> {
-                        msg1_v_p(cb, c_sel("presentDrawable:"), dr);
-                        st.drawable <- None
-                    },
-                    None -> (),
-                };
-                msg0_v(cb, c_sel("commit"));
-                match st.layer {
-                    None -> msg0_v(cb, c_sel("waitUntilCompleted")),
-                    Some(_) -> (),
-                };
-                msg0_v(cb, c_sel("release"));
-                st.cmdBuf <- None
-            },
+        submitFrame: () -> {
+            match @(st.cmdBuf) {
+                None -> (),
+                Some(cb) -> {
+                    match @(st.drawable) {
+                        Some(dr) -> {
+                            msg1_v_p(cb, c_sel("presentDrawable:"), dr);
+                            st.drawable <- None
+                        },
+                        None -> (),
+                    };
+                    msg0_v(cb, c_sel("commit"));
+                    match st.layer {
+                        None -> msg0_v(cb, c_sel("waitUntilCompleted")),
+                        Some(_) -> (),
+                    };
+                    msg0_v(cb, c_sel("release"));
+                    st.cmdBuf <- None
+                },
+            };
+            match @(st.framePool) {
+                Some(p) -> { c_pool_pop(p); st.framePool <- None },
+                None -> (),
+            }
         },
 
         setUiState: (json) -> {
@@ -729,7 +795,10 @@ def initMetalState(layer: Option Ptr, width: Int, height: Int): Option MetalStat
                 samplers: vecNew(),
                 renderPipes: vecNew(),
                 computePipes: vecNew(),
+                kernelSigMap: mapNew(),
                 bindGroups: vecNew(),
+                readbacks: mapNew(),
+                framePool: cell None,
                 cmdBuf: cell None,
                 renderEnc: cell None,
                 drawable: cell None,

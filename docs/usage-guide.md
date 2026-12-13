@@ -1,8 +1,8 @@
 # `three.sdr` Usage Guide
 
-This guide covers everything needed to build, compute-accelerate, and test a pure-Sidra WebGPU 3D application on top of `three.sdr` and `kernel.sdr`.
+This guide covers building, compute-accelerating, and testing a pure-Sidra cross-platform 3D application on top of `three.sdr` and `kernel.sdr`.
 
-For a concise real-world reference (~415 LOC), read [`examples/shader_lab/src/main.sdr`](../examples/shader_lab/src/main.sdr) alongside this guide.
+For a concise real-world reference (~395 LOC), read [`examples/shader_lab/src/scene.sdr`](../examples/shader_lab/src/scene.sdr) alongside this guide.
 
 ---
 
@@ -15,7 +15,7 @@ Every `three.sdr` web app compiles to `wasm-gc`, exports the 9 lifecycle/input h
 ```toml
 name = "my_demo"
 version = "0.1.0"
-entry = "src/main.sdr"
+entry = "web/main.sdr"
 src_dir = "src"
 
 [deps]
@@ -63,43 +63,31 @@ Mount the compiled module with `mountThreeWebGpu` from `./three.js`:
     canvas: document.getElementById("viewport"),
     wasmModuleUrl: "./my_demo.mjs",
     onUiState(jsonStr) {
-      // Called whenever Sidra invokes host.setUiState(json)
       const state = JSON.parse(jsonStr);
       // Sync HUD buttons/labels here
     },
   });
 
-  // Trigger Sidra's onAction callback from HTML controls
   document.getElementById("btn-reset").onclick = () => app.action("reset");
 </script>
 ```
 
 ### App Lifecycle & Multi-Touch Routing (`three.app`)
 
-Wire the 9 exported functions to `mountApp` and `dispatch*` once in `src/main.sdr`:
+Keep your shared scene in `src/scene.sdr` (importing zero `three.host*`) and wire the 9 exported hooks once in `web/main.sdr`:
 
 ```sidra
 use three.host.webGpuHost
 use three.app.{
-    AppCallbacks, mountApp,
-    dispatchInit, dispatchResize, dispatchStep,
+    mountApp, dispatchInit, dispatchResize, dispatchStep,
     dispatchPointerDown, dispatchPointerMove, dispatchPointerUp,
     dispatchWheel, dispatchKeyDown, dispatchAction
 }
+use scene.myAppCallbacks
 
 pub def three_init(w: Float32, h: Float32): Void = {
     let host = webGpuHost();
-    mountApp(host, AppCallbacks {
-        onInit:        (h0, width, height) -> initApp(h0, width, height),
-        onResize:      (width, height) -> resizeApp(width, height),
-        onStep:        (h0, dt) -> stepApp(h0, dt),
-        onPointerDown: (x, y, btn) -> pointerDown(x, y, btn),
-        onPointerMove: (x, y, btns) -> pointerMove(x, y, btns),
-        onPointerUp:   (x, y, btn) -> pointerUp(x, y, btn),
-        onWheel:       (dy) -> wheelApp(dy),
-        onKeyDown:     (key) -> keyDown(key),
-        onAction:      (act) -> actionApp(act),
-    });
+    mountApp(host, myAppCallbacks(host));
     dispatchInit(w, h)
 }
 
@@ -124,28 +112,27 @@ pub def main(): Void = ()
 
 - **Right-handed Y-up** world space (`+X` right, `+Y` up, `+Z` toward viewer).
 - **WebGPU clip-space depth**: `[0, 1]` (`mat4Perspective` produces exact `[0, 1]` depth).
-- **Column-major `Mat4`**: directly matches WGSL `mat4x4<f32>` with zero transpose.
+- **Column-major `Mat4`**: directly matches WGSL `mat4x4<f32>` and Metal `float4x4` with zero transpose.
 
 ### Standard 48-Byte `MeshData` Layout
 
 Every `MeshData` stores vertices in a flat `MutArray Float32` with stride **12 floats (48 bytes)**:
 
-| Floats | Field | WGSL Location (`chunkStandardVsIn()`) |
+| Floats | Field | `sStdVertIn()` field |
 | --- | --- | --- |
-| `0..2` | `pos: Vec3` | `@location(0) pos: vec3<f32>` |
-| `3..5` | `nrm: Vec3` | `@location(1) nrm: vec3<f32>` |
-| `6..7` | `uv: Vec2` | `@location(2) uv: vec2<f32>` |
-| `8..11` | `tan: Vec4` (`xyz` tangent, `w` sign / custom channel) | `@location(3) tan: vec4<f32>` |
+| `0..2` | `pos: Vec3` | `inp.pos` (`@location(0)`) |
+| `3..5` | `nrm: Vec3` | `inp.nrm` (`@location(1)`) |
+| `6..7` | `uv: Vec2` | `inp.uv` (`@location(2)`) |
+| `8..11` | `tan: Vec4` (`xyz` tangent, `w` sign / custom channel) | `inp.tan` (`@location(3)`) |
 
 ### Procedural Mesh Builders & Atlases
 
 - Built-in primitives: `meshSphere`, `meshPlane`, `meshParametric`, `meshGrid`, `meshParseObj`.
 - Shell & cap utilities:
   - `meshSolidifyGrid(outerMesh, cols, rows, thicknessFn)` generates inner lining + bottom rim meshes from a grid surface.
-  - `meshSlicePlaneCap(mesh, yPlane)` builds a clean planar cap along a horizontal cut.
+  - `meshSlicePlaneCap(mesh, yPlane, center, uv)` builds a planar cap along a horizontal cut.
   - `loopPlanBuild` / `loopSubdivideChannels` and `seamUnwrapPlanBuild` / `meshFromCircleUvSamples` support smooth Loop subdivision with periodic-U seam preservation.
 - **Single-Buffer Atlases (`SubMeshRange` + `gpuDrawRange`)**:
-  Combine multiple static or dynamic sub-meshes into one `GpuMesh` and draw each range with its own pipeline/material:
 
 ```sidra
 use three.geometry.{meshMergeAtlas, meshRangeAt}
@@ -163,17 +150,18 @@ gpuDrawRange(host, liningPipe, liningBg, gpuAtlas, rLining);
 
 ---
 
-## 3. Uniforms, `BindSpec` & Shaders (`three.gpu`, `three.shader`)
+## 3. Uniforms, Typed Shaders & Bind Groups (`three.shader_ir`, `three.gpu`)
 
-### Zero-Macro Derived Uniforms (`WgslStruct` + `Std140Pack`)
+### Zero-Macro Derived Uniforms (`ShaderStruct` + `Std140Pack`)
 
-Derive both the WGSL struct definition and std140 byte packing directly from a Sidra `data` type:
+Derive both the multi-backend shader struct layout and std140 byte packing directly from one Sidra `data` type:
 
 ```sidra
 use three.math.{Mat4, Vec3, Vec4}
-use three.gpu.{WgslStruct, Std140Pack, gpuUniform, gpuWriteUniform, wgslStructOf}
+use three.shader_ir.ShaderStruct
+use three.gpu.{Std140Pack, gpuUniform, gpuWriteUniform}
 
-data FrameUniforms : WgslStruct, Std140Pack {
+data FrameUniforms : ShaderStruct, Std140Pack {
     viewProj: Mat4,
     eyeTime: Vec4,
     tint: Vec3,
@@ -181,57 +169,66 @@ data FrameUniforms : WgslStruct, Std140Pack {
 }
 
 let initU = FrameUniforms { ... };
-let uBuf = gpuUniform(host, initU);      // allocates uniform GPUBuffer + writes initial value
-let uWgsl = wgslStructOf(initU);         // emits exact `struct FrameUniforms { ... };`
+let uBuf = gpuUniform(host, initU);      // allocates uniform buffer + writes initial value
 
 // Update each frame:
 gpuWriteUniform(host, uBuf, nextUniforms);
 ```
 
-### Single-Source-of-Truth `BindSpec`
+### Pure-Sidra Shaders (`compileShader`) & `gpuBindGroup`
 
-Declare `@group(0)` bindings once as a `List BindSpec` (`BindUniform`, `BindStorageRead`, `BindStorageReadWrite`, `BindTexture2D`, `BindSampler2D`). Pass the same list to `wgslBindings` (for WGSL emission) and `gpuBindSpecs` (for WebGPU `GPUBindGroup` creation):
+Write vertex and fragment stages once in `three.shader_ir` and bind matching `@binding(N)` entries via `gpuBindGroup`:
 
 ```sidra
 use three.gpu.{
-    BindUniform, BindTexture2D, BindSampler2D,
-    uniformBufId, wgslBindings, gpuBindSpecs,
-    RenderPipelineDesc, renderPipelineDefaults, BlendAlpha, CullBack, StandardMesh,
+    BindBuffer, BindTexture, BindSampler, uniformBufId, gpuBindGroup,
+    RenderPipelineDesc, renderPipelineIr, BlendAlpha, CullBack, StandardMesh,
     gpuCreateRenderPipeline
 }
-use three.shader.{wgslJoin, wgslConstF32, chunkStandardVsIn, chunkAcesToneMap}
+use three.shader_ir.{
+    compileShader, sUniform, sTex2D, sSampler2D, sStdVertIn, sFieldM4, sField3,
+    sVary2, sVary3, sWriteVary2, sWriteVary3, sReadVary2, sReadVary3,
+    sSample2D, sNorm3, sVec4From3F, xyz4, sAcesToneMap
+}
 
-let specs = [
-    BindUniform(0, "u", "FrameUniforms", uniformBufId(uBuf)),
-    BindTexture2D(1, "albedoTex", texId),
-    BindSampler2D(2, "albedoSmp", samplerId),
-];
-
-let wgsl = wgslJoin([
-    wgslStructOf(initU),
-    wgslConstF32("EXPOSURE", 1.15),
-    wgslBindings(0, specs),
-    chunkStandardVsIn(),
-    chunkAcesToneMap(),
-    shaderBody,
-]);
+let prog = compileShader("my_surface", () -> {
+    let u   = sUniform(0, "u", initU);
+    let tex = sTex2D(1, "albedoTex");
+    let smp = sSampler2D(2, "albedoSmp");
+    let vUv  = sVary2("uv");
+    let vNrm = sVary3("wNrm");
+    (
+        () -> {
+            let inp = sStdVertIn();
+            sWriteVary2(vUv, inp.uv);
+            sWriteVary3(vNrm, inp.nrm);
+            sFieldM4(u, "viewProj") * sVec4From3F(inp.pos, 1.0)
+        },
+        () -> {
+            let alb = xyz4(sSample2D(tex, smp, sReadVary2(vUv))) * sField3(u, "tint");
+            sVec4From3F(sAcesToneMap(alb), 1.0)
+        }
+    )
+});
 
 let pipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-    ..renderPipelineDefaults("my_pipe", wgsl),
+    ..renderPipelineIr("my_pipe", prog),
     blend: BlendAlpha,
     cull: CullBack,
     vertexLayout: StandardMesh, // or `Fullscreen` for vertex-less 3-vertex fullscreen triangles
 });
-let bg = gpuBindSpecs(host, pipe, 0, specs);
+let bg = gpuBindGroup(host, pipe, 0, [
+    BindBuffer(0, uniformBufId(uBuf)),
+    BindTexture(1, texId),
+    BindSampler(2, samplerId),
+]);
 ```
-
-Available opt-in `three.shader` chunks: `chunkStandardVsIn`, `chunkAcesToneMap`, `chunkValueNoise`, `chunkOrenNayar`, `chunkGgxNdf`.
 
 ---
 
 ## 4. Procedural Textures & Mipmaps (`three.texture`)
 
-Generate seamless periodic RGBA8 textures and full 2×2 mipmap chains in pure Sidra (the JS host receives each mip level directly via `writeTextureRgba8`):
+Generate seamless periodic RGBA8 textures and full 2×2 mipmap chains in pure Sidra:
 
 ```sidra
 use three.math.vec4
@@ -254,7 +251,7 @@ let smpId = gpuCreateSamplerDesc(host, SamplerDesc {
 
 ---
 
-## 5. Pure-Value Orbit Camera & BVH Picking (`three.camera`, `three.geometry`)
+## 5. Pure-Value Orbit Camera & BVH Picking (`three.camera`, `three.bvh`)
 
 ### Pure `OrbitState`
 
@@ -262,12 +259,12 @@ let smpId = gpuCreateSamplerDesc(host, SamplerDesc {
 
 ```sidra
 use std.control.{(|>)}
-use std.option.Some
 use three.math.vec3
 use three.camera.{
     OrbitLimits, orbitLimitsDefault, orbitStateNew, orbitSetLimits, orbitSetFov,
-    orbitFitBox, orbitDrag, orbitZoom, orbitStep, cameraScreenRay
+    orbitFitBox, orbitStep
 }
+use three.geometry.meshBounds
 
 let cam0 = orbitStateNew(vec3(0.0, 0.5, 0.0), 0.3, 0.2, 2.5, aspect)
     |> (c -> orbitSetFov(c, 34.0))
@@ -279,21 +276,18 @@ let cam0 = orbitStateNew(vec3(0.0, 0.5, 0.0), 0.3, 0.2, 2.5, aspect)
         maxDist: 6.0,
     }));
 
-// Fit an Aabb automatically with 1.15x margin:
 let camFramed = orbitFitBox(cam0, meshBounds(myMesh), 1.15);
-
-// Each frame:
 let camNow = orbitStep(camFramed, dt);
 ```
 
 ### Stateless BVH Picking (`bvhBuild` + `pickNearest`)
 
-Keep drag/interaction state machines in your application. Use `three.geometry`'s stateless `pickNearest` with your own ADT tag type:
+Keep drag/interaction state machines in your application. Use `three.bvh`'s stateless `pickNearest` with your own ADT tag type:
 
 ```sidra
 use std.option.{Some, None}
 use three.camera.cameraScreenRay
-use three.geometry.{PickCandidate, bvhBuild, pickNearest}
+use three.bvh.{PickCandidate, bvhBuild, pickNearest}
 
 data PickTarget { HitCloth, HitBody }
 
@@ -312,7 +306,7 @@ match pickNearest(ray, [
 
 ## 6. Zero-Copy GPU Compute (`three.compute` + `kernel.sdr`)
 
-`three.sdr` shares its `GPUBuffer` table with `kernel.sdr` (`kernel.webgpu`). A compute kernel can deform a `GpuMesh`'s vertex buffer in place and immediately render it in the same `gpuFrame`:
+`three.sdr` shares its GPU buffer table with `kernel.sdr` (`kernel.webgpu`). A compute kernel can deform a `GpuMesh`'s vertex buffer in place and immediately render it in the same `gpuFrame`:
 
 ```sidra
 use kernel.edsl.{f32, threadId, kSin}
@@ -370,55 +364,30 @@ let rim    = meshVertSlice(base, rimOffset);
 
 Calling `useMeshVerts(liveBuf, ...)` more than once in the same kernel binds the same `read_write` buffer to multiple binding slots, which WebGPU rejects with `Writable storage buffer binding aliasing`.
 
-### GPU-Baked Polar Colliders (`PosePolarCollider`)
-
-For fast cloth/hair collision against articulated surfaces, bake polar height/radius tables on the GPU once per pose with `posePolarColliderCreate` + `posePolarColliderBakeAll`, then query inside any compute kernel with `kSamplePosePolarRadius` / `kCollidePosePolar`.
-
 ---
 
-## 7. Staged Conservative XPBD Cloth & Membranes (`three.xpbd`)
+## 7. Staged Conservative XPBD Cloth & Topological Fracture (`three.xpbd`, `three.fracture`)
 
-`three.xpbd` provides composable small-step XPBD kernels for both **structured cloth grids** (`GridTopo`) and **arbitrary unstructured triangle meshes** (`MeshEdgeColoring`):
-
-- **Shared primitives**:
+- **`three.xpbd`**:
   - `xpbdFixedSubsteps(dt, targetHz, minSub, maxSub)` — deterministic fixed-step substeps `(nSub, hSub)`
   - `kApplyCoulombFriction` — static/kinetic Coulomb surface friction (eDSL helper)
-  - `kCollideLocalQuadric` — unilateral surface obstacle using local osculating quadric curvature
-- **Structured grid cloth (`GridTopo`)**:
-  - `xpbdInitWarpLenKernel` — rest warp column lengths
-  - `xpbdEdgePairsKernel` — 2-color symmetric weft/diagonal edge constraints
-  - `xpbdDihedralKernel` — 3-color signed dihedral crease bending
-  - `xpbdWarpSweepKernel` — symmetric over-relaxed warp sweeps using precomputed rest arc lengths, followed by a unilateral root reach limit
-  - `xpbdCollidePolarKernel` — `PosePolarCollider` contact + Coulomb friction
-  - `xpbdVelSeamKernel` — velocity update, damping & periodic-U seam closure
-  - `xpbdNormalsShellKernel` / `xpbdResetShellKernel` — synchronized 3D shell normal, lining, and rim updates
-  - `xpbdHemProfileKernel` / `xpbdInnerBoundKernel` — radial inner/hem bounds
-- **Unstructured triangle meshes (`three.geometry.meshColorEdges` / `meshColorTriangles`)**:
-  - `meshColorEdges(mesh, seamSources)` / `meshColorTriangles(mesh, seamSources)` — canonicalize across periodic seams and color edges or triangles into strictly vertex-disjoint GPU batches
-  - `xpbdMeshEdgeColorsKernel` — race-free pairwise XPBD distance constraints parameterized by custom `restLenFn` and `complianceFn`
-  - `xpbdMeshNeoHookean2DKernel` — coupled 2×2 Stable 2D Neo-Hookean Constant-Strain Triangle (CST) XPBD FEM (exact zero residual at rest, isotropic stretch/shear, signed-area `det(F)` anti-inversion barrier, physical Poisson contraction)
-  - `xpbdMeshVelSeamKernel` — XPBD velocity derivation + arbitrary `seamSources` mirroring
+  - `xpbdEdgePairsKernel` — 2-color symmetric weft/diagonal edge constraints (supports `periodicU: true` and `false`)
+  - `xpbdDihedralKernel` — 3-color signed dihedral crease bending (supports `periodicU: true` and `false`)
+  - `xpbdWarpSweepKernel` — symmetric over-relaxed warp sweeps using precomputed rest arc lengths + unilateral root reach limit
+  - `xpbdVelSeamKernel` / `xpbdMeshVelSeamKernel` — XPBD velocity derivation, damping & seam mirroring
+- **`three.fracture`**:
+  - `fractureMeshCreate` / `fractureMeshGrow` / `fractureReset` — dynamic capacity-backed fracture mesh
+  - `fractureRefineLocal` — conformal Red-Green local subdivision (zero T-junctions)
+  - `fractureSplitCutPath` / `fractureSliceByPlane` — vertex splitting along paths or cutting planes
+  - `fractureGeodesicWeights` / `fractureComputeRim` / `fractureComputeBoundary` / `fractureComputeAreaInvMass` / `fractureBuildSplitNeighbors`
 
-See [`examples/stocking_tears/src/cloth.sdr`](../examples/stocking_tears/src/cloth.sdr) (structured grid) and [`examples/stocking_tears/src/stocking.sdr`](../examples/stocking_tears/src/stocking.sdr) (unstructured pre-tensioned membrane) for complete assemblies.
+See [`examples/stocking_tears/src/cloth.sdr`](../examples/stocking_tears/src/cloth.sdr) and [`examples/stocking_tears/src/stocking.sdr`](../examples/stocking_tears/src/stocking.sdr) for complete assemblies.
 
 ---
 
-## 8. Headless Testing & Browser Verification
+## 8. Headless Testing & Cross-Platform Targets
 
-Use `headlessGpuHost()` in `sidra test` suites to verify math, camera framing, geometry/BVH picking, `WgslStruct`/`Std140Pack`, `BindSpec` WGSL emission, procedural textures, `Kernel a` compilation, and draw-call recording without a browser:
-
-```sidra
-use three.gpu.{headlessGpuHost, gpuUploadMesh, gpuFrame, gpuRenderPass, gpuDraw}
-
-let (host, stats) = headlessGpuHost();
-let gpuMesh = gpuUploadMesh(host, myMesh, true);
-gpuFrame(host, () ->
-    gpuRenderPass(host, 0.0, 0.0, 0.0, 1.0, () -> gpuDraw(host, pipe, bg, gpuMesh))
-);
-// Inspect @(stats.drawCalls), @(stats.kernelDispatches), @(stats.framesSubmitted)
-```
-
-Run the full verification pipeline:
+Use `headlessGpuHost()` in `sidra test` suites to verify math, camera framing, geometry/BVH/fracture, `ShaderStruct`/`Std140Pack`, WGSL/MSL/SPIR-V codegen, textures, `Kernel a` compilation, and draw-call recording without a browser:
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
@@ -427,25 +396,10 @@ MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 make site
 ```
 
-> **Note:** On macOS, always pass `MACOSX_DEPLOYMENT_TARGET=14.0` when invoking `sidra check`/`verify`/`test`. After changing WGSL shaders, `BindSpec`, `three.compute`, `three.xpbd`, or `host/web/three.js`, also open the built page in a real WebGPU browser and verify zero console or WebGPU validation errors.
-
-
----
-
-## 9. Cross-Platform Shaders & Native Targets (`three.shader_ir`, Metal, iOS, Vulkan)
-
-To run the exact same app across **Web (WebGPU)**, **macOS / iOS (Zero-C Apple Metal)**, and **Linux / Windows / Android (Binary SPIR-V + Vulkan)** with zero hand-written WGSL or MSL strings:
-
-1. **Derive `ShaderStruct`** on uniform records (`data MyUniforms : ShaderStruct, WgslStruct, Std140Pack { ... }`).
-2. **Write shaders with `three.shader_ir.compileShader`** and construct pipelines with `renderPipelineIr("name", prog)` instead of raw WGSL strings:
-   - `sUniform` / `sStorageF32` / `sStorageU32` / `sTex2D` / `sSampler2D` declare bindings;
-   - `sFieldM4` / `sField4` / `sField3` / `sFieldF` validate field names & types against `ShaderStruct` at trace time;
-   - `sVary1`..`sVary4` bind vertex outputs and fragment inputs lexically without manual `@location` numbering;
-   - Open-Concept math (`+`, `-`, `*`, `/`, unary `-`) works naturally across `SF`, `S2`, `S3`, `S4`, `SM4`, `SI`, and mixed `Float`/`Int`.
-3. **Keep shared app code in `src/` (zero `three.host*` imports)** and add thin platform entrypoints:
-   - `web/main.sdr`: calls `three.host.webGpuHost()` (`sidra build --target wasm-gc`)
-   - `native/main_macos.sdr`: calls `three.host_macos.runMacosWindow` or `three.host_metal.metalOffscreenHost` (`sidra build --target native`)
-   - iOS: calls `three.host_ios.attachIosMetalLayer` on a `UIView`'s `CAMetalLayer` (`sidra build --target ios-app`)
-   - Linux / Windows / Android: calls `three.host_vulkan.vulkanHost()` consuming binary SPIR-V 1.3 from `three.codegen_spirv`.
+To run the same `src/` natively on **macOS / iOS (Zero-C Apple Metal)** alongside **Web (WebGPU)**:
+- `web/main.sdr`: calls `three.host.webGpuHost()` (`sidra build --target wasm-gc`)
+- `native/main_macos.sdr`: calls `three.host_macos.runMacosWindow` or `three.host_metal.metalOffscreenHost` (`sidra build --target native`)
+- iOS: calls `three.host_ios.attachIosMetalLayer` on a `UIView`'s `CAMetalLayer` (`sidra build --target ios-app`)
+- SPIR-V 1.3 binary modules are emitted directly by `three.codegen_spirv` (`emitSpirvVertex`, `emitSpirvFragment`) and `three.compute.kernelSpirv`.
 
 See [`examples/shader_lab/src/scene.sdr`](../examples/shader_lab/src/scene.sdr) and [`examples/shader_lab/native/main_macos.sdr`](../examples/shader_lab/native/main_macos.sdr) for a complete dual-target WebGPU + Zero-C macOS Metal reference.

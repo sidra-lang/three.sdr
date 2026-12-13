@@ -1,34 +1,27 @@
-// Typed GPU Compute Kernels, Zero-Copy Vertex/Field Views & Polar Field Colliders (`three.compute`).
+// Typed Multi-Backend GPU Compute Kernels & Zero-Copy Vertex/Field Views (`three.compute`).
 //
-// Eliminates magic uniform slot indices (`wgSetScalarF32(k, 14, ...)`) and raw `* 12` vertex
-// stride arithmetic across `three.sdr` + `kernel.webgpu` compute passes.
+// Eliminates magic uniform slot indices and raw `* 12` vertex stride arithmetic across
+// `three.sdr` + `kernel.sdr` compute passes, with zero per-dispatch heap allocations.
 
-use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet}
+use std.option.{Some, None}
+use std.vec.{vecLen, vecGet}
 use kernel.ir.{
     KernelIR, LaunchElements, builderNew, builderFinish, withActiveBuilder, activeBuilder, f32ToBits
 }
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, paramI32, threadId, kSqrt, kAtan2, kFloor,
-    kMaxF, kClampF, kAbs, i2f, f2i, kVar, val, (:=),
-    selectF, selectI, (<~), (>~), (<=~), (>=~), (@), kWrite, ifThen, forRange
+    ExprF, ExprI, f32, i32, paramI32, kClampF,
+    selectF, selectI, (<~), (>~), (@), kWrite
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, norm3 as kNorm3}
-use kernel.webgpu.{
-    WgBuf, WgHandleF, WgCompiledKernel, useWgBufF, wgSetScalarF32, wgSetScalarI32
-}
+use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF}
 use kernel.codegen_wgsl.emitWgslKernelNamed
 use kernel.codegen_msl.emitMslKernel
 use three.codegen_spirv.emitSpirvCompute
 use three.math.{Vec3, pi, tau}
-use three.gpu.{
-    GpuHost, GpuBackend, BackendWebGpu, BackendMetal, BackendVulkan, BackendHeadless,
-    BufferId, bufStorage, bufCopyDst,
-    gpuCreateBufferF32, gpuBufferAsWgBuf
-}
+use three.gpu.{GpuHost, BackendMetal, BackendVulkan}
 
 // ============================================================================
-// Opaque Typed Kernel Parameter Handles & Typed `Kernel a`
+// Opaque Typed Kernel Parameter Handles & Zero-Alloc Typed `Kernel a`
 // ============================================================================
 
 /// Opaque typed float uniform parameter slot captured during `compileKernel`.
@@ -39,6 +32,11 @@ pub opaque data ParamI { slot: Int }
 pub opaque data ParamBool { slot: Int }
 /// Opaque typed `Vec3` (3 f32 slots) uniform parameter handle captured during `compileKernel`.
 pub opaque data ParamVec3 { slotX: Int, slotY: Int, slotZ: Int }
+
+/// Opaque mutable scalar-parameter target passed into a `Kernel`'s binder callback.
+pub opaque data KernelParams {
+    scalars: MutArray Int32,
+}
 
 /// Capture a dynamic `f32` uniform parameter with exact slot identity (immune to preceding constants).
 pub def kParamF(default: Float): (ParamF, ExprF) = {
@@ -72,77 +70,83 @@ pub def kParamVec3(default: Vec3): (ParamVec3, KVec3) = {
     (ParamVec3 { slotX: sx, slotY: sy, slotZ: sz }, kVec3(ex, ey, ez))
 }
 
-pub def setParamF(k: WgCompiledKernel, ParamF { slot }: ParamF, v: Float): Void =
-    wgSetScalarF32(k, slot, v)
+pub def setParamF(KernelParams { scalars }: KernelParams, ParamF { slot }: ParamF, v: Float): Void =
+    arraySet(scalars, slot, intToI32(f32ToBits(v)))
 
-pub def setParamI(k: WgCompiledKernel, ParamI { slot }: ParamI, v: Int): Void =
-    wgSetScalarI32(k, slot, v)
+pub def setParamI(KernelParams { scalars }: KernelParams, ParamI { slot }: ParamI, v: Int): Void =
+    arraySet(scalars, slot, intToI32(v))
 
-pub def setParamBool(k: WgCompiledKernel, ParamBool { slot }: ParamBool, v: Bool): Void =
-    wgSetScalarF32(k, slot, if (v) 1.0 else 0.0)
+pub def setParamBool(KernelParams { scalars }: KernelParams, ParamBool { slot }: ParamBool, v: Bool): Void =
+    arraySet(scalars, slot, intToI32(f32ToBits(if (v) 1.0 else 0.0)))
 
-pub def setParamVec3(k: WgCompiledKernel, ParamVec3 { slotX, slotY, slotZ }: ParamVec3, v: Vec3): Void = {
-    wgSetScalarF32(k, slotX, v.x);
-    wgSetScalarF32(k, slotY, v.y);
-    wgSetScalarF32(k, slotZ, v.z)
+pub def setParamVec3(KernelParams { scalars }: KernelParams, ParamVec3 { slotX, slotY, slotZ }: ParamVec3, v: Vec3): Void = {
+    arraySet(scalars, slotX, intToI32(f32ToBits(v.x)));
+    arraySet(scalars, slotY, intToI32(f32ToBits(v.y)));
+    arraySet(scalars, slotZ, intToI32(f32ToBits(v.z)))
 }
 
+/// Verified ceiling division for 1D compute workgroup dispatch count.
+pub verified def workgroupCount(count: Int, blockSize: Int): Int
+    requires count >= 0 && count <= 1073741824
+    requires blockSize > 0 && blockSize <= 1024
+    ensures r -> r >= 0 && (count == 0 ==> r == 0) && (count > 0 ==> r >= 1)
+= if (count == 0) 0 else ((count - 1) / blockSize) + 1
+
 /// Opaque compiled multi-backend GPU compute kernel statically parameterized by its argument record `a`.
-/// Lowers its captured `KernelIR` on demand to WGSL (WebGPU), MSL (Apple Metal), or SPIR-V (Vulkan).
+/// Lowers its captured `KernelIR` on demand to WGSL (WebGPU), MSL (Apple Metal), or SPIR-V (Vulkan),
+/// with pre-packed buffer/scalar arrays for zero per-dispatch heap allocation.
 pub opaque data Kernel a {
     ir: KernelIR,
-    bufIds: Vec Int32,
-    scalarBits: Vec Int,
+    bufIds: MutArray Int32,
+    params: KernelParams,
     gridX: Int,
     blockSize: Int,
     pipelineId: Cell Int32,
-    raw: WgCompiledKernel,
-    bind: (WgCompiledKernel, a) -> Void,
+    bind: (KernelParams, a) -> Void,
 }
 
 /// Compile an element-wise GPU compute kernel whose closure returns its own typed parameter binder.
 pub def compileKernel(
     name: String,
     count: Int,
-    buildFn: () -> ((WgCompiledKernel, a) -> Void)
+    buildFn: () -> ((KernelParams, a) -> Void)
 ): Kernel a = {
-    let bindRef: Cell ((WgCompiledKernel, a) -> Void) = cell ((_k, _a) -> ());
+    let bindRef: Cell ((KernelParams, a) -> Void) = cell ((_k, _a) -> ());
     let b = builderNew(name, LaunchElements);
     withActiveBuilder(b, () -> {
         bindRef <- buildFn()
     });
     let ir = builderFinish(b);
-    let ids: Vec Int32 = vecNew();
+
+    let nb = vecLen(b.capturedHandles);
+    let bufIds: MutArray Int32 = arrayNewZeroed(nb);
     let i = cell 0;
-    while (@i < vecLen(b.capturedHandles)) {
+    while (@i < nb) {
         match vecGet(b.capturedHandles, @i) {
-            Some(hid) -> vecPush(ids, intToI32(hid)),
+            Some(hid) -> arraySet(bufIds, @i, intToI32(hid)),
             None -> (),
         };
         i <- @i + 1
     };
-    let raw = WgCompiledKernel {
-        name: name,
-        entry: "k_main",
-        signature: ir.signature,
-        wgsl: "",
-        bufIds: ids,
-        writtenBufs: vecNew(),
-        scalarBits: b.scalarBits,
-        gridX: count,
-        gridY: 1,
-        blockSize: 64,
-        byGroups: false,
-        pipelineId: cell (-1i32),
+
+    let ns = vecLen(b.scalarBits);
+    let scalars: MutArray Int32 = arrayNewZeroed(if (ns > 0) ns else 1);
+    let s = cell 0;
+    while (@s < ns) {
+        match vecGet(b.scalarBits, @s) {
+            Some(bits) -> arraySet(scalars, @s, intToI32(bits)),
+            None -> (),
+        };
+        s <- @s + 1
     };
+
     Kernel {
         ir: ir,
-        bufIds: ids,
-        scalarBits: b.scalarBits,
+        bufIds: bufIds,
+        params: KernelParams { scalars: scalars },
         gridX: count,
         blockSize: 64,
         pipelineId: cell (-1i32),
-        raw: raw,
         bind: @bindRef,
     }
 }
@@ -154,31 +158,13 @@ pub def compileKernelUnit(name: String, count: Int, buildFn: () -> Void): Kernel
         (_k, _u) -> ()
     })
 
-def packI32Vec(v: Vec Int32): MutArray Int32 = {
-    let n = vecLen(v);
-    let arr: MutArray Int32 = arrayNewZeroed(if (n > 0) n else 1);
-    let i = cell 0;
-    while (@i < n) {
-        match vecGet(v, @i) { Some(x) -> arraySet(arr, @i, x), None -> () };
-        i <- @i + 1
-    };
-    arr
-}
-
-def packScalarBits(v: Vec Int): MutArray Int32 = {
-    let n = vecLen(v);
-    let arr: MutArray Int32 = arrayNewZeroed(if (n > 0) n else 1);
-    let i = cell 0;
-    while (@i < n) {
-        match vecGet(v, @i) { Some(x) -> arraySet(arr, @i, intToI32(x)), None -> () };
-        i <- @i + 1
-    };
-    arr
-}
-
 /// Bind typed arguments `args` and dispatch `kernel` on any backend (`WebGPU`, `Metal`, `Vulkan`, `Headless`).
-pub def dispatchKernel(host: GpuHost, Kernel { ir, bufIds, scalarBits, gridX, blockSize, pipelineId, raw, bind }: Kernel a, args: a): Void = {
-    bind(raw, args);
+pub def dispatchKernel(
+    host: GpuHost,
+    Kernel { ir, bufIds, params, gridX, blockSize, pipelineId, bind }: Kernel a,
+    args: a
+): Void = {
+    bind(params, args);
     let pid = if (@pipelineId < 0i32) {
         let compiled = match host.backend {
             BackendMetal  -> host.kernelCompile(ir.signature, "k_main", emitMslKernel(ir)),
@@ -188,30 +174,31 @@ pub def dispatchKernel(host: GpuHost, Kernel { ir, bufIds, scalarBits, gridX, bl
         pipelineId <- compiled;
         compiled
     } else @pipelineId;
-    let wgX = if (gridX <= 0) 0 else ((gridX - 1) / blockSize) + 1;
+    let wgX = if (gridX <= 0 || blockSize <= 0) 0 else workgroupCount(gridX, blockSize);
     if (wgX > 0) {
+        let KernelParams { scalars } = params;
         host.kernelDispatch(
             pid,
-            packI32Vec(bufIds),
-            packScalarBits(scalarBits),
+            bufIds,
+            scalars,
             intToI32(gridX),
             1i32,
             intToI32(blockSize),
             intToI32(wgX)
         )
-    } else ()
+    }
 }
 
 /// Emit WGSL source for inspection and testing.
-pub def kernelWgsl(Kernel { ir, bufIds: _, scalarBits: _, gridX: _, blockSize: _, pipelineId: _, raw: _, bind: _ }: Kernel a): String =
+pub def kernelWgsl(Kernel { ir, bufIds: _, params: _, gridX: _, blockSize: _, pipelineId: _, bind: _ }: Kernel a): String =
     emitWgslKernelNamed(ir, "k_main")
 
 /// Emit Apple Metal MSL source for inspection and testing.
-pub def kernelMsl(Kernel { ir, bufIds: _, scalarBits: _, gridX: _, blockSize: _, pipelineId: _, raw: _, bind: _ }: Kernel a): String =
+pub def kernelMsl(Kernel { ir, bufIds: _, params: _, gridX: _, blockSize: _, pipelineId: _, bind: _ }: Kernel a): String =
     emitMslKernel(ir)
 
 /// Emit binary SPIR-V 1.3 words for inspection and Vulkan testing.
-pub def kernelSpirv(Kernel { ir, bufIds: _, scalarBits: _, gridX: _, blockSize: _, pipelineId: _, raw: _, bind: _ }: Kernel a): MutArray Int32 =
+pub def kernelSpirv(Kernel { ir, bufIds: _, params: _, gridX: _, blockSize: _, pipelineId: _, bind: _ }: Kernel a): MutArray Int32 =
     emitSpirvCompute(ir)
 
 // ============================================================================
@@ -302,7 +289,7 @@ pub def kWriteVec3(Vec3BufView { h }: Vec3BufView, idx: ExprI, v: KVec3): Void =
 }
 
 // ============================================================================
-// Pure eDSL Math & 2D Periodic Grid Field Helpers
+// Pure eDSL Math Helpers
 // ============================================================================
 
 pub def kSmoothstep(e0: ExprF, e1: ExprF, x: ExprF): ExprF = {
@@ -327,194 +314,4 @@ pub def kClampStep(d: KVec3, maxStep: ExprF): KVec3 = {
     let over = selectF(l >~ maxStep, f32(1.0), f32(0.0));
     let s = f32(1.0) + over * ((maxStep / l) - f32(1.0));
     d * s
-}
-
-/// Normalize `atan2(x, z - centerZ)` into `[0, 1)` periodic azimuth coordinate.
-pub def kAzimuthU(x: ExprF, z: ExprF, centerZ: Float): ExprF = {
-    let az = kAtan2(x, z - f32(centerZ));
-    let pos = selectF(az <~ f32(0.0), az + f32(tau()), az);
-    pos / f32(tau())
-}
-
-/// Bilinearly sample a 2D `(yBins x azBins)` periodic-azimuth field from `hGrid`.
-pub def kSampleGridBilinear(
-    hGrid: WgHandleF,
-    baseOff: ExprI,
-    yBins: Int,
-    azBins: Int,
-    yMin: Float,
-    yMax: Float,
-    y: ExprF,
-    azU: ExprF
-): ExprF = {
-    let fy = kClampF((y - f32(yMin)) / f32(yMax - yMin), f32(0.0), f32(1.0)) * f32(intToFloat(yBins - 1));
-    let y0Raw = f2i(kFloor(fy));
-    let y0 = selectI(y0Raw <~ i32(yBins - 1), y0Raw, i32(yBins - 1));
-    let y1 = selectI(y0 + i32(1) <~ i32(yBins), y0 + i32(1), i32(yBins - 1));
-    let ty = kClampF(fy - i2f(y0), f32(0.0), f32(1.0));
-
-    let fa = azU * f32(intToFloat(azBins));
-    let a0 = kWrapInt(f2i(kFloor(fa)), azBins);
-    let a1 = kWrapInt(a0 + i32(1), azBins);
-    let ta = fa - kFloor(fa);
-
-    let r00 = hGrid @ (baseOff + y0 * i32(azBins) + a0);
-    let r10 = hGrid @ (baseOff + y0 * i32(azBins) + a1);
-    let r01 = hGrid @ (baseOff + y1 * i32(azBins) + a0);
-    let r11 = hGrid @ (baseOff + y1 * i32(azBins) + a1);
-    let r0 = r00 + (r10 - r00) * ta;
-    let r1 = r01 + (r11 - r01) * ta;
-    r0 + (r1 - r0) * ty
-}
-
-/// Linearly sample the first component of a 1D periodic ring of `[val0, val1]` pairs.
-pub def kSampleRingPair0(hRing: WgHandleF, bins: Int, azU: ExprF): ExprF = {
-    let fb = azU * f32(intToFloat(bins));
-    let b0 = kWrapInt(f2i(kFloor(fb)), bins);
-    let b1 = kWrapInt(b0 + i32(1), bins);
-    let t = fb - kFloor(fb);
-    let y0 = hRing @ (b0 * i32(2));
-    let y1 = hRing @ (b1 * i32(2));
-    y0 + (y1 - y0) * t
-}
-
-// ============================================================================
-// General-Purpose Cylindrical Polar Field Collider (Baked on GPU per Pose)
-// ============================================================================
-
-pub data PolarGridSpec {
-    centerZ: Float,
-    yMin: Float,
-    yMax: Float,
-    yBins: Int,
-    azBins: Int,
-}
-
-pub verified def polarGridStride(spec: PolarGridSpec): Int
-    requires spec.yBins > 0 && spec.yBins <= 16384
-    requires spec.azBins > 0 && spec.azBins <= 16384
-    ensures r -> r > 0
-= spec.yBins * spec.azBins
-
-pub data PosePolarCollider {
-    spec: PolarGridSpec,
-    envBuf: BufferId,
-    poseCount: Int,
-    bakeKernel: Kernel Int,
-}
-
-/// Sample pose-blended polar radius at `(y, azU)`.
-pub def kSamplePosePolarRadius(
-    hEnv: WgHandleF,
-    spec: PolarGridSpec,
-    poseA: ExprI,
-    poseB: ExprI,
-    alpha: ExprF,
-    y: ExprF,
-    azU: ExprF
-): ExprF = {
-    let stride = spec.yBins * spec.azBins;
-    let rA = kSampleGridBilinear(hEnv, poseA * i32(stride), spec.yBins, spec.azBins, spec.yMin, spec.yMax, y, azU);
-    let rB = kSampleGridBilinear(hEnv, poseB * i32(stride), spec.yBins, spec.azBins, spec.yMin, spec.yMax, y, azU);
-    rA + (rB - rA) * alpha
-}
-
-/// Push point `p` strictly outside a pose-interpolated cylindrical polar surface + `margin`.
-pub def kCollidePosePolar(
-    p: KVec3,
-    hEnv: WgHandleF,
-    spec: PolarGridSpec,
-    poseA: ExprI,
-    poseB: ExprI,
-    alpha: ExprF,
-    margin: ExprF
-): KVec3 = {
-    let dz = p.z - f32(spec.centerZ);
-    let r = kSqrt(p.x * p.x + dz * dz + f32(1.0e-8));
-    let azU = kAzimuthU(p.x, p.z, spec.centerZ);
-    let rBody = kSamplePosePolarRadius(hEnv, spec, poseA, poseB, alpha, p.y, azU);
-    let rMin = rBody + margin;
-    let inY = selectF(p.y >=~ f32(spec.yMin - 0.02), selectF(p.y <=~ f32(spec.yMax + 0.02), f32(1.0), f32(0.0)), f32(0.0));
-    let hit = selectF(r <~ rMin, selectF(rBody >~ f32(0.015), inY, f32(0.0)), f32(0.0));
-    let scale = f32(1.0) + hit * ((rMin / kMaxF(r, f32(0.005))) - f32(1.0));
-    kVec3(p.x * scale, p.y, f32(spec.centerZ) + dz * scale)
-}
-
-/// Sample a single-pose (live) polar field at `(y, azU)`.
-pub def kSamplePolarField(hField: WgHandleF, spec: PolarGridSpec, y: ExprF, azU: ExprF): ExprF =
-    kSampleGridBilinear(hField, i32(0), spec.yBins, spec.azBins, spec.yMin, spec.yMax, y, azU)
-
-def buildBakePosePolarKernel(
-    spec: PolarGridSpec,
-    vertCount: Int,
-    poseBuf: WgBuf,
-    envBuf: WgBuf
-): Kernel Int = {
-    let nY = spec.yBins;
-    let nA = spec.azBins;
-    let total = nY * nA;
-    compileKernel("three_bake_polar_env", total, () -> {
-        let hPose = useWgBufF(poseBuf);
-        let hEnv  = useWgBufF(envBuf);
-        let (pPose, poseIdx) = kParamI(0);
-
-        let tid = threadId();
-        let yBin = tid / i32(nA);
-        let aBin = tid - yBin * i32(nA);
-
-        let yC = f32(spec.yMin) + (i2f(yBin) / f32(intToFloat(nY - 1))) * f32(spec.yMax - spec.yMin);
-        let azC = (i2f(aBin) / f32(intToFloat(nA))) * f32(tau());
-        let poseBase = poseIdx * i32(vertCount * 6);
-
-        let maxR = kVar(0.0);
-        forRange(0, vertCount, (vi) -> {
-            let b = poseBase + vi * i32(6);
-            let vy = hPose @ (b + i32(1));
-            ifThen(kAbs(vy - yC) <=~ f32(0.009), () -> {
-                let vx = hPose @ (b + i32(0));
-                let vz = hPose @ (b + i32(2)) - f32(spec.centerZ);
-                let azRaw = kAtan2(vx, vz);
-                let az = selectF(azRaw <~ f32(0.0), azRaw + f32(tau()), azRaw);
-                let d0 = az - azC;
-                let d1 = selectF(d0 >~ f32(pi()), d0 - f32(tau()), d0);
-                let dAz = selectF(d1 <~ f32(-pi()), d1 + f32(tau()), d1);
-                ifThen(kAbs(dAz) <=~ f32(0.095), () -> {
-                    let r = kSqrt(vx * vx + vz * vz + f32(1.0e-8));
-                    maxR := kMaxF(val(maxR), r)
-                })
-            })
-        });
-        kWrite(hEnv, poseIdx * i32(total) + tid, val(maxR));
-        (k, pose: Int) -> setParamI(k, pPose, pose)
-    })
-}
-
-/// Allocate a GPU polar collision envelope baked from a multi-pose `[pos3, nrm3]` vertex buffer.
-pub def posePolarColliderCreate(
-    host: GpuHost,
-    spec: PolarGridSpec,
-    poseCount: Int,
-    vertCount: Int,
-    poseBuf: BufferId
-): PosePolarCollider = {
-    let pc = if (poseCount < 1) 1 else poseCount;
-    let stride = spec.yBins * spec.azBins;
-    let envBuf = gpuCreateBufferF32(host, arrayNewZeroed(pc * stride), bufStorage() | bufCopyDst());
-    let wgPose = gpuBufferAsWgBuf(poseBuf, pc * vertCount * 6);
-    let wgEnv  = gpuBufferAsWgBuf(envBuf, pc * stride);
-    PosePolarCollider {
-        spec: spec,
-        envBuf: envBuf,
-        poseCount: pc,
-        bakeKernel: buildBakePosePolarKernel(spec, vertCount, wgPose, wgEnv),
-    }
-}
-
-/// Dispatch GPU polar envelope bake for all poses `[0 .. poseCount)`.
-pub def posePolarColliderBakeAll(host: GpuHost, col: PosePolarCollider): Void = {
-    let p = cell 0;
-    while (@p < col.poseCount) {
-        dispatchKernel(host, col.bakeKernel, @p);
-        p <- @p + 1
-    }
 }

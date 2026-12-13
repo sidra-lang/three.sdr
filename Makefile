@@ -11,7 +11,6 @@ test:
 
 showcase:
 	cd examples/stocking_tears && sidra build --target wasm-gc -o build/web/stocking_tears.wasm
-	cd examples/stocking_tears/build/web && rm -f legs_pack.bin legs_base.s3z legs_poses.s3z
 
 shader_lab:
 	cd examples/shader_lab && sidra build --target wasm-gc -o build/web/shader_lab.wasm
@@ -26,8 +25,8 @@ site: showcase shader_lab
 	rm -rf dist
 	mkdir -p dist/demos/woven_elastica dist/demos/shader_lab
 	cp -R site/. dist/
-	cp -R examples/stocking_tears/build/web/. dist/demos/woven_elastica/
-	cp -R examples/shader_lab/build/web/. dist/demos/shader_lab/
+	cp examples/stocking_tears/build/web/stocking_tears.wasm examples/stocking_tears/build/web/stocking_tears.mjs examples/stocking_tears/build/web/three.js examples/stocking_tears/build/web/index.html dist/demos/woven_elastica/
+	cp examples/shader_lab/build/web/shader_lab.wasm examples/shader_lab/build/web/shader_lab.mjs examples/shader_lab/build/web/three.js examples/shader_lab/build/web/index.html dist/demos/shader_lab/
 	touch dist/.nojekyll
 
 serve: showcase

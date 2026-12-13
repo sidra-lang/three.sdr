@@ -4,7 +4,6 @@
 // forwarding. All 3D math, mipmap filtering, multi-touch gesture routing, camera, raycasting,
 // and physics run in pure Sidra compiled to WasmGC (`--target wasm-gc`).
 
-const TEX_FORMATS = ["rgba8unorm", "rgba16float", "r32float", "rgba32float"];
 const CULL_MODES = ["none", "back", "front"];
 const TOPOLOGIES = ["triangle-list", "line-list"];
 
@@ -149,6 +148,27 @@ export class ThreeWebGpuHost {
     });
   }
 
+  destroy() {
+    this.msaaTex?.destroy();
+    this.depthTex?.destroy();
+    this.dimsSlab?.gpu?.destroy();
+    this.scSlab?.gpu?.destroy();
+    for (const b of this.retiredSlabs) b.destroy();
+    for (const b of this.buffers.values()) b.destroy();
+    for (const t of this.textures.values()) t.tex.destroy();
+    for (const r of this.readbacks.values()) { r.state = "destroyed"; r.staging.destroy(); }
+    this.buffers.clear();
+    this.textures.clear();
+    this.samplers.clear();
+    this.renderPipelines.clear();
+    this.computePipelines.clear();
+    this.bindGroups.clear();
+    this.readbacks.clear();
+    this.kernelMeta.clear();
+    this.kernelSigToId.clear();
+    this.retiredSlabs = [];
+  }
+
   allocId() { return this.nextId++; }
 
   makeEnvImports() {
@@ -242,14 +262,14 @@ export class ThreeWebGpuHost {
         return slot && slot.cpu && i >= 0 && i < slot.cpu.length ? slot.cpu[i] : 0;
       },
 
-      three_host_create_texture_2d(width, height, fmtCode, mipLevels, isStorage) {
+      three_host_create_texture_2d(width, height, _fmtCode, mipLevels, _isStorage) {
         const w = Math.max(1, width | 0);
         const h = Math.max(1, height | 0);
-        const fmt = TEX_FORMATS[fmtCode | 0] || "rgba8unorm";
-        let usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
-        if (isStorage) usage |= GPUTextureUsage.STORAGE_BINDING;
         const tex = self.device.createTexture({
-          size: [w, h], mipLevelCount: Math.max(1, mipLevels | 0), format: fmt, usage,
+          size: [w, h],
+          mipLevelCount: Math.max(1, mipLevels | 0),
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
         });
         const id = self.allocId();
         self.textures.set(id, { tex, view: tex.createView() });
@@ -322,24 +342,8 @@ export class ThreeWebGpuHost {
         return id;
       },
 
-      three_host_create_compute_pipeline(label, wgsl, entry) {
-        const mod = self.device.createShaderModule({ label, code: wgsl });
-        mod.getCompilationInfo?.().then((info) => {
-          for (const m of info.messages) {
-            if (m.type === "error") console.error(`[three.compute:${label}] line ${m.lineNum}: ${m.message}`);
-          }
-        });
-        const id = self.allocId();
-        self.computePipelines.set(id, self.device.createComputePipeline({
-          label, layout: "auto", compute: { module: mod, entryPoint: entry || "cs_main" },
-        }));
-        return id;
-      },
-
-      three_host_create_bind_group(isCompute, pipeId, groupIdx, packed, count) {
-        const pipe = isCompute
-          ? self.computePipelines.get(pipeId | 0)
-          : self.renderPipelines.get(pipeId | 0);
+      three_host_create_bind_group(pipeId, groupIdx, packed, count) {
+        const pipe = self.renderPipelines.get(pipeId | 0);
         if (!pipe) throw new Error(`[three.js] unknown pipeline ${pipeId}`);
         const entries = [];
         for (let i = 0; i < (count | 0); i++) {
@@ -362,18 +366,6 @@ export class ThreeWebGpuHost {
         self.encoder = self.device.createCommandEncoder();
         self.computePass = null;
         self.pass = null;
-      },
-
-      three_host_compute_dispatch(pipeId, bgId, wgX, wgY, wgZ) {
-        const pipe = self.computePipelines.get(pipeId | 0);
-        const bg = self.bindGroups.get(bgId | 0);
-        if (!self.encoder || !pipe || !bg) return;
-        self.endComputePass();
-        const cp = self.encoder.beginComputePass();
-        cp.setPipeline(pipe);
-        cp.setBindGroup(0, bg);
-        cp.dispatchWorkgroups(Math.max(1, wgX | 0), Math.max(1, wgY | 0), Math.max(1, wgZ | 0));
-        cp.end();
       },
 
       three_host_kernel_compile(sig, entry, wgsl) {
@@ -521,10 +513,6 @@ export class ThreeWebGpuHost {
         }
       },
 
-      three_host_draw(vertexCount, instanceCount) {
-        if (self.pass) self.pass.draw(vertexCount | 0, Math.max(1, instanceCount | 0));
-      },
-
       three_host_end_render_pass() {
         if (self.pass) { self.pass.end(); self.pass = null; }
       },
@@ -600,19 +588,20 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   context.configure({ device, format, alphaMode: "premultiplied" });
 
   const host = new ThreeWebGpuHost(device, context, format, canvas, onUiState);
-  const inst = await glue.instantiate(undefined, { env: host.makeEnvImports() });
+  await glue.instantiate(undefined, { env: host.makeEnvImports() });
   onProgress?.(0.96);
 
+  // Always invoke companion `.mjs` wrappers so WasmGC strings marshal cleanly.
   const api = {
-    three_init: glue.three_init || inst.exports.three_init,
-    three_resize: glue.three_resize || inst.exports.three_resize,
-    three_step: glue.three_step || inst.exports.three_step,
-    three_pointer_down: glue.three_pointer_down || inst.exports.three_pointer_down,
-    three_pointer_move: glue.three_pointer_move || inst.exports.three_pointer_move,
-    three_pointer_up: glue.three_pointer_up || inst.exports.three_pointer_up,
-    three_wheel: glue.three_wheel || inst.exports.three_wheel,
-    three_key_down: glue.three_key_down || inst.exports.three_key_down,
-    three_action: glue.three_action || inst.exports.three_action,
+    three_init: glue.three_init,
+    three_resize: glue.three_resize,
+    three_step: glue.three_step,
+    three_pointer_down: glue.three_pointer_down,
+    three_pointer_move: glue.three_pointer_move,
+    three_pointer_up: glue.three_pointer_up,
+    three_wheel: glue.three_wheel,
+    three_key_down: glue.three_key_down,
+    three_action: glue.three_action,
   };
 
   const syncSize = () => {
@@ -682,6 +671,7 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
       canvas.removeEventListener("pointerup", onUp);
       canvas.removeEventListener("pointercancel", onUp);
       canvas.removeEventListener("wheel", onWheel);
+      host.destroy();
     },
   };
 }
