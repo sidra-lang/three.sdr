@@ -8,7 +8,7 @@
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kAtan2, kFloor, f2i,
     kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
-    selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRange
+    selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRange, forRangeStep
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF, useWgBufI}
@@ -68,6 +68,7 @@ pub data StockingPoseArgs {
     poseFrom: Int,
     poseTo: Int,
     step: Footwork,
+    stockCapVerts: Int,
 }
 
 pub data StockingPullParams {
@@ -280,7 +281,6 @@ pub def buildKnitElastaneKernel(
 
 pub def buildKnitStressPeaksKernel(
     numChunks: Int,
-    maxCapTris: Int,
     indexBuf: WgBuf,
     liveBuf: WgBuf,
     restBuf: WgBuf,
@@ -294,7 +294,6 @@ pub def buildKnitStressPeaksKernel(
     let lockVVal = sVVal * (if (spec.lockFactor > 1.0) spec.lockFactor else 1.02);
     let invSVH = 1.0 / (sHVal * sVVal);
     let waleNorm = sHVal / sVVal;
-    let stepsPerChunk = (maxCapTris + numChunks - 1) / numChunks;
     compileKernel("stocking_knit_stress_peaks", numChunks, () -> {
         let hIdx     = useWgBufI(indexBuf);
         let live     = useMeshVerts(liveBuf, 0);
@@ -315,10 +314,8 @@ pub def buildKnitStressPeaksKernel(
         let bestCy  = kVar(0.0);
         let bestCz  = kVar(0.0);
 
-        forRange(0, stepsPerChunk, (step) -> {
-            let t = tid + step * i32(numChunks);
-            ifThen(t <~ triCount, () -> {
-                let tBase = t * i32(3);
+        forRangeStep(tid, triCount, i32(numChunks), (t) -> {
+            let tBase = t * i32(3);
                 let i0 = hIdx @ (tBase + i32(0));
                 let i1 = hIdx @ (tBase + i32(1));
                 let i2 = hIdx @ (tBase + i32(2));
@@ -388,7 +385,6 @@ pub def buildKnitStressPeaksKernel(
                     })
                 })
                 })
-            })
         });
 
         let outBase = tid * i32(8);
@@ -595,6 +591,7 @@ pub def buildPoseMorphKernel(
 
         let (pA, poseA)       = kParamI(0);
         let (pB, poseB)       = kParamI(0);
+        let (pCap, stockCap)  = kParamI(stockCapVerts);
         let (pStep, progress) = kParamVec3(vec3(1.0, 1.0, 1.0));
         let (pLeft, left)     = kParamVec3(vec3(0.0, 0.0, 0.0));
         let (pRight, right)   = kParamVec3(vec3(0.0, 0.0, 0.0));
@@ -610,8 +607,8 @@ pub def buildPoseMorphKernel(
             kSetVertNormal(skin, tid, sn)
         });
 
-        ifThen(tid <~ i32(stockCapVerts), () -> {
-            let stockStride = i32(stockCapVerts * 6);
+        ifThen(tid <~ stockCap, () -> {
+            let stockStride = stockCap * i32(6);
             let origV = hOrigin @ tid;
             let tBaseA = poseA * stockStride + origV * i32(6);
             let tBaseB = poseB * stockStride + origV * i32(6);
@@ -638,6 +635,7 @@ pub def buildPoseMorphKernel(
         (k, args: StockingPoseArgs) -> {
             setParamI(k, pA, args.poseFrom);
             setParamI(k, pB, args.poseTo);
+            setParamI(k, pCap, args.stockCapVerts);
             setParamVec3(k, pStep, args.step.progress);
             setParamVec3(k, pLeft, args.step.left);
             setParamVec3(k, pRight, args.step.right)
