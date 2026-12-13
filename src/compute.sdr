@@ -158,35 +158,48 @@ pub def compileKernelUnit(name: String, count: Int, buildFn: () -> Void): Kernel
         (_k, _u) -> ()
     })
 
-/// Bind typed arguments `args` and dispatch `kernel` on any backend (`WebGPU`, `Metal`, `Vulkan`, `Headless`).
-pub def dispatchKernel(
+/// Bind typed arguments `args` and dispatch `kernel` for exactly `activeCount` elements
+/// (avoiding idle workgroups on growable capacity buffers or variable-size color buckets).
+pub def dispatchKernelCount(
     host: GpuHost,
-    Kernel { ir, bufIds, params, gridX, blockSize, pipelineId, bind }: Kernel a,
-    args: a
+    Kernel { ir, bufIds, params, gridX: _, blockSize, pipelineId, bind }: Kernel a,
+    args: a,
+    activeCount: Int
 ): Void = {
-    bind(params, args);
-    let pid = if (@pipelineId < 0i32) {
-        let compiled = match host.backend {
-            BackendMetal  -> host.kernelCompile(ir.signature, "k_main", emitMslKernel(ir)),
-            BackendVulkan -> host.kernelCompileSpirv(ir.signature, "k_main", emitSpirvCompute(ir)),
-            _             -> host.kernelCompile(ir.signature, "k_main", emitWgslKernelNamed(ir, "k_main")),
-        };
-        pipelineId <- compiled;
-        compiled
-    } else @pipelineId;
-    let wgX = if (gridX <= 0 || blockSize <= 0) 0 else workgroupCount(gridX, blockSize);
+    let eff = if (activeCount <= 0) 0 else activeCount;
+    let wgX = if (eff == 0 || blockSize <= 0) 0 else workgroupCount(eff, blockSize);
     if (wgX > 0) {
+        bind(params, args);
+        let pid = if (@pipelineId < 0i32) {
+            let compiled = match host.backend {
+                BackendMetal  -> host.kernelCompile(ir.signature, "k_main", emitMslKernel(ir)),
+                BackendVulkan -> host.kernelCompileSpirv(ir.signature, "k_main", emitSpirvCompute(ir)),
+                _             -> host.kernelCompile(ir.signature, "k_main", emitWgslKernelNamed(ir, "k_main")),
+            };
+            pipelineId <- compiled;
+            compiled
+        } else @pipelineId;
         let KernelParams { scalars } = params;
         host.kernelDispatch(
             pid,
             bufIds,
             scalars,
-            intToI32(gridX),
+            intToI32(eff),
             1i32,
             intToI32(blockSize),
             intToI32(wgX)
         )
     }
+}
+
+/// Bind typed arguments `args` and dispatch `kernel` for its full compiled `gridX` count.
+pub def dispatchKernel(
+    host: GpuHost,
+    k: Kernel a,
+    args: a
+): Void = {
+    let Kernel { ir: _, bufIds: _, params: _, gridX, blockSize: _, pipelineId: _, bind: _ } = k;
+    dispatchKernelCount(host, k, args, gridX)
 }
 
 /// Emit WGSL source for inspection and testing.

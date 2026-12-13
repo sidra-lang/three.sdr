@@ -24,7 +24,7 @@ use three.gpu.{
     gpuWriteBufferF32, gpuWriteBufferI32, gpuCopyBuffer, gpuDestroyBuffer, gpuReadbackF32,
     gpuBufferAsWgBuf, gpuFrame
 }
-use three.compute.{Kernel, dispatchKernel}
+use three.compute.{Kernel, dispatchKernel, dispatchKernelCount}
 use xpbd.{MeshTriStepArgs, VelStepArgs, xpbdFixedSubsteps, xpbdMeshVelSeamKernel}
 use collider.{CollidePoseArgs, bakeLegPolarCollider, legColYBins, legColAzBins}
 use knit_surface.{KnitSurface, knitSurfaceCapacity, createKnitSurface, syncKnitSurface, updateKnitSurface}
@@ -436,7 +436,7 @@ def syncRefinedMidpoints(host: GpuHost, sim: StockingSim, mids: Vec (Int, Int, I
                         k <- @k + 1
                     };
                     gpuWriteBufferI32(host, sim.fixed.interpMidBuf, 0, sim.interpMidCpu, batch * 3);
-                    dispatchKernel(host, gpu.interpMidKernel, batch);
+                    dispatchKernelCount(host, gpu.interpMidKernel, batch, batch);
                     off <- @off + batch
                 }
             }
@@ -512,7 +512,7 @@ def syncTopologyToGpu(host: GpuHost, sim: StockingSim, splits: Vec (Int, Int), c
                 k <- @k + 1
             };
             gpuWriteBufferI32(host, sim.fixed.splitCopyBuf, 0, sim.splitPairsCpu, count * 2);
-            dispatchKernel(host, gpu.copySplitKernel, count);
+            dispatchKernelCount(host, gpu.copySplitKernel, count, count);
             off <- @off + count
         }
     } else if (!cloneLive) {
@@ -712,10 +712,10 @@ pub def stockingSyncPoseCpu(host: GpuHost, sim: StockingSim, poseIdx: Int): Void
         i <- @i + 1
     };
     syncRimAndAreaMass(sim);
-    gpuWriteBufferF32(host, gpu.pinchAreaBuf, 0, cpu.pinchAreaCpu, gpu.capVerts * 2)
+    gpuWriteBufferF32(host, gpu.pinchAreaBuf, 0, cpu.pinchAreaCpu, activeV * 2)
 }
 
-pub def stockingClearPinch(host: GpuHost, sim: StockingSim): Void = {
+def clearPinchCpu(sim: StockingSim): Bool = {
     let touched = @(sim.pinchTouched);
     let n = vecLen(touched);
     if (n > 0) {
@@ -730,12 +730,20 @@ pub def stockingClearPinch(host: GpuHost, sim: StockingSim): Void = {
             i <- @i + 1
         };
         sim.pinchTouched <- vecNew();
-        gpuWriteBufferF32(host, gpu.pinchAreaBuf, 0, cpu.pinchAreaCpu, gpu.capVerts * 2)
+        true
+    } else false
+}
+
+pub def stockingClearPinch(host: GpuHost, sim: StockingSim): Void = {
+    if (clearPinchCpu(sim)) {
+        let cpu = @(sim.cpu);
+        let gpu = @(sim.gpu);
+        gpuWriteBufferF32(host, gpu.pinchAreaBuf, 0, cpu.pinchAreaCpu, @(cpu.fm.activeVertCount) * 2)
     }
 }
 
 pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: Int): Void = {
-    stockingClearPinch(host, sim);
+    let hadPrev = clearPinchCpu(sim);
     let cpu = @(sim.cpu);
     let gpu = @(sim.gpu);
     let seedV = fractureNearestVert(cpu.fm, worldPt, v -> vertInTearableZone(cpu.fm, v, leg));
@@ -751,7 +759,9 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
             i <- @i + 1
         };
         sim.pinchTouched <- touched;
-        gpuWriteBufferF32(host, gpu.pinchAreaBuf, 0, cpu.pinchAreaCpu, gpu.capVerts * 2)
+        gpuWriteBufferF32(host, gpu.pinchAreaBuf, 0, cpu.pinchAreaCpu, @(cpu.fm.activeVertCount) * 2)
+    } else if (hadPrev) {
+        gpuWriteBufferF32(host, gpu.pinchAreaBuf, 0, cpu.pinchAreaCpu, @(cpu.fm.activeVertCount) * 2)
     }
 }
 
@@ -762,20 +772,21 @@ def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void
     let colArgs = CollidePoseArgs { poseFrom: p.poseFrom, poseTo: p.poseTo, poseAlpha: p.poseAlpha };
     let velArgs = VelStepArgs { dt: hSafe, isActive: p.active };
     let gpu = @(sim.gpu);
+    let activeV = @((@(sim.cpu)).fm.activeVertCount);
     let tc = @(sim.triColoring);
 
     let sub = cell 0;
     while (@sub < nSub) {
-        dispatchKernel(host, gpu.predictKernel, subParams);
+        dispatchKernelCount(host, gpu.predictKernel, subParams, activeV);
         let c = cell 0;
         while (@c < tc.colorCount) {
             let off = arrayGet(tc.colorOffsets, @c);
             let cnt = arrayGet(tc.colorCounts, @c);
-            dispatchKernel(host, gpu.femTriKernel, MeshTriStepArgs { offset: off, count: cnt, invH2: invH2 });
+            dispatchKernelCount(host, gpu.femTriKernel, MeshTriStepArgs { offset: off, count: cnt, invH2: invH2 }, cnt);
             c <- @c + 1
         };
-        dispatchKernel(host, gpu.collideKernel, colArgs);
-        dispatchKernel(host, gpu.velSeamKernel, velArgs);
+        dispatchKernelCount(host, gpu.collideKernel, colArgs, activeV);
+        dispatchKernelCount(host, gpu.velSeamKernel, velArgs, activeV);
         sub <- @sub + 1
     }
 }
@@ -832,17 +843,18 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
     while (@s < 64) {
         gpuFrame(host, () -> {
             let k = cell 0;
-            while (@k < 4 && @s + @k < 64) {
+            while (@k < 16 && @s + @k < 64) {
                 integrateCloth(host, sim, settleP);
                 k <- @k + 1
             }
         });
-        s <- @s + 4
+        s <- @s + 16
     };
     gpuFrame(host, () -> {
         let gpu = @(sim.gpu);
-        dispatchKernel(host, gpu.zeroVelKernel, ());
-        updateKnitSurface(host, gpu.surface)
+        let activeV = @((@(sim.cpu)).fm.activeVertCount);
+        dispatchKernelCount(host, gpu.zeroVelKernel, (), activeV);
+        updateKnitSurface(host, gpu.surface, activeV)
     })
 }
 
@@ -1055,7 +1067,7 @@ pub def stockingCutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Ve
 pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, pose: StockingPoseArgs): Void = {
     let gpu = @(sim.gpu);
     dispatchKernel(host, gpu.poseKernel, pose);
-    updateKnitSurface(host, gpu.surface)
+    updateKnitSurface(host, gpu.surface, @((@(sim.cpu)).fm.activeVertCount))
 }
 
 pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams): Void = {
@@ -1064,5 +1076,5 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
         syncTopologyToGpu(host, sim, vecNew(), true)
     };
     integrateCloth(host, sim, p);
-    updateKnitSurface(host, (@(sim.gpu)).surface)
+    updateKnitSurface(host, (@(sim.gpu)).surface, @(fm.activeVertCount))
 }

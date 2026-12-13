@@ -38,7 +38,7 @@ use studio_model.{skirtColumns, skirtRows, buildRingGizmoMesh}
 use materials.{texWoolFlannel, texNylonKnit, texSkinMicroGrain}
 use cloth.{
     SkirtClothSpec, ClothPinch, ClothWind, SkirtStepParams, SkirtClothSim,
-    clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtClothStep, skirtClothReset
+    clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtClothSubsteps, skirtClothFinalize, skirtClothStep, skirtClothReset
 }
 use stocking_kernels.{StockingPullParams, StockingPoseArgs}
 use stocking.{
@@ -229,6 +229,8 @@ data DemoState {
     rayProxyMesh: MeshData,
     rayProxyBvh: Cell MeshBvh,
     skirtProxyMesh: MeshData,
+    frameSeq: Cell Int,
+    legPickCache: Cell (Option (Int, MeshData)),
 
     // Typed Uniform & GPU Resources
     uniforms: Uniform FrameUniforms,
@@ -294,7 +296,8 @@ def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
         vi <- @vi + 1
     };
     meshRecomputeNormalsAndTangents(st.rayProxyMesh);
-    st.rayProxyBvh <- bvhBuild(st.rayProxyMesh)
+    st.rayProxyBvh <- bvhBuild(st.rayProxyMesh);
+    st.legPickCache <- None
 }
 
 def makeStockingBindGroups(
@@ -595,6 +598,8 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         rayProxyMesh: model.nylonProxy,
         rayProxyBvh: cell bvhBuild(model.nylonProxy),
         skirtProxyMesh: studio.skirtProxy,
+        frameSeq: cell 0,
+        legPickCache: cell None,
         uniforms: uniforms,
         skinTex: skinTex,
         knitTex: knitTex,
@@ -638,6 +643,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
     None -> (),
     Some(st) -> {
         let clampedDt = clampF(dt, 0.001, 0.033);
+        st.frameSeq <- @(st.frameSeq) + 1;
         st.time <- @(st.time) + clampedDt;
         let camNow = orbitStep(@(st.cam), clampedDt);
         st.cam <- camNow;
@@ -761,12 +767,13 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             while (@si < 90) {
                 gpuFrame(host, () -> {
                     let k = cell 0;
-                    while (@k < 5 && @si + @k < 90) {
-                        skirtClothStep(host, st.skirtCloth, settleParams);
+                    while (@k < 15 && @si + @k < 90) {
+                        skirtClothSubsteps(host, st.skirtCloth, settleParams);
                         k <- @k + 1
-                    }
+                    };
+                    if (@si + 15 >= 90) skirtClothFinalize(host, st.skirtCloth)
                 });
-                si <- @si + 5
+                si <- @si + 15
             };
             st.skirtIdleTime <- 3.0;
             st.skirtInited <- true
@@ -877,8 +884,16 @@ def hitLegId(st: DemoState, triIdx: Int): Int = {
 }
 
 def currentLegPick(st: DemoState): PickCandidate PickTarget = {
-    let legs = posedProxy(@(st.stance), st.rayProxyMesh, (i: Int) ->
-        Leg(if (arrayGet(st.poseProxyPos, i * 3) < 0.0f32) 0 else 1));
+    let seq = @(st.frameSeq);
+    let legs = match @(st.legPickCache) {
+        Some((cachedSeq, cachedMesh)) if (cachedSeq == seq) -> cachedMesh,
+        _ -> {
+            let m = posedProxy(@(st.stance), st.rayProxyMesh, (i: Int) ->
+                Leg(if (arrayGet(st.poseProxyPos, i * 3) < 0.0f32) 0 else 1));
+            st.legPickCache <- Some((seq, m));
+            m
+        },
+    };
     PickCandidate { tag: PickLeg, mesh: legs, bvh: None, depthBias: 0.0 }
 }
 
