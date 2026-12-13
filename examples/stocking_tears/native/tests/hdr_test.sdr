@@ -2,6 +2,8 @@
 use std.option.{None, Some}
 use std.str.intToStr
 use three.math.vec4
+use three.texture.gpuUploadTexImage
+use aperture.{apertureAtlas, transmission}
 use three.geometry.meshPlane
 use three.gpu.{
     gpuFrame, gpuTarget, TexRgba16Float, HdrOnly, BlendPremultiplied,
@@ -12,8 +14,8 @@ use three.gpu.{
 }
 use three.host_metal.{metalOffscreenHost, metalReadPixel}
 use three.shader_ir.{
-    compileShader, sVec4From3F, sStdVertIn, sVec3, sF, s2, s4, x2, y2, x4, y4, z4,
-    sSampleLevel, sTex2D, sSampler2D, sAbs, sMax, sSmithGgx, sGgxNdf
+    compileShader, sVec4From3F, sStdVertIn, sVec3, sF, s2, s3, s4, x2, y2, x4, y4, z4,
+    sSampleLevel, sTex2D, sSampler2D, sNorm3, sAbs, sMax, sSmithGgx, sGgxNdf
 }
 
 def main(): Void = match metalOffscreenHost(32,32) {
@@ -63,6 +65,33 @@ def main(): Void = match metalOffscreenHost(32,32) {
             },
             None -> assert(false),
         };
+        // Same Jacobian but different pitch axes. Exercise the actual
+        // typed sampling code and the channel ordering of the RGBA8 atlas.
+        let optical = compileShader("aperture_check", () -> {
+            let tex = sTex2D(0,"atlas");
+            let sm = sSampler2D(1,"linearClamp");
+            (vert, () -> {
+                let sample = (slope: Float,stretch: Float) -> transmission(tex,sm,
+                    sNorm3(s3(slope,0.0,1.0)),s3(0.0,0.0,1.0),s3(1.0,0.0,0.0),s3(0.0,1.0,0.0),
+                    sF(1.55),sF(stretch),sF(0.0),sF(0.0));
+                sVec4From3F(sVec3(sample(1.5,1.55),sample(1.5,1.0),sample(0.0,1.55)),1.0)
+            })
+        });
+        let pipe = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+            ..renderPipelineIr("knit_probe",optical), depthTest: false, depthWrite: false, cull: CullNone,
+        });
+        let atlas = gpuUploadTexImage(h,apertureAtlas(),false);
+        let bg = gpuBindGroup(h,pipe,0,[BindTexture(0,atlas),BindSampler(1,sampler)]);
+        gpuFrame(h,()->gpuRenderPass(h,0.0,0.0,0.0,1.0,()->gpuDraw(h,pipe,bg,plane)));
+        match metalReadPixel(state,16,16) {
+            Some((r,g,b0,_)) -> {
+                printLn("Aperture at equal J, course / wale / normal "+intToStr(r)+" "+intToStr(g)+" "+intToStr(b0));
+                assert(r > g+12 && b0 > r+12)
+            },
+            None -> assert(false),
+        };
+        gpuReleaseGroup(h,bg);
+        gpuDestroyTexture(h,atlas);
         gpuReleaseGroup(h,ga);
         gpuReleaseGroup(h,gb);
         gpuDestroyTexture(h,color)

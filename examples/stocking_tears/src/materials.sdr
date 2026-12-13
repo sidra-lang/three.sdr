@@ -2,21 +2,30 @@
 //
 // Built on `three.texture` generic combinators (`texGenerate`, `tileValueNoise`, `tileFbm`).
 
-use std.math.{sin, cos, exp, floor, abs}
-use three.math.{vec4, clampF, pi}
+use std.math.{sqrt, sin, cos, exp, floor, abs}
+use three.math.{Vec4, vec4, clampF, pi}
 use three.texture.{TexImage, texGenerate, tileValueNoise, tileFbm}
+
+pub def mapSize(): Int = 512
+
+// Unit-range first moments and twice the trace of the second moment.
+// All four channels are linear and can be box filtered independently.
+def moments(r: Float, sx: Float, sy: Float): Vec4 = {
+    let x = clampF(sx,-0.5,0.5); let y = clampF(sy,-0.5,0.5);
+    vec4(r,0.5+x,0.5+y,2.0*(x*x+y*y))
+}
 
 /// Tailored heavyweight high-twist TR/worsted suiting serge twill (crisp, structured, dry hand):
 ///   - `R`: subtle high-twist spun yarn tonal variation (clean suiting, not fuzzy flannel!)
 ///   - `G`: crisp 2/2 diagonal serge twill rib elevation for micro-normal perturbation
-///   - `B`: sparse dry suiting micro-sheen / pressed thread crest mask
+///   - `B`: second moment of the transverse yarn slope
 ///   - `A`: sharp 2/2 warp-over-weft twill interleave mask (drives true woven tartan warp/weft mix!)
 pub def texWoolFlannel(size: Int): TexImage = {
     let tau = 2.0 * pi();
     texGenerate(size, size, (u, v) -> {
-        let yarnSlubV = tileFbm(u, v, 10, 28, 19);
-        let yarnSlubU = tileFbm(u, v, 28, 10, 43);
-        let fiberGrain = tileFbm(u, v, 20, 20, 73);
+        let yarnSlubV = tileValueNoise(u, v, 10, 28, 19);
+        let yarnSlubU = tileValueNoise(u, v, 28, 10, 43);
+        let fiberGrain = tileValueNoise(u, v, 20, 20, 73);
         let microDry = tileValueNoise(u, v, 64, 64, 131);
 
         // 40 yarns, a multiple of four. Float over two consecutive picks,
@@ -32,9 +41,8 @@ pub def texWoolFlannel(size: Int): TexImage = {
         // Clean dense worsted yarn body (low fuzz, crisp pressed structure)
         let marl = clampF(yarnSlubV * 0.42 + yarnSlubU * 0.38 + microDry * 0.20, 0.0, 1.0);
         let height = clampF(twill * 0.78 + yarnSlubV * 0.10 + microDry * 0.12, 0.0, 1.0);
-        let pressedCrest = clampF((twillWave - 0.52) * 1.9 + (microDry - 0.5) * 0.35, 0.0, 1.0);
-
-        vec4(marl, height, pressedCrest, weft)
+        let slope = 0.5*0.85*0.78*(cos(tau*phase)-cos(tau*(phase+40.0/intToFloat(size))));
+        vec4(marl,height,slope*slope*16.0,weft)
     })
 }
 
@@ -56,8 +64,7 @@ def stitch(x: Float, y: Float): (Float, Float) = {
     (cover, h)
 }
 
-/// R = yarn coverage, GB = signed relief slopes, A = variation along the
-/// yarn. Mip filtering averages slopes to neutral and conserves coverage.
+/// R is open area (mean geometric transmission), GB slopes, A second moment.
 pub def texNylonKnit(size: Int): TexImage = {
     let eps = 0.055;
     texGenerate(size, size, (u, v) -> {
@@ -68,48 +75,62 @@ pub def texNylonKnit(size: Int): TexImage = {
         let (_, r) = stitch(x + eps, y);
         let (_, b) = stitch(x, y - eps);
         let (_, t) = stitch(x, y + eps);
-        let slub = tileFbm(u, v, 12, 4, 97) * 0.62 + tileValueNoise(u, v, 48, 48, 163) * 0.38;
-        vec4(cover, clampF(0.5 + (r - l) * 0.62, 0.0, 1.0),
-            clampF(0.5 + (t - b) * 0.84, 0.0, 1.0), slub)
+        moments(1.0-cover,(r-l)*0.62,(t-b)*0.84)
     })
 }
 
-/// Multi-scale living human dermal micro-relief tile:
-///   - `R/G`: tangent normal slope from Langer rhomboid skin lines + follicular micro-pores (centered at 0.5)
-///   - `B`: organic epidermal capillary perfusion & subtle melanin mottling
-///   - `A`: micro-pore cavity & sebum roughness variation (breaks up plastic specular stripes!)
-pub def texSkinMicroGrain(size: Int): TexImage = {
-    let eps = 1.0 / intToFloat(if (size < 4) 4 else size);
-    let tau = 2.0 * pi();
-    let evalDermalH = (u: Float, v: Float) -> {
-        // Fine criss-cross Langer micro-lines (±32° rhomboid epidermal mesh)
-        let warp = (tileFbm(u, v, 8, 8, 211) - 0.5) * 0.24;
-        let lineA = sin((u * 26.0 + v * 16.0 + warp) * tau);
-        let lineB = sin((u * 22.0 - v * 19.0 - warp) * tau);
-        let microMesh = (abs(lineA) * 0.5 + abs(lineB) * 0.5) * 0.36;
-        // Organic subtle follicular micro-pore dimples
-        let poreField = tileValueNoise(u, v, 56, 56, 241);
-        let poreDip = if (poreField > 0.78) -((poreField - 0.78) / 0.22) * 0.55 else 0.0;
-        let broadRelief = tileFbm(u, v, 14, 14, 193) * 0.48 + tileValueNoise(u, v, 36, 36, 269) * 0.16;
-        clampF(0.45 + broadRelief * 0.42 + microMesh * 0.22 + poreDip, 0.0, 1.0)
+// A periodic, anisotropic Voronoi network. Cell centres double as a
+// blue-noise-like distribution for the sparse follicle population.
+def relief(u: Float,v: Float): Float = {
+    let x = 46.0*u+0.56*tileValueNoise(u,v,13,19,711);
+    let y = 31.0*v+0.64*tileValueNoise(u,v,16,9,93);
+    let ix = floatToInt(floor(x)); let iy = floatToInt(floor(y));
+    let a = cell 9.0; let b = cell 9.0; let pore = cell 0.0;
+    let k = cell 0;
+    while (@k < 9) {
+        let i = ix+ @k%3-1; let j = iy+ @k/3-1;
+        let seed = (i+46)%46+46*((j+31)%31);
+        let h = ((seed*48271+57203)%65537)*2654435761;
+        let noise = (shift: Int) -> intToFloat((h >>> shift) & 1023)/1024.0;
+        let dx = x-intToFloat(i)-0.14-0.72*noise(0);
+        let dy = y-intToFloat(j)-0.14-0.72*noise(10);
+        let dist = dx*dx+dy*dy;
+        if (dist < @a) {
+            b <- @a; a <- dist;
+            pore <- if (noise(20) > 0.68) exp(-105.0*(dx*dx+1.35*dy*dy)) else 0.0
+        } else if (dist < @b) b <- dist;
+        k <- @k+1
     };
-    texGenerate(size, size, (u, v) -> {
-        let hC = evalDermalH(u, v);
-        let hR = evalDermalH(u + eps, v);
-        let hU = evalDermalH(u, v + eps);
-        let sx = clampF(0.5 + (hR - hC) * 3.1, 0.0, 1.0);
-        let sy = clampF(0.5 + (hU - hC) * 3.1, 0.0, 1.0);
-        let perfA = tileFbm(u, v, 5, 5, 277);
-        let perfB = tileFbm(u, v, 14, 14, 313);
-        let perfusion = clampF(perfA * 0.65 + perfB * 0.35, 0.0, 1.0);
-        // Pores & micro-grooves are rougher/matte; smooth plateaus hold soft sebum sheen
-        let rough = clampF(0.30 + (1.0 - hC) * 0.52 + (perfB - 0.5) * 0.16, 0.0, 1.0);
-        vec4(sx, sy, perfusion, rough)
+    let line = (sqrt(@b)-sqrt(@a))*10.0;
+    0.055*tileValueNoise(u,v,116,89,274)-0.17*exp(-line*line)-0.48* @pore
+}
+
+pub def texSkinMicroGrain(size: Int): TexImage = {
+    let n = intToFloat(size);
+    let heights: MutArray Float32 = arrayNewZeroed(size*size);
+    let i = cell 0;
+    while (@i < size*size) {
+        let x = intToFloat(@i%size)+0.5;
+        let y = intToFloat(@i/size)+0.5;
+        arraySet(heights,@i,floatToF32(relief(x/n,y/n)));
+        i <- @i+1
+    };
+    texGenerate(size,size,(u,v) -> {
+        let x = floatToInt(u*n); let y = floatToInt(v*n);
+        let h = (a: Int,b: Int) -> f32ToFloat(arrayGet(heights,((y+b+size)%size)*size+(x+a+size)%size));
+        let sx = clampF((h(1,0)-h(-1,0))*1.15,-0.5,0.5);
+        let sy = clampF((h(0,1)-h(0,-1))*1.15,-0.5,0.5);
+        // Two optical depths. Broad epidermal pigment attenuates the
+        // shorter-scale dermal return on its inward and outward paths.
+        let pigment = tileValueNoise(u,v,5,8,277);
+        let blood = tileFbm(u,v,14,11,313);
+        let perfusion = (0.25+0.8*blood)*exp(-2.0*0.24*pigment);
+        vec4(0.5+sx,0.5+sy,perfusion,2.0*(sx*sx+sy*sy))
     })
 }
 
 /// Dense double jersey. A recessed return bed fills the openings between
-/// face loops. GB store signed slopes, A stores plied staple fibre variation.
+/// face loops. GB store signed slopes, A stores the slope second moment.
 /// The same stitch is knitted at different gauges for velvet and cotton.
 pub def texSpunKnit(size: Int): TexImage = {
     let eps = 0.055;
@@ -127,9 +148,8 @@ pub def texSpunKnit(size: Int): TexImage = {
         let fleece = 0.5 + 0.34 * slub + 0.12 * twist + 0.56 * grain;
         let dx = height(x + eps, y) - height(x - eps, y);
         let dy = height(x, y + eps) - height(x, y - eps);
-        vec4(clampF(0.22 + 0.74 * height(x, y), 0.0, 1.0),
-             clampF(0.5 + 0.65 * dx + 0.13 * grain, 0.0, 1.0),
-             clampF(0.5 + 0.84 * dy + 0.06 * twist, 0.0, 1.0),
-             clampF(fleece, 0.0, 1.0))
+        let nep = clampF((grain-0.395)*9.5,0.0,1.0);
+        moments(clampF(0.16+0.70*height(x,y)+0.12*fleece+0.24*nep,0.0,1.0),
+             0.65*dx+0.13*grain+0.2*nep,0.84*dy+0.06*twist)
     })
 }

@@ -1,0 +1,83 @@
+// Exercise actual quantised pixels, including half-texel addressing and
+// the two distinct pitch axes. Reference integrates rays across each loop.
+use std.math.{abs, cos, sin, sqrt, exp, floor}
+use std.str.floatToStr
+use three.math.{pi, minF, maxF, clampF, lerp}
+use three.texture.{TexImage, texDownsample2x}
+use materials.{texNylonKnit, texSkinMicroGrain, texSpunKnit}
+use aperture.{apertureAtlas, apertureSize, openness, reflectionLimit, forwardLimit}
+
+def unpack(tex: TexImage,x: Int,y: Int,ch: Int): Float =
+    intToFloat((i32ToInt(arrayGet(tex.pixels,y*tex.width+x)) >>> (8*ch)) & 255)/255.0
+
+def lookup(tex: TexImage,pitch: Float,slope: Float,course: Bool): Float = {
+    let n = intToFloat(apertureSize()-1);
+    let x = n*clampF(slope/10.0,0.0,1.0);
+    let y = n*clampF((pitch-0.4)/2.1,0.0,1.0);
+    let i = floatToInt(minF(floor(x),n-1.0));
+    let j = floatToInt(minF(floor(y),n-1.0));
+    let at = (a: Int,b: Int) -> unpack(tex,a,b,if (course) 0 else 1);
+    let row = (k: Int) -> lerp(at(i,k),at(i+1,k),x-intToFloat(i));
+    lerp(row(j),row(j+1),y-intToFloat(j))
+}
+
+def main(): Void = {
+    let tex = apertureAtlas();
+    let error = cell 0.0; let count = cell 0.0; let worst = cell 0.0;
+    let energy = cell 0.0;
+    for u in [0.67,1.0,1.36,1.8] {
+        for v in [0.73,1.0,1.56] {
+            for shear in [-0.35,0.0,0.49] {
+                let sn = sqrt(1.0-shear*shear);
+                let jac = u*v*sn;
+                let sheet = (z: Float,a: Float,ref: Bool) -> {
+                    let angle = sqrt(1.0-z*z)/z;
+                    let pitch = (q: Float,s: Float,c: Bool) ->
+                        if (ref) openness(q,s,c,128,256) else lookup(tex,q,s,c);
+                    let t = pitch(u*sn,angle*abs(cos(a)*sn-sin(a)*shear),true)
+                        *pitch(v*sn,angle*abs(sin(a)),false);
+                    t+(1.0-t)*0.072*exp(-0.55/(z*sqrt(jac)))
+                };
+                let i = cell 0;
+                while (@i < 48) {
+                    let z = (intToFloat(@i%8)+0.5)/8.0;
+                    let phi = pi()*(intToFloat(@i/8)+0.2)/6.0;
+                    let t = sheet(z,phi,false);
+                    let diff = abs(t-sheet(z,phi,true));
+                    error <- @error+diff; worst <- maxF(@worst,diff);
+                    count <- @count+1.0;
+                    // Cosine-weighted hemisphere. Integrate an upper
+                    // envelope for both lobes, including forward scattering.
+                    let j = cell 0; let flux = cell 0.0;
+                    while (@j < 128) {
+                        let nv = sqrt((intToFloat(@j%8)+0.5)/8.0);
+                        let a = pi()*(intToFloat(@j/8)+0.5)/8.0;
+                        let covered = minF(1.0-t,1.0-sheet(nv,a,false));
+                        flux <- @flux+covered*(reflectionLimit()+forwardLimit())/128.0;
+                        j <- @j+1
+                    };
+                    energy <- maxF(@energy,t+ @flux);
+                    i <- @i+1
+                }
+            }
+        }
+    };
+    let mae = @error / @count;
+    printLn("Knit T MAE "+floatToStr(mae)+" max "+floatToStr(@worst)+" hemispherical bound "+floatToStr(@energy));
+    assert(mae < 0.05 && @worst < 0.05 && @energy <= 1.02);
+    let axis = (x: Float,y: Float) -> lookup(tex,x,1.5,true)*lookup(tex,y,0.0,false);
+    assert(axis(1.55,1.0) > axis(1.0,1.55)+0.05);
+    // Box mips retain mean openness and unresolved slope energy.
+    for image in [texNylonKnit(128),texSpunKnit(128),texSkinMicroGrain(128)] {
+        let src = cell image;
+        while ((@src).width > 1) {
+            let next = texDownsample2x(@src);
+            for ch in [0,1,2,3] {
+                let mean = (unpack(@src,0,0,ch)+unpack(@src,1,0,ch)+unpack(@src,0,1,ch)+unpack(@src,1,1,ch))*0.25;
+                assert(abs(mean-unpack(next,0,0,ch)) <= 0.002)
+            };
+            src <- next
+        };
+        assert(unpack(@src,0,0,3) > 0.01)
+    }
+}

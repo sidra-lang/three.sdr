@@ -1,0 +1,80 @@
+// Separable RGB diffusion. The guide holds outward geometry normals and
+// signed linear depth (zero outside skin, opposite signs for the two legs).
+// Sampling at pixel centres avoids bilinear leakage through silhouettes.
+use std.math.exp
+use three.shader_ir.{
+    ShaderProgram, compileShader, sUniform, sField4, sFieldM4, sStdVertIn,
+    sVary1, sVary2, sVary3, sReadVary1, sReadVary2, sReadVary3,
+    sWriteVary1, sWriteVary2, sWriteVary3, sVec4From3F, sVec4From3, sVec3, sVec2,
+    sTex2D, sSampler2D, sSampleLevel, sF, s2, s3, s3All, x2, y2, y3, x4, y4, z4, w4, xyz4,
+    sGtF, sLtF, sAbs, sMax, sClampF, sSmoothstepF, sDot3, sNorm3, sSelectF, sAnd, sOr,
+    sFloor, sIf, sDiscard, sMix3
+}
+use scene_config.{FrameUniforms, bodyCropY, stockingTopY}
+use fabric.fabricOffset
+
+pub def guideShader(frame: FrameUniforms): ShaderProgram =
+    compileShader("dermis_guide",() -> {
+        let u = sUniform(0,"u",frame);
+        let normal = sVary3("surfaceNormal");
+        let z = sVary1("signedDepth");
+        let coords = sVary2("material");
+        (() -> {
+            let i = sStdVertIn();
+            let p = i.pos+i.nrm*fabricOffset(sField4(u,"fabric"),i.uv);
+            let clip = sFieldM4(u,"viewProj")*sVec4From3F(p,1.0);
+            sWriteVary3(normal,i.nrm);
+            sWriteVary1(z,w4(clip)*sSelectF(sGtF(w4(i.tan),0.0),1.0,-1.0));
+            sWriteVary2(coords,sVec2(y2(i.uv),y3(i.pos)));
+            clip
+        },() -> {
+            let m = sReadVary2(coords);
+            let f = sField4(u,"fabric");
+            let above = sGtF(y2(m),bodyCropY());
+            sIf(above,()->sDiscard());
+            let band = sAnd(sGtF(x2(m)-x4(f),0.0),sOr(sGtF(w4(f),0.5),sLtF(x2(m)-y4(f),0.003)));
+            let covered = sOr(band,sAnd(sLtF(x4(f),0.0),sLtF(y2(m),stockingTopY())));
+            let mask = sSelectF(sAnd(sGtF(z4(f),0.0),covered),0.0,1.0);
+            sVec4From3(sNorm3(sReadVary3(normal)),sReadVary1(z)*mask)
+        })
+    })
+
+// Two-scale approximation of a separable diffusion profile in millimetres.
+// The narrow term preserves local colour and the broad term is red-dominant.
+def profile(d: Float, sigma: Float): Float =
+    0.68*exp(-0.5*d*d/(sigma*sigma))+0.32*exp(-0.5*d*d/0.055)
+
+pub def diffuseShader(frame: FrameUniforms,horizontal: Bool): ShaderProgram =
+    compileShader(if (horizontal) "diffusion_h" else "diffusion_v",() -> {
+        let u = sUniform(0,"u",frame);
+        let image = sTex2D(1,"diffuseInput");
+        let guide = sTex2D(2,"guideMap");
+        let linear = sSampler2D(3,"linearClamp");
+        let coord = sVary2("uv");
+        (() -> {
+            let i = sStdVertIn();
+            sWriteVary2(coord,i.uv);
+            sVec4From3F(sVec3(x2(i.uv)*2.0-1.0,1.0-y2(i.uv)*2.0,sF(0.0)),1.0)
+        },() -> {
+            let uv = sReadVary2(coord);
+            let pixel = sField4(u,"screen");
+            let axis = if (horizontal) sVec2(x4(pixel),sF(0.0)) else sVec2(sF(0.0),y4(pixel));
+            let meta = sSampleLevel(guide,linear,uv,sF(0.0));
+            let z = w4(meta);
+            sIf(sLtF(sAbs(z),0.001),()->sDiscard());
+            let pixels = z4(pixel)/sMax(sF(0.01),sAbs(z));
+            let local = xyz4(sSampleLevel(image,linear,uv,sF(0.0)));
+            let sum = cell local; let weights = cell s3All(1.0);
+            for d in [-2.4,-1.24,-0.66,-0.33,0.33,0.66,1.24,2.4] {
+                let sample = uv+axis*sFloor(sClampF(pixels*d,-20.0,20.0)+0.5);
+                let side = sSampleLevel(guide,linear,sample,sF(0.0));
+                let depth = 1.0-sSmoothstepF(0.0015,0.005,sAbs(w4(side)-z));
+                let facing = sSmoothstepF(0.74,0.97,sDot3(xyz4(side),xyz4(meta)));
+                let valid = depth*facing*sSelectF(sGtF(w4(side)*z,0.0),1.0,0.0);
+                let weight = s3(profile(d,1.18),profile(d,0.57),profile(d,0.39))*valid;
+                sum <- @sum+xyz4(sSampleLevel(image,linear,sample,sF(0.0)))*weight;
+                weights <- @weights+weight
+            };
+            sVec4From3(sMix3(local,@sum / @weights,sSmoothstepF(1.0,1.7,0.45*pixels)),sF(1.0))
+        })
+    })

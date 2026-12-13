@@ -1,0 +1,115 @@
+// Non-fracturing stocking on the periodic anatomical chart. Coordinates
+// are metres across courses, down wales and outward from the skin. The
+// fitted foot is a Dirichlet boundary. Store position, tick increment,
+// previous top and friction anchor in each eight-word record.
+use kernel.edsl.{ExprI, ExprF, f32, i32, threadId, i2f, kMaxF, kAbs, kSin,
+    kClampF, selectF, selectI, (<~), (>~), (@), kWrite}
+use kernel.linalg.{Vec3 as V, vec3 as xyz, dot3, cross3, norm3, normalize3}
+use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF}
+use three.math.{Vec3, vec3}
+use three.compute.{Kernel, compileKernel, kParamVec3, setParamVec3,
+    kSmoothstep, kWrapInt, kClampStep}
+use fascia.{nodes, rows, columns, samples, firstV, pitch, stepSeconds}
+
+def load(h: WgHandleF, i: ExprI): V = xyz(h @ i,h @ (i+i32(1)),h @ (i+i32(2)))
+def store(h: WgHandleF, i: ExprI, p: V): Void = {
+    kWrite(h,i,p.x); kWrite(h,i+i32(1),p.y); kWrite(h,i+i32(2),p.z)
+}
+
+pub def shellPredict(state: WgBuf, temp: WgBuf, band: WgBuf, predicted: WgBuf, rest: WgBuf): Kernel Vec3 =
+    compileKernel("sock_predict",nodes(),() -> {
+        let src = useWgBufF(state);
+        let dst = useWgBufF(temp);
+        let cuff = useWgBufF(band);
+        let body = useWgBufF(predicted);
+        let base = useWgBufF(rest);
+        let (param,style) = kParamVec3(vec3(0.0,0.0,0.0));
+        let top = style.x;
+        let cotton = style.y;
+        let i = threadId();
+        let j = i*i32(8);
+        let col = kWrapInt(i,columns());
+        let row = kWrapInt(i,samples())/i32(columns());
+        let v = f32(firstV())+i2f(row)*f32(pitch());
+        let live = selectF(kAbs((src @ (j+i32(6)))-top) <~ f32(0.0001),f32(1.0),f32(0.0));
+        let neighbour = (r: Int) -> {
+            let k = row+i32(r);
+            selectI(k <~ i32(0),i,selectI(k >~ i32(rows()-1),i,i+i32(r*columns())))
+        };
+        let read = (k: ExprI) -> load(src,k*i32(8))*live;
+        let p = read(i);
+        let a = read(neighbour(-1)); let b = read(neighbour(1));
+        let l = read(i-col+kWrapInt(col+i32(-1),columns()));
+        let r = read(i-col+kWrapInt(col+i32(1),columns()));
+        let n = load(body,i*i32(10)+i32(3));
+        let delta = load(body,neighbour(1)*i32(10))-load(body,neighbour(-1)*i32(10));
+        let down = normalize3(delta-n*dot3(n,delta));
+        let across = cross3(n,down);
+        let gravity = xyz(across.y,down.y,n.y)*f32(-9.81*stepSeconds()*stepSeconds());
+        let slide = cuff @ ((i/i32(samples())*i32(columns())+col)*i32(10));
+        // Condense long-wavelength axial extension into a sliding sleeve
+        // mode. Its gradient feeds real edge compression, not a wrinkle map.
+        let fixed = kSmoothstep(f32(0.722),f32(0.853),v);
+        let target = slide*(f32(1.0)-fixed);
+        let dx = l+r-p*f32(2.0);
+        let dy = a+b-p*f32(2.0);
+        let fourth = read(neighbour(-2))+read(neighbour(2))-(a+b)*f32(4.0)+p*f32(6.0);
+        let ankle = kSmoothstep(f32(0.705),f32(0.76),v)*(f32(1.0)-kSmoothstep(f32(0.825),f32(0.855),v));
+        // Finite extension spring. Negative tension destabilises the
+        // flat sheet. Bending penalises curvature on the two-course stencil.
+        let edge = (k: ExprI, q: V, sign: Float) -> {
+            let ds = kMaxF(f32(0.003),norm3(load(body,k*i32(10))-load(body,i*i32(10))));
+            let ref = norm3(load(base,k*i32(6))-load(base,i*i32(6)));
+            let len = ds+ankle*(kClampF(ref-ds,f32(-0.00065),f32(0.00065))+ds*(f32(0.045)+cotton*f32(0.049)));
+            let d = xyz(q.x-p.x,ds*f32(sign)+q.y-p.y,q.z-p.z);
+            let stretch = f32(1.0)-len/kMaxF(f32(0.001),norm3(d));
+            d*kClampF(stretch,f32(-0.7),f32(0.65))
+        };
+        let tension = edge(neighbour(-1),a,-1.0)+edge(neighbour(1),b,1.0);
+        let shear = f32(0.038);
+        let bend = f32(0.009)+cotton*f32(0.004);
+        let elastic = xyz(f32(0.13)*dx.x+shear*dy.x,
+            shear*dx.y+f32(0.108)*(target-p.y),
+            f32(0.093)*dx.z-f32(0.017)*p.z)+tension*f32(0.245)-fourth*bend;
+        // Small irregular loop imbalance breaks symmetry. Hoop prestress
+        // closes any air gap outside the compressed region.
+        let seed = ankle*f32(0.000035)*(f32(1.0)+kSin(i2f(row)*f32(2.09)+i2f(col)*f32(0.524)));
+        let force = elastic+gravity+xyz(f32(0.0),f32(0.0),seed-f32(0.000058));
+        let vel = load(src,j+i32(3))*(live*f32(0.68));
+        let active = kSmoothstep(top,top+f32(0.016),v)*(f32(1.0)-kSmoothstep(f32(0.84),f32(0.855),v));
+        let next = p+kClampStep(vel+force,f32(0.002));
+        let q = next*active+xyz(f32(0.0),target,f32(0.0))*(f32(1.0)-active);
+        store(dst,j,q); store(dst,j+i32(3),down);
+        kWrite(dst,j+i32(6),active); kWrite(dst,j+i32(7),live);
+        (kernel,s: Vec3) -> setParamVec3(kernel,param,s)
+    })
+
+// One contact per chart node. Only this lane writes either endpoint.
+// The inverse areal masses cancel after multiplication by the impulse.
+pub def shellProject(state: WgBuf, temp: WgBuf, predicted: WgBuf): Kernel Vec3 =
+    compileKernel("sock_contact",nodes(),() -> {
+        let tmp = useWgBufF(temp);
+        let out = useWgBufF(state);
+        let body = useWgBufF(predicted);
+        let (param,s) = kParamVec3(vec3(0.0,0.0,0.0));
+        let j = threadId()*i32(8);
+        let b = threadId()*i32(10);
+        let live = tmp @ (j+i32(7));
+        let active = tmp @ (j+i32(6));
+        let old = load(out,j)*live;
+        let q = load(tmp,j);
+        let down = load(tmp,j+i32(3));
+        let n = load(body,b+i32(3));
+        let d = load(body,b+i32(6));
+        let ratio = (f32(0.15)+s.y*f32(0.14))/f32(24.0);
+        let correction = kMaxF(f32(0.0),f32(0.0)-q.z)/(f32(1.0)+ratio);
+        let gap = q.y-dot3(d,down);
+        let trial = (out @ (j+i32(7)))*live-gap;
+        let drag = kClampF(trial,f32(-0.56)*correction,f32(0.56)*correction);
+        let x = xyz(q.x,q.y+drag,kClampF(q.z,f32(0.0),f32(0.008)));
+        store(body,b+i32(6),d-(n*correction+down*drag)*(active*ratio));
+        store(out,j,x); store(out,j+i32(3),x-old);
+        kWrite(out,j+i32(6),s.x);
+        kWrite(out,j+i32(7),gap+drag*(f32(1.0)+ratio));
+        (kernel,args: Vec3) -> setParamVec3(kernel,param,args)
+    })

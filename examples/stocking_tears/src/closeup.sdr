@@ -1,0 +1,98 @@
+// Desktop-only transient attachments. Allocate on first close-up and
+// retain pipelines across resizes. Reuse the film depth attachment.
+use std.option.{Option, Some, None}
+use three.math.vec4
+use three.gpu.{GpuHost, GpuMesh, TextureId, BufferId, RenderPipelineId, BindGroupId,
+    BindEntry, BindBuffer, BindTexture, BindSampler, gpuBindGroup, gpuReleaseGroup,
+    gpuTarget, TexRgba16Float, gpuDestroyTexture, gpuCreateRenderPipeline, renderPipelineIr,
+    RenderPipelineDesc, HdrDepth, HdrOnly, CullNone, PassDesc, clearedTexture, gpuOffscreen, gpuDraw}
+use diffusion.{guideShader, diffuseShader}
+use shaders.{skinProgram, DiffuseSkin, ResolveSkin}
+use passes.{Film, StudioPasses, scenePass}
+use scene_config.FrameUniforms
+
+data Filters {
+    guide: RenderPipelineId, guideBg: BindGroupId,
+    source: RenderPipelineId, sourceBg: BindGroupId,
+    horizontal: RenderPipelineId, vertical: RenderPipelineId,
+    resolve: RenderPipelineId,
+}
+
+data Targets {
+    w: Int, h: Int, guide: TextureId, a: TextureId, b: TextureId,
+    hBg: BindGroupId, vBg: BindGroupId, resolveBg: BindGroupId,
+}
+
+pub data Closeup {
+    frame: FrameUniforms, u: BufferId, entries: List BindEntry,
+    pipes: Cell (Option Filters), targets: Cell (Option Targets),
+}
+
+pub def newCloseup(frame: FrameUniforms,u: BufferId,entries: List BindEntry): Closeup =
+    Closeup { frame: frame, u: u, entries: entries, pipes: cell None, targets: cell None }
+
+def filters(host: GpuHost,c: Closeup): Filters = match @(c.pipes) {
+    Some(p) -> p,
+    None -> {
+        let guide = gpuCreateRenderPipeline(host,RenderPipelineDesc {
+            ..renderPipelineIr("skin_guide",guideShader(c.frame)),target: HdrDepth,
+        });
+        let source = gpuCreateRenderPipeline(host,RenderPipelineDesc {
+            ..renderPipelineIr("skin_diffuse",skinProgram(c.frame,DiffuseSkin)),target: HdrDepth,
+        });
+        let resolve = gpuCreateRenderPipeline(host,RenderPipelineDesc {
+            ..renderPipelineIr("skin_resolve",skinProgram(c.frame,ResolveSkin)),target: HdrDepth,
+        });
+        let blur = (h: Bool) -> gpuCreateRenderPipeline(host,RenderPipelineDesc {
+            ..renderPipelineIr("diffusion",diffuseShader(c.frame,h)),target: HdrOnly,
+            depthTest: false, depthWrite: false, cull: CullNone,
+        });
+        let p = Filters {
+            guide: guide, guideBg: gpuBindGroup(host,guide,0,[BindBuffer(0,c.u)]),
+            source: source, sourceBg: gpuBindGroup(host,source,0,c.entries),
+            horizontal: blur(true), vertical: blur(false), resolve: resolve,
+        };
+        c.pipes <- Some(p);
+        p
+    },
+}
+
+pub def prepareSkin(host: GpuHost, c: Closeup, studio: StudioPasses, film: Film, skin: GpuMesh,
+                    active: Bool, fallback: RenderPipelineId, group: BindGroupId): (RenderPipelineId, BindGroupId) = {
+    match @(c.targets) {
+        Some(t) if (!active || t.w != film.width || t.h != film.height) -> {
+            gpuReleaseGroup(host,t.hBg); gpuReleaseGroup(host,t.vBg); gpuReleaseGroup(host,t.resolveBg);
+            gpuDestroyTexture(host,t.a); gpuDestroyTexture(host,t.b); gpuDestroyTexture(host,t.guide);
+            c.targets <- None
+        },
+        _ -> (),
+    };
+    if (!active) (fallback,group) else {
+        let p = filters(host,c);
+        let views = match @(c.targets) {
+            Some(t) -> t,
+            None -> {
+                let target = () -> gpuTarget(host,film.width,film.height,TexRgba16Float);
+                let guide = target(); let a = target(); let b = target();
+                let bind = (pipe: RenderPipelineId,tex: TextureId) -> gpuBindGroup(host,pipe,0,[
+                    BindBuffer(0,c.u),BindTexture(1,tex),BindTexture(2,guide),BindSampler(3,studio.clampSampler)]);
+                let t = Targets {
+                    w: film.width, h: film.height, guide: guide, a: a, b: b,
+                    hBg: bind(p.horizontal,a), vBg: bind(p.vertical,b),
+                    resolveBg: gpuBindGroup(host,p.resolve,0,Cons(BindTexture(13,a),c.entries)),
+                };
+                c.targets <- Some(t);
+                t
+            },
+        };
+        let clear = vec4(0.0,0.0,0.0,0.0);
+        let color = (tex: TextureId) -> PassDesc {
+            color: clearedTexture(tex),depth: None,clearColor: clear,clearDepth: 1.0,
+        };
+        gpuOffscreen(host,scenePass(views.guide,film.z,clear),()->gpuDraw(host,p.guide,p.guideBg,skin));
+        gpuOffscreen(host,scenePass(views.a,film.z,clear),()->gpuDraw(host,p.source,p.sourceBg,skin));
+        gpuOffscreen(host,color(views.b),()->gpuDraw(host,p.horizontal,views.hBg,studio.screen));
+        gpuOffscreen(host,color(views.a),()->gpuDraw(host,p.vertical,views.vBg,studio.screen));
+        (p.resolve,views.resolveBg)
+    }
+}

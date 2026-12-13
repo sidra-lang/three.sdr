@@ -18,7 +18,8 @@ use tissue.{bindLayer, createLayer}
 use three.compute.{kernelWgsl, kernelMsl, kernelSpirv}
 use surface_model.modelPoseCount
 use scene_config.FrameUniforms
-use shaders.{skinShader, stockingShader, displayShader, veilShader, depthShader,
+use diffusion.{guideShader, diffuseShader}
+use shaders.{skinShader, skinProgram, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilShader, depthShader,
     floorShader, waistCapShader, skirtShader, gizmoShader}
 use stocking.{stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
     stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingToeCap}
@@ -43,12 +44,13 @@ def main(): Void = {
     let m = mat4Identity();
     let z = vec4(0.0, 0.0, 0.0, 0.0);
     let frame = FrameUniforms {
-        viewProj: m, lightVP: m, optics: z, pelvis: m,
+        viewProj: m, screen: z, lightVP: m, optics: z, pelvis: m,
         hemMotion: z, camPos: z, lightKey: z, pullInfo: z, footPos: z, fabric: high,
     };
     // Optional export to a temporary directory for the official Vulkan validator.
     let stage = cell 0;
-    for shader in [skinShader(frame), stockingShader(frame), displayShader(frame),
+    for shader in [skinShader(frame), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
+            guideShader(frame), diffuseShader(frame,true), diffuseShader(frame,false), stockingShader(frame), displayShader(frame),
             veilShader(frame), depthShader(frame,false), depthShader(frame,true),
             floorShader(frame), waistCapShader(frame), skirtShader(frame), gizmoShader(frame)] {
         assert(strLen(emitWgslShader(shader)) > 0 && strLen(emitMslShader(shader)) > 0);
@@ -130,10 +132,16 @@ def main(): Void = {
         exportCompute("layer"+intToStr(@stage),kernelSpirv(k));
         stage <- @stage+1
     };
+    exportCompute("sock_predict",kernelSpirv(layer.advance));
+    exportCompute("sock_contact",kernelSpirv(layer.constrain));
     exportCompute("volume",kernelSpirv(layer.volume));
     let sim = stockingSimCreate(host, model.nylonInitCapVerts, modelPoseCount(), skin.vertexCount,
         model.colliderSkin, model.colliderPoses, model.nylonBase, model.nylonBaseSeamSources,
         model.nylonPoses, stub(), stub(), stub(), stub(), stub(), stub());
+    let surface = (@(sim.gpu)).surface;
+    exportCompute("knit_smooth",kernelSpirv(surface.smooth));
+    exportCompute("knit_controls",kernelSpirv(surface.controls));
+    exportCompute("knit_midpoints",kernelSpirv(surface.midpoints));
     assert(stockingToeCap(sim).indexCount > 0);
     let before = @(stats.kernelDispatches);
     let count = stockingIndexCount(sim);
