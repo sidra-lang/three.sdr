@@ -5,6 +5,7 @@
 //   - Oriented ladder & cross-course snag stamping, split/midpoint GPU cloning, pose morph
 //   - Geodesic pinch + lumped area-mass prediction, dual-leg envelope collision & live normals
 
+use std.math.sqrt
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kAtan2, kFloor, f2i,
     kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
@@ -47,6 +48,10 @@ pub data KnitElastaneSpec {
     detMinFrac: Float,
     rayleigh: Float,
     maxStep: Float,
+    kBend: Float,
+    curlKappa: Float,
+    bendMaxAngle: Float,
+    bendRayleigh: Float,
 }
 
 pub def knitElastaneConfig(): KnitElastaneSpec = KnitElastaneSpec {
@@ -62,6 +67,10 @@ pub def knitElastaneConfig(): KnitElastaneSpec = KnitElastaneSpec {
     detMinFrac: 0.14,
     rayleigh: 0.38,
     maxStep: 0.014,
+    kBend: 0.055,
+    curlKappa: 950.0,
+    bendMaxAngle: 1.45,
+    bendRayleigh: 0.50,
 }
 
 pub data StockingPoseArgs {
@@ -268,6 +277,151 @@ pub def buildKnitElastaneKernel(
                     kSetVertPos(live, i0, pInit0 + dx0 * sLim);
                     kSetVertPos(live, i1, pInit1 + dx1 * sLim);
                     kSetVertPos(live, i2, pInit2 + dx2 * sLim)
+                })
+            })
+        });
+        (k, args: MeshTriStepArgs) -> {
+            setParamI(k, pOff, args.offset);
+            setParamI(k, pCnt, args.count);
+            setParamF(k, pInvH2, args.invH2)
+        }
+    })
+}
+
+/// Variational Kirchhoff-Love discrete thin-shell bending with single-jersey
+/// spontaneous outward curl curvature `curlKappa` (Bridson/Grinspun signed dihedral XPBD).
+/// Interior hinges cancel by Euler-Lagrange integration by parts and stay flat under
+/// membrane pre-tension; free rims and zero-tension crossing flaps naturally curl back
+/// into compact 3D rolled edges with exact linear & angular momentum conservation.
+pub def buildKnitBendKernel(
+    maxBucketSize: Int,
+    hingeVertsBuf: WgBuf,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    invMassBuf: WgBuf,
+    spec: KnitElastaneSpec
+): Kernel MeshTriStepArgs = {
+    let sHVal = if (spec.preHoop > 0.5) spec.preHoop else 1.0;
+    let sVVal = if (spec.preVert > 0.5) spec.preVert else 1.0;
+    let sMeanInv = 1.0 / sqrt(sHVal * sVVal);
+    let kBendVal = if (spec.kBend > 0.0) spec.kBend else 0.0;
+    let curlVal = spec.curlKappa;
+    let maxAngVal = if (spec.bendMaxAngle > 0.0) spec.bendMaxAngle else 1.0;
+    let rayVal = if (spec.bendRayleigh > 0.0) spec.bendRayleigh else 0.0;
+    compileKernel("stocking_knit_shell_bend", maxBucketSize, () -> {
+        let hHinges  = useWgBufI(hingeVertsBuf);
+        let live     = useMeshVerts(liveBuf, 0);
+        let rest     = useMeshVerts(restBuf, 0);
+        let prev     = useVec3Buf(prevPosBuf);
+        let hInvMass = useWgBufF(invMassBuf);
+
+        let (pOff, offset)  = kParamI(0);
+        let (pCnt, count)   = kParamI(0);
+        let (pInvH2, invH2) = kParamF(129600.0);
+
+        let tid = threadId();
+        ifThen(tid <~ count, () -> {
+            let hBase = (offset + tid) * i32(4);
+            let i0 = hHinges @ (hBase + i32(0));
+            let i1 = hHinges @ (hBase + i32(1));
+            let i2 = hHinges @ (hBase + i32(2));
+            let i3 = hHinges @ (hBase + i32(3));
+            let w0 = hInvMass @ i0;
+            let w1 = hInvMass @ i1;
+            let w2 = hInvMass @ i2;
+            let w3 = hInvMass @ i3;
+
+            ifThen((w0 + w1 + w2 + w3) >~ f32(1.0e-5), () -> {
+                let r0 = kVertPos(rest, i0);
+                let r1 = kVertPos(rest, i1);
+                let r2 = kVertPos(rest, i2);
+                let r3 = kVertPos(rest, i3);
+                let eR = r1 - r0;
+                let eRLen = kNorm3(eR);
+                let twoA1R = kNorm3(kCross3(eR, r2 - r0));
+                let twoA2R = kNorm3(kCross3(r3 - r0, eR));
+
+                ifThen(kMinF(eRLen, kMinF(twoA1R, twoA2R)) >~ f32(1.0e-7), () -> {
+                    let sumTwoAR = twoA1R + twoA2R;
+                    // Discrete shell stiffness factor 3|e|^2 / (4(A_L + A_R)) = 3|e|^2 / (2(2A_L + 2A_R))
+                    let geomFac = kMinF(f32(4.0), (f32(1.5) * eRLen * eRLen) / kMaxF(sumTwoAR, f32(1.0e-8)));
+                    let kEff = f32(kBendVal) * geomFac;
+                    // Dual centroid distance in unstretched knit metric
+                    let hDualU = (sumTwoAR * f32(sMeanInv / 3.0)) / kMaxF(eRLen, f32(1.0e-6));
+                    // Worn leg rest dihedral angle so stretched intact fabric exerts zero leg-flattening torque
+                    let eRHat = eR * (f32(1.0) / eRLen);
+                    let n1RHat = kCross3(eR, r2 - r0) * (f32(1.0) / twoA1R);
+                    let n2RHat = kCross3(r3 - r0, eR) * (f32(1.0) / twoA2R);
+                    let thetaRest = kAtan2(kDot3(kCross3(n1RHat, n2RHat), eRHat), kDot3(n1RHat, n2RHat));
+
+                    let p0 = kVertPos(live, i0);
+                    let p1 = kVertPos(live, i1);
+                    let p2 = kVertPos(live, i2);
+                    let p3 = kVertPos(live, i3);
+                    let e = p1 - p0;
+                    let eLenSq = kDot3(e, e);
+                    let eLen = kSqrt(eLenSq);
+                    let n1 = kCross3(e, p2 - p0);
+                    let n2 = kCross3(p3 - p0, e);
+                    let n1Len = kNorm3(n1);
+                    let n2Len = kNorm3(n2);
+
+                    ifThen(kMinF(eLen, kMinF(n1Len, n2Len)) >~ f32(1.0e-6), () -> {
+                        // Single-jersey stitch loops conform to the curved leg under pre-stretch (J >= 0.92)
+                        // and recover their intrinsic spontaneous outward curvature as local area relaxes.
+                        let areaJ = (n1Len + n2Len) / kMaxF(sumTwoAR, f32(1.0e-8));
+                        let relaxCurl = f32(1.0) - kSmoothstep(f32(0.55), f32(0.90), areaJ);
+                        let theta0 = thetaRest * (f32(1.0) - relaxCurl)
+                            - kMinF(f32(curlVal) * hDualU * relaxCurl, f32(maxAngVal));
+
+                        let invE = f32(1.0) / eLen;
+                        let invN1 = f32(1.0) / n1Len;
+                        let invN2 = f32(1.0) / n2Len;
+                        let eHat = e * invE;
+                        let n1Hat = n1 * invN1;
+                        let n2Hat = n2 * invN2;
+
+                        let sinT = kDot3(kCross3(n1Hat, n2Hat), eHat);
+                        let cosT = kDot3(n1Hat, n2Hat);
+                        let theta = kAtan2(sinT, cosT);
+                        let rawD = theta - theta0;
+                        let piF = f32(3.14159265);
+                        let tauF = f32(6.28318530);
+                        let d1 = selectF(rawD >~ piF, rawD - tauF, rawD);
+                        let dTheta = selectF(d1 <~ -piF, d1 + tauF, d1);
+
+                        // Exact rigid-body-invariant signed dihedral gradients
+                        let g2 = n1Hat * (-(eLen * invN1));
+                        let g3 = n2Hat * (-(eLen * invN2));
+                        let invE2 = f32(1.0) / eLenSq;
+                        let u1 = kDot3(p2 - p0, e) * invE2;
+                        let u2 = kDot3(p3 - p0, e) * invE2;
+                        let g1 = g2 * (-u1) + g3 * (-u2);
+                        let g0 = g2 * (u1 - f32(1.0)) + g3 * (u2 - f32(1.0));
+
+                        let q0 = kReadVec3(prev, i0);
+                        let q1 = kReadVec3(prev, i1);
+                        let q2 = kReadVec3(prev, i2);
+                        let q3 = kReadVec3(prev, i3);
+                        let m = w0 * kDot3(g0, g0) + w1 * kDot3(g1, g1) + w2 * kDot3(g2, g2) + w3 * kDot3(g3, g3);
+                        let cDot = kDot3(g0, p0 - q0) + kDot3(g1, p1 - q1) + kDot3(g2, p2 - q2) + kDot3(g3, p3 - q3);
+                        let ray = f32(rayVal);
+                        let dLam = (-kEff * dTheta - ray * kEff * cDot)
+                            / kMaxF((f32(1.0) + ray) * kEff * m + invH2, f32(1.0e-10));
+
+                        let dx0 = g0 * (dLam * w0);
+                        let dx1 = g1 * (dLam * w1);
+                        let dx2 = g2 * (dLam * w2);
+                        let dx3 = g3 * (dLam * w3);
+                        let mStep = kMaxF(kMaxF(kNorm3(dx0), kNorm3(dx1)), kMaxF(kNorm3(dx2), kNorm3(dx3))) + f32(1.0e-8);
+                        let sLim = kMinF(f32(1.0), f32(0.004) / mStep);
+
+                        kSetVertPos(live, i0, p0 + dx0 * sLim);
+                        kSetVertPos(live, i1, p1 + dx1 * sLim);
+                        kSetVertPos(live, i2, p2 + dx2 * sLim);
+                        kSetVertPos(live, i3, p3 + dx3 * sLim)
+                    })
                 })
             })
         });
@@ -504,12 +658,15 @@ pub def buildInterpMidKernel(liveBuf: WgBuf, velBuf: WgBuf, interpMidBuf: WgBuf)
 
         let tid = threadId();
         ifThen(tid <~ count, () -> {
-            let dst = hMids @ (tid * i32(3) + i32(0));
-            let pA  = hMids @ (tid * i32(3) + i32(1));
-            let pB  = hMids @ (tid * i32(3) + i32(2));
-            let pos = (kVertPos(live, pA) + kVertPos(live, pB)) * f32(0.5);
-            let nrm = kNormVec3(kVertNormal(live, pA) + kVertNormal(live, pB));
-            let vv  = (kReadVec3(vel, pA) + kReadVec3(vel, pB)) * f32(0.5);
+            let base = tid * i32(4);
+            let dst = hMids @ (base + i32(0));
+            let pA  = hMids @ (base + i32(1));
+            let pB  = hMids @ (base + i32(2));
+            let w1  = kClampF(i2f(hMids @ (base + i32(3))) * f32(1.0 / 65536.0), f32(0.0), f32(1.0));
+            let w0  = f32(1.0) - w1;
+            let pos = kVertPos(live, pA) * w0 + kVertPos(live, pB) * w1;
+            let nrm = kNormVec3(kVertNormal(live, pA) * w0 + kVertNormal(live, pB) * w1);
+            let vv  = kReadVec3(vel, pA) * w0 + kReadVec3(vel, pB) * w1;
             kSetVertPos(live, dst, pos);
             kSetVertNormal(live, dst, nrm);
             kWriteVec3(vel, dst, vv)

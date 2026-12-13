@@ -338,13 +338,14 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 sIf(sGtF(y3(localPos), stockingTopY()), () -> sDiscard());
 
-                let lift     = x3(liftStrain);
-                let strain   = sClampF(y3(liftStrain), 0.0, 4.0);
-                let rimAttr  = sClampF(z3(liftStrain), 0.0, 1.0);
-                let lightKey = sField4(u, "lightKey");
-                let isWhite  = sGtF(w4(lightKey), 0.5);
+                let lift       = x3(liftStrain);
+                let areaStrain = sClampF(y3(liftStrain), -0.76, 3.5);
+                let areaRatio  = 1.0 + areaStrain;
+                let rimAttr    = sClampF(z3(liftStrain), 0.0, 1.0);
+                let lightKey   = sField4(u, "lightKey");
+                let isWhite    = sGtF(w4(lightKey), 0.5);
 
-                sIf(sAnd(sNot(isFront), sLtF(lift, 0.0018)), () -> sDiscard());
+                sIf(sAnd(sNot(isFront), sLtF(lift, 0.00035)), () -> sDiscard());
 
                 let nWarp  = sFbm2(sVec2(x2(uv) * 38.0, y2(uv) * 64.0));
                 let nFine  = sValueNoise2(sVec2(x2(uv) * 210.0, y2(uv) * 36.0));
@@ -353,9 +354,13 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let loopCover = x4(knitSample);
                 let slub = w4(knitSample) - 0.5;
-                let liftedTent = sSmoothstepF(0.002, 0.020, lift);
-                let retained = 1.0 / sSqrt(1.0 + strain);
-                let stretchVis = 1.0 - retained;
+                let liftedTent = sSmoothstepF(0.0045, 0.022, lift) * sSmoothstepF(0.92, 1.18, areaRatio);
+                let stretchRatio = sMax(areaRatio, sF(1.0));
+                let stretchRetained = 1.0 / sSqrt(stretchRatio);
+                let bunchRetained = sPow(sMin(areaRatio, sF(1.0)), sF(-0.78));
+                let retained = sSelect(sGtF(areaRatio, 1.0), stretchRetained, bunchRetained);
+                let stretchVis = 1.0 - stretchRetained;
+                let bunchVis = sClampF(1.0 - areaRatio, 0.0, 0.76);
                 let yarn = (loopCover - 0.45) * (0.24 + 0.76 * resolve);
 
                 let legAngle   = (x2(uv) - 0.5) * 6.2831853;
@@ -408,7 +413,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let n0   = sSelect3(isFront, nRaw, -nRaw);
                 let (tDir, bDir) = tangentFrame(n0, worldTan);
 
-                let relief = resolve * (0.48 - 0.20 * stretchVis);
+                let relief = resolve * (0.48 - 0.20 * stretchVis + 0.14 * bunchVis);
                 let sx = (y4(knitSample) - 0.5) * relief;
                 let sy = (z4(knitSample) - 0.5) * relief;
                 let n = sNorm3(n0 - tDir * sx + bDir * sy);
@@ -427,9 +432,9 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                     + slub * 0.14 + fiberDrift * 0.042;
                 let opticalDepth = path * retained * coverage * (1.0 + toePad * 0.27);
                 let density = 1.0 - sPow(1.0 - baseDenier, opticalDepth);
-                let backLiftFade = sSmoothstepF(0.002, 0.010, lift);
-                let faceWeight = sSelect(isFront, sF(1.0), 0.66 * backLiftFade);
-                let alpha = sClampF((density * runAlphaScale + microLip * 0.22
+                let backLiftFade = sSmoothstepF(0.0004, 0.0022, lift);
+                let faceWeight = sSelect(isFront, sF(1.0), 0.72 * backLiftFade);
+                let alpha = sClampF((density * runAlphaScale + microLip * 0.09
                     + runBorder * 0.055 + wrinkleHighlight * 0.09) * (1.0 - broken) * faceWeight, 0.0, 0.96);
                 sIf(sLtF(alpha, 0.018), () -> sDiscard());
 

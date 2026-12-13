@@ -1,0 +1,554 @@
+// Incremental O(k_local) Conflict-Free Oriented Hinge Coloring (`hinge_coloring`).
+//
+// Maintains canonical interior triangle-pair hinges `(i0, i1, i2, i3)` (where
+// `T_L = (i0, i1, i2)` and `T_R = (i1, i0, i3)` are both CCW outward) inside
+// pre-partitioned GPU color buckets with per-bucket slack so local fracture edits
+// only recolor & scatter-upload the ~30-150 affected hinges in O(k_local).
+
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use three.gpu.{GpuHost, BufferId}
+use fracture.FractureMesh
+use knit_surface.{GpuScatter, uploadI32Range, scatterDirtyI32}
+
+pub def kMaxHingeColors(): Int = 96
+
+pub def hingeColorTotalSlots(capTris: Int): Int = capTris * 4 + 16384
+
+pub data HingeColorTable {
+    capVerts: Int,
+    capTris: Int,
+    maxEdges: Int,
+    totalSlots: Int,
+    bucketOff: MutArray Int,
+    bucketCap: MutArray Int,
+    bucketCnt: MutArray Int,
+    usedColors: Cell Int,
+    vertMask0: MutArray Int,
+    vertMask1: MutArray Int,
+    vertMask2: MutArray Int,
+    vertMask3: MutArray Int,
+    // Persistent intrusive canonical edge pool
+    edgeCount: Cell Int,
+    edgeA: MutArray Int,
+    edgeB: MutArray Int,
+    edgeTri0: MutArray Int,
+    edgeTri1: MutArray Int,
+    edgeCnt: MutArray Int,
+    outHead: MutArray Int,
+    outNext: MutArray Int,
+    outPrev: MutArray Int,
+    freeEdgeBuf: MutArray Int,
+    freeEdgeTop: Cell Int,
+    triEdges: MutArray Int,
+    // Per-edge color bucket assignment
+    hingeColor: MutArray Int,
+    hingeSlot: MutArray Int,
+    hingeV0: MutArray Int,
+    hingeV1: MutArray Int,
+    hingeV2: MutArray Int,
+    hingeV3: MutArray Int,
+    bucketEdgeId: MutArray Int,
+    hingeVertsCpu: MutArray Int32,
+    // Reusable generation-stamped scratch arrays
+    dirtyTriMark: MutArray Int,
+    dirtyEdgeMark: MutArray Int,
+    dirtyGen: Cell Int,
+}
+
+pub def hingeColorCreate(capVerts: Int, capTris: Int): HingeColorTable = {
+    let maxC = kMaxHingeColors();
+    let maxEdges = capTris * 2 + 2048;
+    let totalSlots = hingeColorTotalSlots(capTris);
+    HingeColorTable {
+        capVerts: capVerts,
+        capTris: capTris,
+        maxEdges: maxEdges,
+        totalSlots: totalSlots,
+        bucketOff: arrayNewZeroed(maxC),
+        bucketCap: arrayNewZeroed(maxC),
+        bucketCnt: arrayNewZeroed(maxC),
+        usedColors: cell 0,
+        vertMask0: arrayNewZeroed(capVerts),
+        vertMask1: arrayNewZeroed(capVerts),
+        vertMask2: arrayNewZeroed(capVerts),
+        vertMask3: arrayNewZeroed(capVerts),
+        edgeCount: cell 0,
+        edgeA: arrayNewZeroed(maxEdges),
+        edgeB: arrayNewZeroed(maxEdges),
+        edgeTri0: arrayNew(maxEdges, -1),
+        edgeTri1: arrayNew(maxEdges, -1),
+        edgeCnt: arrayNewZeroed(maxEdges),
+        outHead: arrayNew(capVerts, -1),
+        outNext: arrayNew(maxEdges, -1),
+        outPrev: arrayNew(maxEdges, -1),
+        freeEdgeBuf: arrayNewZeroed(maxEdges),
+        freeEdgeTop: cell 0,
+        triEdges: arrayNew(capTris * 3, -1),
+        hingeColor: arrayNew(maxEdges, -1),
+        hingeSlot: arrayNew(maxEdges, -1),
+        hingeV0: arrayNewZeroed(maxEdges),
+        hingeV1: arrayNewZeroed(maxEdges),
+        hingeV2: arrayNewZeroed(maxEdges),
+        hingeV3: arrayNewZeroed(maxEdges),
+        bucketEdgeId: arrayNew(totalSlots, -1),
+        hingeVertsCpu: arrayNewZeroed(totalSlots * 4),
+        dirtyTriMark: arrayNewZeroed(capTris),
+        dirtyEdgeMark: arrayNewZeroed(maxEdges),
+        dirtyGen: cell 0,
+    }
+}
+
+def clearMaskBit(mask: Int, bit: Int): Int =
+    if ((mask & bit) != 0) mask - bit else mask
+
+def hcSetVertColor(hc: HingeColorTable, v: Int, col: Int): Void = {
+    if (col < 24) {
+        let bit = 1 << col;
+        arraySet(hc.vertMask0, v, arrayGet(hc.vertMask0, v) | bit)
+    } else if (col < 48) {
+        let bit = 1 << (col - 24);
+        arraySet(hc.vertMask1, v, arrayGet(hc.vertMask1, v) | bit)
+    } else if (col < 72) {
+        let bit = 1 << (col - 48);
+        arraySet(hc.vertMask2, v, arrayGet(hc.vertMask2, v) | bit)
+    } else {
+        let bit = 1 << (col - 72);
+        arraySet(hc.vertMask3, v, arrayGet(hc.vertMask3, v) | bit)
+    }
+}
+
+def hcClearVertColor(hc: HingeColorTable, v: Int, col: Int): Void = {
+    if (col < 24) {
+        let bit = 1 << col;
+        arraySet(hc.vertMask0, v, clearMaskBit(arrayGet(hc.vertMask0, v), bit))
+    } else if (col < 48) {
+        let bit = 1 << (col - 24);
+        arraySet(hc.vertMask1, v, clearMaskBit(arrayGet(hc.vertMask1, v), bit))
+    } else if (col < 72) {
+        let bit = 1 << (col - 48);
+        arraySet(hc.vertMask2, v, clearMaskBit(arrayGet(hc.vertMask2, v), bit))
+    } else {
+        let bit = 1 << (col - 72);
+        arraySet(hc.vertMask3, v, clearMaskBit(arrayGet(hc.vertMask3, v), bit))
+    }
+}
+
+def hcPickInWord(used: Int, base: Int): Int = {
+    let k = cell 0;
+    while (@k < 24 && ((used & (1 << @k)) != 0)) { k <- @k + 1 };
+    if (@k < 24) base + @k else -1
+}
+
+def hcPickLowestColor(hc: HingeColorTable, v0: Int, v1: Int, v2: Int, v3: Int): Int = {
+    let u0 = arrayGet(hc.vertMask0, v0) | arrayGet(hc.vertMask0, v1)
+           | arrayGet(hc.vertMask0, v2) | arrayGet(hc.vertMask0, v3);
+    let c0 = hcPickInWord(u0, 0);
+    if (c0 >= 0) c0 else {
+        let u1 = arrayGet(hc.vertMask1, v0) | arrayGet(hc.vertMask1, v1)
+               | arrayGet(hc.vertMask1, v2) | arrayGet(hc.vertMask1, v3);
+        let c1 = hcPickInWord(u1, 24);
+        if (c1 >= 0) c1 else {
+            let u2 = arrayGet(hc.vertMask2, v0) | arrayGet(hc.vertMask2, v1)
+                   | arrayGet(hc.vertMask2, v2) | arrayGet(hc.vertMask2, v3);
+            let c2 = hcPickInWord(u2, 48);
+            if (c2 >= 0) c2 else {
+                let u3 = arrayGet(hc.vertMask3, v0) | arrayGet(hc.vertMask3, v1)
+                       | arrayGet(hc.vertMask3, v2) | arrayGet(hc.vertMask3, v3);
+                let c3 = hcPickInWord(u3, 72);
+                if (c3 >= 0) c3 else kMaxHingeColors() - 1
+            }
+        }
+    }
+}
+
+def hcAcquireEdge(hc: HingeColorTable, u: Int, w: Int, tri: Int): Int = {
+    let lo = if (u < w) u else w;
+    let hi = if (u < w) w else u;
+    let cur = cell arrayGet(hc.outHead, lo);
+    let found = cell -1;
+    while (@cur >= 0) {
+        if (arrayGet(hc.edgeB, @cur) == hi) {
+            found <- @cur;
+            cur <- -1
+        } else {
+            cur <- arrayGet(hc.outNext, @cur)
+        }
+    };
+    let eid = if (@found >= 0) @found else {
+        let top = @(hc.freeEdgeTop);
+        let id = if (top > 0) {
+            hc.freeEdgeTop <- top - 1;
+            arrayGet(hc.freeEdgeBuf, top - 1)
+        } else {
+            let e = @(hc.edgeCount);
+            if (e < hc.maxEdges) { hc.edgeCount <- e + 1; e } else -1
+        };
+        if (id >= 0) {
+            arraySet(hc.edgeA, id, lo);
+            arraySet(hc.edgeB, id, hi);
+            arraySet(hc.edgeTri0, id, -1);
+            arraySet(hc.edgeTri1, id, -1);
+            arraySet(hc.edgeCnt, id, 0);
+            arraySet(hc.hingeColor, id, -1);
+            arraySet(hc.hingeSlot, id, -1);
+            let oldH = arrayGet(hc.outHead, lo);
+            arraySet(hc.outPrev, id, -1);
+            arraySet(hc.outNext, id, oldH);
+            if (oldH >= 0) arraySet(hc.outPrev, oldH, id);
+            arraySet(hc.outHead, lo, id)
+        };
+        id
+    };
+    if (eid >= 0) {
+        let cnt = arrayGet(hc.edgeCnt, eid);
+        if (arrayGet(hc.edgeTri0, eid) < 0) arraySet(hc.edgeTri0, eid, tri)
+        else if (arrayGet(hc.edgeTri1, eid) < 0) arraySet(hc.edgeTri1, eid, tri);
+        arraySet(hc.edgeCnt, eid, cnt + 1)
+    };
+    eid
+}
+
+def hcDetachTriFromEdge(hc: HingeColorTable, eid: Int, tri: Int): Void = {
+    if (eid >= 0) {
+        if (arrayGet(hc.edgeTri0, eid) == tri) arraySet(hc.edgeTri0, eid, -1)
+        else if (arrayGet(hc.edgeTri1, eid) == tri) arraySet(hc.edgeTri1, eid, -1);
+        let cnt = arrayGet(hc.edgeCnt, eid) - 1;
+        arraySet(hc.edgeCnt, eid, if (cnt > 0) cnt else 0)
+    }
+}
+
+def hcFreeEdge(hc: HingeColorTable, eid: Int): Void = {
+    let lo = arrayGet(hc.edgeA, eid);
+    let p = arrayGet(hc.outPrev, eid);
+    let nx = arrayGet(hc.outNext, eid);
+    if (p >= 0) arraySet(hc.outNext, p, nx) else arraySet(hc.outHead, lo, nx);
+    if (nx >= 0) arraySet(hc.outPrev, nx, p);
+    arraySet(hc.outPrev, eid, -1);
+    arraySet(hc.outNext, eid, -1);
+    arraySet(hc.edgeTri0, eid, -1);
+    arraySet(hc.edgeTri1, eid, -1);
+    arraySet(hc.edgeCnt, eid, 0);
+    let top = @(hc.freeEdgeTop);
+    arraySet(hc.freeEdgeBuf, top, eid);
+    hc.freeEdgeTop <- top + 1
+}
+
+// Check how triangle `t` traverses canonical edge `(eA, eB)`:
+// returns `(dir, oppVert)` where `dir = +1` if CCW edge is `eA -> eB`,
+// `dir = -1` if `eB -> eA`, or `0` if invalid.
+def hcTriEdgeDirOpp(fm: FractureMesh, t: Int, eA: Int, eB: Int): (Int, Int) = {
+    let b = t * 3;
+    let ca = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 0)));
+    let cb = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 1)));
+    let cc = arrayGet(fm.seamSources, i32ToInt(arrayGet(fm.mesh.indices, b + 2)));
+    if (ca == eA && cb == eB) (1, cc)
+    else if (cb == eA && cc == eB) (1, ca)
+    else if (cc == eA && ca == eB) (1, cb)
+    else if (cb == eA && ca == eB) (-1, cc)
+    else if (cc == eA && cb == eB) (-1, ca)
+    else if (ca == eA && cc == eB) (-1, cb)
+    else (0, -1)
+}
+
+// Extract oriented canonical hinge `(i0, i1, i2, i3)` where `(i0, i1, i2)` and `(i1, i0, i3)` are CCW.
+// Returns `(-1, -1, -1, -1)` if edge is not a valid manifold interior hinge.
+def hcEvalOrientedHinge(hc: HingeColorTable, fm: FractureMesh, eid: Int): (Int, Int, Int, Int) = {
+    if (arrayGet(hc.edgeCnt, eid) != 2) (-1, -1, -1, -1)
+    else {
+        let t0 = arrayGet(hc.edgeTri0, eid);
+        let t1 = arrayGet(hc.edgeTri1, eid);
+        let activeT = @(fm.activeTriCount);
+        if (t0 < 0 || t1 < 0 || t0 >= activeT || t1 >= activeT || t0 == t1) (-1, -1, -1, -1)
+        else {
+            let eA = arrayGet(hc.edgeA, eid);
+            let eB = arrayGet(hc.edgeB, eid);
+            let (d0, o0) = hcTriEdgeDirOpp(fm, t0, eA, eB);
+            let (d1, o1) = hcTriEdgeDirOpp(fm, t1, eA, eB);
+            if (d0 == 1 && d1 == -1 && o0 >= 0 && o1 >= 0 && o0 != o1) (eA, eB, o0, o1)
+            else if (d0 == -1 && d1 == 1 && o0 >= 0 && o1 >= 0 && o0 != o1) (eA, eB, o1, o0)
+            else (-1, -1, -1, -1)
+        }
+    }
+}
+
+/// Full O(V + T) rebuild & conflict-free coloring of all interior hinges (startup, reset, resize, or bucket overflow).
+pub def hingeColorBuildFull(host: GpuHost, hingeVertsBuf: BufferId, hc: HingeColorTable, fm: FractureMesh): Void = {
+    let maxC = kMaxHingeColors();
+    let activeV = @(fm.activeVertCount);
+    let activeT = @(fm.activeTriCount);
+
+    let i = cell 0;
+    while (@i < hc.capVerts) {
+        arraySet(hc.vertMask0, @i, 0);
+        arraySet(hc.vertMask1, @i, 0);
+        arraySet(hc.vertMask2, @i, 0);
+        arraySet(hc.vertMask3, @i, 0);
+        arraySet(hc.outHead, @i, -1);
+        i <- @i + 1
+    };
+    let oldE = @(hc.edgeCount);
+    i <- 0;
+    while (@i < oldE) {
+        arraySet(hc.edgeCnt, @i, 0);
+        arraySet(hc.edgeTri0, @i, -1);
+        arraySet(hc.edgeTri1, @i, -1);
+        arraySet(hc.outNext, @i, -1);
+        arraySet(hc.outPrev, @i, -1);
+        arraySet(hc.hingeColor, @i, -1);
+        arraySet(hc.hingeSlot, @i, -1);
+        i <- @i + 1
+    };
+    hc.edgeCount <- 0;
+    hc.freeEdgeTop <- 0;
+    i <- 0;
+    while (@i < hc.capTris * 3) {
+        arraySet(hc.triEdges, @i, -1);
+        i <- @i + 1
+    };
+
+    // 1. Insert all active triangles into canonical edge pool
+    let t = cell 0;
+    while (@t < activeT) {
+        let b = @t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        if (a < activeV && bI < activeV && c < activeV) {
+            let ca = arrayGet(fm.seamSources, a);
+            let cb = arrayGet(fm.seamSources, bI);
+            let cc = arrayGet(fm.seamSources, c);
+            if (ca != cb && cb != cc && cc != ca) {
+                arraySet(hc.triEdges, b + 0, hcAcquireEdge(hc, ca, cb, @t));
+                arraySet(hc.triEdges, b + 1, hcAcquireEdge(hc, cb, cc, @t));
+                arraySet(hc.triEdges, b + 2, hcAcquireEdge(hc, cc, ca, @t))
+            }
+        };
+        t <- @t + 1
+    };
+
+    // 2. Greedy bitmask coloring across all valid interior hinges
+    let nEdges = @(hc.edgeCount);
+    let counts: MutArray Int = arrayNewZeroed(maxC);
+    let maxUsed = cell 0;
+    let totalHinges = cell 0;
+    let e = cell 0;
+    while (@e < nEdges) {
+        let (v0, v1, v2, v3) = hcEvalOrientedHinge(hc, fm, @e);
+        if (v0 >= 0) {
+            let col = hcPickLowestColor(hc, v0, v1, v2, v3);
+            hcSetVertColor(hc, v0, col);
+            hcSetVertColor(hc, v1, col);
+            hcSetVertColor(hc, v2, col);
+            hcSetVertColor(hc, v3, col);
+            arraySet(hc.hingeColor, @e, col);
+            arraySet(hc.hingeV0, @e, v0);
+            arraySet(hc.hingeV1, @e, v1);
+            arraySet(hc.hingeV2, @e, v2);
+            arraySet(hc.hingeV3, @e, v3);
+            arraySet(counts, col, arrayGet(counts, col) + 1);
+            totalHinges <- @totalHinges + 1;
+            if (col + 1 > @maxUsed) maxUsed <- col + 1
+        };
+        e <- @e + 1
+    };
+
+    // 3. Partition `hc.totalSlots` across all `maxC` buckets with generous proportional slack
+    let minReserved = cell 0;
+    let c = cell 0;
+    while (@c < maxC) {
+        let baseMin = if (@c < 48) 256 else 96;
+        let cnt = arrayGet(counts, @c);
+        let need = if (cnt > baseMin) cnt else baseMin;
+        arraySet(hc.bucketCap, @c, need);
+        minReserved <- @minReserved + need;
+        c <- @c + 1
+    };
+    let remSlack = if (hc.totalSlots > @minReserved) hc.totalSlots - @minReserved else 0;
+    let denom = if (@totalHinges > 0) @totalHinges else 1;
+    let accOff = cell 0;
+    c <- 0;
+    while (@c < maxC) {
+        let cnt = arrayGet(counts, @c);
+        let extra = if (cnt > 0) (remSlack * cnt) / denom else 0;
+        let capC = arrayGet(hc.bucketCap, @c) + extra;
+        let avail = hc.totalSlots - @accOff;
+        let finalCap = if (capC <= avail) capC else if (avail > 0) avail else 0;
+        arraySet(hc.bucketOff, @c, @accOff);
+        arraySet(hc.bucketCap, @c, finalCap);
+        arraySet(hc.bucketCnt, @c, 0);
+        accOff <- @accOff + finalCap;
+        c <- @c + 1
+    };
+
+    // 4. Populate bucket arrays
+    e <- 0;
+    while (@e < nEdges) {
+        let col = arrayGet(hc.hingeColor, @e);
+        if (col >= 0) {
+            let pos = arrayGet(hc.bucketCnt, col);
+            let slot = arrayGet(hc.bucketOff, col) + pos;
+            arraySet(hc.hingeVertsCpu, slot * 4 + 0, intToI32(arrayGet(hc.hingeV0, @e)));
+            arraySet(hc.hingeVertsCpu, slot * 4 + 1, intToI32(arrayGet(hc.hingeV1, @e)));
+            arraySet(hc.hingeVertsCpu, slot * 4 + 2, intToI32(arrayGet(hc.hingeV2, @e)));
+            arraySet(hc.hingeVertsCpu, slot * 4 + 3, intToI32(arrayGet(hc.hingeV3, @e)));
+            arraySet(hc.bucketEdgeId, slot, @e);
+            arraySet(hc.hingeSlot, @e, pos);
+            arraySet(hc.bucketCnt, col, pos + 1)
+        };
+        e <- @e + 1
+    };
+    hc.usedColors <- @maxUsed;
+
+    // 5. Upload ONLY the populated slice of each active bucket
+    c <- 0;
+    while (@c < @maxUsed) {
+        let cnt = arrayGet(hc.bucketCnt, @c);
+        if (cnt > 0) {
+            uploadI32Range(host, hingeVertsBuf, hc.hingeVertsCpu, arrayGet(hc.bucketOff, @c) * 4, cnt * 4)
+        };
+        c <- @c + 1
+    }
+}
+
+/// Strictly O(k_local) incremental hinge recolor & single-dispatch GPU scatter upload for `dirtyTris`.
+pub def hingeColorApplyDirty(
+    host: GpuHost, sc: GpuScatter, hingeVertsBuf: BufferId, hc: HingeColorTable, fm: FractureMesh, dirtyTris: Vec Int
+): Void = {
+    let nRaw = vecLen(dirtyTris);
+    if (nRaw > 0) {
+        let activeV = @(fm.activeVertCount);
+        let activeT = @(fm.activeTriCount);
+        let g = @(hc.dirtyGen) + 1;
+        hc.dirtyGen <- g;
+        let uniqueTris: Vec Int = vecNew();
+        for t in dirtyTris {
+            if (t >= 0 && t < hc.capTris && arrayGet(hc.dirtyTriMark, t) != g) {
+                arraySet(hc.dirtyTriMark, t, g);
+                vecPush(uniqueTris, t)
+            }
+        };
+
+        let dirtyEdges: Vec Int = vecNew();
+        let markEdge = (eid: Int) -> {
+            if (eid >= 0 && eid < hc.maxEdges && arrayGet(hc.dirtyEdgeMark, eid) != g) {
+                arraySet(hc.dirtyEdgeMark, eid, g);
+                vecPush(dirtyEdges, eid)
+            }
+        };
+
+        // 1. Detach old triangle-edge links without freeing yet
+        for t in uniqueTris {
+            let tb = t * 3;
+            let k = cell 0;
+            while (@k < 3) {
+                let eid = arrayGet(hc.triEdges, tb + @k);
+                if (eid >= 0) {
+                    markEdge(eid);
+                    hcDetachTriFromEdge(hc, eid, t);
+                    arraySet(hc.triEdges, tb + @k, -1)
+                };
+                k <- @k + 1
+            }
+        };
+
+        // 2. Attach updated triangle-edge links
+        let poolFull = cell false;
+        for t in uniqueTris {
+            if (t < activeT) {
+                let tb = t * 3;
+                let a = i32ToInt(arrayGet(fm.mesh.indices, tb + 0));
+                let bI = i32ToInt(arrayGet(fm.mesh.indices, tb + 1));
+                let c = i32ToInt(arrayGet(fm.mesh.indices, tb + 2));
+                if (a < activeV && bI < activeV && c < activeV) {
+                    let ca = arrayGet(fm.seamSources, a);
+                    let cb = arrayGet(fm.seamSources, bI);
+                    let cc = arrayGet(fm.seamSources, c);
+                    if (ca != cb && cb != cc && cc != ca) {
+                        let e0 = hcAcquireEdge(hc, ca, cb, t);
+                        let e1 = hcAcquireEdge(hc, cb, cc, t);
+                        let e2 = hcAcquireEdge(hc, cc, ca, t);
+                        if (e0 < 0 || e1 < 0 || e2 < 0) poolFull <- true;
+                        arraySet(hc.triEdges, tb + 0, e0);
+                        arraySet(hc.triEdges, tb + 1, e1);
+                        arraySet(hc.triEdges, tb + 2, e2);
+                        markEdge(e0); markEdge(e1); markEdge(e2)
+                    }
+                }
+            }
+        };
+
+        // 3. Swap-remove old colored hinges for all dirty edges
+        let dirtySlots: Vec Int = vecNew();
+        for eid in dirtyEdges {
+            let oldCol = arrayGet(hc.hingeColor, eid);
+            if (oldCol >= 0) {
+                hcClearVertColor(hc, arrayGet(hc.hingeV0, eid), oldCol);
+                hcClearVertColor(hc, arrayGet(hc.hingeV1, eid), oldCol);
+                hcClearVertColor(hc, arrayGet(hc.hingeV2, eid), oldCol);
+                hcClearVertColor(hc, arrayGet(hc.hingeV3, eid), oldCol);
+
+                let off = arrayGet(hc.bucketOff, oldCol);
+                let lastIdx = arrayGet(hc.bucketCnt, oldCol) - 1;
+                let pos = arrayGet(hc.hingeSlot, eid);
+                if (pos != lastIdx && lastIdx >= 0) {
+                    let dstSlot = off + pos;
+                    let srcSlot = off + lastIdx;
+                    let movedEid = arrayGet(hc.bucketEdgeId, srcSlot);
+                    arraySet(hc.hingeVertsCpu, dstSlot * 4 + 0, arrayGet(hc.hingeVertsCpu, srcSlot * 4 + 0));
+                    arraySet(hc.hingeVertsCpu, dstSlot * 4 + 1, arrayGet(hc.hingeVertsCpu, srcSlot * 4 + 1));
+                    arraySet(hc.hingeVertsCpu, dstSlot * 4 + 2, arrayGet(hc.hingeVertsCpu, srcSlot * 4 + 2));
+                    arraySet(hc.hingeVertsCpu, dstSlot * 4 + 3, arrayGet(hc.hingeVertsCpu, srcSlot * 4 + 3));
+                    arraySet(hc.bucketEdgeId, dstSlot, movedEid);
+                    if (movedEid >= 0) arraySet(hc.hingeSlot, movedEid, pos);
+                    vecPush(dirtySlots, dstSlot)
+                };
+                if (lastIdx >= 0) arraySet(hc.bucketCnt, oldCol, lastIdx);
+                arraySet(hc.hingeColor, eid, -1);
+                arraySet(hc.hingeSlot, eid, -1)
+            }
+        };
+
+        // 4. Free dead edges and re-color surviving interior hinges
+        let overflow = cell (@poolFull);
+        for eid in dirtyEdges {
+            if (arrayGet(hc.edgeCnt, eid) <= 0) {
+                hcFreeEdge(hc, eid)
+            } else if (!@overflow) {
+                let (v0, v1, v2, v3) = hcEvalOrientedHinge(hc, fm, eid);
+                if (v0 >= 0) {
+                    let col = hcPickLowestColor(hc, v0, v1, v2, v3);
+                    let pos = arrayGet(hc.bucketCnt, col);
+                    if (pos >= arrayGet(hc.bucketCap, col)) {
+                        overflow <- true
+                    } else {
+                        hcSetVertColor(hc, v0, col);
+                        hcSetVertColor(hc, v1, col);
+                        hcSetVertColor(hc, v2, col);
+                        hcSetVertColor(hc, v3, col);
+                        let slot = arrayGet(hc.bucketOff, col) + pos;
+                        arraySet(hc.hingeVertsCpu, slot * 4 + 0, intToI32(v0));
+                        arraySet(hc.hingeVertsCpu, slot * 4 + 1, intToI32(v1));
+                        arraySet(hc.hingeVertsCpu, slot * 4 + 2, intToI32(v2));
+                        arraySet(hc.hingeVertsCpu, slot * 4 + 3, intToI32(v3));
+                        arraySet(hc.bucketEdgeId, slot, eid);
+                        arraySet(hc.hingeV0, eid, v0);
+                        arraySet(hc.hingeV1, eid, v1);
+                        arraySet(hc.hingeV2, eid, v2);
+                        arraySet(hc.hingeV3, eid, v3);
+                        arraySet(hc.hingeColor, eid, col);
+                        arraySet(hc.hingeSlot, eid, pos);
+                        arraySet(hc.bucketCnt, col, pos + 1);
+                        if (col + 1 > @(hc.usedColors)) hc.usedColors <- col + 1;
+                        vecPush(dirtySlots, slot)
+                    }
+                }
+            }
+        };
+
+        if (@overflow) {
+            hingeColorBuildFull(host, hingeVertsBuf, hc, fm)
+        } else {
+            scatterDirtyI32(host, sc, hingeVertsBuf, hc.hingeVertsCpu, dirtySlots, 4)
+        }
+    }
+}
