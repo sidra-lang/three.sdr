@@ -3,6 +3,8 @@
 // Owns interaction policy (`GrabState`, `DemoAction`), framing presets, planted stance & footwork
 // animation, hyperelastic nylon / hinged-arc skirt drag curves, multi-pass rendering, and HUD sync.
 
+use lighting.{keyPosition, lightMatrix}
+use passes.{StudioPasses, newStudio, shadowPass, scenePass, ensureFilm}
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
 use std.math.{sin, cos, tanh, sqrt}
@@ -22,9 +24,9 @@ use three.gpu.{
     RenderPipelineDesc, renderPipelineIr, gpuUniform, gpuWriteUniform, uniformBufId,
     BindBuffer, BindTexture, BindSampler, gpuBindGroup,
     FilterLinear, WrapRepeat, SamplerDesc,
-    BlendAlpha, CullNone, CullBack, CullFront,
+    BlendAlpha, BlendPremultiplied, HdrDepth, gpuOffscreen, gpuReleaseGroup, CullNone, CullBack, CullFront,
     gpuUploadMesh, gpuCreateSamplerDesc, gpuCreateRenderPipeline,
-    gpuCreateBufferF32, gpuCreateBufferI32, bufStorage, bufCopyDst,
+    gpuCreateBufferF32, bufStorage, bufCopyDst,
     gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange
 }
 use three.texture.gpuUploadTexImage
@@ -93,6 +95,8 @@ data GrabState {
 }
 
 data DemoAction {
+    ActKey(Float),
+    ActAgx(Float),
     ActView(ViewPreset),
     ActPose(Int),
     ActAppearance(Appearance),
@@ -106,7 +110,11 @@ data DemoAction {
 }
 
 def parseAction(s: String): Option DemoAction =
-    if (s == "view1") Some(ActView(ViewFront))
+    if (s == "key_left") Some(ActKey(-1.0))
+    else if (s == "key_right") Some(ActKey(1.0))
+    else if (s == "tone_aces") Some(ActAgx(0.0))
+    else if (s == "tone_agx") Some(ActAgx(1.0))
+    else if (s == "view1") Some(ActView(ViewFront))
     else if (s == "view2") Some(ActView(ViewFeet))
     else if (s == "pose0") Some(ActPose(0))
     else if (s == "pose1") Some(ActPose(1))
@@ -242,11 +250,8 @@ data DemoState {
 
     // Typed Uniform & GPU Resources
     uniforms: Uniform FrameUniforms,
-    skinTex: TextureId,
     knitTex: TextureId,
-    spunTex: TextureId,
     texSampler: SamplerId,
-    contactsBuf: BufferId,
     boundBufferGen: Cell Int,
     skinMesh: GpuMesh,
     stockingMesh: Cell GpuMesh,
@@ -259,9 +264,10 @@ data DemoState {
     skirtCloth: SkirtClothSim,
     stockingSim: StockingSim,
 
+    passes: StudioPasses,
     // Render Pipelines & Bind Groups
     skinPipe: RenderPipelineId,
-    skinBg: Cell BindGroupId,
+    skinBg: BindGroupId,
     stockingBackPipe: RenderPipelineId,
     stockingBackBg: Cell BindGroupId,
     stockingPipe: RenderPipelineId,
@@ -316,15 +322,12 @@ def makeStockingBindGroups(
     uBuf: BufferId,
     sim: StockingSim,
     hemBuf: BufferId,
-    skinTex: TextureId,
     knitTex: TextureId,
-    spunTex: TextureId,
     texSampler: SamplerId,
-    contactsBuf: BufferId,
-    skinPipe: RenderPipelineId,
+    passes: StudioPasses,
     stockingBackPipe: RenderPipelineId,
     stockingPipe: RenderPipelineId
-): (GpuMesh, BindGroupId, BindGroupId, BindGroupId) = {
+): (GpuMesh, BindGroupId, BindGroupId) = {
     let liftB = stockingLiftBuf(sim);
     let rimB  = stockingRimBuf(sim);
     let stockMesh = GpuMesh {
@@ -333,15 +336,6 @@ def makeStockingBindGroups(
         vertexCount: stockingDrawVerts(sim),
         indexCount: stockingIndexCount(sim),
     };
-    let skinBg = gpuBindGroup(host, skinPipe, 0, [
-        BindBuffer(0, uBuf),
-        BindBuffer(1, liftB),
-        BindBuffer(2, hemBuf),
-        BindTexture(3, skinTex),
-        BindSampler(4, texSampler),
-        BindBuffer(5, contactsBuf),
-        BindTexture(6, spunTex),
-    ]);
     let stockEntries = [
         BindBuffer(0, uBuf),
         BindBuffer(1, stockingRunBuf(sim)),
@@ -349,11 +343,11 @@ def makeStockingBindGroups(
         BindBuffer(3, hemBuf),
         BindTexture(4, knitTex),
         BindSampler(5, texSampler),
-        BindBuffer(6, rimB),
+        BindBuffer(6, rimB), BindTexture(7, passes.shadow),
     ];
     let backBg  = gpuBindGroup(host, stockingBackPipe, 0, stockEntries);
     let frontBg = gpuBindGroup(host, stockingPipe, 0, stockEntries);
-    (stockMesh, skinBg, backBg, frontBg)
+    (stockMesh, backBg, frontBg)
 }
 
 // ============================================================================
@@ -464,7 +458,6 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let skinMesh = gpuUploadMesh(host, model.skin, true);
     let studioMesh = gpuUploadMesh(host, studio.atlas.mesh, true);
     let studioRestBuf = gpuCreateBufferF32(host, studio.atlas.mesh.verts, bufStorage());
-    let contacts = gpuCreateBufferI32(host, model.skinContacts, bufStorage());
     let poseCount = modelPoseCount();
     let poseSkinBuf = gpuCreateBufferF32(host, model.skinPoses, bufStorage());
     let poseStockBuf = gpuCreateBufferF32(host, model.nylonPoses, bufStorage() | bufCopyDst());
@@ -478,7 +471,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
 
     let initialPose = standingPose(0.0, 1.0, 0.0, 0.0);
     let initFrame = FrameUniforms {
-        viewProj: mat4Identity(),
+        viewProj: mat4Identity(), lightVP: mat4Identity(), optics: vec4(0.0,0.0,0.0,0.0),
         pelvis: initialPose.pelvis,
         leftShin: initialPose.leftShin,
         rightShin: initialPose.rightShin,
@@ -494,7 +487,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let uniforms = gpuUniform(host, initFrame);
     let uBuf = uniformBufId(uniforms);
 
-    let woolTex    = gpuUploadTexImage(host, texWoolFlannel(128), true);
+    let woolTex    = gpuUploadTexImage(host, texWoolFlannel(256), true);
     let knitTex    = gpuUploadTexImage(host, texNylonKnit(128), true);
     let spunTex    = gpuUploadTexImage(host, texSpunKnit(128), true);
     let skinTex    = gpuUploadTexImage(host, texSkinMicroGrain(128), true);
@@ -527,44 +520,61 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         skirtCloth.hemProfileBuf, skirtCloth.skirtBoundBuf
     );
 
-    let skinPipe = gpuCreateRenderPipeline(host, renderPipelineIr("skin_surface", skinShader(initFrame)));
+    let passes = newStudio(host,initFrame,uBuf,stockingLiftBuf(stockingSim),w < 620.0 || h < 510.0);
+    let skinPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineIr("skin_surface", skinShader(initFrame)), target: HdrDepth,
+    });
+    let skinBg = gpuBindGroup(host, skinPipe, 0, [
+        BindBuffer(0, uBuf),
+        BindBuffer(2, skirtCloth.hemProfileBuf),
+        BindTexture(3, skinTex),
+        BindSampler(4, texSampler),
+        BindTexture(6, spunTex),
+        BindTexture(7, passes.shadow), BindTexture(8, passes.env), BindTexture(9, passes.dfg),
+        BindTexture(10, passes.lut), BindTexture(11, passes.layer), BindSampler(12, passes.clampSampler),
+    ]);
     let stockBase = RenderPipelineDesc {
         ..renderPipelineIr("stocking_sheer", stockingShader(initFrame)),
-        blend: BlendAlpha,
+        target: HdrDepth,
+        blend: BlendPremultiplied,
         depthWrite: false,
     };
     let stockingBackPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc { ..stockBase, label: "stocking_back", cull: CullFront });
     let stockingPipe     = gpuCreateRenderPipeline(host, RenderPipelineDesc { ..stockBase, label: "stocking_front", cull: CullBack });
-    let (activeStockMesh, skinBg, stockingBackBg, stockingBg) = makeStockingBindGroups(
-        host, uBuf, stockingSim, skirtCloth.hemProfileBuf, skinTex, knitTex, spunTex, texSampler, contacts,
-        skinPipe, stockingBackPipe, stockingPipe
+    let (activeStockMesh, stockingBackBg, stockingBg) = makeStockingBindGroups(
+        host, uBuf, stockingSim, skirtCloth.hemProfileBuf, knitTex, texSampler, passes,
+        stockingBackPipe, stockingPipe
     );
 
     let skirtPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
         ..renderPipelineIr("skirt_tartan", skirtShader(initFrame)),
+        target: HdrDepth,
         cull: CullNone,
     });
     let skirtBg = gpuBindGroup(host, skirtPipe, 0, [
         BindBuffer(0, uBuf),
         BindTexture(1, woolTex),
-        BindSampler(2, texSampler),
+        BindSampler(2, texSampler), BindTexture(3,passes.shadow),
     ]);
 
     let uOnly = [BindBuffer(0, uBuf)];
     let floorPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
         ..renderPipelineIr("studio_floor", floorShader(initFrame)),
+        target: HdrDepth,
         cull: CullNone,
     });
-    let floorBg = gpuBindGroup(host, floorPipe, 0, uOnly);
+    let floorBg = gpuBindGroup(host, floorPipe, 0, [BindBuffer(0,uBuf),BindTexture(1,passes.shadow)]);
 
     let waistCapPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
         ..renderPipelineIr("waist_cap", waistCapShader(initFrame)),
+        target: HdrDepth,
         cull: CullNone,
     });
-    let waistCapBg = gpuBindGroup(host, waistCapPipe, 0, uOnly);
+    let waistCapBg = gpuBindGroup(host, waistCapPipe, 0, [BindBuffer(0,uBuf),BindTexture(1,passes.shadow)]);
 
     let gizmoPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
         ..renderPipelineIr("pull_gizmo_ring", gizmoShader(initFrame)),
+        target: HdrDepth,
         blend: BlendAlpha,
         cull: CullNone,
         depthWrite: false,
@@ -579,6 +589,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     };
 
     let st = DemoState {
+        passes: passes,
         cam: cell cam,
         viewW: cell w,
         viewH: cell h,
@@ -616,11 +627,8 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         frameSeq: cell 0,
         legPickCache: cell None,
         uniforms: uniforms,
-        skinTex: skinTex,
         knitTex: knitTex,
-        spunTex: spunTex,
         texSampler: texSampler,
-        contactsBuf: contacts,
         boundBufferGen: cell stockingBufferGen(stockingSim),
         skinMesh: skinMesh,
         stockingMesh: cell activeStockMesh,
@@ -633,7 +641,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         skirtCloth: skirtCloth,
         stockingSim: stockingSim,
         skinPipe: skinPipe,
-        skinBg: cell skinBg,
+        skinBg: skinBg,
         stockingBackPipe: stockingBackPipe,
         stockingBackBg: cell stockingBackBg,
         stockingPipe: stockingPipe,
@@ -713,6 +721,8 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let style = @(st.stockingSim.style);
 
         gpuWriteUniform(host, st.uniforms, FrameUniforms {
+            lightVP: lightMatrix(@(st.passes.side)),
+            optics: vec4(intToFloat(st.passes.size),@(st.passes.agx),1.0,if (tearable(style)) 1.0 else 0.0),
             viewProj: cameraViewProjMatrix(camNow),
             pelvis: pose.pelvis,
             leftShin: pose.leftShin,
@@ -721,7 +731,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             rightThigh: pose.rightThigh,
             hemMotion: vec4From3(pose.hem, 0.0),
             camPos: vec4From3(cameraPosition(camNow), tNow),
-            lightKey: vec4(-0.34, 0.56, 0.75, appearanceCode(@(st.appearance))),
+            lightKey: vec4From3(keyPosition(@(st.passes.side)), appearanceCode(@(st.appearance))),
             fabric: fabricParams(style),
             pullInfo: vec4From3(gizmoPos, if (gizmoActive) 1.0 else 0.0),
             footPos: vec4(fLx, fLz, fRx, fRz),
@@ -854,39 +864,54 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 
             let curGen = stockingBufferGen(st.stockingSim);
             if (curGen != @(st.boundBufferGen)) {
-                let (mNew, skinBgNew, backBgNew, frontBgNew) = makeStockingBindGroups(
+                let (mNew, backBgNew, frontBgNew) = makeStockingBindGroups(
                     host, uniformBufId(st.uniforms), st.stockingSim, st.skirtCloth.hemProfileBuf,
-                    st.skinTex, st.knitTex, st.spunTex, st.texSampler, st.contactsBuf,
-                    st.skinPipe, st.stockingBackPipe, st.stockingPipe
+                    st.knitTex, st.texSampler, st.passes,
+                    st.stockingBackPipe, st.stockingPipe
                 );
+                gpuReleaseGroup(host,@(st.stockingBackBg));
+                gpuReleaseGroup(host,@(st.stockingBg));
+                gpuReleaseGroup(host,@(st.passes.veilBg));
+                st.passes.veilBg <- gpuBindGroup(host,st.passes.veil,0,[
+                    BindBuffer(0,uniformBufId(st.uniforms)), BindBuffer(1,stockingLiftBuf(st.stockingSim))]);
                 st.stockingMesh <- mNew;
-                st.skinBg <- skinBgNew;
                 st.stockingBackBg <- backBgNew;
                 st.stockingBg <- frontBgNew;
                 st.boundBufferGen <- curGen
             };
 
             let bg = bgStudioColor();
-            gpuRenderPass(host, bg.x, bg.y, bg.z, 1.0, () -> {
+            let ps = st.passes;
+            let film = ensureFilm(host,ps,uniformBufId(st.uniforms));
+            gpuOffscreen(host,shadowPass(ps),() -> {
+                gpuDrawRange(host,ps.skirt,ps.skirtBg,st.studioMesh,st.skirtRange);
+                gpuDrawRange(host,ps.skirt,ps.skirtBg,st.studioMesh,st.waistCapRange);
+                gpuDraw(host,ps.body,ps.bodyBg,st.skinMesh);
+                if (!tearable(style)) gpuDraw(host,ps.body,ps.bodyBg,stockingToeCap(st.stockingSim))
+            });
+            let stockRange = SubMeshRange {
+                vertOffset: 0, vertCount: stockingDrawVerts(st.stockingSim),
+                indexOffset: 0, indexCount: stockingIndexCount(st.stockingSim),
+            };
+            if (tearable(style)) {
+                gpuOffscreen(host,scenePass(ps.layer,ps.layerZ,vec4(0.0,1.0,0.0,0.0)),() ->
+                    gpuDrawRange(host,ps.veil,@(ps.veilBg),@(st.stockingMesh),stockRange))
+            };
+            gpuOffscreen(host,scenePass(film.hdr,film.z,vec4From3(bg,1.0)),() -> {
                 gpuDrawRange(host, st.floorPipe, st.floorBg, st.studioMesh, st.floorRange);
                 gpuDrawRange(host, st.waistCapPipe, st.waistCapBg, st.studioMesh, st.waistCapRange);
                 gpuDrawRange(host, st.skirtPipe, st.skirtBg, st.studioMesh, st.skirtRange);
-                gpuDraw(host, st.skinPipe, @(st.skinBg), st.skinMesh);
+                gpuDraw(host, st.skinPipe, st.skinBg, st.skinMesh);
                 if (tearable(style)) {
-                    let stockRange = SubMeshRange {
-                        vertOffset: 0,
-                        vertCount: stockingDrawVerts(st.stockingSim),
-                        indexOffset: 0,
-                        indexCount: stockingIndexCount(st.stockingSim),
-                    };
                     let sMesh = @(st.stockingMesh);
                     gpuDrawRange(host, st.stockingBackPipe, @(st.stockingBackBg), sMesh, stockRange);
                     gpuDrawRange(host, st.stockingPipe, @(st.stockingBg), sMesh, stockRange)
                 } else {
-                    gpuDraw(host, st.skinPipe, @(st.skinBg), stockingToeCap(st.stockingSim))
+                    gpuDraw(host, st.skinPipe, st.skinBg, stockingToeCap(st.stockingSim))
                 };
                 if (gizmoActive) gpuDraw(host, st.gizmoPipe, st.gizmoBg, st.gizmoMesh)
-            })
+            });
+            gpuRenderPass(host,0.0,0.0,0.0,1.0,() -> gpuDraw(host,ps.tone,film.display,ps.screen))
         })
     },
 }
@@ -1057,6 +1082,8 @@ def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
 def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
     let style = @(st.stockingSim.style);
     match act {
+        ActKey(side) -> st.passes.side <- side,
+        ActAgx(mix) -> st.passes.agx <- mix,
         ActView(v)        -> applyViewPreset(st, v),
         ActPose(idx)      -> setPose(st, idx),
         ActAppearance(ap) -> st.appearance <- ap,

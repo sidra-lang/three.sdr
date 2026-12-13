@@ -83,7 +83,7 @@ pub def contactNormal(f: S4, uv: S2, leg: SF, n: S3, up: S3): S3 = {
 pub def ribCount(f: S4): SF = sSelectF(sGtF(x4(f), 0.5), 56.0, 76.0)
 
 pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
-                  up: S3, eye: S3, key: S3, fill: S3, rim: S3, white: SF): S3 = {
+                  up: S3, eye: S3, key: S3, sky: S3, direct: S3, white: SF): S3 = {
     let v = y2(uv);
     let cotton = w4(f);
     let band = 1.0 - sSmoothstepF(-0.0018, 0.0018, v - y4(f));
@@ -105,19 +105,17 @@ pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
     let nv = sClampF(sDot3(n, eye), 0.0, 1.0);
     let nl = sClampF(sDot3(n, key), 0.0, 1.0);
     let diffuse = sOrenNayarDiffuse(n, key, eye) * 0.85 + nl * 0.15;
-    let bounce = sClampF((sDot3(n, fill) + 0.35) / 1.35, 0.0, 1.0);
-    let back = sClampF(sDot3(n, rim), 0.0, 1.0);
-
     // Broad Charlie distribution (inverse roughness ~1.6), no dielectric
     // specular stripe. Combed cotton has a more grazing fibre halo.
     let nh = sClampF(sDot3(n, sNorm3(key + eye)), 0.0, 1.0);
     let charlie = 0.573 * sPowF(1.0 - nh * nh, 0.8);
-    let fuzz = sPowF(1.0 - nv, 2.8) * (0.28 + 0.44 * nl + 0.70 * back);
-    let sheen = (0.082 - 0.060 * cotton) * charlie * (0.32 + nl)
-        + (0.046 + 0.020 * cotton) * fuzz
-        + sheerBand * 0.025 * sPowF(nh, 7.0);
+    let fuzz = sPowF(1.0 - nv, 2.8) * (0.40 + 0.60 * nl);
+    let sheen = (0.046 - 0.019 * cotton) * charlie * (0.32 + nl)
+        + (0.026 + 0.013 * cotton) * fuzz
+        + sheerBand * 0.012 * sPowF(nh, 7.0);
     let ivory = sMix3(s3(0.965, 0.934, 0.916), s3(0.924, 0.879, 0.810), cotton);
-    let coal = sMix3(s3(0.081, 0.078, 0.088), s3(0.094, 0.092, 0.098), cotton);
+    // Linear diffuse reflectance. Preserve fibre relief separately from the dye.
+    let coal = sMix3(s3(0.015, 0.015, 0.019), s3(0.021, 0.020, 0.022), cotton);
     let yarn = sMix3(coal, ivory, white);
     let stitchShade = 1.0 + loops * (0.12 + 0.12 * cotton) + slub * (0.21 + 0.20 * cotton);
     let binding = sExp(-sq((v - y4(f) + 0.0017) / 0.0007));
@@ -125,9 +123,12 @@ pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
         + 31.0 * height - 0.055 * reinforce;
     let taut = sExp(-sq((v - 0.48) / 0.033)) * sSmoothstepF(0.35, 0.90, sCos(a))
         + 0.56 * sExp(-sq((v - 0.35) / 0.055));
-    let warmth = s3(0.011, 0.005, 0.003) * (taut * (1.0 - cotton) * nv);
+    let warmth = s3(0.003, 0.0015, 0.001) * (taut * (1.0 - cotton) * nv);
     let scatter = s3(0.036, 0.023, 0.011) * (white * (1.0 - nl) * (0.55 + 0.45 * cotton));
-    let lighting = s3(0.32, 0.32, 0.34) + s3(1.03, 1.0, 0.98) * diffuse
-        + s3(0.28, 0.29, 0.32) * bounce + s3(0.14, 0.14, 0.15) * back;
-    ((yarn + warmth) * lighting * stitchShade + scatter + s3(1.0, 0.98, 0.96) * (sheen * (1.0 + slub))) * cavity
+    // The polygon integral already includes the cosine. Use only the
+    // rough diffuse correction relative to that cosine near the terminator.
+    let correction = 1.0 + (diffuse-nl)/sMax(nl,sF(0.18));
+    let lighting = sky + direct*sClampF(correction,0.55,1.35);
+    ((yarn+warmth)*lighting*stitchShade + sky*scatter
+        + (direct+sky)*(sheen*(1.0+slub))) * cavity
 }

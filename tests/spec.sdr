@@ -26,7 +26,8 @@ use three.gpu.{
     Std140Pack, gpuUniform, gpuWriteUniform, uniformBufId,
     BindBuffer, BindTexture, BindSampler, gpuBindGroup,
     FilterLinear, WrapRepeat, SamplerDesc,
-    headlessGpuHost,
+    headlessGpuHost, TexDepth32Float, TexRgba16Float,
+    gpuTarget, PassDesc, Attachment, clearedTexture, gpuOffscreen, gpuDestroyTexture,
     gpuUploadMesh, gpuCreateSamplerDesc,
     gpuCreateRenderPipeline, gpuBufferAsWgBuf, gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange,
     textureRawId, samplerRawId
@@ -35,7 +36,8 @@ use three.shader_ir.{
     ShaderStruct, structMetaOf, compileShader,
     sUniform, sFieldM4, sField3, sFieldF, sStdVertIn, sVary3, sWriteVary3, sReadVary3,
     sF, s3, sVec4From3F, sNorm3, sDot3, sMax, sGtF, sLtF, sVarF, sGetF, sSetF,
-    sIf, sIfElse, sDiscard, sAcesToneMap
+    sDepth2D, sDepthLoad, sTex2D, sSampler2D, sSampleLevel, sI, s2, x4,
+    sGgxNdf, sSmithGgx, sLog2, sIf, sIfElse, sDiscard, sAcesToneMap
 }
 use three.codegen_wgsl.emitWgslShader
 use three.codegen_msl.emitMslShader
@@ -77,7 +79,56 @@ def check(name: String, cond: Bool): Void =
         gFailed <- @gFailed + 1
     }
 
+def hasOp(words: MutArray Int32, op: Int): Bool = {
+    let i = cell 5;
+    let found = cell false;
+    while (@i < arrayLen(words)) {
+        let w = i32ToInt(arrayGet(words,@i));
+        assert(w >= 65536);
+        if (w % 65536 == op) found <- true;
+        i <- @i + w / 65536
+    };
+    @found && @i == arrayLen(words)
+}
+
+def checkTargets(): Void = {
+    let (h,stats) = headlessGpuHost();
+    let hdr = gpuTarget(h,64,32,TexRgba16Float);
+    let depth = gpuTarget(h,64,32,TexDepth32Float);
+    let prog = compileShader("sample_depth", () -> {
+        let z = sDepth2D(0,"depthMap");
+        let t = sTex2D(1,"radiance");
+        let smp = sSampler2D(2,"bilinear");
+        (() -> sVec4From3F(sStdVertIn().pos,1.0), () -> {
+            let d = sDepthLoad(z,sI(0),sI(1));
+            let r = x4(sSampleLevel(t,smp,s2(0.5,0.5),sF(0.0)));
+            let gain = sGgxNdf(d,r)*sSmithGgx(d,d,r);
+            sVec4From3F(s3(1.0,1.0,1.0)*sLog2(gain+1.0),1.0)
+        })
+    });
+    let wg = emitWgslShader(prog);
+    let ms = emitMslShader(prog);
+    let sp = emitSpirvFragment(prog);
+    check("Depth load, explicit LOD and GGX lower across three backends",
+        strContains(wg,"texture_depth_2d") && strContains(wg,"textureLoad(")
+        && strContains(wg,"textureSampleLevel(") && strContains(wg,"log2(")
+        && strContains(ms,"depth2d<float>") && strContains(ms,".read(uint2(")
+        && strContains(ms,"level(") && hasOp(sp,95) && hasOp(sp,88));
+    let pass = PassDesc { color: None, depth: clearedTexture(depth), clearColor: vec4(0.0,0.0,0.0,1.0), clearDepth: 1.0 };
+    gpuFrame(h,() -> {
+        gpuOffscreen(h,pass,() -> ());
+        gpuOffscreen(h,PassDesc { ..pass, color: clearedTexture(hdr),
+            depth: Some(Attachment { texture: depth, load: true, store: false }) }, () -> ());
+        gpuOffscreen(h,PassDesc { ..pass, depth: None,
+            color: Some(Attachment { texture: hdr, load: true, store: true }) }, () -> ())
+    });
+    gpuDestroyTexture(h,hdr);
+    gpuDestroyTexture(h,depth);
+    check("Depth-only, HDR depth & load/store share one submission", @(stats.framesSubmitted) == 1)
+}
+
 def main(): Void = {
+    checkTargets();
     printLn("=== three.sdr Pure-Sidra Test Suite ===");
 
     // 1. Math, Alignment & WebGPU [0, 1] Perspective

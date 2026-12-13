@@ -1,0 +1,137 @@
+// Procedural studio. Units are metres and linear relative radiance.
+// The explicit rectangular key is excluded from this order-two SH field.
+use std.math.{sin, cos, abs, sqrt, exp, pow}
+use three.math.{Vec3, vec3, vec4, pi, dot3, cross3, normalize3, maxF, clampF}
+use three.texture.{TexImage, texGenerate}
+use three.gpu.{GpuHost, TextureId, gpuCreateTextureRgba8Mips, gpuWriteTextureRgba8Level}
+
+def wallRadiance(i: Int): Vec3 =
+    if (i == 0) vec3(0.205, 0.211, 0.232)
+    else if (i == 1) vec3(0.044, 0.047, 0.056)
+    else if (i == 2) vec3(0.045, 0.052, 0.069)
+    else if (i == 3) vec3(-0.031, -0.028, -0.021)
+    else if (i == 4) vec3(-0.020, -0.016, -0.010)
+    else if (i == 5) vec3(0.026, 0.028, 0.031)
+    else if (i == 6) vec3(-0.018, -0.018, -0.015)
+    else if (i == 7) vec3(-0.041, -0.043, -0.046)
+    else vec3(0.049, 0.050, 0.048)
+
+// Apply the same wall level to the diffuse SH and the prefiltered octahedron.
+pub def shCoefficient(i: Int): Vec3 = wallRadiance(i)*0.80
+pub def keyRadiance(): Float = 15.0
+
+def radiance(n: Vec3): Vec3 =
+    shCoefficient(0) + shCoefficient(1) * n.x + shCoefficient(2) * n.y + shCoefficient(3) * n.z
+    + shCoefficient(4) * (n.x*n.y) + shCoefficient(5) * (n.y*n.z)
+    + shCoefficient(6) * (3.0*n.z*n.z-1.0) + shCoefficient(7) * (n.x*n.z)
+    + shCoefficient(8) * (n.x*n.x-n.y*n.y)
+
+def signOf(x: Float): Float = if (x < 0.0) -1.0 else 1.0
+
+def decodeOct(u: Float, v: Float): Vec3 = {
+    let x = 2.0*u-1.0;
+    let y = 2.0*v-1.0;
+    let z = 1.0-abs(x)-abs(y);
+    normalize3(if (z < 0.0) vec3(signOf(x)*(1.0-abs(y)), signOf(y)*(1.0-abs(x)), z)
+        else vec3(x,y,z))
+}
+
+// GGX half vectors in a local frame. The same perceptual alpha convention
+// is used for DFG, the filtered octahedron and the analytic direct term.
+def halfSample(i: Int, count: Int, rough: Float): Vec3 = {
+    let u = (intToFloat(i)+0.5)/intToFloat(count);
+    let phi = 2.399963229728653 * intToFloat(i);
+    let a = rough * rough;
+    let c = sqrt((1.0-u)/(1.0+(a*a-1.0)*u));
+    let r = sqrt(maxF(0.0,1.0-c*c));
+    vec3(r*cos(phi), r*sin(phi), c)
+}
+
+pub def studioOct(host: GpuHost): TextureId = {
+    let t = gpuCreateTextureRgba8Mips(host,64,64,7);
+    let dim = cell 64;
+    let mip = cell 0;
+    while (@mip < 7) {
+        let rough = intToFloat(@mip)/6.0;
+        let image = texGenerate(@dim,@dim,(u,v) -> {
+            let n = decodeOct(u,v);
+            let x = normalize3(cross3(if (abs(n.y) < 0.99) vec3(0.0,1.0,0.0) else vec3(1.0,0.0,0.0), n));
+            let y = cross3(n,x);
+            let sum = cell vec3(0.0,0.0,0.0);
+            let weight = cell 0.0;
+            let i = cell 0;
+            while (@i < 32) {
+                let h = halfSample(@i,32,rough);
+                let l = (x*h.x+y*h.y+n*h.z)*(2.0*h.z)-n;
+                let w = maxF(0.0,dot3(n,l));
+                sum <- @sum + radiance(l)*w;
+                weight <- @weight + w;
+                i <- @i+1
+            };
+            let c = @sum * (1.0 / @weight);
+            vec4(c.x,c.y,c.z,1.0)
+        });
+        gpuWriteTextureRgba8Level(host,t,@mip,@dim,@dim,image.pixels);
+        dim <- @dim / 2;
+        mip <- @mip+1
+    };
+    t
+}
+
+pub def integrateDfg(nv: Float, rough: Float, count: Int): (Float,Float) = {
+    let vx = sqrt(maxF(0.0,1.0-nv*nv));
+    let a2 = rough*rough*rough*rough;
+    let g = (c: Float) -> sqrt(a2+(1.0-a2)*c*c);
+    let scale = cell 0.0;
+    let bias = cell 0.0;
+    let i = cell 0;
+    while (@i < count) {
+        let h = halfSample(@i,count,rough);
+        let vh = vx*h.x+nv*h.z;
+        let nl = 2.0*vh*h.z-nv;
+        if (nl > 0.0) {
+            let w = 2.0*nl*vh/(h.z*(nl*g(nv)+nv*g(nl)));
+            let fc = pow(maxF(0.0,1.0-vh),5.0);
+            scale <- @scale+w*(1.0-fc);
+            bias <- @bias+w*fc
+        };
+        i <- @i+1
+    };
+    (@scale/intToFloat(count), @bias/intToFloat(count))
+}
+
+pub def studioDfg(): TexImage = texGenerate(64,64,(u,v) -> {
+    let (a,b) = integrateDfg(u,v,128);
+    vec4(a,b,clampF(a+b,0.0,1.0),1.0)
+})
+
+// Arc-length convolution on a cylinder. Horizontal = cosine, vertical =
+// curvature in [0,200] m^-1. Normalized profiles preserve uniform irradiance.
+pub def skinDiffusion(): TexImage = texGenerate(128,64,(u,v) -> {
+    let c = 2.0*u-1.0;
+    let s = sqrt(1.0-c*c);
+    let profile = (sigma: Float) -> {
+        let sum = cell 0.0;
+        let weight = cell 0.0;
+        let i = cell (-16);
+        while (@i <= 16) {
+            let r = intToFloat(@i)*0.25;
+            let a = r*sigma*200.0*v;
+            let w = exp(-0.5*r*r);
+            sum <- @sum + w*maxF(0.0,c*cos(a)+s*sin(a));
+            weight <- @weight+w;
+            i <- @i+1
+        };
+        @sum / @weight
+    };
+    vec4(profile(0.0026),profile(0.00115),profile(0.00065),1.0)
+})
+
+// Gauss-Legendre nodes and weights, two extra nodes on the longer axis.
+pub def gaussShort(): List (Float,Float) =
+    [(-0.86113631,0.34785485),(-0.33998104,0.65214515),
+      (0.33998104,0.65214515),(0.86113631,0.34785485)]
+
+pub def gaussLong(): List (Float,Float) =
+    [(-0.93246951,0.17132449),(-0.66120939,0.36076157),(-0.23861919,0.46791393),
+      (0.23861919,0.46791393),(0.66120939,0.36076157),(0.93246951,0.17132449)]

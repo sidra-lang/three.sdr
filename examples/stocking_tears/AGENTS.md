@@ -21,7 +21,7 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/model_coefficients.sdr` | Parametric pose, body/nylon surface, and waistband coefficients |
 | `src/surface_model.sdr` | Loop subdivision (`three.geometry.LoopPlan`) + demo 6-channel periodic-U seam unwrapping |
 | `src/studio_model.sdr` | Knife-pleat skirt (outer/lining/hem rim), waistband, studio floor, waist crop cap, and pull gizmo geometry |
-| `src/generated_model.sdr` | 4-pose anatomy + stocking rest mesh & contact table assembly |
+| `src/generated_model.sdr` | 4-pose anatomy and stocking rest mesh assembly |
 | `src/hosiery.sdr` | Style ADT, physical gauges, material coordinates and shared tear limits |
 | `src/cuff_mesh.sdr` | Pose-invariant subdivision at welt and skin compression courses |
 | `src/fabric.sdr` | Typed shader IR for soft-tissue displacement, ribbed cotton, velvet, folds and welt relief |
@@ -36,7 +36,10 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/stocking.sdr` | Dynamic `fracture.FractureMesh` lifecycle, GPU buffer growth, stress-driven Mode-I crack propagation, blade slashing, and 360 Hz stepping |
 | `src/knit_surface.sdr` | GPU render subdivision, incident-face normals, UV tangents, and area stretch over split FEM indices |
 | `src/stance.sdr` | Planted weight-transfer stance skinning, footwork transitions, and cursor local/world transforms |
-| `src/shaders.sdr` | All 6 render shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
+| `src/lighting.sdr`, `src/photometry.sdr` | Rectangular emitter, PCF, studio SH, prefiltered octahedron, DFG and diffusion tables |
+| `src/passes.sdr` | Offscreen target ownership, resize, bindings and pass descriptors |
+| `src/cuff_trial.sdr` | Isolated axisymmetric contact patch and analytic equilibrium reference |
+| `src/shaders.sdr` | Surface, depth, transmission and display shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
 | `src/scene.sdr` | Platform-agnostic app state, BVH picking (`three.bvh.pickNearest`), drag/tear/pin state machine, camera framing, and `stockingAppCallbacks` |
 | `web/main.sdr` | Thin 27-line WebGPU WasmGC entrypoint (`webGpuHost()`) |
 | `native/main_macos.sdr` | Thin Zero-C native macOS Apple Metal entrypoint (`metalOffscreenHost` / `runMacosWindow`) |

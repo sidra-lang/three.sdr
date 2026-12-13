@@ -1,0 +1,124 @@
+// Axisymmetric 64-sector patch test, SI units. Each lane solves a symmetry
+// sector of the same ring. No neighbour exchange is needed under uniform
+// prestrain. Displacements are relative to the relaxed 65 mm cylinder.
+// The subcutaneous layer has two axial contact nodes. Its two adjacent
+// free shoulders receive the displaced volume above a rigid concentric core.
+use std.math.{sin, abs}
+use std.str.floatToStr
+use kernel.edsl.{
+    ExprF, f32, i32, threadId, kSqrt, kMaxF, kAbs, kVar, val, (:=),
+    selectF, (<~), (>~), (==~), kWrite, forRange
+}
+use kernel.webgpu.{WgBuf, useWgBufF}
+use three.compute.{Kernel, compileKernelUnit}
+use three.math.pi
+
+pub def trialWords(): Int = 64 * 10
+
+pub def cuffTrial(out: WgBuf): Kernel Void =
+    compileKernelUnit("cuff_patch", 64, () -> {
+        let dst = useWgBufF(out);
+        let h2 = f32(1.0 / (360.0 * 360.0));
+        let a = f32(0.4);
+        let b = f32(0.6);
+        let wc = f32(2500.0);
+        let wa = f32(500.0);
+        let wb = f32(400.0);
+        let w = wc + a*a*wa + b*b*wb;
+        let width = f32(0.033);
+        let radial = width * f32(2.0 * sin(pi()/64.0));
+        let radius = f32(0.065);
+        let zero = f32(0.0);
+        // Store h*v, with fixed-step viscous damping on relative motion.
+        let c = kVar(0.0); let u = kVar(0.0); let v = kVar(0.0);
+        let dc = kVar(0.0); let du = kVar(0.0); let dv = kVar(0.0);
+        let t = kVar(0.0); let x = kVar(0.0); let y = kVar(0.0);
+        let dt = kVar(0.0); let dx = kVar(0.0); let dy = kVar(0.0);
+        let anchor = kVar(0.0);
+        let pressure = kVar(0.0); let loaded = kVar(0.0);
+        let stick = kVar(0.0); let slip = kVar(0.0); let rebound = kVar(0.0);
+        let peak = kVar(0.0); let shoulder = kVar(0.0); let residual = kVar(0.0);
+        forRange(0, 720, i -> {
+            let advance = (p: ExprF, d: ExprF, inv: ExprF, force: ExprF) ->
+                p + f32(0.64)*d + h2*inv*force;
+            let rest = selectF(i <~ i32(480), f32(0.059), f32(0.067));
+            let tension = f32(500.0)*kMaxF(zero,(radius+val(c))/rest-f32(1.0));
+            let pc = advance(val(c),val(dc),wc,zero-radial*tension);
+            let pu = advance(val(u),val(du),wa,f32(-72.0)*val(u));
+            let pv = advance(val(v),val(dv),wb,f32(-90.0)*val(v));
+            let normal = kMaxF(zero,(a*pu+b*pv-pc)/w);
+            let nc = pc + wc*normal;
+            let nu = pu - a*wa*normal;
+            let nv = pv - b*wb*normal;
+            // Low traction, breakaway, release, then loosen the band.
+            let pull = selectF(i <~ i32(180), zero, selectF(i <~ i32(270), f32(0.018),
+                selectF(i <~ i32(315), f32(0.16), zero)));
+            let pt = advance(val(t),val(dt),wc,pull-f32(12.0)*val(t));
+            let px = advance(val(x),val(dx),wa,f32(-50.0)*val(x));
+            let py = advance(val(y),val(dy),wb,f32(-60.0)*val(y));
+            let gap = pt-a*px-b*py;
+            let trial = (val(anchor)-gap)/w;
+            let sliding = kAbs(trial) >~ f32(0.60)*normal;
+            let tangent = selectF(sliding, selectF(trial <~ zero,f32(-0.38),f32(0.38))*normal,trial);
+            let nt = pt + wc*tangent;
+            let nx = px - a*wa*tangent;
+            let ny = py - b*wb*tangent;
+            anchor := selectF(normal >~ zero,selectF(sliding, gap+w*tangent,val(anchor)),gap);
+            let imbalance = (nc-pc)/wc + (nu-pu)/wa + (nv-pv)/wb;
+            residual := kMaxF(val(residual), kAbs(imbalance)/h2);
+            let tissue = a*nu+b*nv;
+            let r = radius+tissue;
+            let atLoad = i ==~ i32(179);
+            loaded := selectF(atLoad,r,val(loaded));
+            pressure := selectF(atLoad,normal/(h2*width*r*f32(2.0*pi()/64.0)),val(pressure));
+            // Two 22 mm shoulders. Core volume cancels in the difference.
+            shoulder := selectF(atLoad,kSqrt(radius*radius+(radius*radius-r*r)*width/f32(0.044)),val(shoulder));
+            stick := selectF(i ==~ i32(269),a*nx+b*ny,val(stick));
+            slip := selectF(i ==~ i32(314),val(anchor),val(slip));
+            rebound := selectF(i ==~ i32(479),nt,val(rebound));
+            peak := kMaxF(val(peak),nt);
+            dc := nc-val(c); du := nu-val(u); dv := nv-val(v);
+            dt := nt-val(t); dx := nx-val(x); dy := ny-val(y);
+            c := nc; u := nu; v := nv;
+            t := nt; x := nx; y := ny
+        });
+        let base = threadId()*i32(10);
+        kWrite(dst,base,val(pressure));
+        kWrite(dst,base+i32(1),val(loaded));
+        kWrite(dst,base+i32(2),val(shoulder));
+        kWrite(dst,base+i32(3),val(stick));
+        kWrite(dst,base+i32(4),val(slip));
+        kWrite(dst,base+i32(5),val(peak));
+        kWrite(dst,base+i32(6),val(rebound));
+        kWrite(dst,base+i32(7),val(t));
+        kWrite(dst,base+i32(8),a*val(u)+b*val(v));
+        kWrite(dst,base+i32(9),val(residual))
+    })
+
+// Independent static condensation of the two tissue springs.
+pub def patchReference(): (Float,Float) = {
+    let k = 500.0 * 0.033 * 2.0 * sin(pi()/64.0) / 0.059;
+    let compliance = 0.16/72.0 + 0.36/90.0;
+    let force = 0.006*k / (1.0+k*compliance);
+    let r = 0.065-force*compliance;
+    (r,500.0*(r/0.059-1.0)/r)
+}
+
+pub def checkPatch(values: MutArray Float32): Void = {
+    let (r,p) = patchReference();
+    let lane = cell 0;
+    while (@lane < 64) {
+        let read = (j: Int) -> f32ToFloat(arrayGet(values,10 * @lane+j));
+        if (@lane == 0) {
+            printLn("Metal patch, Pa / radius / shoulder / stick / slip / peak / rebound / released / tissue / residual N");
+            let j = cell 0;
+            while (@j < 10) { printLn(floatToStr(read(@j))); j <- @j+1 }
+        };
+        assert(abs(read(0)/p-1.0) < 0.10 && abs(read(1)-r) < 0.00001);
+        assert(read(2) > 0.065 && abs(0.033*read(1)*read(1)+0.044*read(2)*read(2)-0.077*0.065*0.065) < 1.0e-9);
+        assert(abs(read(3)-0.018/(12.0+1.0/(0.16/50.0+0.36/60.0))) < 0.000002);
+        assert(read(4) > 0.005 && read(5) > read(6) && read(6) > 0.001);
+        assert(abs(read(7)) < 0.000001 && abs(read(8)) < 0.000001 && read(9) < 0.00001);
+        lane <- @lane+1
+    }
+}

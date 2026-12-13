@@ -226,6 +226,65 @@ let bg = gpuBindGroup(host, pipe, 0, [
 
 ---
 
+### Linear offscreen passes and typed sampling
+
+Use one command frame for compute, shadow, linear scene and presentation.
+Choose a matching layout on each `RenderPipelineDesc` created with
+`..renderPipelineIr(label, program)`. The default `CanvasMsaa` preserves
+`gpuRenderPass` and the original 4× display target.
+
+| Pipeline target | Color | Depth | Samples |
+|---|---|---|---|
+| `DepthOnly` | absent, vertex-only pipeline | `TexDepth32Float` | 1 |
+| `HdrDepth` | `TexRgba16Float` | `TexDepth32Float` | 1 |
+| `HdrOnly` | `TexRgba16Float` | absent | 1 |
+
+```sidra
+let (w,h) = gpuPixelSize(host);
+let hdr = gpuTarget(host,w,h,TexRgba16Float);
+let z = gpuTarget(host,w,h,TexDepth32Float);
+let shadow = gpuTarget(host,1024,1024,TexDepth32Float);
+let pass = PassDesc {
+    color: None, depth: clearedTexture(shadow),
+    clearColor: vec4(0.0,0.0,0.0,0.0), clearDepth: 1.0,
+};
+gpuFrame(host, () -> {
+    gpuOffscreen(host,pass,drawCasters);
+    gpuOffscreen(host,PassDesc {
+        ..pass, color: clearedTexture(hdr),
+        depth: Some(Attachment { texture: z, load: false, store: false }),
+    },drawScene);
+    gpuRenderPass(host,0.0,0.0,0.0,1.0,drawDisplay)
+})
+```
+
+An attachment with `load: true` keeps the previous stored contents. Otherwise
+the pass clears it. Set `store: true` for any later read. Use matching physical
+dimensions within each pass. Bind sampled attachments only in subsequent
+passes. On a pixel-size change, allocate replacements, rebuild the affected
+groups, call `gpuReleaseGroup` on obsolete groups and `gpuDestroyTexture`
+on obsolete attachments. Reuse pipelines across size changes.
+
+* Set `depthBias` and `slopeBias` on the caster pipeline. Declare
+  `sDepth2D(binding,name)` and read depth mip zero with
+  `sDepthLoad(map,x,y)` using bounded integer texel coordinates. Compare
+  taps explicitly for PCF. For filtered color use `sSampleLevel(tex,sampler,uv,lod)`.
+* The single color attachment uses the pipeline blend mode. With
+  `BlendPremultiplied`, return the source radiance and opacity
+  `1 - transmittance`. Preweight covered-area radiance exactly once.
+  Apply exposure, tone mapping and the display transfer function in the
+  final screen pass. The example uses a single-sampled HDR scene.
+* `sGgxNdf(NoH,r)` and `sSmithGgx(NoV,NoL,r)` accept perceptual roughness
+  with a 0.045 floor. Smith returns correlated visibility including the
+  denominator. Multiply by Fresnel, the NDF and the incident cosine once.
+
+See [pass ownership](../examples/stocking_tears/src/passes.sdr) and
+[frame encoding](../examples/stocking_tears/src/scene.sdr). On macOS,
+`make test` also dispatches the contact patch on Metal and reads back
+a pre-display HDR error probe. With SPIRV-Tools on PATH,
+`make test-spirv` validates the showcase stages and compute trial against
+Vulkan 1.1 in a temporary directory.
+
 ## 4. Procedural Textures & Mipmaps (`three.texture`)
 
 Generate seamless periodic RGBA8 textures and full 2×2 mipmap chains in pure Sidra:
