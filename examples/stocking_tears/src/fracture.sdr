@@ -10,7 +10,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
-use std.map.{Map, mapGet, mapInsert, mapWithCapacity}
+use std.map.{Map, mapGet, mapInsert, mapWithCapacity, mapContains, mapRemove}
 use std.math.{exp, sqrt}
 use three.math.{Vec3, vec3, dot3, cross3, normalize3, len3, len3Sq}
 use three.geometry.{MeshData, meshVertPos, meshVertNormal}
@@ -1389,9 +1389,145 @@ pub def fractureWalkEdgePath(
 ): Vec Int =
     fractureWalkArcPath(fm, startV, dir, 1.0e30, steps, filterFn)
 
-/// Geometric plane-partition slicing across an arbitrary manifold `FractureMesh`.
-/// Queries ONLY triangles in the spatial-grid corridor of `(p0, p1)`, fairs interior cut vertices
-/// incrementally, and splits each touched vertex's incident fan in O(k_local).
+def fBladeVertex(fm: FractureMesh, t: Int, k: Int): Int =
+    i32ToInt(arrayGet(fm.mesh.indices, t * 3 + k % 3))
+
+// Use physical face adjacency here, as in the fan splitter. UV seam
+// duplicates remain distinct in the mesh and welded in the FEM colors.
+def fAcrossEdge(fm: FractureMesh, t: Int, a: Int, b: Int): Int = {
+    let corner = cell arrayGet(fm.vTriHead, a);
+    let other = cell -1;
+    while (@corner >= 0) {
+        let u = @corner / 3;
+        if (u != t) {
+            let (x, y) = fTriOtherVerts(fm.mesh.indices, u, a);
+            if (x == b || y == b) { other <- u; break }
+        };
+        corner <- arrayGet(fm.cNext, @corner)
+    };
+    @other
+}
+
+// Taking two sides of one triangle leaves a one-face tongue. Route the blade
+// along the chord, except at an existing junction or advancing tip where a
+// shortcut would interrupt the slit. Every rewrite eliminates at least one
+// cut edge and only the opposite face can acquire a new one.
+def fShortenBlade(fm: FractureMesh, cuts: Map Int Int, faces: Vec Int): Void = {
+    let key = (a: Int, b: Int) -> fEdgeKey(fm.capVerts, a, b);
+    let head = cell 0;
+    while (@head < vecLen(faces)) {
+        let t = vecGetOr(faces, @head, 0);
+        head <- @head + 1;
+        let k = cell 0;
+        while (@k < 3) {
+            let a = fBladeVertex(fm, t, @k);
+            let b = fBladeVertex(fm, t, @k + 1);
+            let c = fBladeVertex(fm, t, @k + 2);
+            if (mapContains(cuts, key(a, b)) && mapContains(cuts, key(b, c))) {
+                let (rim, tip) = fEvalVertRimTip(fm, b);
+                if (rim || tip) { k <- @k + 1; continue };
+                let _ = mapRemove(cuts, key(a, b));
+                let _ = mapRemove(cuts, key(b, c));
+                if (!mapRemove(cuts, key(c, a))) {
+                    let u = fAcrossEdge(fm, t, c, a);
+                    if (u >= 0) {
+                        mapInsert(cuts, key(c, a), 1);
+                        vecPush(faces, u)
+                    }
+                };
+                break
+            };
+            k <- @k + 1
+        }
+    }
+}
+
+// Collect in face order to keep split allocation and tied tips deterministic.
+def fBladeVertices(fm: FractureMesh, cuts: Map Int Int, faces: Vec Int): Vec Int = {
+    let verts: Vec Int = vecNew();
+    let gen = fNextVertStamp(fm);
+    let touch = (v: Int) -> if (arrayGet(fm.vertStamp, v) != gen) {
+        arraySet(fm.vertStamp, v, gen);
+        vecPush(verts, v)
+    };
+    for t in faces {
+        let k = cell 0;
+        while (@k < 3) {
+            let a = fBladeVertex(fm, t, @k);
+            let b = fBladeVertex(fm, t, @k + 1);
+            if (mapContains(cuts, fEdgeKey(fm.capVerts, a, b))) { touch(a); touch(b) };
+            k <- @k + 1
+        }
+    };
+    verts
+}
+
+// Flood the blade's one-ring from the surrounding fabric along intact edges
+// first. Only cross a candidate edge to attach a stranded patch. This keeps
+// small loops at old lips from leaving loose scraps. Each face enters the
+// queue at most once and each deferred edge is tested once.
+def fKeepBladeAttached(fm: FractureMesh, cuts: Map Int Int, faces: Vec Int): Void = {
+    let key = (a: Int, b: Int) -> fEdgeKey(fm.capVerts, a, b);
+    let band = fNextTriStamp(fm);
+    let reached = fNextTriStamp(fm);
+    let patch: Vec Int = vecNew();
+    for v in fBladeVertices(fm, cuts, faces) {
+        let corner = cell arrayGet(fm.vTriHead, v);
+        while (@corner >= 0) {
+            let t = @corner / 3;
+            if (arrayGet(fm.triStamp, t) != band) {
+                arraySet(fm.triStamp, t, band);
+                vecPush(patch, t)
+            };
+            corner <- arrayGet(fm.cNext, @corner)
+        }
+    };
+    let queue: Vec Int = vecNew();
+    let bridges: Vec (Int, Int) = vecNew();
+    let enqueue = (t: Int) -> {
+        arraySet(fm.triStamp, t, reached);
+        vecPush(queue, t)
+    };
+    let scan = (t: Int, seed: Bool) -> {
+        let k = cell 0;
+        while (@k < 3) {
+            let a = fBladeVertex(fm, t, @k);
+            let b = fBladeVertex(fm, t, @k + 1);
+            let u = fAcrossEdge(fm, t, a, b);
+            if (u >= 0) {
+                let mark = arrayGet(fm.triStamp, u);
+                if (seed) {
+                    if (mark != band && mark != reached) { enqueue(t); break }
+                } else if (mark == band) {
+                    let edge = key(a, b);
+                    if (mapContains(cuts, edge)) vecPush(bridges, (u, edge))
+                    else enqueue(u)
+                }
+            };
+            k <- @k + 1
+        }
+    };
+    for t in patch { scan(t, true) };
+    let head = cell 0;
+    let next = cell 0;
+    while (@head < vecLen(queue) || @next < vecLen(bridges)) {
+        if (@head < vecLen(queue)) {
+            scan(vecGetOr(queue, @head, 0), false);
+            head <- @head + 1
+        } else {
+            let (t, edge) = vecGetOr(bridges, @next, (0, 0));
+            next <- @next + 1;
+            if (arrayGet(fm.triStamp, t) == band) {
+                let _ = mapRemove(cuts, edge);
+                enqueue(t)
+            }
+        }
+    }
+}
+
+/// Partition the corridor by signed distance, preserving the material metric.
+/// Projecting three cut vertices onto the same line can collapse the rest
+/// triangle and disable its FEM constraints. Fair only the live render lip.
 pub def fractureSliceByPlane(
     fm: FractureMesh,
     p0: Vec3,
@@ -1445,9 +1581,9 @@ pub def fractureSliceByPlane(
                         if (phi >= 0.0) {
                             vecPush(plusTris, ti)
                         } else {
-                            mapInsert(edgeMinus, fEdgeKey(fm.capVerts, a, bI), 1);
-                            mapInsert(edgeMinus, fEdgeKey(fm.capVerts, bI, c), 1);
-                            mapInsert(edgeMinus, fEdgeKey(fm.capVerts, c, a), 1)
+                            mapInsert(edgeMinus, fEdgeKey(fm.capVerts, a, bI), ti);
+                            mapInsert(edgeMinus, fEdgeKey(fm.capVerts, bI, c), ti);
+                            mapInsert(edgeMinus, fEdgeKey(fm.capVerts, c, a), ti)
                         }
                     }
                 }
@@ -1456,28 +1592,7 @@ pub def fractureSliceByPlane(
 
         // 2. Every edge shared by a +1 triangle and a -1 triangle is a strict separating cut edge
         let cutEdges: Map Int Int = mapWithCapacity(128);
-        let touchedSet: Map Int Int = mapWithCapacity(128);
-        let touchedVerts: Vec Int = vecNew();
-        let cutDeg: Map Int Int = mapWithCapacity(128);
-        let addCutEdge = (u: Int, w: Int) -> {
-            let k = fEdgeKey(fm.capVerts, u, w);
-            match mapGet(cutEdges, k) {
-                Some(_) -> (),
-                None -> {
-                    mapInsert(cutEdges, k, 1);
-                    let bump = (v: Int) -> {
-                        let prev = match mapGet(cutDeg, v) { Some(d) -> d, None -> 0 };
-                        mapInsert(cutDeg, v, prev + 1);
-                        match mapGet(touchedSet, v) {
-                            Some(_) -> (),
-                            None -> { mapInsert(touchedSet, v, 1); vecPush(touchedVerts, v) },
-                        }
-                    };
-                    bump(u); bump(w)
-                },
-            }
-        };
-
+        let cutFaces: Vec Int = vecNew();
         for pt in plusTris {
             let b = pt * 3;
             let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
@@ -1485,33 +1600,26 @@ pub def fractureSliceByPlane(
             let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
             let chk = (u: Int, w: Int) -> {
                 match mapGet(edgeMinus, fEdgeKey(fm.capVerts, u, w)) {
-                    Some(_) -> addCutEdge(u, w),
+                    Some(mt) -> {
+                        mapInsert(cutEdges, fEdgeKey(fm.capVerts, u, w), 1);
+                        vecPush(cutFaces, pt);
+                        vecPush(cutFaces, mt)
+                    },
                     None -> (),
                 }
             };
             chk(a, bI); chk(bI, c); chk(c, a)
         };
 
-        // 3. Fair interior non-rim cut vertices tangentially onto the exact cutting plane (<= 0.65 mm)
+        // 3. Select the tip and split candidates from the final edge set.
+        fShortenBlade(fm, cutEdges, cutFaces);
+        fKeepBladeAttached(fm, cutEdges, cutFaces);
+        let touchedVerts = fBladeVertices(fm, cutEdges, cutFaces);
         let bestTipV = cell -1;
         let bestTipS = cell -1.0e9;
         for v in touchedVerts {
-            let pCur = meshVertPos(fm.mesh, v);
-            let sv = dot3(pCur - p0, tDir);
-            if (sv > @bestTipS) { bestTipS <- sv; bestTipV <- v };
-            let deg = match mapGet(cutDeg, v) { Some(d) -> d, None -> 0 };
-            if (deg >= 2 && arrayGet(fm.isTornRim, v) == 0) {
-                let nrm = normalize3(meshVertNormal(fm.mesh, v));
-                let sRaw = pNorm - dot3(pNorm, nrm) * nrm;
-                let sLen = len3(sRaw);
-                if (sLen > 1.0e-4) {
-                    let sHat = (1.0 / sLen) * sRaw;
-                    let dist = dot3(pCur - p0, pNorm);
-                    let mag = if (dist < 0.0) -dist else dist;
-                    let step = if (mag > 0.00065) (if (dist > 0.0) -0.00065 else 0.00065) else -dist;
-                    fMoveVertRest(fm, v, pCur + step * sHat)
-                }
-            }
+            let sv = dot3(meshVertPos(fm.mesh, v) - p0, tDir);
+            if (sv > @bestTipS) { bestTipS <- sv; bestTipV <- v }
         };
 
         // 4. Split each touched vertex's incident triangle fan across `cutEdges` in O(degree)
