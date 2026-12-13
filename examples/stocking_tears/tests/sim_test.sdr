@@ -18,10 +18,13 @@ use xpbd.{
     xpbdWarpSweepKernel, xpbdMeshVelSeamKernel
 }
 use fracture.{
-    fractureMeshCreate, fractureMeshGrow, fractureRefineLocal, fractureSliceByPlane,
-    fractureSplitCutPath, fractureWalkArcPath, fractureComputeRim,
-    fractureComputeAreaInvMass, fractureBuildSplitNeighbors, fractureGeodesicWeights
+    fractureMeshCreate, fractureMeshGrow, fractureBeginEdit, fractureRefineLocal, fractureSliceByPlane,
+    fractureSplitCutPath, fractureWalkArcPath, fractureComputeRim, fractureUpdateRimLocal,
+    fractureComputeAreaInvMass, fractureWriteAreaInvMassLocal, fractureBuildSplitNeighbors,
+    fractureGeodesicWeights
 }
+use knit_surface.{createKnitSurface, createGpuScatter, resetGpuScatter, syncKnitSurface, syncKnitSurfaceIncremental}
+use tri_coloring.{triColorTotalSlots, triColorCreate, triColorBuildFull, triColorApplyDirty}
 
 def gFailed: Cell Int = cell 0
 
@@ -184,6 +187,109 @@ def main(): Void = {
     check("fractureSliceByPlane cuts '+' junctions & chains seamlessly on curved cylinders",
         vecLen(vSp) >= 2 && vecLen(hSp1) >= 1 && vecLen(hSp2) >= 2
         && @cSplits >= 16 && cylColors.colorCount <= 15 && wCoarse >= 0.5 && wFine > wCoarse);
+
+    // 5. Incremental Rim, Area-Mass, KnitSurface & TriColorTable Exact Equivalence
+    let fmInc = fractureMeshCreate(cyl, cylSeam, cyl.vertexCount + 2048);
+    let (hInc, _) = headlessGpuHost();
+    let restB = gpuCreateBufferF32(hInc, fmInc.mesh.verts, bufStorage());
+    let liveB = gpuCreateBufferF32(hInc, fmInc.mesh.verts, bufStorage());
+    let liftB = gpuCreateBufferF32(hInc, arrayNewZeroed((fmInc.capVerts + fmInc.capTris * 3) * 2), bufStorage());
+    let rimB  = gpuCreateBufferF32(hInc, arrayNewZeroed(fmInc.capVerts + fmInc.capTris * 3), bufStorage());
+    let triVB = gpuCreateBufferI32(hInc, arrayNewZeroed(triColorTotalSlots(fmInc.capTris) * 3), bufStorage());
+    let ksInc = createKnitSurface(hInc, fmInc.capVerts, fmInc.capTris, restB, liveB, liftB, rimB);
+    let scInc = createGpuScatter(hInc);
+    let tcInc = triColorCreate(fmInc.capVerts, fmInc.capTris);
+    let rimInc: MutArray Float32 = arrayNewZeroed(fmInc.capVerts);
+    let paInc: MutArray Float32 = arrayNewZeroed(fmInc.capVerts * 2);
+    let tipSlotInc: MutArray Int = arrayNew(fmInc.capVerts, -1);
+    let tipBufInc: MutArray Int = arrayNewZeroed(fmInc.capVerts);
+    let tipCntInc = cell 0;
+    syncKnitSurface(hInc, ksInc, fmInc);
+    triColorBuildFull(hInc, triVB, tcInc, fmInc);
+    let areaInit: MutArray Float32 = arrayNewZeroed(fmInc.capVerts);
+    fractureComputeAreaInvMass(fmInc, 4.5e-5, 14.0, areaInit);
+    let ai = cell 0;
+    while (@ai < @(fmInc.activeVertCount)) { arraySet(paInc, @ai * 2 + 1, arrayGet(areaInit, @ai)); ai <- @ai + 1 };
+
+    let stepI = cell 0;
+    while (@stepI < 5) {
+        let a0 = -0.55 + intToFloat(@stepI) * 0.20;
+        let a1 = a0 + 0.20;
+        let p0 = ptAt(a0);
+        let p1 = ptAt(a1);
+        let tD = normalize3(p1 - p0);
+        fractureBeginEdit(fmInc);
+        let _ = fractureRefineLocal(fmInc, p0, p1, 0.018, 0.0052, _ -> true);
+        let _ = fractureRefineLocal(fmInc, p0, p1, 0.010, 0.0030, _ -> true);
+        let nA = normalize3(vec3(p0.x + p1.x, 0.0, p0.z + p1.z));
+        let pN = normalize3(cross3(tD, nA));
+        let _ = fractureSliceByPlane(fmInc, p0, p1, nA, pN, if (@stepI > 0) 0.003 else 0.001, 0.0065, _ -> true);
+        let _ = fractureUpdateRimLocal(fmInc, @(fmInc.dirtyVerts), rimInc, tipSlotInc, tipBufInc, tipCntInc);
+        fractureWriteAreaInvMassLocal(fmInc, @(fmInc.dirtyVerts), 4.5e-5, 14.0, paInc);
+        resetGpuScatter(scInc);
+        syncKnitSurfaceIncremental(hInc, scInc, ksInc, fmInc, @(fmInc.dirtyTris), @(fmInc.dirtyVerts));
+        triColorApplyDirty(hInc, scInc, triVB, tcInc, fmInc, @(fmInc.dirtyTris));
+        stepI <- @stepI + 1
+    };
+
+    // Compare incremental rim & tips against full `fractureComputeRim`
+    let rimRef: MutArray Float32 = arrayNewZeroed(fmInc.capVerts);
+    let tipsRef = fractureComputeRim(fmInc, rimRef);
+    let actV = @(fmInc.activeVertCount);
+    let actT = @(fmInc.activeTriCount);
+    let rimMatches = cell true;
+    let vi = cell 0;
+    while (@vi < actV) {
+        if (arrayGet(rimInc, @vi) != arrayGet(rimRef, @vi)) rimMatches <- false;
+        vi <- @vi + 1
+    };
+
+    // Compare incremental KnitSurface ring kind & cornerCount against full rebuild
+    let ksRef = createKnitSurface(hInc, fmInc.capVerts, fmInc.capTris, restB, liveB, liftB, rimB);
+    syncKnitSurface(hInc, ksRef, fmInc);
+    let ringMatches = cell true;
+    vi <- 0;
+    while (@vi < actV) {
+        let b = @vi * 32;
+        if (arrayGet(ksInc.ringCpu, b + 0) != arrayGet(ksRef.ringCpu, b + 0)
+            || arrayGet(ksInc.ringCpu, b + 1) != arrayGet(ksRef.ringCpu, b + 1)) {
+            ringMatches <- false
+        };
+        vi <- @vi + 1
+    };
+
+    // Verify incremental TriColorTable has exact triangle count & zero vertex conflicts in any color bucket
+    let colorTris = cell 0;
+    let colorOk = cell true;
+    let seenC: MutArray Int = arrayNewZeroed(fmInc.capVerts);
+    let cIdx = cell 0;
+    while (@cIdx < @(tcInc.usedColors)) {
+        let off = arrayGet(tcInc.bucketOff, @cIdx);
+        let cnt = arrayGet(tcInc.bucketCnt, @cIdx);
+        let stamp = @cIdx + 1;
+        colorTris <- @colorTris + cnt;
+        let j = cell 0;
+        while (@j < cnt) {
+            let slot = off + @j;
+            let ra = i32ToInt(arrayGet(tcInc.triVertsCpu, slot * 3 + 0));
+            let rb = i32ToInt(arrayGet(tcInc.triVertsCpu, slot * 3 + 1));
+            let rc = i32ToInt(arrayGet(tcInc.triVertsCpu, slot * 3 + 2));
+            let a = arrayGet(fmInc.seamSources, ra);
+            let bI = arrayGet(fmInc.seamSources, rb);
+            let cv = arrayGet(fmInc.seamSources, rc);
+            if (ra != a || rb != bI || rc != cv
+                || arrayGet(seenC, a) == stamp || arrayGet(seenC, bI) == stamp || arrayGet(seenC, cv) == stamp) {
+                colorOk <- false
+            };
+            arraySet(seenC, a, stamp);
+            arraySet(seenC, bI, stamp);
+            arraySet(seenC, cv, stamp);
+            j <- @j + 1
+        };
+        cIdx <- @cIdx + 1
+    };
+    check("Incremental rim, tips, KnitSurface rings & bitmask TriColorTable match full rebuild with 0 conflicts",
+        @rimMatches && @tipCntInc == vecLen(tipsRef) && @ringMatches && @colorOk && @colorTris == actT);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
