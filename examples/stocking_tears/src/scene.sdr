@@ -11,7 +11,7 @@ use std.option.{Option, Some, None}
 use std.control.{(|>)}
 use std.math.{sin, cos, tanh, sqrt}
 use three.math.{
-    Vec2, Vec3, Ray, vec2, vec3, vec4, vec4From3, mat4Identity, dot3, len3, normalize3, clampF, lerp, pi,
+    Vec2, Vec3, Ray, vec2, vec3, vec4, vec4From3, mat4Identity, dot3, len3, normalize3, clampF, smoothstep, lerp, pi,
     rayPlaneIntersect, rayAt
 }
 use three.camera.{
@@ -49,7 +49,7 @@ use cloth.{
     clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtClothStep, skirtClothReset
 }
 use stocking.{
-    StockingSim, StockingPullParams, tearW, tearH,
+    StockingSim, StockingPullParams, StockingPoseArgs, tearW, tearH,
     stockingIndexCount, stockingDrawVerts, stockingDrawBuf, stockingIndexBuf,
     stockingLiftBuf, stockingRimBuf, stockingBufferGen,
     stockingSimCreate, stockingFlushRetiredBuffers, stockingSeedTears,
@@ -57,6 +57,7 @@ use stocking.{
     stockingApplyReadyStressFracture, stockingSampleStressPeaks,
     stockingCutSegment, stockingSyncPoseCpu, stockingStepPoseMorph, stockingStepCloth
 }
+use stance.{stepDuration, footwork, Stance, Leg, Skirt, standingPose, posedPoint, localPoint, posedProxy}
 use shaders.{skinShader, stockingShader, skirtShader, floorShader, waistCapShader, gizmoShader}
 
 // ============================================================================
@@ -225,9 +226,12 @@ data DemoState {
     viewW: Cell Float,
     viewH: Cell Float,
     time: Cell Float,
+    stanceTime: Cell Float,
+    stance: Cell Stance,
     viewPreset: Cell ViewPreset,
     poseFrom: Cell Int,
     poseTo: Cell Int,
+    requestedPose: Cell Int,
     poseBlend: Cell Float,
     poseCount: Int,
     poseMeta: MutArray Float32,
@@ -257,7 +261,6 @@ data DemoState {
     rayProxyMesh: MeshData,
     rayProxyBvh: Cell MeshBvh,
     skirtProxyMesh: MeshData,
-    skirtProxyBvh: MeshBvh,
 
     // Typed Uniform & GPU Resources
     uniforms: Uniform FrameUniforms,
@@ -298,7 +301,7 @@ def gState: Cell (Option DemoState) = cell None
 
 def pushUiState(host: GpuHost, st: DemoState): Void = {
     let v = match @(st.viewPreset) { ViewFront -> "1", ViewFeet -> "2" };
-    let pIdx = @(st.poseTo);
+    let pIdx = @(st.requestedPose);
     let ps = if (pIdx == 0) "0" else if (pIdx == 1) "1" else if (pIdx == 2) "2" else "3";
     let c = appearanceJson(@(st.appearance));
     let p = if (isPinned(@(st.grab))) "true" else "false";
@@ -421,8 +424,11 @@ def applyViewPreset(st: DemoState, preset: ViewPreset): Void = {
 
 def setPose(st: DemoState, targetPose: Int): Void = {
     let clamped = if (targetPose < 0) 0 else if (targetPose >= st.poseCount) st.poseCount - 1 else targetPose;
-    if (clamped != @(st.poseTo)) {
+    st.requestedPose <- clamped;
+    if (clamped != @(st.poseTo) && @(st.poseBlend) >= 1.0 && @(st.pendingPoseSync) < 0) {
         st.grab <- GrabIdle;
+        st.pinchDirty <- false;
+        st.pinchNeedClear <- true;
         st.poseFrom <- @(st.poseTo);
         st.poseTo <- clamped;
         st.poseBlend <- 0.0;
@@ -452,7 +458,7 @@ def setAppearance(st: DemoState, next: Appearance): Void = {
 def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let cam0 = orbitSetFov(orbitStateNew(vec3(0.0, 0.45, 0.02), 0.0, 0.0, 0.86, w / h), 32.0);
     let d0 = frontViewDistance(cam0, w, h);
-    let cam = orbitStateNew(vec3(0.0, frontTargetY(cam0, d0, 0.0), 0.02), 0.0, 0.0, d0, w / h)
+    let cam = orbitStateNew(vec3(0.0, frontTargetY(cam0, d0, 0.0), 0.02), -0.48, 0.0, d0, w / h)
         |> (c -> orbitSetFov(c, 32.0))
         |> (c -> orbitSetLimits(c, framingLimits(c, w, h, ViewFront, false)));
 
@@ -475,8 +481,15 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     );
     let gizmoMesh = gpuUploadMesh(host, buildRingGizmoMesh(), false);
 
+    let initialPose = standingPose(0.0, 1.0, 0.0, 0.0);
     let initFrame = FrameUniforms {
         viewProj: mat4Identity(),
+        pelvis: initialPose.pelvis,
+        leftShin: initialPose.leftShin,
+        rightShin: initialPose.rightShin,
+        leftThigh: initialPose.leftThigh,
+        rightThigh: initialPose.rightThigh,
+        hemMotion: vec4From3(initialPose.hem, 0.0),
         camPos: vec4(0.0, 0.5, 1.0, 0.0),
         lightKey: vec4(-0.34, 0.56, 0.75, 0.0),
         pullInfo: vec4(0.0, 0.0, 0.0, 0.0),
@@ -604,9 +617,12 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         viewW: cell w,
         viewH: cell h,
         time: cell 0.0,
+        stanceTime: cell 0.0,
+        stance: cell initialPose,
         viewPreset: cell ViewFront,
         poseFrom: cell 0,
         poseTo: cell 0,
+        requestedPose: cell 0,
         poseBlend: cell 1.0,
         poseCount: poseCount,
         poseMeta: poseMetaArr,
@@ -633,7 +649,6 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         rayProxyMesh: model.nylonProxy,
         rayProxyBvh: cell bvhBuild(model.nylonProxy),
         skirtProxyMesh: studio.skirtProxy,
-        skirtProxyBvh: bvhBuild(studio.skirtProxy),
         uniforms: uniforms,
         skinTex: skinTex,
         knitTex: knitTex,
@@ -683,18 +698,35 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let camNow = orbitStep(@(st.cam), clampedDt);
         st.cam <- camNow;
 
-        let morphing = @(st.poseBlend) < 1.0;
-        let nextB = if (morphing) clampF(@(st.poseBlend) + clampedDt * 3.2, 0.0, 1.0) else 1.0;
-        st.poseBlend <- nextB;
-        if (morphing && nextB >= 1.0) { st.pendingPoseSync <- @(st.poseTo) };
-        let easeT = nextB * nextB * (3.0 - 2.0 * nextB);
-
+        // Coalesce rapid taps. Finish the planted step and its CPU rest
+        // update before starting from that pose, never from a future target.
+        if (@(st.requestedPose) != @(st.poseTo)) { setPose(st, @(st.requestedPose)) };
         let pFrom = @(st.poseFrom);
         let pTo   = @(st.poseTo);
-        let fLx = lerp(poseMetaVal(st, pFrom, 0), poseMetaVal(st, pTo, 0), easeT);
-        let fLz = lerp(poseMetaVal(st, pFrom, 1), poseMetaVal(st, pTo, 1), easeT);
-        let fRx = lerp(poseMetaVal(st, pFrom, 2), poseMetaVal(st, pTo, 2), easeT);
-        let fRz = lerp(poseMetaVal(st, pFrom, 3), poseMetaVal(st, pTo, 3), easeT);
+        let morphing = @(st.poseBlend) < 1.0;
+        let nextB = if (morphing) clampF(@(st.poseBlend) + clampedDt / stepDuration(pFrom, pTo), 0.0, 1.0) else 1.0;
+        st.poseBlend <- nextB;
+        if (morphing && nextB >= 1.0) { st.pendingPoseSync <- @(st.poseTo) };
+        let step = footwork(pFrom, pTo, nextB);
+        let easeT = step.progress.z;
+        // Suspend weight transfer during a grab, but keep breathing on
+        // the continuous scene clock, including while switching poses.
+        let tracking = match @(st.grab) {
+            GrabStocking { pinned, leg: _, world: _, normal: _, uv: _, target: _ } -> !pinned,
+            GrabSkirt { pinned, world: _, target: _ } -> !pinned,
+            _ -> false,
+        };
+        if (!tracking) { st.stanceTime <- @(st.stanceTime) + clampedDt };
+        // Release the idle lean before the swing and recover it at landing.
+        let amount = if (pTo == 0) smoothstep(0.68, 1.0, nextB)
+                     else if (pFrom == 0) 1.0 - smoothstep(0.0, 0.34, nextB)
+                     else 0.0;
+        let pose = standingPose(@(st.stanceTime), amount, @(st.time), step.balance);
+        st.stance <- pose;
+        let fLx = lerp(poseMetaVal(st, pFrom, 0), poseMetaVal(st, pTo, 0), step.progress.x) + step.left.x;
+        let fLz = lerp(poseMetaVal(st, pFrom, 1), poseMetaVal(st, pTo, 1), step.progress.x) + step.left.z;
+        let fRx = lerp(poseMetaVal(st, pFrom, 2), poseMetaVal(st, pTo, 2), step.progress.y) + step.right.x;
+        let fRz = lerp(poseMetaVal(st, pFrom, 3), poseMetaVal(st, pTo, 3), step.progress.y) + step.right.z;
 
         let (stockActive, grabLeg, grabWorld, grabUv, rawStockDelta, pullMag) = match @(st.grab) {
             GrabStocking { leg, world, normal, uv, target, pinned: _ } -> {
@@ -716,11 +748,18 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         };
 
         let gizmoActive = stockActive || skirtPinch.active;
-        let gizmoPos = if (skirtPinch.active) skirtPinch.target else grabWorld + stockDelta;
+        let gizmoPos = if (skirtPinch.active) posedPoint(pose, skirtPinch.target, Skirt)
+                       else posedPoint(pose, grabWorld + stockDelta, Leg(grabLeg));
         let tNow = @(st.time);
 
         gpuWriteUniform(host, st.uniforms, FrameUniforms {
             viewProj: cameraViewProjMatrix(camNow),
+            pelvis: pose.pelvis,
+            leftShin: pose.leftShin,
+            rightShin: pose.rightShin,
+            leftThigh: pose.leftThigh,
+            rightThigh: pose.rightThigh,
+            hemMotion: vec4From3(pose.hem, 0.0),
             camPos: vec4From3(cameraPosition(camNow), tNow),
             lightKey: vec4(-0.34, 0.56, 0.75, appearanceCode(app)),
             pullInfo: vec4From3(gizmoPos, if (gizmoActive) 1.0 else 0.0),
@@ -763,9 +802,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             delta: stockDelta,
             grabLeg: grabLeg,
             dt: clampedDt,
-            poseFrom: pFrom,
-            poseTo: pTo,
-            poseAlpha: easeT,
+            poseFrom: pFrom, poseTo: pTo, poseAlpha: easeT,
         };
         let activePullMode = stockActive && !clay && !morphing && @(st.dragMode) == ModePull;
 
@@ -809,7 +846,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             gpuFrame(host, () -> posePolarColliderBakeAll(host, st.bodyCollider));
             st.collidersReady <- true
         };
-        match @(st.pendingTearSeed) {
+        match (if (morphing) SeedNone else @(st.pendingTearSeed)) {
             SeedNone    -> (),
             SeedStarter -> {
                 stockingSeedTears(host, st.stockingSim, false, @(st.poseTo));
@@ -842,8 +879,14 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 skirtClothStep(host, st.skirtCloth, skirtParams)
             };
 
-            if (morphing) {
-                stockingStepPoseMorph(host, st.stockingSim, pFrom, pTo, easeT)
+            if (morphing && easeT == 0.0) {
+                // During weight acceptance the source pose still fits its
+                // collider. Release any previous grip before lifting a foot.
+                stockingStepCloth(host, st.stockingSim, StockingPullParams { ..pullParams, active: false })
+            } else if (morphing) {
+                stockingStepPoseMorph(host, st.stockingSim, StockingPoseArgs {
+                    poseFrom: pFrom, poseTo: pTo, step: step,
+                })
             } else {
                 let ps = @(st.pendingPoseSync);
                 if (ps >= 0) {
@@ -946,6 +989,14 @@ def hitLegId(st: DemoState, triIdx: Int): Int = {
     if (x0 >= 0.0) 1 else 0
 }
 
+// Breathing continues during a cut. Intersect and invert the same pose
+// on each pointer sample rather than keeping a stale pointer-down mesh.
+def currentLegPick(st: DemoState): PickCandidate PickTarget = {
+    let legs = posedProxy(@(st.stance), st.rayProxyMesh, (i: Int) ->
+        Leg(if (arrayGet(st.poseProxyPos, i * 3) < 0.0f32) 0 else 1));
+    PickCandidate { tag: PickLeg, mesh: legs, bvh: None, depthBias: 0.0 }
+}
+
 def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
     None -> (),
     Some(st) -> {
@@ -959,42 +1010,34 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
             st.grab <- GrabOrbit
         } else if (button == 0) {
             let ray = cameraScreenRay(@(st.cam), px, py, @(st.viewW), @(st.viewH));
-            st.grab <- match pickNearest(ray, [
-                PickCandidate { tag: PickSkirt, mesh: st.skirtProxyMesh, bvh: Some(st.skirtProxyBvh), depthBias: 0.015 },
-                PickCandidate { tag: PickLeg,   mesh: st.rayProxyMesh,   bvh: Some(@(st.rayProxyBvh)), depthBias: 0.0 },
+            let pose = @(st.stance);
+            let cloth = posedProxy(pose, st.skirtProxyMesh, (_: Int) -> Skirt);
+            let legPick = currentLegPick(st);
+            let hit = match pickNearest(ray, [
+                PickCandidate { tag: PickSkirt, mesh: cloth, bvh: None, depthBias: 0.015 },
+                legPick,
             ]) {
-                Some((PickSkirt, sh)) if (sh.uv.y < 0.80) ->
-                    GrabSkirt { world: sh.point, target: sh.point + 0.012 * sh.normal, pinned: false },
+                Some((PickSkirt, sh)) if (sh.uv.y >= 0.80) -> pickNearest(ray, [legPick]),
+                other -> other,
+            };
+            st.grab <- match hit {
+                Some((PickSkirt, sh)) -> {
+                    let p = localPoint(pose, sh.point, Skirt);
+                    GrabSkirt { world: p, target: p + 0.012 * sh.normal, pinned: false }
+                },
                 Some((PickLeg, lh)) -> {
                     let legId = hitLegId(st, lh.triIndex);
-                    if (@(st.dragMode) == ModeCut) { st.lastCutWorld <- Some((lh.point, legId)) }
+                    let p = localPoint(pose, lh.point, Leg(legId));
+                    if (@(st.dragMode) == ModeCut) { st.lastCutWorld <- Some((p, legId)) }
                     else { st.pinchDirty <- true };
                     GrabStocking {
                         leg: legId,
-                        world: lh.point,
+                        world: p,
                         normal: normalize3(lh.normal),
                         uv: lh.uv,
-                        target: lh.point + 0.014 * lh.normal,
+                        target: p + 0.014 * lh.normal,
                         pinned: false,
                     }
-                },
-                Some((PickSkirt, _)) -> match pickNearest(ray, [
-                    PickCandidate { tag: PickLeg, mesh: st.rayProxyMesh, bvh: Some(@(st.rayProxyBvh)), depthBias: 0.0 },
-                ]) {
-                    Some((_, lh)) -> {
-                        let legId = hitLegId(st, lh.triIndex);
-                        if (@(st.dragMode) == ModeCut) { st.lastCutWorld <- Some((lh.point, legId)) }
-                        else { st.pinchDirty <- true };
-                        GrabStocking {
-                            leg: legId,
-                            world: lh.point,
-                            normal: normalize3(lh.normal),
-                            uv: lh.uv,
-                            target: lh.point + 0.014 * lh.normal,
-                            pinned: false,
-                        }
-                    },
-                    None -> GrabOrbit,
                 },
                 None -> GrabOrbit,
             }
@@ -1014,45 +1057,44 @@ def onPointerMove(px: Float, py: Float, _buttons: Int): Void = match @gState {
         let planeN = -cameraForward(camNow);
         match @(st.grab) {
             GrabOrbit -> { st.cam <- orbitDrag(camNow, dx, dy); clampDemoCamera(st) },
-            GrabSkirt { world, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, world, planeN) {
-                Some(t) -> st.grab <- GrabSkirt { world: world, target: rayAt(ray, t), pinned: false },
+            GrabSkirt { world, target: _, pinned } if (!pinned) -> match rayPlaneIntersect(ray, posedPoint(@(st.stance), world, Skirt), planeN) {
+                Some(t) -> st.grab <- GrabSkirt { world: world, target: localPoint(@(st.stance), rayAt(ray, t), Skirt), pinned: false },
                 None    -> (),
             },
             GrabStocking { leg, world, normal, uv, target: _, pinned } if (!pinned) ->
                 if (@(st.dragMode) == ModeCut) {
-                    match pickNearest(ray, [
-                        PickCandidate { tag: PickLeg, mesh: st.rayProxyMesh, bvh: Some(@(st.rayProxyBvh)), depthBias: 0.0 },
-                    ]) {
+                    match pickNearest(ray, [currentLegPick(st)]) {
                         Some((_, lh)) -> {
                             let n = normalize3(lh.normal);
                             let legId = hitLegId(st, lh.triIndex);
+                            let point = localPoint(@(st.stance), lh.point, Leg(legId));
                             match @(st.lastCutWorld) {
                                 Some((pPrev, prevLeg)) if (prevLeg == legId) -> {
-                                    if (len3(lh.point - pPrev) >= 0.0085) {
+                                    if (len3(point - pPrev) >= 0.0085) {
                                         let segStart = match @(st.pendingCutSeg) {
                                             Some((s0, _, sLeg)) if (sLeg == legId) -> s0,
                                             _ -> pPrev,
                                         };
-                                        st.pendingCutSeg <- Some((segStart, lh.point, legId));
-                                        st.lastCutWorld <- Some((lh.point, legId))
+                                        st.pendingCutSeg <- Some((segStart, point, legId));
+                                        st.lastCutWorld <- Some((point, legId))
                                     }
                                 },
-                                _ -> st.lastCutWorld <- Some((lh.point, legId)),
+                                _ -> st.lastCutWorld <- Some((point, legId)),
                             };
                             st.grab <- GrabStocking {
                                 leg: legId,
-                                world: lh.point,
+                                world: point,
                                 normal: n,
                                 uv: lh.uv,
-                                target: lh.point + 0.045 * n,
+                                target: point + 0.045 * n,
                                 pinned: false,
                             }
                         },
                         None -> (),
                     }
                 } else {
-                    match rayPlaneIntersect(ray, world, planeN) {
-                        Some(t) -> st.grab <- GrabStocking { leg: leg, world: world, normal: normal, uv: uv, target: rayAt(ray, t), pinned: false },
+                    match rayPlaneIntersect(ray, posedPoint(@(st.stance), world, Leg(leg)), planeN) {
+                        Some(t) -> st.grab <- GrabStocking { leg: leg, world: world, normal: normal, uv: uv, target: localPoint(@(st.stance), rayAt(ray, t), Leg(leg)), pinned: false },
                         None    -> (),
                     }
                 },

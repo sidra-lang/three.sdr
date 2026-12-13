@@ -1,0 +1,201 @@
+// Planted stance. The contact solvers stay in material space. The same bone
+// transforms take their surfaces, the skin and the picking proxies to world space.
+use std.math.{sin, cos, sqrt, floor}
+use three.math.{
+    Vec3, Mat4, vec3, vec4From3, dot3, cross3, normalize3, len3Sq,
+    mat4MulVec4, mat4Translate, mat4RotateX, lerp3, smoothstep
+}
+use three.geometry.{MeshData, meshVertPos}
+
+pub data StancePart : Eq { Leg(Int), Skirt }
+
+pub data Stance {
+    pelvis: Mat4,
+    leftShin: Mat4,
+    rightShin: Mat4,
+    leftThigh: Mat4,
+    rightThigh: Mat4,
+    hem: Vec3,
+}
+
+pub def ankleLow(): Float = 0.043
+pub def ankleHigh(): Float = 0.106
+pub def kneeLow(): Float = 0.335
+pub def kneeHigh(): Float = 0.430
+pub def hipLow(): Float = 0.510
+pub def hipHigh(): Float = 0.615
+pub def hemLow(): Float = 0.515
+pub def hemHigh(): Float = 0.724
+
+// Per-foot progress, lift/clearance relative to the chord, and pelvis
+// counterbalance. The torso follows the larger step. Both feet have a
+// grounded interval between swings, even on a change of support.
+pub data Footwork {
+    progress: Vec3,   // left, right, torso
+    left: Vec3,
+    right: Vec3,
+    balance: Float,
+}
+
+pub def stepDuration(a: Int, b: Int): Float =
+    if (a == 1 || b == 1) 1.12 else if (a == 0 || b == 0) 0.86 else 1.02
+
+pub def footwork(a: Int, b: Int, t: Float): Footwork = {
+    let cross = a == 1 || b == 1;
+    // Clear the supporting toes before crossing the midline. On exit
+    // uncross first. A raised heel comes down before the other foot lifts.
+    let rightFirst = if (cross) a == 1 else a == 3 || b == 2;
+    let split = if (cross) { if (rightFirst) 0.60 else 0.40 } else 0.50;
+    let early = smoothstep(0.09, split - 0.025, t);
+    let late = smoothstep(split + 0.025, 0.92, t);
+    let l = if (rightFirst) late else early;
+    let r = if (rightFirst) early else late;
+    let arc = (u: Float) -> 4.0 * u * (1.0 - u);
+    let left = if (a == 2 || b == 2) vec3(-0.009, 0.015, 0.010) else vec3(-0.004, 0.007, 0.002);
+    let right = if (cross) vec3(0.042, 0.025, 0.043)
+                else if (a == 3 || b == 3) vec3(0.007, 0.014, 0.009)
+                else vec3(0.003, 0.004, 0.001);
+    let transfer = smoothstep(split - 0.14, split + 0.14, t);
+    let load = smoothstep(0.0, 0.19, t) - 2.0 * transfer + smoothstep(0.79, 1.0, t);
+    let torso = if (cross) 0.80 * r + 0.20 * l else 0.5 * (l + r);
+    Footwork {
+        progress: vec3(l, r, torso),
+        left: left * arc(l), right: right * arc(r),
+        balance: (if (rightFirst) -0.018 else 0.018) * load,
+    }
+}
+
+// Unequal pauses, a partial return and a longer settle. Blend smoothly
+// across the wrap, with smaller corrections on independent time scales.
+def transfer(time: Float): Float = {
+    let t = time - 20.4 * floor(time / 20.4);
+    -0.86 + 1.80 * smoothstep(0.65, 2.22, t)
+          - 0.26 * smoothstep(5.98, 6.96, t)
+          - 1.67 * smoothstep(7.87, 9.22, t)
+          + 0.24 * smoothstep(11.20, 12.70, t)
+          + 1.54 * smoothstep(13.65, 15.45, t)
+          - 1.67 * smoothstep(17.30, 18.72, t)
+}
+
+// Smallest rotation taking the rest bone axis to its posed axis, with
+// the proximal pivot mapped exactly. All stance rotations are far from pi.
+def alignBone(p: Vec3, q: Vec3, a: Vec3, b: Vec3): Mat4 = {
+    let u = normalize3(q - p);
+    let v = normalize3(b - a);
+    let k = cross3(u, v);
+    let rotate = (r: Vec3) -> r + cross3(k, r) + (1.0 / (1.0 + dot3(u, v))) * cross3(k, cross3(k, r));
+    let x = rotate(vec3(1.0, 0.0, 0.0));
+    let y = rotate(vec3(0.0, 1.0, 0.0));
+    let z = rotate(vec3(0.0, 0.0, 1.0));
+    let d = a - rotate(p);
+    Mat4 {
+        c0x: x.x, c0y: x.y, c0z: x.z, c0w: 0.0,
+        c1x: y.x, c1y: y.y, c1z: y.z, c1w: 0.0,
+        c2x: z.x, c2y: z.y, c2z: z.z, c2w: 0.0,
+        c3x: d.x, c3y: d.y, c3z: d.z, c3w: 1.0,
+    }
+}
+
+def rise(bone: Vec3, dx: Float, dz: Float): Float =
+    sqrt(len3Sq(bone) - dx * dx - dz * dz)
+
+// Choose lateral knee tracking and flexion, then solve both vertical
+// spans from the rest lengths. The free hip drops as that knee advances.
+def leg(side: Float, shift: Float, depth: Float, bend: Float, amount: Float): (Mat4, Mat4, Vec3, Vec3) = {
+    let ankle = vec3(side * 0.023, 0.072, -0.014);
+    let knee = vec3(side * 0.040, 0.385, 0.012);
+    let hip = vec3(side * 0.058, 0.644, 0.005);
+    let free = smoothstep(-0.24, 0.96, -side * bend);
+    let kx = knee.x + 0.51 * shift + side * (0.001 + 0.0045 * free) * amount;
+    let kz = knee.z + 0.46 * depth + (0.040 * free - 0.005) * amount;
+    let k = vec3(kx, ankle.y + rise(knee - ankle, kx - ankle.x, kz - ankle.z), kz);
+    let hx = hip.x + shift;
+    let hz = hip.z + depth - 0.004 * side * bend * amount;
+    let h = vec3(hx, k.y + rise(hip - knee, hx - kx, hz - kz), hz);
+    (alignBone(ankle, knee, ankle, k), alignBone(knee, hip, k, h), hip, h)
+}
+
+// Ease into a shorter inhale and a slower release. Small changes in
+// cadence and amplitude keep this independent of the support-leg cycle.
+def respiration(t: Float): Float = {
+    let phase = 1.44 * t + 0.20 * sin(0.47 * t) + 0.09 * sin(0.83 * t);
+    let wave = sin(phase + 0.23 * sin(phase)) - 0.08 * cos(2.0 * phase);
+    wave * (0.92 + 0.08 * cos(0.52 * t))
+}
+
+pub def standingPose(t: Float, amount: Float, breathTime: Float, balance: Float): Stance = {
+    let load = transfer(t);
+    let breath = respiration(breathTime);
+    let settle = respiration(breathTime - 0.18);
+    let shift = (0.028 * load + 0.0017 * sin(2.03 * t) + 0.0011 * sin(t * 0.72)) * amount
+              + 0.0017 * settle + balance;
+    let depth = 0.0054 * settle + 0.0014 * cos(breathTime * 0.92);
+    let bend = transfer(t - 0.14) + 0.06 * sin(t * 2.1);
+    let (ls, lt, l, a) = leg(-1.0, shift, depth, bend, amount);
+    let (rs, rt, r, b) = leg(1.0, shift, depth, bend, amount);
+    let mid = 0.5 * (l + r);
+    let center = 0.5 * (a + b);
+    // Pivot about the hips, so the waist opens forward as it rises while
+    // the knees follow only the smaller balancing motion from the leg solve.
+    let lift = 0.0038 * breath - 10.0 * balance * balance;
+    let tilt = mat4Translate(center + vec3(0.0, lift, 0.0))
+             * mat4RotateX(0.014 * breath) * mat4Translate(-center);
+    let pelvis = tilt * alignBone(mid, r, center, b);
+    let lag = (transfer(t - 0.13) - load) * 0.022;
+    Stance {
+        pelvis: pelvis, leftShin: ls, rightShin: rs, leftThigh: lt, rightThigh: rt,
+        hem: vec3((lag - 0.012 * load) * amount - 0.32 * balance,
+                  0.0031 * settle - 0.0038 * breath,
+                  0.007 * amount + 0.0025 * (settle - breath)),
+    }
+}
+
+def transform(m: Mat4, p: Vec3): Vec3 = {
+    let q = mat4MulVec4(m, vec4From3(p, 1.0));
+    vec3(q.x, q.y, q.z)
+}
+
+// Match the shader weights, including the skirt's separate hem motion.
+pub def posedPoint(s: Stance, p: Vec3, part: StancePart): Vec3 = {
+    let hip = transform(s.pelvis, p);
+    match part {
+        Skirt -> hip + (1.0 - smoothstep(hemLow(), hemHigh(), p.y)) * s.hem,
+        Leg(id) -> {
+            let shin = transform(if (id == 0) s.leftShin else s.rightShin, p);
+            let thigh = transform(if (id == 0) s.leftThigh else s.rightThigh, p);
+            let lower = lerp3(p, shin, smoothstep(ankleLow(), ankleHigh(), p.y));
+            let upper = lerp3(lower, thigh, smoothstep(kneeLow(), kneeHigh(), p.y));
+            lerp3(upper, hip, smoothstep(hipLow(), hipHigh(), p.y))
+        },
+    }
+}
+
+// Invert the small displacement field at the cursor, keeping cuts and
+// material constraints in the coordinates used by the contact solvers.
+pub def localPoint(s: Stance, target: Vec3, part: StancePart): Vec3 = {
+    let p = cell target;
+    let n = cell 0;
+    while (@n < 5) { p <- @p + (target - posedPoint(s, @p, part)); n <- @n + 1 };
+    @p
+}
+
+// Build on pointer hits, never in the idle loop. Keep normals and UVs in solver space.
+pub def posedProxy(s: Stance, mesh: MeshData, partAt: (Int) -> StancePart): MeshData = {
+    let verts: MutArray Float32 = arrayNewZeroed(arrayLen(mesh.verts));
+    let at = cell 0;
+    while (@at < mesh.vertexCount) {
+        let i = @at;
+        let part = partAt(i);
+        let q = posedPoint(s, meshVertPos(mesh, i), part);
+        arraySet(verts, i * 12, floatToF32(q.x));
+        arraySet(verts, i * 12 + 1, floatToF32(q.y));
+        arraySet(verts, i * 12 + 2, floatToF32(q.z));
+        let j = cell 3;
+        while (@j < 12) {
+            arraySet(verts, i * 12 + @j, arrayGet(mesh.verts, i * 12 + @j));
+            j <- @j + 1
+        };
+        at <- i + 1
+    };
+    MeshData { ..mesh, verts: verts }
+}

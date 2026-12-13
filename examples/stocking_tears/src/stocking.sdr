@@ -11,8 +11,8 @@ use kernel.edsl.{
     kMaxF, kMinF, kClampF, kAbs, i2f,
     selectF, selectI, (<~), (>~), (==~), (@), kWrite, ifThen
 }
-use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, norm3 as kNorm3, normalize3 as kNormVec3}
-use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
+use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF, useWgBufI}
 use three.math.{Vec2, Vec3, vec2, vec3, dot3, cross3, len3, len3Sq, normalize3, tau}
 use three.geometry.{
     MeshData, MeshTriColoring, FractureMesh, meshColorTriangles,
@@ -40,6 +40,7 @@ use three.xpbd.{
     kApplyCoulombFriction
 }
 use knit_surface.{KnitSurface, knitSurfaceCapacity, createKnitSurface, syncKnitSurface, updateKnitSurface}
+use stance.Footwork
 use scene_config.{sceneCenterZ, hemProfileBins, skirtBoundSpec}
 
 pub def tearW(): Int = 384
@@ -67,7 +68,7 @@ def knitElastaneConfig(): KnitElastaneSpec = KnitElastaneSpec {
 pub data StockingPoseArgs {
     poseFrom: Int,
     poseTo: Int,
-    alpha: Float,
+    step: Footwork,
 }
 
 pub data StockingPullParams {
@@ -314,6 +315,42 @@ def buildResetLiveKernel(capVerts: Int, restBuf: WgBuf, liveBuf: WgBuf, velBuf: 
 // Kernel 1: Smooth GPU Pose Morph Across Split Vertices via `originVert` (8 buffers <= 8)
 // ============================================================================
 
+// Skin and rest knit follow the same swing trajectory.
+// The foot clears the floor, the knee flexes, and the two legs merge
+// into a single torso clock near the skirt contact region.
+def stepVertex(
+    poses: WgHandleF, a: ExprI, b: ExprI, neutral: ExprI, leg: ExprI,
+    progress: KVec3, left: KVec3, right: KVec3
+): (KVec3, KVec3) = {
+    let read = (i: ExprI) -> kVec3(poses @ i, poses @ (i + i32(1)), poses @ (i + i32(2)));
+    let y = poses @ (neutral + i32(1));
+    let ramp = (lo: Float, hi: Float) -> {
+        let inv = f32(1.0 / (hi - lo));
+        let t = kClampF((y - f32(lo)) * inv, f32(0.0), f32(1.0));
+        (t * t * (f32(3.0) - f32(2.0) * t), f32(6.0) * t * (f32(1.0) - t) * inv)
+    };
+    let isRight = leg ==~ i32(1);
+    let foot = selectF(isRight, progress.y, progress.x);
+    let arc = kVec3(selectF(isRight, right.x, left.x), selectF(isRight, right.y, left.y),
+                    selectF(isRight, right.z, left.z));
+    let bend = kVec3(f32(0.0), f32(0.35) * arc.y, arc.y);
+    let (hip, dHip) = ramp(0.32, 0.55);
+    let (shin, dShin) = ramp(0.10, 0.43);
+    let knee = shin * (f32(1.0) - hip);
+    let dKnee = dShin * (f32(1.0) - hip) - shin * dHip;
+    let t = foot + (progress.z - foot) * hip;
+    let aPos = read(a);
+    let bPos = read(b);
+    let p = aPos * (f32(1.0) - t) + bPos * t + arc * (f32(1.0) - shin) + bend * knee;
+    let n = read(a + i32(3)) * (f32(1.0) - t) + read(b + i32(3)) * t;
+    // The swing varies along the leg. Apply the inverse transpose of
+    // I + slope * up^T to the normal, so a wide tear follows the bent
+    // thigh's tangent plane even between the two authored normals.
+    let slope = (bPos - aPos) * ((progress.z - foot) * dHip) + bend * dKnee - arc * dShin;
+    let ny = n.y - kDot3(n, slope) / kMaxF(f32(0.1), f32(1.0) + slope.y);
+    (p, kNormVec3(kVec3(n.x, ny, n.z)))
+}
+
 def buildPoseMorphKernel(
     skinVertCount: Int,
     stockCapVerts: Int,
@@ -336,24 +373,17 @@ def buildPoseMorphKernel(
 
         let (pA, poseA)  = kParamI(0);
         let (pB, poseB)  = kParamI(0);
-        let (pAl, alpha) = kParamF(1.0);
-        let oneM = f32(1.0) - alpha;
+        let (pStep, progress) = kParamVec3(vec3(1.0, 1.0, 1.0));
+        let (pLeft, left) = kParamVec3(vec3(0.0, 0.0, 0.0));
+        let (pRight, right) = kParamVec3(vec3(0.0, 0.0, 0.0));
 
         let tid = threadId();
         ifThen(tid <~ i32(skinVertCount), () -> {
             let skinStride = i32(skinVertCount * 6);
             let sBaseA = poseA * skinStride + tid * i32(6);
             let sBaseB = poseB * skinStride + tid * i32(6);
-            let sp = kVec3(
-                (hPoseSkin @ (sBaseA + i32(0))) * oneM + (hPoseSkin @ (sBaseB + i32(0))) * alpha,
-                (hPoseSkin @ (sBaseA + i32(1))) * oneM + (hPoseSkin @ (sBaseB + i32(1))) * alpha,
-                (hPoseSkin @ (sBaseA + i32(2))) * oneM + (hPoseSkin @ (sBaseB + i32(2))) * alpha
-            );
-            let sn = kNormVec3(kVec3(
-                (hPoseSkin @ (sBaseA + i32(3))) * oneM + (hPoseSkin @ (sBaseB + i32(3))) * alpha,
-                (hPoseSkin @ (sBaseA + i32(4))) * oneM + (hPoseSkin @ (sBaseB + i32(4))) * alpha,
-                (hPoseSkin @ (sBaseA + i32(5))) * oneM + (hPoseSkin @ (sBaseB + i32(5))) * alpha
-            ));
+            let lg = selectI(kVertTangentW(skin, tid) >~ f32(0.0), i32(1), i32(0));
+            let (sp, sn) = stepVertex(hPoseSkin, sBaseA, sBaseB, tid * i32(6), lg, progress, left, right);
             kSetVertPos(skin, tid, sp);
             kSetVertNormal(skin, tid, sn)
         });
@@ -363,26 +393,36 @@ def buildPoseMorphKernel(
         let origV = hOrigin @ tid;
         let tBaseA = poseA * stockStride + origV * i32(6);
         let tBaseB = poseB * stockStride + origV * i32(6);
-        let tp = kVec3(
-            (hPoseStock @ (tBaseA + i32(0))) * oneM + (hPoseStock @ (tBaseB + i32(0))) * alpha,
-            (hPoseStock @ (tBaseA + i32(1))) * oneM + (hPoseStock @ (tBaseB + i32(1))) * alpha,
-            (hPoseStock @ (tBaseA + i32(2))) * oneM + (hPoseStock @ (tBaseB + i32(2))) * alpha
-        );
-        let tn = kNormVec3(kVec3(
-            (hPoseStock @ (tBaseA + i32(3))) * oneM + (hPoseStock @ (tBaseB + i32(3))) * alpha,
-            (hPoseStock @ (tBaseA + i32(4))) * oneM + (hPoseStock @ (tBaseB + i32(4))) * alpha,
-            (hPoseStock @ (tBaseA + i32(5))) * oneM + (hPoseStock @ (tBaseB + i32(5))) * alpha
-        ));
+        let leg = selectI(kVertTangentW(rest, tid) >~ f32(0.0), i32(1), i32(0));
+        let (tp, tn) = stepVertex(hPoseStock, tBaseA, tBaseB, origV * i32(6), leg, progress, left, right);
+        // Transport the *live* gap and slip in the moving tangent plane.
+        // A split shares its rest sample with its parent, never its offset.
+        // The shortest rotation maps the old normal to the new one without
+        // spinning the fabric about the normal. Velocity is body-relative.
+        let oldN = kVertNormal(rest, tid);
+        let axis = kCross3(oldN, tn);
+        let inv = f32(1.0) / kMaxF(f32(0.0001), f32(1.0) + kDot3(oldN, tn));
+        let carry = (v: KVec3) -> {
+            let turn = kCross3(axis, v);
+            v + turn + kCross3(axis, turn) * inv
+        };
+        let offset = carry(kVertPos(live, tid) - kVertPos(rest, tid));
+        // A tangential slip on one curved calf can lie below the surface
+        // when carried to a flatter region. Keep the normal gap unilateral.
+        let next = tp + offset + tn * kMaxF(f32(0.0), -kDot3(offset, tn));
+        let nextVelocity = carry(kReadVec3(vel, tid));
         kSetVertPos(rest, tid, tp);
         kSetVertNormal(rest, tid, tn);
-        kSetVertPos(live, tid, tp);
+        kSetVertPos(live, tid, next);
         kSetVertNormal(live, tid, tn);
-        kWriteVec3(vel, tid, kVec3(f32(0.0), f32(0.0), f32(0.0)));
+        kWriteVec3(vel, tid, nextVelocity);
 
         (k, args: StockingPoseArgs) -> {
             setParamI(k, pA, args.poseFrom);
             setParamI(k, pB, args.poseTo);
-            setParamF(k, pAl, args.alpha)
+            setParamVec3(k, pStep, args.step.progress);
+            setParamVec3(k, pLeft, args.step.left);
+            setParamVec3(k, pRight, args.step.right)
         }
     })
 
@@ -1906,8 +1946,11 @@ pub def stockingCutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Ve
     }
 }
 
-pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, poseFrom: Int, poseTo: Int, alpha: Float): Void = {
-    dispatchKernel(host, @(sim.poseKernel), StockingPoseArgs { poseFrom: poseFrom, poseTo: poseTo, alpha: alpha });
+// The polar contact atlas describes planted poses. During swing, carry
+// the fitted mesh in material space instead of colliding against a
+// straight interpolation of two unrelated leg cross-sections.
+pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, pose: StockingPoseArgs): Void = {
+    dispatchKernel(host, @(sim.poseKernel), pose);
     updateKnitSurface(host, @(sim.surface))
 }
 
