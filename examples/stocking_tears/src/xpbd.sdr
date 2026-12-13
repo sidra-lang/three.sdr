@@ -1,0 +1,499 @@
+// Staged Variational Small-Step XPBD Cloth Combinators (`xpbd`).
+//
+// Pure conservative cloth mechanics (Müller et al. 2020) expressed as orthogonal staged GPU
+// combinators over `three.compute`: domain-specific behaviors (mass mask, crease compliance)
+// are passed as plain Sidra higher-order functions that inline directly into shader IR at
+// compile time with zero extra GPU buffers.
+
+use kernel.edsl.{
+    ExprF, ExprI, ExprB, f32, i32, threadId, kSqrt, kAtan2, kMaxF, kMinF, kClampF, kVar, val, (:=),
+    selectF, selectI, (<~), (>~), (<=~), (==~), (!=~), (@), kWrite, ifThen, forRange
+}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
+use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
+use three.math.clampInt
+use three.compute.{
+    Kernel, compileKernel, compileKernelUnit,
+    kParamF, kParamI, kParamBool, setParamF, setParamI, setParamBool,
+    useMeshVerts, kVertPos, kSetVertPos,
+    useVec3Buf, kReadVec3, kWriteVec3,
+    kSmoothstep, kWrapInt, kWrapPi
+}
+
+/// Topology of a structured `(cols + 1) x (rows + 1)` cloth grid slice inside a shared vertex buffer.
+pub data GridTopo {
+    cols: Int,
+    rows: Int,
+    vertOffset: Int,
+    periodicU: Bool,
+}
+
+pub data EdgeStepArgs {
+    mode: Int,
+    invH2: Float,
+}
+
+pub data DihedralStepArgs {
+    mode: Int,
+    invH2: Float,
+}
+
+pub data VelStepArgs {
+    dt: Float,
+    isActive: Bool,
+}
+
+pub data MeshTriStepArgs {
+    offset: Int,
+    count: Int,
+    invH2: Float,
+}
+
+/// Compute clamped fixed-frequency substep count (`h = 1 / subHz`) for frame-rate-invariant XPBD stiffness.
+pub def xpbdFixedSubsteps(dt: Float, subHz: Float, minSub: Int, maxSub: Int): (Int, Float) = {
+    let h = 1.0 / subHz;
+    let raw = floatToInt(dt * subHz + 0.5);
+    let nSub = if (minSub <= maxSub) clampInt(raw, minSub, maxSub) else minSub;
+    (nSub, h)
+}
+
+def kEnforceLra(p: KVec3, anchor: KVec3, maxLen: ExprF): KVec3 = {
+    let d = p - anchor;
+    let dist = kNorm3(d) + f32(1.0e-7);
+    let over = selectF(dist >~ maxLen, f32(1.0), f32(0.0));
+    let scale = f32(1.0) + over * ((maxLen / dist) - f32(1.0));
+    kVec3(anchor.x + d.x * scale, anchor.y + d.y * scale, anchor.z + d.z * scale)
+}
+
+def kDeriveClampedVel(
+    p: KVec3, pPrev: KVec3, freeMask: ExprF, dt: ExprF, isAct: ExprF, maxSpeed: Float, microLo: Float, microHi: Float
+): KVec3 = {
+    let h = kClampF(dt, f32(0.0005), f32(0.005));
+    let invH = f32(1.0) / h;
+    let vx0 = kClampF((p.x - pPrev.x) * invH, f32(-maxSpeed), f32(maxSpeed)) * freeMask;
+    let vy0 = kClampF((p.y - pPrev.y) * invH, f32(-maxSpeed), f32(maxSpeed)) * freeMask;
+    let vz0 = kClampF((p.z - pPrev.z) * invH, f32(-maxSpeed), f32(maxSpeed)) * freeMask;
+    let spd = kSqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0 + f32(1.0e-10));
+    let microFloor = kSmoothstep(f32(microLo), f32(microHi), spd);
+    let keep = microFloor * (f32(1.0) - isAct) + isAct;
+    kVec3(vx0 * keep, vy0 * keep, vz0 * keep)
+}
+
+// ============================================================================
+// 1. Precompute Exact Geodesic Warp Arc Length (for Unilateral LRA)
+// ============================================================================
+
+pub def xpbdInitWarpLenKernel(topo: GridTopo, restBuf: WgBuf, warpLenBuf: WgBuf): Kernel Void = {
+    let stride = topo.cols + 1;
+    let rows = topo.rows;
+    compileKernelUnit("xpbd_init_warp_len", stride, () -> {
+        let rest  = useMeshVerts(restBuf, topo.vertOffset);
+        let hWarp = useWgBufF(warpLenBuf);
+        let col = threadId();
+        kWrite(hWarp, i32(rows * stride) + col, f32(0.0));
+        let acc = kVar(0.0);
+        forRange(0, rows, (step) -> {
+            let rHi = i32(rows) - step;
+            let rLo = rHi - i32(1);
+            let pHi = kVertPos(rest, rHi * i32(stride) + col);
+            let pLo = kVertPos(rest, rLo * i32(stride) + col);
+            acc := val(acc) + kNorm3(pHi - pLo);
+            kWrite(hWarp, rLo * i32(stride) + col, val(acc))
+        })
+    })
+}
+
+// ============================================================================
+// 2. Strictly Symmetric 2-Color Pairwise XPBD Distance Constraints (Weft & Shear)
+// ============================================================================
+
+/// Disjoint vertex-pair matchings guaranteeing exact Newton's 3rd Law (`m_a Δx_a + m_b Δx_b = 0`):
+///   mode 0, 1: Weft edges `(row, col) <-> (row, next(col))`
+///   mode 2, 3: Shear `/`  `(row, col) <-> (row+1, next(col))`
+///   mode 4, 5: Shear `\`  `(row, next(col)) <-> (row+1, col)`
+/// Respects `topo.periodicU`: wraps column `cols-1 -> 0` only when `periodicU` is true.
+pub def xpbdEdgePairsKernel(
+    topo: GridTopo,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    invMassFn: (ExprI) -> ExprF,
+    weftCompliance: Float,
+    shearCompliance: Float
+): Kernel EdgeStepArgs = {
+    let cols = topo.cols;
+    let rows = topo.rows;
+    let stride = cols + 1;
+    let periodic = topo.periodicU;
+    let halfCols = if (periodic) cols / 2 else (cols + 1) / 2;
+    let weftCount = halfCols * (rows + 1);
+    let shearCount = cols * (rows / 2);
+    let totalThreads = if (weftCount > shearCount) weftCount else shearCount;
+
+    compileKernel("xpbd_edge_pair", totalThreads, () -> {
+        let live = useMeshVerts(liveBuf, topo.vertOffset);
+        let rest = useMeshVerts(restBuf, topo.vertOffset);
+        let (pMode, mode)   = kParamI(0);
+        let (pInvH2, invH2) = kParamF(130000.0);
+
+        let tid = threadId();
+        let isWeft = mode <~ i32(2);
+        let count = selectI(isWeft, i32(weftCount), i32(shearCount));
+
+        ifThen(tid <~ count, () -> {
+            let parity = selectI(isWeft, mode, selectI(mode <~ i32(4), mode - i32(2), mode - i32(4)));
+            let isSlash = mode <~ i32(4);
+
+            let wRow = tid / i32(halfCols);
+            let wPair = tid - wRow * i32(halfCols);
+            let wColA = wPair * i32(2) + parity;
+            let wColB = if (periodic) kWrapInt(wColA + i32(1), cols) else wColA + i32(1);
+
+            let sRowPair = tid / i32(cols);
+            let sCol = tid - sRowPair * i32(cols);
+            let sRowA = sRowPair * i32(2) + parity;
+            let sRowB = sRowA + i32(1);
+            let sColNext = if (periodic) kWrapInt(sCol + i32(1), cols) else sCol + i32(1);
+
+            let rowA = selectI(isWeft, wRow, sRowA);
+            let rowB = selectI(isWeft, wRow, sRowB);
+            let colA = selectI(isWeft, wColA, selectI(isSlash, sCol, sColNext));
+            let colB = selectI(isWeft, wColB, selectI(isSlash, sColNext, sCol));
+
+            let colValid = if (periodic) i32(1) else selectI(colB <=~ i32(cols), i32(1), i32(0));
+            ifThen(rowB <=~ i32(rows), () -> {
+                ifThen(colValid ==~ i32(1), () -> {
+                    let idxA = rowA * i32(stride) + colA;
+                    let idxB = rowB * i32(stride) + colB;
+                    let wA = invMassFn(rowA);
+                    let wB = invMassFn(rowB);
+                    let wSum = wA + wB;
+
+                    ifThen(wSum >~ f32(1.0e-5), () -> {
+                        let pA = kVertPos(live, idxA);
+                        let pB = kVertPos(live, idxB);
+                        let rA = kVertPos(rest, idxA);
+                        let rB = kVertPos(rest, idxB);
+
+                        let restLen = kNorm3(rB - rA);
+                        let d = pB - pA;
+                        let curLen = kNorm3(d) + f32(1.0e-7);
+                        let cErr = curLen - restLen;
+
+                        let alpha = selectF(isWeft, f32(weftCompliance), f32(shearCompliance));
+                        let dLam = -cErr / (wSum + alpha * invH2);
+                        let corrScale = dLam / curLen;
+                        let dxA = d * (-wA * corrScale);
+                        let dxB = d * (wB * corrScale);
+
+                        let mStep = kMaxF(kNorm3(dxA), kNorm3(dxB)) + f32(1.0e-8);
+                        let sLim = kMinF(f32(1.0), f32(0.008) / mStep);
+
+                        kSetVertPos(live, idxA, pA + dxA * sLim);
+                        kSetVertPos(live, idxB, pB + dxB * sLim)
+                    })
+                })
+            })
+        });
+        (k, args: EdgeStepArgs) -> {
+            setParamI(k, pMode, args.mode);
+            setParamF(k, pInvH2, args.invH2)
+        }
+    })
+}
+
+// ============================================================================
+// 3. Strictly Conservative 3-Color Signed Dihedral Angle Bending
+// ============================================================================
+
+/// 3-color signed dihedral angle bending around immutable substep hinge axis `hPrev`:
+///   mode 0, 1, 2: Weft hinges `(col-1, col, col+1)` for `col % 3 == mode`
+///   mode 3, 4, 5: Warp hinges `(row-1, row, row+1)` for `(row-1) % 3 == mode - 3`
+pub def xpbdDihedralKernel(
+    topo: GridTopo,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    invMassFn: (ExprI) -> ExprF,
+    restAngleFn: (ExprB, ExprI, ExprF) -> ExprF,
+    complianceFn: (ExprB, ExprF, ExprF) -> ExprF
+): Kernel DihedralStepArgs = {
+    let cols = topo.cols;
+    let rows = topo.rows;
+    let stride = cols + 1;
+    let periodic = topo.periodicU;
+    let thirdCols = if (periodic) cols / 3 else (cols + 1) / 3;
+    let weftHingeCount = thirdCols * (rows + 1);
+    let warpBands = (rows - 1 + 2) / 3;
+    let warpCols = if (periodic) cols else stride;
+    let warpHingeCount = warpCols * warpBands;
+    let totalThreads = if (weftHingeCount > warpHingeCount) weftHingeCount else warpHingeCount;
+
+    compileKernel("xpbd_dihedral_bend", totalThreads, () -> {
+        let live = useMeshVerts(liveBuf, topo.vertOffset);
+        let rest = useMeshVerts(restBuf, topo.vertOffset);
+        let prev = useVec3Buf(prevPosBuf);
+        let (pMode, mode)   = kParamI(0);
+        let (pInvH2, invH2) = kParamF(130000.0);
+
+        let tid = threadId();
+        let isWeft = mode <~ i32(3);
+        let count = selectI(isWeft, i32(weftHingeCount), i32(warpHingeCount));
+
+        ifThen(tid <~ count, () -> {
+            let color = selectI(isWeft, mode, mode - i32(3));
+
+            let wRow = tid / i32(thirdCols);
+            let wGrp = tid - wRow * i32(thirdCols);
+            let wCol = if (periodic) wGrp * i32(3) + color else i32(1) + wGrp * i32(3) + color;
+
+            let vBand = tid / i32(warpCols);
+            let vCol  = tid - vBand * i32(warpCols);
+            let vRow  = i32(1) + vBand * i32(3) + color;
+
+            let rowC = selectI(isWeft, wRow, vRow);
+            let colC = selectI(isWeft, wCol, vCol);
+
+            ifThen(rowC <=~ i32(rows), () -> {
+                let validWeft = if (periodic) i32(1) else selectI(colC <~ i32(cols), i32(1), i32(0));
+                let valid = selectI(isWeft, validWeft, selectI(rowC <~ i32(rows), i32(1), i32(0)));
+                ifThen(valid ==~ i32(1), () -> {
+                    let colL = if (periodic) kWrapInt(colC - i32(1), cols) else selectI(colC >~ i32(0), colC - i32(1), i32(0));
+                    let colR = if (periodic) kWrapInt(colC + i32(1), cols) else selectI(colC <~ i32(cols), colC + i32(1), i32(cols));
+                    let rowD = selectI(rowC >~ i32(0), rowC - i32(1), i32(0));
+                    let rowU = selectI(rowC <~ i32(rows), rowC + i32(1), i32(rows));
+
+                    let rowA = selectI(isWeft, rowC, rowD);
+                    let colA = selectI(isWeft, colL, colC);
+                    let rowB = selectI(isWeft, rowC, rowU);
+                    let colB = selectI(isWeft, colR, colC);
+
+                    let idxA = rowA * i32(stride) + colA;
+                    let idxC = rowC * i32(stride) + colC;
+                    let idxB = rowB * i32(stride) + colB;
+
+                    let wA = invMassFn(rowA);
+                    let wC = invMassFn(rowC);
+                    let wB = invMassFn(rowB);
+
+                    ifThen((wA + wC + wB) >~ f32(1.0e-5), () -> {
+                        let pA = kVertPos(live, idxA);
+                        let pC = kVertPos(live, idxC);
+                        let pB = kVertPos(live, idxB);
+
+                        let rA = kVertPos(rest, idxA);
+                        let rC = kVertPos(rest, idxC);
+                        let rB = kVertPos(rest, idxB);
+
+                        let axIdx0 = selectI(isWeft, rowD * i32(stride) + colC, rowC * i32(stride) + colL);
+                        let axIdx1 = selectI(isWeft, rowU * i32(stride) + colC, rowC * i32(stride) + colR);
+                        let eLive = kNormVec3(kReadVec3(prev, axIdx1) - kReadVec3(prev, axIdx0));
+                        let eRest = kNormVec3(kVertPos(rest, axIdx1) - kVertPos(rest, axIdx0));
+
+                        let u0Raw = rA - rC;
+                        let v0Raw = rB - rC;
+                        let u0 = u0Raw - eRest * kDot3(u0Raw, eRest);
+                        let v0 = v0Raw - eRest * kDot3(v0Raw, eRest);
+                        let theta0Raw = kAtan2(kDot3(kCross3(u0, v0), eRest), kDot3(u0, v0));
+                        let theta0 = restAngleFn(isWeft, rowC, theta0Raw);
+
+                        let uRaw = pA - pC;
+                        let vRaw = pB - pC;
+                        let u = uRaw - eLive * kDot3(uRaw, eLive);
+                        let v = vRaw - eLive * kDot3(vRaw, eLive);
+                        let u2 = kDot3(u, u);
+                        let v2 = kDot3(v, v);
+
+                        ifThen(kMinF(u2, v2) >~ f32(1.0e-7), () -> {
+                            let theta = kAtan2(kDot3(kCross3(u, v), eLive), kDot3(u, v));
+                            let dTheta = kWrapPi(theta - theta0);
+
+                            let gA = kCross3(eLive, u) * (f32(-1.0) / u2);
+                            let gB = kCross3(eLive, v) * (f32(1.0) / v2);
+                            let gC = (gA + gB) * f32(-1.0);
+
+                            let denomGeom = wA * kDot3(gA, gA) + wC * kDot3(gC, gC) + wB * kDot3(gB, gB);
+                            let alpha = complianceFn(isWeft, theta0, dTheta);
+                            let dLam = -dTheta / (denomGeom + alpha * invH2 + f32(1.0e-6));
+                            let dxA = gA * (wA * dLam);
+                            let dxC = gC * (wC * dLam);
+                            let dxB = gB * (wB * dLam);
+
+                            let mStep = kMaxF(kNorm3(dxA), kMaxF(kNorm3(dxC), kNorm3(dxB))) + f32(1.0e-8);
+                            let sLim = kMinF(f32(1.0), f32(0.004) / mStep);
+
+                            kSetVertPos(live, idxA, pA + dxA * sLim);
+                            kSetVertPos(live, idxC, pC + dxC * sLim);
+                            kSetVertPos(live, idxB, pB + dxB * sLim)
+                        })
+                    })
+                })
+            })
+        });
+        (k, args: DihedralStepArgs) -> {
+            setParamI(k, pMode, args.mode);
+            setParamF(k, pInvH2, args.invH2)
+        }
+    })
+}
+
+// ============================================================================
+// 4. Per-Column Symmetric Over-Relaxation + Unilateral Long-Range Attachment
+// ============================================================================
+
+pub def xpbdWarpSweepKernel(
+    topo: GridTopo,
+    liveBuf: WgBuf,
+    restBuf: WgBuf,
+    warpLenBuf: WgBuf,
+    isPinnedFn: (ExprI) -> ExprF,
+    invMassFn: (ExprI) -> ExprF
+): Kernel Void = {
+    let cols = topo.cols;
+    let rows = topo.rows;
+    let stride = cols + 1;
+    let colCount = if (topo.periodicU) cols else stride;
+
+    compileKernelUnit("xpbd_warp_sweep", colCount, () -> {
+        let live  = useMeshVerts(liveBuf, topo.vertOffset);
+        let rest  = useMeshVerts(restBuf, topo.vertOffset);
+        let hWarp = useWgBufF(warpLenBuf);
+
+        let col = threadId();
+        let anchor = kVertPos(rest, i32(rows * stride) + col);
+
+        // A single mass-weighted pair update for both directions. The
+        // difference of consecutive rest arc lengths is the rest edge.
+        // Symmetric over-relaxation propagates tension along a column
+        // without a final one-sided pass that pumps velocity into the tip.
+        let project = (lo: ExprI) -> {
+            let hi = lo + i32(1);
+            let i = lo * i32(stride) + col;
+            let j = i + i32(stride);
+            let wi = invMassFn(lo);
+            let wj = invMassFn(hi);
+            let sum = wi + wj;
+            ifThen(sum >~ f32(1.0e-5), () -> {
+                let a = kVertPos(live, i);
+                let b = kVertPos(live, j);
+                let d = a - b;
+                let len = kNorm3(d) + f32(1.0e-7);
+                let restLen = (hWarp @ i) - (hWarp @ j);
+                let corr = f32(1.4) * (len - restLen) / (len * sum);
+                kSetVertPos(live, j, b + d * (wj * corr));
+                kSetVertPos(live, i, a - d * (wi * corr))
+            })
+        };
+        forRange(0, 2, _rep -> {
+            forRange(0, rows, step -> project(i32(rows - 1) - step));
+            forRange(0, rows, step -> project(step))
+        });
+
+        // Only limit reach from the fixed root. A folded column can have
+        // a shorter chord than its rest arc without any loss of length.
+        forRange(0, rows, row -> {
+            let i = row * i32(stride) + col;
+            ifThen(isPinnedFn(row) <~ f32(0.5), () -> {
+                let bound = kMaxF((hWarp @ i) * f32(1.001), f32(0.002));
+                kSetVertPos(live, i, kEnforceLra(kVertPos(live, i), anchor, bound))
+            })
+        })
+    })
+}
+
+// ============================================================================
+// 5. Coulomb Static/Kinetic Contact Friction & Velocity / Seam Derivation
+// ============================================================================
+
+/// Coulomb static/kinetic friction along a unilateral contact surface.
+/// Given post-projection `pCol`, pre-projection `p`, and substep start `pPrev`, returns friction-damped position.
+pub def kApplyCoulombFriction(
+    pCol: KVec3, p: KVec3, pPrev: KVec3, muStatic: Float, muKinetic: Float
+): KVec3 = {
+    let pushVec = pCol - p;
+    let dN = kNorm3(pushVec);
+    let hasContact = selectF(dN >~ f32(1.0e-6), f32(1.0), f32(0.0));
+    let nC = pushVec * (f32(1.0) / kMaxF(dN, f32(1.0e-7)));
+    let dx = pCol - pPrev;
+    let dxT = dx - nC * kDot3(dx, nC);
+    let slipLen = kNorm3(dxT) + f32(1.0e-8);
+    let isStatic = selectF(slipLen <=~ (f32(muStatic) * dN), f32(1.0), f32(0.0));
+    let kinFrac = kMinF(f32(1.0), (f32(muKinetic) * dN) / slipLen);
+    let fricScale = (isStatic * f32(0.97) + (f32(1.0) - isStatic) * kinFrac) * hasContact;
+    pCol - dxT * fricScale
+}
+
+/// Structured-grid periodic seam mirror & XPBD velocity derivation.
+pub def xpbdVelSeamKernel(
+    topo: GridTopo,
+    liveBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    velBuf: WgBuf,
+    isPinnedFn: (ExprI) -> ExprF
+): Kernel VelStepArgs = {
+    let cols = topo.cols;
+    let stride = cols + 1;
+    let total = stride * (topo.rows + 1);
+    let periodic = topo.periodicU;
+
+    compileKernel("xpbd_vel_seam", total, () -> {
+        let live = useMeshVerts(liveBuf, topo.vertOffset);
+        let prev = useVec3Buf(prevPosBuf);
+        let vel  = useVec3Buf(velBuf);
+        let (pDt, dt)     = kParamF(0.0028);
+        let (pAct, isAct) = kParamBool(false);
+
+        let tid = threadId();
+        let row = tid / i32(stride);
+        let colRaw = tid - row * i32(stride);
+        let isSeam = if (periodic) colRaw ==~ i32(cols) else i32(0) ==~ i32(1);
+        let srcIdx = selectI(isSeam, row * i32(stride), tid);
+
+        let p = kVertPos(live, srcIdx);
+        ifThen(isSeam, () -> kSetVertPos(live, tid, p));
+
+        let freeMask = f32(1.0) - isPinnedFn(row);
+        let pPrev = kReadVec3(prev, srcIdx);
+        kWriteVec3(vel, tid, kDeriveClampedVel(p, pPrev, freeMask, dt, isAct, 2.0, 0.0015, 0.0050));
+        (k, args: VelStepArgs) -> {
+            setParamF(k, pDt, args.dt);
+            setParamBool(k, pAct, args.isActive)
+        }
+    })
+}
+
+/// Unstructured-mesh XPBD velocity derivation + periodic UV seam synchronization.
+pub def xpbdMeshVelSeamKernel(
+    vertCount: Int,
+    liveBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    velBuf: WgBuf,
+    seamSrcBuf: WgBuf,
+    invMassBuf: WgBuf,
+    maxSpeed: Float
+): Kernel VelStepArgs =
+    compileKernel("xpbd_mesh_vel_seam", vertCount, () -> {
+        let live     = useMeshVerts(liveBuf, 0);
+        let prev     = useVec3Buf(prevPosBuf);
+        let vel      = useVec3Buf(velBuf);
+        let hSeam    = useWgBufI(seamSrcBuf);
+        let hInvMass = useWgBufF(invMassBuf);
+
+        let (pDt, dt)     = kParamF(0.0028);
+        let (pAct, isAct) = kParamBool(false);
+
+        let tid = threadId();
+        let srcIdx = hSeam @ tid;
+        let isDup = srcIdx !=~ tid;
+
+        let p = kVertPos(live, srcIdx);
+        ifThen(isDup, () -> kSetVertPos(live, tid, p));
+
+        let wSrc = hInvMass @ srcIdx;
+        let freeMask = selectF(wSrc >~ f32(1.0e-5), f32(1.0), f32(0.0));
+        let pPrev = kReadVec3(prev, srcIdx);
+        kWriteVec3(vel, tid, kDeriveClampedVel(p, pPrev, freeMask, dt, isAct, maxSpeed, 0.0012, 0.0045));
+        (k, args: VelStepArgs) -> {
+            setParamF(k, pDt, args.dt);
+            setParamBool(k, pAct, args.isActive)
+        }
+    })

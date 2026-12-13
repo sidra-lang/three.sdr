@@ -14,9 +14,9 @@ use three.app.{
 }
 use three.host_metal.{MetalState, metalLayerHost, metalResize}
 
-pub extern data CgPoint { x: Float, y: Float }
-pub extern data CgSize  { w: Float, h: Float }
-pub extern data CgRect  { origin: CgPoint, size: CgSize }
+extern data CgPoint { x: Float, y: Float }
+extern data CgSize  { w: Float, h: Float }
+extern data CgRect  { origin: CgPoint, size: CgSize }
 
 extern "objc_getClass" def c_objc_class(name: String): Ptr
 extern "sel_registerName" def c_sel(name: String): Ptr
@@ -36,8 +36,8 @@ extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
 extern "objc_msgSend" def msg1_v_b(obj: Ptr, sel: Ptr, a: Bool): Void
 extern "objc_msgSend" def msg1_v_i64(obj: Ptr, sel: Ptr, a: Int64): Void
 extern "objc_msgSend" def msg1_v_f64(obj: Ptr, sel: Ptr, a: Float): Void
+extern "objc_msgSend" def msg0_opt(obj: Ptr, sel: Ptr): Option Ptr
 extern "objc_msgSend" def msg1_v_sz(obj: Ptr, sel: Ptr, sz: CgSize): Void
-extern "objc_msgSend" def msg1_v_rect(obj: Ptr, sel: Ptr, r: CgRect): Void
 extern "objc_msgSend" def msg4_win(obj: Ptr, sel: Ptr, rect: CgRect, style: Int64, backing: Int64, deferFlag: Bool): Ptr
 extern "objc_msgSend" def msg4_next_ev(obj: Ptr, sel: Ptr, mask: Int64, untilDate: Ptr, mode: Ptr, deq: Bool): Option Ptr
 extern "objc_msgSend" def msg0_utf8(obj: Ptr, sel: Ptr): String
@@ -82,15 +82,16 @@ pub def runMacosWindow(title: String, width: Int, height: Int, makeApp: (GpuHost
         Some((host, metalSt)) -> {
             mountApp(host, makeApp(host));
             dispatchInit(floatToF32(intToFloat(width)), floatToF32(intToFloat(height)));
+            msg0_v(nsApp, c_sel("finishLaunching"));
             msg1_v_p(win, c_sel("makeKeyAndOrderFront:"), win);
             msg1_v_b(nsApp, c_sel("activateIgnoringOtherApps:"), true);
+            let runMode = msg0(nsStr("kCFRunLoopDefaultMode"), c_sel("retain"));
+            let distantPast = msg0(msg0(c_objc_class("NSDate"), c_sel("distantPast")), c_sel("retain"));
             c_pool_pop(pool0);
 
             let curW = cell width;
             let curH = cell height;
             let buttonsMask = cell 0;
-            let runMode = nsStr("kCFRunLoopDefaultMode");
-            let distantPast = msg0(c_objc_class("NSDate"), c_sel("distantPast"));
 
             let running = cell true;
             while (@running) {
@@ -133,10 +134,14 @@ pub def runMacosWindow(title: String, width: Int, height: Int, makeApp: (GpuHost
                                     dispatchWheel(floatToF32(-dy * 4.0))
                                 } else if (evTy == 10) {
                                     // NSKeyDown
-                                    let chObj = msg0(ev, c_sel("characters"));
-                                    let key = msg0_utf8(chObj, c_sel("UTF8String"));
-                                    dispatchKeyDown(key)
-                                } else ();
+                                    match msg0_opt(ev, c_sel("characters")) {
+                                        Some(chObj) -> {
+                                            let key = msg0_utf8(chObj, c_sel("UTF8String"));
+                                            if (strLen(key) > 0) dispatchKeyDown(key)
+                                        },
+                                        None -> (),
+                                    }
+                                };
                                 msg1_v_p(nsApp, c_sel("sendEvent:"), ev)
                             },
                         }
@@ -153,10 +158,11 @@ pub def runMacosWindow(title: String, width: Int, height: Int, makeApp: (GpuHost
                         let sUse = if (sc > 0.5) sc else 1.0;
                         let pw = floatToInt(intToFloat(bw) * sUse);
                         let ph = floatToInt(intToFloat(bh) * sUse);
+                        msg1_v_f64(layer, c_sel("setContentsScale:"), sUse);
                         msg1_v_sz(layer, c_sel("setDrawableSize:"), CgSize { w: intToFloat(pw), h: intToFloat(ph) });
                         metalResize(metalSt, pw, ph);
                         dispatchResize(floatToF32(intToFloat(bw)), floatToF32(intToFloat(bh)))
-                    } else ();
+                    };
 
                     dispatchStep(0.0166667f32)
                 };
@@ -164,6 +170,8 @@ pub def runMacosWindow(title: String, width: Int, height: Int, makeApp: (GpuHost
                 let _ = c_usleep(16000i32);
                 ()
             };
+            msg0_v(runMode, c_sel("release"));
+            msg0_v(distantPast, c_sel("release"));
             true
         },
     }

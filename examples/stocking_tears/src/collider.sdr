@@ -1,0 +1,491 @@
+// Cylindrical Polar Body & Dual-Leg Skin Envelope Colliders (`collider`).
+//
+// Demo-specific collision envelopes baked from the 4 articulated poses:
+//   - `PosePolarCollider`: GPU-baked torso/pelvis cylindrical field for skirt cloth collision.
+//   - `bakeLegPolarCollider`: CPU-baked C2-smooth dual-leg polar envelope (4 poses x 2 legs x 96 x 64)
+//     for zero-clipping stocking membrane collision.
+
+use std.math.{sqrt, floor, atan2}
+use kernel.edsl.{
+    ExprF, ExprI, f32, i32, threadId, kSqrt, kAtan2, kFloor, kMaxF, kClampF, kAbs, i2f, f2i,
+    kVar, val, (:=), selectF, selectI, (<~), (>~), (<=~), (>=~), (@), kWrite, ifThen, forRange
+}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3}
+use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF}
+use three.math.{vec3, pi, tau}
+use three.geometry.MeshData
+use three.gpu.{GpuHost, BufferId, bufStorage, bufCopyDst, gpuCreateBufferF32, gpuBufferAsWgBuf}
+use three.compute.{
+    Kernel, compileKernel, dispatchKernel, kParamI, kParamF, setParamI, setParamF,
+    useMeshVerts, kVertPos, kSetVertPos, useVec3Buf, kReadVec3, kWrapInt
+}
+use xpbd.{GridTopo, kApplyCoulombFriction}
+
+// ============================================================================
+// Polar Coordinate & 2D Periodic Grid Field Samplers (eDSL)
+// ============================================================================
+
+/// Normalize `atan2(x, z - centerZ)` into `[0, 1)` periodic azimuth coordinate.
+pub def kAzimuthU(x: ExprF, z: ExprF, centerZ: Float): ExprF = {
+    let az = kAtan2(x, z - f32(centerZ));
+    let pos = selectF(az <~ f32(0.0), az + f32(tau()), az);
+    pos / f32(tau())
+}
+
+/// Bilinearly sample a 2D `(yBins x azBins)` periodic-azimuth field from `hGrid`.
+pub def kSampleGridBilinear(
+    hGrid: WgHandleF,
+    baseOff: ExprI,
+    yBins: Int,
+    azBins: Int,
+    yMin: Float,
+    yMax: Float,
+    y: ExprF,
+    azU: ExprF
+): ExprF = {
+    let fy = kClampF((y - f32(yMin)) / f32(yMax - yMin), f32(0.0), f32(1.0)) * f32(intToFloat(yBins - 1));
+    let y0Raw = f2i(kFloor(fy));
+    let y0 = selectI(y0Raw <~ i32(yBins - 1), y0Raw, i32(yBins - 1));
+    let y1 = selectI(y0 + i32(1) <~ i32(yBins), y0 + i32(1), i32(yBins - 1));
+    let ty = kClampF(fy - i2f(y0), f32(0.0), f32(1.0));
+
+    let fa = azU * f32(intToFloat(azBins));
+    let a0 = kWrapInt(f2i(kFloor(fa)), azBins);
+    let a1 = kWrapInt(a0 + i32(1), azBins);
+    let ta = fa - kFloor(fa);
+
+    let r00 = hGrid @ (baseOff + y0 * i32(azBins) + a0);
+    let r10 = hGrid @ (baseOff + y0 * i32(azBins) + a1);
+    let r01 = hGrid @ (baseOff + y1 * i32(azBins) + a0);
+    let r11 = hGrid @ (baseOff + y1 * i32(azBins) + a1);
+    let r0 = r00 + (r10 - r00) * ta;
+    let r1 = r01 + (r11 - r01) * ta;
+    r0 + (r1 - r0) * ty
+}
+
+/// Linearly sample the first component of a 1D periodic ring of `[val0, val1]` pairs.
+pub def kSampleRingPair0(hRing: WgHandleF, bins: Int, azU: ExprF): ExprF = {
+    let fb = azU * f32(intToFloat(bins));
+    let b0 = kWrapInt(f2i(kFloor(fb)), bins);
+    let b1 = kWrapInt(b0 + i32(1), bins);
+    let t = fb - kFloor(fb);
+    let y0 = hRing @ (b0 * i32(2));
+    let y1 = hRing @ (b1 * i32(2));
+    y0 + (y1 - y0) * t
+}
+
+// ============================================================================
+// Multi-Pose Cylindrical Polar Body Collider (Skirt Collision)
+// ============================================================================
+
+pub data PolarGridSpec {
+    centerZ: Float,
+    yMin: Float,
+    yMax: Float,
+    yBins: Int,
+    azBins: Int,
+}
+
+pub data PosePolarCollider {
+    spec: PolarGridSpec,
+    envBuf: BufferId,
+    poseCount: Int,
+    bakeKernel: Kernel Int,
+}
+
+pub data CollidePoseArgs {
+    poseFrom: Int,
+    poseTo: Int,
+    poseAlpha: Float,
+}
+
+/// Sample a single-pose (live) polar field at `(y, azU)`.
+pub def kSamplePolarField(hField: WgHandleF, spec: PolarGridSpec, y: ExprF, azU: ExprF): ExprF =
+    kSampleGridBilinear(hField, i32(0), spec.yBins, spec.azBins, spec.yMin, spec.yMax, y, azU)
+
+def kSamplePosePolarRadius(
+    hEnv: WgHandleF,
+    spec: PolarGridSpec,
+    poseA: ExprI,
+    poseB: ExprI,
+    alpha: ExprF,
+    y: ExprF,
+    azU: ExprF
+): ExprF = {
+    let stride = spec.yBins * spec.azBins;
+    let rA = kSampleGridBilinear(hEnv, poseA * i32(stride), spec.yBins, spec.azBins, spec.yMin, spec.yMax, y, azU);
+    let rB = kSampleGridBilinear(hEnv, poseB * i32(stride), spec.yBins, spec.azBins, spec.yMin, spec.yMax, y, azU);
+    rA + (rB - rA) * alpha
+}
+
+def kCollidePosePolar(
+    p: KVec3,
+    hEnv: WgHandleF,
+    spec: PolarGridSpec,
+    poseA: ExprI,
+    poseB: ExprI,
+    alpha: ExprF,
+    margin: ExprF
+): KVec3 = {
+    let dz = p.z - f32(spec.centerZ);
+    let r = kSqrt(p.x * p.x + dz * dz + f32(1.0e-8));
+    let azU = kAzimuthU(p.x, p.z, spec.centerZ);
+    let rBody = kSamplePosePolarRadius(hEnv, spec, poseA, poseB, alpha, p.y, azU);
+    let rMin = rBody + margin;
+    let inY = selectF(p.y >=~ f32(spec.yMin - 0.02), selectF(p.y <=~ f32(spec.yMax + 0.02), f32(1.0), f32(0.0)), f32(0.0));
+    let hit = selectF(r <~ rMin, selectF(rBody >~ f32(0.015), inY, f32(0.0)), f32(0.0));
+    let scale = f32(1.0) + hit * ((rMin / kMaxF(r, f32(0.005))) - f32(1.0));
+    kVec3(p.x * scale, p.y, f32(spec.centerZ) + dz * scale)
+}
+
+def buildBakePosePolarKernel(
+    spec: PolarGridSpec,
+    vertCount: Int,
+    poseBuf: WgBuf,
+    envBuf: WgBuf
+): Kernel Int = {
+    let nY = spec.yBins;
+    let nA = spec.azBins;
+    let total = nY * nA;
+    compileKernel("bake_body_polar_env", total, () -> {
+        let hPose = useWgBufF(poseBuf);
+        let hEnv  = useWgBufF(envBuf);
+        let (pPose, poseIdx) = kParamI(0);
+
+        let tid = threadId();
+        let yBin = tid / i32(nA);
+        let aBin = tid - yBin * i32(nA);
+
+        let yC = f32(spec.yMin) + (i2f(yBin) / f32(intToFloat(nY - 1))) * f32(spec.yMax - spec.yMin);
+        let azC = (i2f(aBin) / f32(intToFloat(nA))) * f32(tau());
+        let poseBase = poseIdx * i32(vertCount * 6);
+
+        let maxR = kVar(0.0);
+        forRange(0, vertCount, (vi) -> {
+            let b = poseBase + vi * i32(6);
+            let vy = hPose @ (b + i32(1));
+            ifThen(kAbs(vy - yC) <=~ f32(0.009), () -> {
+                let vx = hPose @ (b + i32(0));
+                let vz = hPose @ (b + i32(2)) - f32(spec.centerZ);
+                let azRaw = kAtan2(vx, vz);
+                let az = selectF(azRaw <~ f32(0.0), azRaw + f32(tau()), azRaw);
+                let d0 = az - azC;
+                let d1 = selectF(d0 >~ f32(pi()), d0 - f32(tau()), d0);
+                let dAz = selectF(d1 <~ f32(-pi()), d1 + f32(tau()), d1);
+                ifThen(kAbs(dAz) <=~ f32(0.095), () -> {
+                    let r = kSqrt(vx * vx + vz * vz + f32(1.0e-8));
+                    maxR := kMaxF(val(maxR), r)
+                })
+            })
+        });
+        kWrite(hEnv, poseIdx * i32(total) + tid, val(maxR));
+        (k, pose: Int) -> setParamI(k, pPose, pose)
+    })
+}
+
+pub def posePolarColliderCreate(
+    host: GpuHost,
+    spec: PolarGridSpec,
+    poseCount: Int,
+    vertCount: Int,
+    poseBuf: BufferId
+): PosePolarCollider = {
+    let pc = if (poseCount < 1) 1 else poseCount;
+    let stride = spec.yBins * spec.azBins;
+    let envBuf = gpuCreateBufferF32(host, arrayNewZeroed(pc * stride), bufStorage() | bufCopyDst());
+    let wgPose = gpuBufferAsWgBuf(poseBuf, pc * vertCount * 6);
+    let wgEnv  = gpuBufferAsWgBuf(envBuf, pc * stride);
+    PosePolarCollider {
+        spec: spec,
+        envBuf: envBuf,
+        poseCount: pc,
+        bakeKernel: buildBakePosePolarKernel(spec, vertCount, wgPose, wgEnv),
+    }
+}
+
+pub def posePolarColliderBakeAll(host: GpuHost, col: PosePolarCollider): Void = {
+    let p = cell 0;
+    while (@p < col.poseCount) {
+        dispatchKernel(host, col.bakeKernel, @p);
+        p <- @p + 1
+    }
+}
+
+/// Polar body envelope collision + Coulomb static/kinetic friction kernel for a structured cloth grid.
+pub def buildPolarCollideKernel(
+    topo: GridTopo,
+    liveBuf: WgBuf,
+    prevPosBuf: WgBuf,
+    collider: PosePolarCollider,
+    invMassFn: (ExprI) -> ExprF,
+    marginFn: (ExprI, ExprF) -> ExprF,
+    muStatic: Float,
+    muKinetic: Float
+): Kernel CollidePoseArgs = {
+    let cols = topo.cols;
+    let rows = topo.rows;
+    let stride = cols + 1;
+    let total = cols * (rows + 1);
+    let rowsF = intToFloat(rows);
+    let spec = collider.spec;
+    let envWg = gpuBufferAsWgBuf(collider.envBuf, collider.poseCount * spec.yBins * spec.azBins);
+
+    compileKernel("skirt_polar_collide_coulomb", total, () -> {
+        let live = useMeshVerts(liveBuf, topo.vertOffset);
+        let prev = useVec3Buf(prevPosBuf);
+        let hEnv = useWgBufF(envWg);
+        let (pA, poseA)   = kParamI(0);
+        let (pB, poseB)   = kParamI(1);
+        let (pAl, pAlpha) = kParamF(1.0);
+
+        let tid = threadId();
+        let row = tid / i32(cols);
+        let col = tid - row * i32(cols);
+        let idx = row * i32(stride) + col;
+        let vFrac = i2f(row) / f32(rowsF);
+        let freeW = invMassFn(row);
+
+        ifThen(freeW >~ f32(1.0e-5), () -> {
+            let p = kVertPos(live, idx);
+            let pPrev = kReadVec3(prev, idx);
+            let colMargin = marginFn(col, vFrac) * freeW;
+            let pCol = kCollidePosePolar(p, hEnv, spec, poseA, poseB, pAlpha, colMargin);
+            let pFinal = kApplyCoulombFriction(pCol, p, pPrev, muStatic, muKinetic);
+            let pSafe = kCollidePosePolar(pFinal, hEnv, spec, poseA, poseB, pAlpha, colMargin);
+            kSetVertPos(live, idx, pSafe)
+        });
+        (k, args: CollidePoseArgs) -> {
+            setParamI(k, pA, args.poseFrom);
+            setParamI(k, pB, args.poseTo);
+            setParamF(k, pAl, args.poseAlpha)
+        }
+    })
+}
+
+// ============================================================================
+// Dual-Leg Conservative Skin Envelope Collider (4 Poses x 2 Legs x 96 x 64)
+// ============================================================================
+
+pub def legColYBins(): Int = 96
+pub def legColAzBins(): Int = 64
+pub def legColYMin(): Float = 0.055
+pub def legColYMax(): Float = 0.720
+
+pub def bakeLegPolarCollider(
+    skin: MeshData,
+    skinPoses: MutArray Float32,
+    poseCount: Int
+): (MutArray Float32, MutArray Float32) = {
+    let yB = legColYBins();
+    let aB = legColAzBins();
+    let yMin = legColYMin();
+    let yMax = legColYMax();
+    let dy = (yMax - yMin) / intToFloat(yB - 1);
+    let axisOut: MutArray Float32 = arrayNewZeroed(poseCount * 2 * yB * 2);
+    let radOut: MutArray Float32  = arrayNewZeroed(poseCount * 2 * yB * aB);
+    let nSkinV = skin.vertexCount;
+    let stridePose = nSkinV * 6;
+    let nTris = skin.indexCount / 3;
+
+    let isLegVert = (v: Int, leg: Int) -> {
+        let tw = f32ToFloat(arrayGet(skin.verts, v * 12 + 11));
+        if (leg == 1) tw > 0.5 else tw < -0.5
+    };
+
+    let pose = cell 0;
+    while (@pose < poseCount) {
+        let pOff = @pose * stridePose;
+        let leg = cell 0;
+        while (@leg < 2) {
+            let axBase = (@pose * 2 + @leg) * yB * 2;
+            let rdBase = (@pose * 2 + @leg) * yB * aB;
+
+            // Pass 1: per-slice leg centerline (cx, cz) from skin vertices of `leg`
+            let sumX: MutArray Float = arrayNewZeroed(yB);
+            let sumZ: MutArray Float = arrayNewZeroed(yB);
+            let cnt:  MutArray Int   = arrayNewZeroed(yB);
+            let vi = cell 0;
+            while (@vi < nSkinV) {
+                if (isLegVert(@vi, @leg)) {
+                    let px = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 0));
+                    let py = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 1));
+                    let pz = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 2));
+                    let nx = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 3));
+                    let ny = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 4));
+                    let nz = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 5));
+                    if (nx * nx + ny * ny + nz * nz > 0.25 && py >= yMin - 0.015 && py <= yMax + 0.015) {
+                        let b0 = floatToInt(floor((py - yMin) / dy));
+                        let k = cell -1;
+                        while (@k <= 1) {
+                            let bIdx = b0 + @k;
+                            if (bIdx >= 0 && bIdx < yB) {
+                                arraySet(sumX, bIdx, arrayGet(sumX, bIdx) + px);
+                                arraySet(sumZ, bIdx, arrayGet(sumZ, bIdx) + pz);
+                                arraySet(cnt, bIdx, arrayGet(cnt, bIdx) + 1)
+                            };
+                            k <- @k + 1
+                        }
+                    }
+                };
+                vi <- @vi + 1
+            };
+            let cxArr: MutArray Float = arrayNewZeroed(yB);
+            let czArr: MutArray Float = arrayNewZeroed(yB);
+            let bi = cell 0;
+            while (@bi < yB) {
+                let c = arrayGet(cnt, @bi);
+                if (c > 0) {
+                    arraySet(cxArr, @bi, arrayGet(sumX, @bi) / intToFloat(c));
+                    arraySet(czArr, @bi, arrayGet(sumZ, @bi) / intToFloat(c))
+                };
+                bi <- @bi + 1
+            };
+            bi <- 1;
+            while (@bi < yB) {
+                if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi - 1) > 0) {
+                    arraySet(cxArr, @bi, arrayGet(cxArr, @bi - 1));
+                    arraySet(czArr, @bi, arrayGet(czArr, @bi - 1));
+                    arraySet(cnt, @bi, 1)
+                };
+                bi <- @bi + 1
+            };
+            bi <- yB - 2;
+            while (@bi >= 0) {
+                if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi + 1) > 0) {
+                    arraySet(cxArr, @bi, arrayGet(cxArr, @bi + 1));
+                    arraySet(czArr, @bi, arrayGet(czArr, @bi + 1));
+                    arraySet(cnt, @bi, 1)
+                };
+                bi <- @bi - 1
+            };
+            let sm = cell 0;
+            while (@sm < 2) {
+                let tmpX: MutArray Float = arrayNewZeroed(yB);
+                let tmpZ: MutArray Float = arrayNewZeroed(yB);
+                bi <- 0;
+                while (@bi < yB) {
+                    let bL = if (@bi > 0) @bi - 1 else 0;
+                    let bR = if (@bi + 1 < yB) @bi + 1 else yB - 1;
+                    arraySet(tmpX, @bi, 0.25 * arrayGet(cxArr, bL) + 0.5 * arrayGet(cxArr, @bi) + 0.25 * arrayGet(cxArr, bR));
+                    arraySet(tmpZ, @bi, 0.25 * arrayGet(czArr, bL) + 0.5 * arrayGet(czArr, @bi) + 0.25 * arrayGet(czArr, bR));
+                    bi <- @bi + 1
+                };
+                bi <- 0;
+                while (@bi < yB) {
+                    arraySet(cxArr, @bi, arrayGet(tmpX, @bi));
+                    arraySet(czArr, @bi, arrayGet(tmpZ, @bi));
+                    bi <- @bi + 1
+                };
+                sm <- @sm + 1
+            };
+            bi <- 0;
+            while (@bi < yB) {
+                arraySet(axisOut, axBase + @bi * 2 + 0, floatToF32(arrayGet(cxArr, @bi)));
+                arraySet(axisOut, axBase + @bi * 2 + 1, floatToF32(arrayGet(czArr, @bi)));
+                bi <- @bi + 1
+            };
+
+            // Pass 2: triangle-covered skin radius (nearest-bin splat)
+            let radF: MutArray Float = arrayNewZeroed(yB * aB);
+            let splatPt = (qx: Float, qy: Float, qz: Float) -> {
+                if (qy >= yMin - dy && qy <= yMax + dy) {
+                    let y0 = floatToInt(floor((qy - yMin) / dy + 0.5));
+                    let yi = if (y0 < 0) 0 else if (y0 >= yB) yB - 1 else y0;
+                    let rx = qx - arrayGet(cxArr, yi);
+                    let rz = qz - arrayGet(czArr, yi);
+                    let r = sqrt(rx * rx + rz * rz + 1.0e-10);
+                    let az0 = atan2(rx, rz);
+                    let azU = (if (az0 < 0.0) az0 + tau() else az0) / tau();
+                    let a0 = floatToInt(floor(azU * intToFloat(aB) + 0.5)) % aB;
+                    let ai = if (a0 < 0) a0 + aB else a0;
+                    let idx = yi * aB + ai;
+                    if (r > arrayGet(radF, idx)) arraySet(radF, idx, r)
+                }
+            };
+            let posOf = (v: Int) -> vec3(
+                f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 0)),
+                f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 1)),
+                f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 2))
+            );
+            let ti = cell 0;
+            while (@ti < nTris) {
+                let a = i32ToInt(arrayGet(skin.indices, @ti * 3 + 0));
+                let bI = i32ToInt(arrayGet(skin.indices, @ti * 3 + 1));
+                let c = i32ToInt(arrayGet(skin.indices, @ti * 3 + 2));
+                if (isLegVert(a, @leg) && isLegVert(bI, @leg) && isLegVert(c, @leg)) {
+                    let pA = posOf(a);
+                    let pB = posOf(bI);
+                    let pC = posOf(c);
+                    splatPt(pA.x, pA.y, pA.z);
+                    splatPt(pB.x, pB.y, pB.z);
+                    splatPt(pC.x, pC.y, pC.z);
+                    splatPt(0.5 * (pA.x + pB.x), 0.5 * (pA.y + pB.y), 0.5 * (pA.z + pB.z));
+                    splatPt(0.5 * (pB.x + pC.x), 0.5 * (pB.y + pC.y), 0.5 * (pB.z + pC.z));
+                    splatPt(0.5 * (pC.x + pA.x), 0.5 * (pC.y + pA.y), 0.5 * (pC.z + pA.z));
+                    splatPt((pA.x + pB.x + pC.x) / 3.0, (pA.y + pB.y + pC.y) / 3.0, (pA.z + pB.z + pC.z) / 3.0)
+                };
+                ti <- @ti + 1
+            };
+
+            // Pass 3: fill empty bins & apply 3 conservative C2 Gaussian smoothing passes
+            let smR: MutArray Float = arrayNewZeroed(yB * aB);
+            let fillPass = cell 0;
+            while (@fillPass < 2) {
+                let y = cell 0;
+                while (@y < yB) {
+                    let a = cell 0;
+                    while (@a < aB) {
+                        let cVal = arrayGet(radF, @y * aB + @a);
+                        if (cVal < 0.005) {
+                            let yU = if (@y > 0) @y - 1 else 0;
+                            let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
+                            let aL = if (@a > 0) @a - 1 else aB - 1;
+                            let aR = if (@a + 1 < aB) @a + 1 else 0;
+                            let sSum = cell 0.0;
+                            let sCnt = cell 0;
+                            let addN = (v: Float) -> if (v >= 0.005) { sSum <- @sSum + v; sCnt <- @sCnt + 1 };
+                            addN(arrayGet(radF, @y * aB + aL));
+                            addN(arrayGet(radF, @y * aB + aR));
+                            addN(arrayGet(radF, yU * aB + @a));
+                            addN(arrayGet(radF, yD * aB + @a));
+                            arraySet(smR, @y * aB + @a, if (@sCnt > 0) @sSum / intToFloat(@sCnt) else 0.0)
+                        } else {
+                            arraySet(smR, @y * aB + @a, cVal)
+                        };
+                        a <- @a + 1
+                    };
+                    y <- @y + 1
+                };
+                let k = cell 0;
+                while (@k < yB * aB) { arraySet(radF, @k, arrayGet(smR, @k)); k <- @k + 1 };
+                fillPass <- @fillPass + 1
+            };
+            let gPass = cell 0;
+            while (@gPass < 3) {
+                let y = cell 0;
+                while (@y < yB) {
+                    let yU = if (@y > 0) @y - 1 else 0;
+                    let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
+                    let a = cell 0;
+                    while (@a < aB) {
+                        let aL = if (@a > 0) @a - 1 else aB - 1;
+                        let aR = if (@a + 1 < aB) @a + 1 else 0;
+                        let avg = 0.50 * arrayGet(smR, @y * aB + @a)
+                            + 0.125 * (arrayGet(smR, @y * aB + aL) + arrayGet(smR, @y * aB + aR)
+                                     + arrayGet(smR, yU * aB + @a) + arrayGet(smR, yD * aB + @a));
+                        let rawV = arrayGet(radF, @y * aB + @a);
+                        arraySet(radOut, rdBase + @y * aB + @a, floatToF32(if (avg > rawV) avg else rawV));
+                        a <- @a + 1
+                    };
+                    y <- @y + 1
+                };
+                let k = cell 0;
+                while (@k < yB * aB) { arraySet(smR, @k, f32ToFloat(arrayGet(radOut, rdBase + @k))); k <- @k + 1 };
+                gPass <- @gPass + 1
+            };
+            leg <- @leg + 1
+        };
+        pose <- @pose + 1
+    };
+    (axisOut, radOut)
+}

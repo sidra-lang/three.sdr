@@ -125,10 +125,10 @@
           <div class="demo-body">
             <h3 class="demo-title">Woven Cloth &amp; Knit Elastica</h3>
             <p class="demo-desc">
-              Dual-fabric GPU physics and fine WGSL optics generated 100% in pure Sidra. Combines staged
-              <code>three.xpbd</code> <code>360 Hz</code> variational cloth combinators (signed dihedral crease bending,
-              <code>PosePolarCollider</code> Coulomb friction, <code>SubMeshRange</code> atlas) with a real-time
-              hyperelastic knit strain &amp; tearing field.
+              Dual-fabric GPU physics and pure-Sidra typed shaders generated 100% in Sidra. Combines staged
+              <code>360 Hz</code> variational XPBD cloth simulation (signed dihedral crease bending,
+              polar body Coulomb friction, <code>SubMeshRange</code> atlas) with a 50D orthotropic knit elastane FEM
+              &amp; dynamic topological fracture solver built on <code>three.compute</code>.
             </p>
             <div class="tag-row">
               <span class="tag">360 Hz XPBD</span>
@@ -163,7 +163,7 @@
               Zero-copy cross-platform compute-to-render reference: procedural fluted <code>(3, 2)</code> torus-knot
               deformed by a multi-backend <code>three.compute.Kernel</code> and shaded purely in typed
               <code>three.shader_ir</code> (zero hand-written WGSL or MSL strings) — compiles identically to
-              WebGPU, Zero-C Apple Metal (macOS/iOS), and SPIR-V Vulkan.
+              WebGPU, Zero-C Apple Metal (macOS/iOS), and binary SPIR-V 1.3.
             </p>
             <div class="tag-row">
               <span class="tag">three.shader_ir</span>
@@ -218,7 +218,7 @@
           <text x="284" y="68" fill="var(--ink)" font-family="ui-monospace, monospace" font-size="12" font-weight="600">dispatchKernel()</text>
           <text x="284" y="88" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="11">Per-frame uniform ring</text>
           <text x="284" y="114" fill="var(--ink)" font-family="ui-monospace, monospace" font-size="12" font-weight="600">host/web/three.js</text>
-          <text x="284" y="134" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="11">497-LOC WebGPU Bridge</text>
+          <text x="284" y="134" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="11">~680-LOC WebGPU Bridge</text>
 
           <!-- Arrow 2->3 -->
           <line x1="488" y1="88" x2="538" y2="88" stroke="var(--rule-strong)" stroke-width="1.5"/>
@@ -243,8 +243,8 @@
           <text x="876" y="34" fill="var(--ok)" font-family="ui-monospace, monospace" font-size="11" font-weight="700">04 // FINE WGSL RENDER</text>
           <text x="876" y="68" fill="var(--ink)" font-family="ui-monospace, monospace" font-size="12" font-weight="600">gpuRenderPass()</text>
           <text x="876" y="88" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="11">4x MSAA + depth24plus</text>
-          <text x="876" y="114" fill="var(--ink)" font-family="ui-monospace, monospace" font-size="12" font-weight="600">WgslStruct + BindSpec</text>
-          <text x="876" y="134" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="11">Unconstrained Custom WGSL</text>
+          <text x="876" y="114" fill="var(--ink)" font-family="ui-monospace, monospace" font-size="12" font-weight="600">ShaderStruct + BindEntry</text>
+          <text x="876" y="134" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="11">WGSL · MSL · SPIR-V 1.3</text>
         </svg>
       </div>
 
@@ -270,8 +270,7 @@
 <span class="kw">let</span> camNow = <span class="fn">orbitStep</span>(@(st.cam), dt);
 <span class="fn">gpuWriteUniform</span>(host, st.uniforms, <span class="ty">LabUniforms</span> {
     vp:      <span class="fn">cameraViewProjMatrix</span>(camNow),
-    eyeTime: <span class="fn">vec4From3</span>(<span class="fn">cameraPosition</span>(camNow), tNow),
-    params:  <span class="fn">vec4</span>(<span class="fn">intToFloat</span>(@(st.mode)), amp, <span class="nu">0.0</span>, <span class="nu">0.0</span>),
+    eyeMode: <span class="fn">vec4From3</span>(<span class="fn">cameraPosition</span>(camNow), <span class="fn">intToFloat</span>(@(st.mode))),
 });
 
 <span class="fn">gpuFrame</span>(host, () -> {
@@ -308,8 +307,8 @@
     })</code></pre>
 
         <pre class="code-pre code-panel" id="c2"><code><span class="cm">// Pure-Sidra typed shader IR — lowers identically to WGSL, Metal MSL &amp; binary SPIR-V 1.3</span>
-<span class="kw">data</span> <span class="ty">LabUniforms</span> : <span class="ty">ShaderStruct</span>, <span class="ty">WgslStruct</span>, <span class="ty">Std140Pack</span> {
-    vp: <span class="ty">Mat4</span>, eyeTime: <span class="ty">Vec4</span>, params: <span class="ty">Vec4</span>,
+<span class="kw">data</span> <span class="ty">LabUniforms</span> : <span class="ty">ShaderStruct</span>, <span class="ty">Std140Pack</span> {
+    vp: <span class="ty">Mat4</span>, eyeMode: <span class="ty">Vec4</span>,
 }
 
 <span class="kw">let</span> prog = <span class="fn">compileShader</span>(<span class="st">"knot"</span>, () -> {
@@ -347,11 +346,15 @@
         </div>
         <div class="mod-cell">
           <div class="mod-head"><span class="mod-name">three.geometry</span><span class="mod-layer">L1 · PURE SIDRA</span></div>
-          <p class="mod-desc">Standard 48-byte <code>MeshData</code>, <code>SubMeshRange</code>/<code>meshMergeAtlas</code>, <code>meshSolidifyGrid</code>, <code>meshSlicePlaneCap</code>, Loop subdivision &amp; periodic-U seam unwrap, <code>MeshBvh</code>, stateless <code>pickNearest</code>, and <code>.obj</code> parser.</p>
+          <p class="mod-desc">48-byte <code>MeshData</code>, <code>SubMeshRange</code>/<code>meshMergeAtlas</code>, parametric/grid builders, Loop subdivision, 3D spatial nearest-neighbor matching, triangle graph coloring, and Wavefront <code>.obj</code> parser.</p>
+        </div>
+        <div class="mod-cell">
+          <div class="mod-head"><span class="mod-name">three.bvh</span><span class="mod-layer">L1 · RAYCAST</span></div>
+          <p class="mod-desc">Surface-Area-Heuristic <code>MeshBvh</code> accelerator, exact Möller–Trumbore raycasting (<code>meshRaycast</code>, <code>bvhRaycast</code>), and stateless tagged ADT <code>pickNearest</code>.</p>
         </div>
         <div class="mod-cell">
           <div class="mod-head"><span class="mod-name">three.gpu</span><span class="mod-layer">L0 + L1</span></div>
-          <p class="mod-desc"><code>pub opaque data</code> GPU handles, <code>VertexLayout</code> ADT, zero-macro <code>std.generic</code> <code>WgslStruct</code>/<code>Std140Pack</code> typed <code>Uniform a</code>, single-source <code>BindSpec</code>, <code>gpuDrawRange</code>, <code>headlessGpuHost()</code>, and <code>kernel.webgpu</code> interop.</p>
+          <p class="mod-desc"><code>pub opaque data</code> GPU handles, <code>VertexLayout</code> ADT, zero-macro <code>std.generic</code> <code>ShaderStruct</code>/<code>Std140Pack</code> typed <code>Uniform a</code>, <code>BindEntry</code>/<code>gpuBindGroup</code>, <code>gpuDrawRange</code>, and <code>headlessGpuHost()</code>.</p>
         </div>
         <div class="mod-cell">
           <div class="mod-head"><span class="mod-name">three.shader_ir &amp; codegen_*</span><span class="mod-layer">WGSL · MSL · SPIR-V</span></div>
@@ -363,19 +366,15 @@
         </div>
         <div class="mod-cell">
           <div class="mod-head"><span class="mod-name">three.compute</span><span class="mod-layer">L1 · KERNEL.SDR</span></div>
-          <p class="mod-desc">Typed <code>Kernel a</code> with shift-proof opaque <code>Param*</code> handles, zero-copy <code>MeshVertView</code>/<code>meshVertSlice</code> (aliasing-safe atlas slicing), <code>Vec3BufView</code>, and GPU-baked <code>PosePolarCollider</code>.</p>
-        </div>
-        <div class="mod-cell">
-          <div class="mod-head"><span class="mod-name">three.xpbd</span><span class="mod-layer">L1 · PHYSICS</span></div>
-          <p class="mod-desc">Composable staged conservative variational small-step XPBD cloth kernels: 2-color edges, 3-color signed dihedral crease bending, inextensible warp sweep + LRA, polar collision, and 3D shell sync.</p>
+          <p class="mod-desc">Multi-backend typed <code>Kernel a</code> with shift-proof opaque <code>Param*</code> handles, Z3-verified <code>workgroupCount</code>, aliasing-safe <code>MeshVertView</code>/<code>meshVertSlice</code>, and <code>Vec3BufView</code>.</p>
         </div>
         <div class="mod-cell">
           <div class="mod-head"><span class="mod-name">three.app</span><span class="mod-layer">L1 · PURE SIDRA</span></div>
           <p class="mod-desc">Declarative <code>AppCallbacks</code>/<code>mountApp</code> lifecycle and pure-Sidra multi-touch pinch &amp; two-finger orbit pointer router.</p>
         </div>
         <div class="mod-cell">
-          <div class="mod-head"><span class="mod-name">three.host* (Web · Metal · Vulkan)</span><span class="mod-layer">CROSS-PLATFORM</span></div>
-          <p class="mod-desc">Opt-in platform bridges: 497-LOC WebGPU JS bridge (<code>host/web/three.js</code>), Zero-C ARM64 Apple Metal + macOS/iOS shells (<code>host_metal</code>/<code>host_macos</code>/<code>host_ios</code>), and dynamic <code>dlOpen</code> SPIR-V Vulkan host (<code>host_vulkan</code>).</p>
+          <div class="mod-head"><span class="mod-name">three.host* (Web · Metal)</span><span class="mod-layer">CROSS-PLATFORM</span></div>
+          <p class="mod-desc">Opt-in platform bridges: ~680-LOC WebGPU JS bridge (<code>host/web/three.js</code>), Zero-C ARM64 Apple Metal + macOS/iOS shells (<code>host_metal</code>/<code>host_macos</code>/<code>host_ios</code>), plus binary SPIR-V 1.3 codegen.</p>
         </div>
       </div>
     </div>

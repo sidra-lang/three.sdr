@@ -1,0 +1,194 @@
+// Demo-level Physics & Topological Fracture Verification Suite (`xpbd` + `fracture`).
+
+use std.option.{Option, Some, None}
+use std.math.{abs, sin, cos}
+use std.str.{intToStr, strContains}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use kernel.edsl.{f32, i32, selectF, (<~)}
+use three.math.{vec3, cross3, normalize3}
+use three.geometry.{meshSphere, meshParametric, meshGrid, meshColorTriangles}
+use three.gpu.{
+    bufStorage, headlessGpuHost, gpuCreateBufferF32, gpuCreateBufferI32,
+    gpuUploadMesh, gpuBufferAsWgBuf, gpuFrame
+}
+use three.compute.{dispatchKernel, kernelWgsl, kernelMsl, kernelSpirv}
+use xpbd.{
+    GridTopo, EdgeStepArgs, DihedralStepArgs, VelStepArgs,
+    xpbdFixedSubsteps, xpbdInitWarpLenKernel, xpbdEdgePairsKernel, xpbdDihedralKernel,
+    xpbdWarpSweepKernel, xpbdMeshVelSeamKernel
+}
+use fracture.{
+    fractureMeshCreate, fractureMeshGrow, fractureRefineLocal, fractureSliceByPlane,
+    fractureSplitCutPath, fractureWalkArcPath, fractureComputeRim,
+    fractureComputeAreaInvMass, fractureBuildSplitNeighbors, fractureGeodesicWeights
+}
+
+def gFailed: Cell Int = cell 0
+
+def approx(a: Float, b: Float, eps: Float): Bool = abs(a - b) <= eps
+
+def check(name: String, cond: Bool): Void =
+    if (cond) printLn("  [PASS] " + name)
+    else {
+        printLn("  [FAIL] " + name);
+        gFailed <- @gFailed + 1
+    }
+
+def main(): Void = {
+    printLn("=== stocking_tears XPBD & Fracture Test Suite ===");
+
+    // 1. Non-periodic XPBD Cloth Kernels across WGSL / MSL / SPIR-V
+    let (host, stats) = headlessGpuHost();
+    let plNear = meshGrid(4, 4, 0.0, 1.0, false, false, (c, r) ->
+        vec3((intToFloat(c) / 4.0 - 0.5) * 1.0, (intToFloat(r) / 4.0 - 0.5) * 1.0, 0.2)
+    );
+    let gpuMesh = gpuUploadMesh(host, plNear, true);
+    let wgVerts = gpuBufferAsWgBuf(gpuMesh.vertexBuf, gpuMesh.vertexCount * 12);
+    let openTopo = GridTopo { cols: 4, rows: 4, vertOffset: 0, periodicU: false };
+    let restMesh = gpuUploadMesh(host, plNear, true);
+    let restVerts = gpuBufferAsWgBuf(restMesh.vertexBuf, restMesh.vertexCount * 12);
+    let warpBuf = gpuBufferAsWgBuf(gpuCreateBufferF32(host, arrayNewZeroed(25), bufStorage()), 25);
+    let invMass = row -> selectF(row <~ i32(4), f32(1.0), f32(0.0));
+    let kLen = xpbdInitWarpLenKernel(openTopo, restVerts, warpBuf);
+    let kWarp = xpbdWarpSweepKernel(openTopo, wgVerts, restVerts, warpBuf,
+        row -> selectF(row <~ i32(4), f32(0.0), f32(1.0)), invMass);
+    check("Warp projection lowers to all three compute backends",
+        strContains(kernelWgsl(kWarp), "@compute")
+        && strContains(kernelMsl(kWarp), "kernel void k_main")
+        && arrayGet(kernelSpirv(kWarp), 0) == 119734787i32);
+
+    let kEdgeOpen = xpbdEdgePairsKernel(openTopo, wgVerts, restVerts, invMass, 0.0, 6.5e-6);
+    let gridPrevBuf = gpuCreateBufferF32(host, arrayNewZeroed(gpuMesh.vertexCount * 3), bufStorage());
+    let kDihOpen = xpbdDihedralKernel(
+        openTopo, wgVerts, restVerts, gpuBufferAsWgBuf(gridPrevBuf, gpuMesh.vertexCount * 3),
+        invMass,
+        (_isW, _c, _r) -> f32(0.0),
+        (_isW, _c, _r) -> f32(2.0e-4)
+    );
+    let (nSub, hSub) = xpbdFixedSubsteps(0.016, 360.0, 2, 10);
+
+    let sp = meshSphere(0.5, 24, 16);
+    let spGpu = gpuUploadMesh(host, sp, true);
+    let spVerts = gpuBufferAsWgBuf(spGpu.vertexBuf, spGpu.vertexCount * 12);
+    let spPrevBuf = gpuCreateBufferF32(host, arrayNewZeroed(sp.vertexCount * 3), bufStorage());
+    let spVelBuf  = gpuCreateBufferF32(host, arrayNewZeroed(sp.vertexCount * 3), bufStorage());
+    let spInvBuf  = gpuCreateBufferF32(host, arrayNew(sp.vertexCount, 1.0f32),   bufStorage());
+    let spSeamArr: MutArray Int32 = arrayNewZeroed(sp.vertexCount);
+    let si = cell 0;
+    while (@si < sp.vertexCount) { arraySet(spSeamArr, @si, intToI32(@si)); si <- @si + 1 };
+    let spSeamBuf = gpuCreateBufferI32(host, spSeamArr, bufStorage());
+    let kMeshVel = xpbdMeshVelSeamKernel(
+        sp.vertexCount, spVerts,
+        gpuBufferAsWgBuf(spPrevBuf, sp.vertexCount * 3),
+        gpuBufferAsWgBuf(spVelBuf, sp.vertexCount * 3),
+        gpuBufferAsWgBuf(spSeamBuf, sp.vertexCount),
+        gpuBufferAsWgBuf(spInvBuf, sp.vertexCount),
+        3.5
+    );
+
+    gpuFrame(host, () -> {
+        dispatchKernel(host, kLen, ());
+        dispatchKernel(host, kEdgeOpen, EdgeStepArgs { mode: 0, invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kDihOpen, DihedralStepArgs { mode: 0, invH2: 1.0 / (hSub * hSub) });
+        dispatchKernel(host, kWarp, ());
+        dispatchKernel(host, kMeshVel, VelStepArgs { dt: hSub, isActive: true })
+    });
+    check("Non-periodic XPBD edges/dihedral/warp & mesh velocity seam execute headlessly",
+        nSub == 6 && approx(hSub, 1.0 / 360.0, 1.0e-6)
+        && @(stats.kernelDispatches) == 5
+        && strContains(kernelWgsl(kEdgeOpen), "@compute @workgroup_size(64, 1, 1)")
+        && strContains(kernelWgsl(kDihOpen), "@compute @workgroup_size(64, 1, 1)"));
+
+    // 2. Topological Mesh Fracture (`fracture`)
+    let sheet = meshParametric(6, 6, false, (u, v) -> vec3((u - 0.5) * 0.12, (v - 0.5) * 0.12, 0.0));
+    let idSeam: MutArray Int = arrayNewZeroed(sheet.vertexCount);
+    let fi = cell 0;
+    while (@fi < sheet.vertexCount) { arraySet(idSeam, @fi, @fi); fi <- @fi + 1 };
+    let fm = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 32);
+    let cutPath: Vec Int = vecNew();
+    vecPush(cutPath, 1 * 7 + 3);
+    vecPush(cutPath, 2 * 7 + 3);
+    vecPush(cutPath, 3 * 7 + 3);
+    vecPush(cutPath, 4 * 7 + 3);
+    let splits = fractureSplitCutPath(fm, cutPath);
+    let (vMidParent, vMidChild) = match vecGet(splits, 0) { Some(p) -> p, None -> (0, 0) };
+    let rimArr: MutArray Float32 = arrayNewZeroed(fm.capVerts);
+    let tips = fractureComputeRim(fm, rimArr);
+    let geoW: MutArray Float32 = arrayNewZeroed(fm.capVerts);
+    let _ = fractureGeodesicWeights(fm, vMidParent, 0.025, 0.015, geoW);
+    let _ = fractureBuildSplitNeighbors(fm);
+    check("FractureMesh splits interior cut vertices, isolates geodesic grab & marks crisp rim",
+        vecLen(splits) == 2
+        && @(fm.activeVertCount) == sheet.vertexCount + 2
+        && vecLen(tips) == 2
+        && f32ToFloat(arrayGet(geoW, vMidParent)) > 0.99
+        && f32ToFloat(arrayGet(geoW, vMidChild)) == 0.0
+        && f32ToFloat(arrayGet(rimArr, vMidParent)) > 0.99
+        && f32ToFloat(arrayGet(rimArr, vMidChild)) > 0.99);
+
+    // 3. Conformal Red-Green Local Refinement + Dynamic Growth + Arc-Length Walk
+    let fmRef = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 256);
+    let baseT = @(fmRef.activeTriCount);
+    let mids = fractureRefineLocal(fmRef, vec3(0.0, -0.02, 0.0), vec3(0.0, 0.02, 0.0), 0.035, 0.008, _ -> true);
+    let fmGrown = fractureMeshGrow(fmRef, fmRef.capVerts + 512, fmRef.capTris + 1024);
+    let arcP = fractureWalkArcPath(fmGrown, 4 * 9 + 4, vec3(0.0, 1.0, 0.0), 0.03, 12, _ -> true);
+    let tcRef = meshColorTriangles(fmGrown.mesh, Some(fmGrown.seamSources));
+    check("fractureRefineLocal, fractureMeshGrow & fractureWalkArcPath preserve topology and recolor cleanly",
+        vecLen(mids) > 4
+        && @(fmGrown.activeTriCount) > baseT + 6
+        && fmGrown.capVerts == fmRef.capVerts + 512
+        && vecLen(arcP) >= 2
+        && tcRef.triCount == @(fmGrown.activeTriCount));
+
+    // 4. Geometric Plane-Partition Slicing (`fractureSliceByPlane`)
+    let fmCut = fractureMeshCreate(sheet, idSeam, sheet.vertexCount + 512);
+    let _ = fractureRefineLocal(fmCut, vec3(-0.04, 0.0, 0.0), vec3(0.04, 0.0, 0.0), 0.045, 0.008, _ -> true);
+    let shN = vec3(
+        f32ToFloat(arrayGet(sheet.verts, 3)),
+        f32ToFloat(arrayGet(sheet.verts, 4)),
+        f32ToFloat(arrayGet(sheet.verts, 5))
+    );
+    let (vSp, _) = fractureSliceByPlane(fmCut, vec3(0.0, -0.035, 0.0), vec3(0.0, 0.035, 0.0), shN, vec3(1.0, 0.0, 0.0), 0.001, 0.012, _ -> true);
+    let (hSp1, _) = fractureSliceByPlane(fmCut, vec3(-0.04, 0.0, 0.0), vec3(-0.01, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.001, 0.012, _ -> true);
+    let (hSp2, _) = fractureSliceByPlane(fmCut, vec3(-0.01, 0.0, 0.0), vec3(0.04, 0.0, 0.0), shN, vec3(0.0, 1.0, 0.0), 0.004, 0.012, _ -> true);
+    let cyl = meshParametric(72, 24, true, (u, v) -> {
+        let ang = (u - 0.5) * 6.2831853;
+        vec3(0.06 * sin(ang), 0.40 + (1.0 - v) * 0.16, 0.06 * cos(ang))
+    });
+    let cylSeam: MutArray Int = arrayNewZeroed(cyl.vertexCount);
+    let ci = cell 0;
+    while (@ci < cyl.vertexCount) { arraySet(cylSeam, @ci, @ci); ci <- @ci + 1 };
+    let fmCyl = fractureMeshCreate(cyl, cylSeam, cyl.vertexCount + 2048);
+    let ptAt = (ang: Float) -> vec3(0.06 * sin(ang), 0.48, 0.06 * cos(ang));
+    let cSplits = cell 0;
+    let k = cell 0;
+    while (@k < 4) {
+        let a0 = -0.55 + intToFloat(@k) * 0.22;
+        let a1 = a0 + 0.22;
+        let p0 = ptAt(a0);
+        let p1 = ptAt(a1);
+        let tD = normalize3(p1 - p0);
+        let _ = fractureRefineLocal(fmCyl, p0, p1, 0.018, 0.0052, _ -> true);
+        let _ = fractureRefineLocal(fmCyl, p0, p1, 0.010, 0.0030, _ -> true);
+        let nA = normalize3(vec3(p0.x + p1.x, 0.0, p0.z + p1.z));
+        let pN = normalize3(cross3(tD, nA));
+        let (sp2, _) = fractureSliceByPlane(fmCyl, p0, p1, nA, pN, if (@k > 0) 0.003 else 0.001, 0.0065, _ -> true);
+        cSplits <- @cSplits + vecLen(sp2);
+        k <- @k + 1
+    };
+    let cylColors = meshColorTriangles(fmCyl.mesh, Some(fmCyl.seamSources));
+    let cylInvMass: MutArray Float32 = arrayNewZeroed(fmCyl.capVerts);
+    fractureComputeAreaInvMass(fmCyl, 4.5e-5, 14.0, cylInvMass);
+    let wCoarse = f32ToFloat(arrayGet(cylInvMass, 0));
+    let wFine = f32ToFloat(arrayGet(cylInvMass, @(fmCyl.activeVertCount) - 1));
+    check("fractureSliceByPlane cuts '+' junctions & chains seamlessly on curved cylinders",
+        vecLen(vSp) >= 2 && vecLen(hSp1) >= 1 && vecLen(hSp2) >= 2
+        && @cSplits >= 16 && cylColors.colorCount <= 15 && wCoarse >= 0.5 && wFine > wCoarse);
+
+    if (@gFailed > 0) {
+        printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
+        assert(false)
+    } else {
+        printLn("ALL PASSED")
+    }
+}

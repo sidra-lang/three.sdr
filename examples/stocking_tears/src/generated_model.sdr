@@ -1,4 +1,4 @@
-// Generate Posed Skin, Nylon, Studio Atlas & Topology Tables in Pure Sidra (`generated_model`).
+// Generate Posed Skin, Nylon, Studio Atlas & Contact Tables in Pure Sidra (`generated_model`).
 
 use three.geometry.{MeshData, meshSpatialNearest}
 use model_coefficients.{
@@ -10,51 +10,16 @@ use studio_model.{StudioModel, buildStudio}
 
 pub data GeneratedModel {
     skin: MeshData,
-    nylon: MeshData,
     nylonBase: MeshData,
     nylonBaseSeamSources: MutArray Int,
+    nylonInitCapVerts: Int,
     studio: StudioModel,
-    nylonSeamSources: MutArray Int,
     skinContacts: MutArray Int32,
     skinPoses: MutArray Float32,
     nylonPoses: MutArray Float32,
     poseMeta: MutArray Float32,
     nylonProxy: MeshData,
     nylonProxyPoses: MutArray Float32,
-}
-
-def padSeamSources(seamSources: MutArray Int, capacity: Int): MutArray Int = {
-    let n = arrayLen(seamSources);
-    let out: MutArray Int = arrayNewZeroed(capacity);
-    let i = cell 0;
-    while (@i < capacity) {
-        arraySet(out, @i, if (@i < n) arrayGet(seamSources, @i) else @i);
-        i <- @i + 1
-    };
-    out
-}
-
-def padMesh(mesh: MeshData, capacity: Int, extraTris: Int): MeshData = {
-    let baseTris = mesh.indexCount / 3;
-    let capTris = baseTris + extraTris;
-    if (mesh.vertexCount == capacity && extraTris == 0) mesh else {
-        let verts: MutArray Float32 = arrayNewZeroed(capacity * 12);
-        let i = cell 0;
-        while (@i < arrayLen(mesh.verts)) {
-            arraySet(verts, @i, arrayGet(mesh.verts, @i));
-            i <- @i + 1
-        };
-        let indices: MutArray Int32 = if (extraTris == 0) mesh.indices else {
-            let out: MutArray Int32 = arrayNewZeroed(capTris * 3);
-            let k = cell 0;
-            while (@k < arrayLen(mesh.indices)) {
-                arraySet(out, @k, arrayGet(mesh.indices, @k));
-                k <- @k + 1
-            };
-            out
-        };
-        MeshData { verts: verts, indices: indices, vertexCount: capacity, indexCount: capTris * 3 }
-    }
 }
 
 def padPoses(surface: GeneratedSurface, capacity: Int): MutArray Float32 = {
@@ -88,9 +53,7 @@ def stampLegSign(mesh: MeshData): MeshData = {
 pub def generateModel(): GeneratedModel = {
     let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
     let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
-    let needNylonCap = cloth.neutral.vertexCount + 6000;
-    let capacity = if (body.neutral.vertexCount > needNylonCap)
-        body.neutral.vertexCount else needNylonCap;
+    let nylonCap = cloth.neutral.vertexCount + 6000;
     let clothStamped = stampLegSign(cloth.neutral);
     let studio = buildStudio(body.neutral);
     let raw = modelIntegers(poseLandmarks(), modelPoseCount() * 8);
@@ -101,15 +64,14 @@ pub def generateModel(): GeneratedModel = {
         i <- @i + 1
     };
     GeneratedModel {
-        skin: stampLegSign(padMesh(body.neutral, capacity, 0)),
-        nylon: padMesh(clothStamped, capacity, 12000),
+        skin: stampLegSign(body.neutral),
         nylonBase: clothStamped,
         nylonBaseSeamSources: cloth.seamSources,
+        nylonInitCapVerts: nylonCap,
         studio: studio,
-        nylonSeamSources: padSeamSources(cloth.seamSources, capacity),
         skinContacts: meshSpatialNearest(body.neutral, clothStamped, 64.0),
-        skinPoses: padPoses(body, capacity),
-        nylonPoses: padPoses(cloth, capacity),
+        skinPoses: body.posePositionsNormals,
+        nylonPoses: padPoses(cloth, nylonCap),
         poseMeta: landmarks,
         nylonProxy: cloth.coarse,
         nylonProxyPoses: cloth.coarsePoses,
