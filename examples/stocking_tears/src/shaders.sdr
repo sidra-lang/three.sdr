@@ -19,10 +19,11 @@ use three.shader_ir.{
     sMin, sMax, sPow, sPowF, sAtan2, sClampF, sClampI, sMix, sMix2, sMix3,
     sSmoothstep, sSmoothstepF, sSelect, sSelectF, sSelect3,
     sDot2, sLen2, sDot3, sCross3, sNorm3,
-    sVarF, sVar3, sGetF, sGet3, sSetF, sSet3,
+    sVar4, sGet4, sSet4, sVarF, sVar3, sGetF, sGet3, sSetF, sSet3,
     sIf, sIfElse, sDiscard,
     sAcesToneMap, sValueNoise2, sFbm2, sOrenNayarDiffuse, sGgxNdf
 }
+use fabric.{fabricOffset, contactNormal, ribCount, knitLight}
 use stance.{ankleLow, ankleHigh, kneeLow, kneeHigh, hipLow, hipHigh, hemLow, hemHigh}
 use scene_config.{
     FrameUniforms, tearW, tearH, sceneCenterZ, pelvisDrop, bodyCropY, stockingTopY,
@@ -127,6 +128,7 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
         let skinTex       = sTex2D(3, "skinTex");
         let texSampler    = sSampler2D(4, "texSampler");
         let clothContacts = sStorageU32(5, "clothContacts");
+        let yarnTex = sTex2D(6, "yarnTex");
 
         let vPos        = sVary3("worldPos");
         let vNrm        = sVary3("worldNrm");
@@ -138,12 +140,21 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
             () -> {
                 let inp = sStdVertIn();
                 let legId = sSelectF(sGtF(w4(inp.tan), 0.0), 1.0, 0.0);
-                let clothIdx = sLoadU32(clothContacts, sVertexId());
-                let lift = sLoadF32(liftBuf, clothIdx * 2);
+                let fabric = sField4(u, "fabric");
+                let vid = sVertexId();
+                let gap = sVarF(sF(0.0));
+                sIf(sOr(sLtF(z4(fabric), 0.00001), sAnd(sGtF(x4(fabric), 0.0), sLtF(w4(fabric), 0.5))), () -> {
+                    let clothIdx = sLoadU32(clothContacts, vid);
+                    sSetF(gap, sLoadF32(liftBuf, clothIdx * 2))
+                });
+                let lift = sGetF(gap);
                 let topY = stockingTopY();
                 let clothContact = 1.0 - sSmoothstepF(topY - 0.025, topY, y3(inp.pos));
                 let h = y3(inp.pos);
-                let bp = skinLeg(u, inp.pos, 1.0, h, legId);
+                let offset = sVarF(sF(0.0));
+                sIf(sGtF(z4(fabric), 0.0), () -> sSetF(offset, fabricOffset(fabric, inp.uv, legId)));
+                let surface = inp.pos + inp.nrm * sGetF(offset);
+                let bp = skinLeg(u, surface, 1.0, h, legId);
                 sWriteVary3(vPos, bp);
                 sWriteVary3(vLocal, inp.pos);
                 sWriteVary3(vNrm, skinLeg(u, inp.nrm, 0.0, h, legId));
@@ -163,13 +174,27 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 let skinMicro = sSample2D(skinTex, texSampler, uv * s2(14.0, 28.0));
                 let skinBroad = sSample2D(skinTex, texSampler, uv * s2(4.5, 9.0));
 
+                let f = sField4(u, "fabric");
+                let d = y2(uv) - x4(f);
+                let cuff = sGtF(x4(f), 0.0);
+                let welt = sAnd(cuff, sLtF(w4(f), 0.5));
+                let yarnScale = sMix2(s2(56.0, 114.0), s2(26.0, 60.0), w4(f));
+                let yarn = sVar4(sVec4From3F(s3(0.5, 0.5, 0.5), 0.5));
+                sIf(sGtF(z4(f), 0.0), () -> sSet4(yarn, sSample2D(yarnTex, texSampler, uv * yarnScale)));
+                let ribAA = 1.0 - sSmoothstepF(0.32, 0.88, sFwidth(x2(uv)) * ribCount(f));
+                let fw = sMax(sF(0.00012), sFwidth(d) * 0.55);
+                let top = sSmoothstep(-fw, fw, d);
+                let bottom = 1.0 - sSmoothstep(-fw, fw + 0.001, y2(uv) - y4(f));
+                let coverage = sSelect(cuff, top * sSelect(welt, bottom, sF(1.0)),
+                    sSelectF(sAnd(sGtF(z4(f), 0.0), sLtF(y3(localPos), stockingTopY())), 1.0, 0.0));
                 sIf(sGtF(y3(localPos), bodyCropY()), () -> sDiscard());
 
                 let lift  = x2(ll);
                 let legId = y2(ll);
 
-                let n0 = sNorm3(worldNrm);
-                let (tDir, bDir) = tangentFrame(n0, worldTan);
+                let baseN = sNorm3(worldNrm);
+                let (tDir, bDir) = tangentFrame(baseN, worldTan);
+                let n0 = contactNormal(f, uv, legId, baseN, bDir);
                 let dermalSlope = (xy4(skinMicro) - s2(0.5, 0.5)) * 0.105;
                 let n = sNorm3(n0 - tDir * x2(dermalSlope) - bDir * y2(dermalSlope));
 
@@ -274,7 +299,18 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                 let col = (ambient + albedo * (keyCol * (sssDiff * 0.96) + fillCol * fillRgb + sssCol)) * ao
                         + s3(1.0, 0.94, 0.89) * (skinSpec * ao)
                         + rimLight * ao;
-                sVec4From3F(sAcesToneMap(col), 1.0)
+                // Contact occlusion and perfusion follow the compressed skin.
+                let calf = sGtF(x4(f), 0.5);
+                let edge = sSelectF(calf, 0.26, 0.075) * sExp(-sq(d / sSelectF(calf, 0.0031, 0.0013)));
+                let flush = sSelectF(calf, 1.0, 0.12) * sExp(-sq((d + 0.004) / 0.006));
+                let epidermis = (col + s3(0.019, -0.012, -0.009) * flush) * (1.0 - edge);
+                let result = sVar3(epidermis);
+                sIf(sGtF(coverage, 0.0), () -> {
+                    let cloth = knitLight(f, uv, sGet4(yarn), ribAA, n0, tDir, bDir, vDir, lDir, lFill, lRim,
+                        w4(sField4(u, "lightKey")));
+                    sSet3(result, sMix3(epidermis, cloth * (skirtAO * innerAO), coverage))
+                });
+                sVec4From3F(sAcesToneMap(sGet3(result)), 1.0)
             }
         )
     })
@@ -336,7 +372,11 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let footprint = sFwidth2(knitUv) * s2(8.0, 10.0);
                 let resolve = 1.0 - sSmoothstepF(0.42, 1.4, sMax(x2(footprint), y2(footprint)));
 
-                sIf(sGtF(y3(localPos), stockingTopY()), () -> sDiscard());
+                let fabric = sField4(u, "fabric");
+                let fromWelt = y2(uv) - y4(fabric);
+                let edgeAA = sMax(sF(0.0001), sFwidth(fromWelt) * 0.55);
+                let belowWelt = sSmoothstep(-edgeAA - 0.003, edgeAA - 0.001, fromWelt);
+                sIf(sOr(sGtF(y3(localPos), stockingTopY()), sLtF(belowWelt, 0.001)), () -> sDiscard());
 
                 let lift       = x3(liftStrain);
                 let areaStrain = sClampF(y3(liftStrain), -0.76, 3.5);
@@ -350,7 +390,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let nWarp  = sFbm2(sVec2(x2(uv) * 38.0, y2(uv) * 64.0));
                 let nFine  = sValueNoise2(sVec2(x2(uv) * 210.0, y2(uv) * 36.0));
                 let uvSampled = uv + sVec2((nWarp - 0.5) * 0.0012, (nFine - 0.5) * 0.0011);
-                let runVal = sampleRunField(runBuf, uvSampled, legId, sF(intToFloat(tearW())), sF(intToFloat(tearH())), w4(sField4(u, "camPos")));
+                let runVal = sSmoothstepF(0.0, 0.005, fromWelt) * sampleRunField(runBuf, uvSampled, legId, sF(intToFloat(tearW())), sF(intToFloat(tearH())), w4(sField4(u, "camPos")));
 
                 let loopCover = x4(knitSample);
                 let slub = w4(knitSample) - 0.5;
@@ -496,7 +536,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let threadHighlight = sClampF(ladderMask * ladderRungs * 0.42, 0.0, 1.0);
                 let thCol = sSelect3(isWhite, s3(0.095, 0.092, 0.096), s3(0.036, 0.034, 0.038));
                 let finalCol = sGet3(colV) + thCol * (threadHighlight * (0.45 + 0.55 * ndl));
-                sVec4From3(sAcesToneMap(finalCol), alpha)
+                sVec4From3(sAcesToneMap(finalCol), alpha * belowWelt)
             }
         )
     })

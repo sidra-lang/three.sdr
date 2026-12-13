@@ -1,0 +1,91 @@
+// Check the actual solver entrypoints as well as the material policy.
+// Tests use real pose controls with a headless GPU to observe submissions.
+use std.math.abs
+use three.math.{vec3, mat4Identity, vec4}
+use three.geometry.{meshVertUv, meshVertPos}
+use three.gpu.{headlessGpuHost, gpuCreateBuffer, gpuFrame, bufStorage}
+use three.codegen_wgsl.emitWgslShader
+use three.codegen_msl.emitMslShader
+use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment}
+use generated_model.generateModel
+use surface_model.modelPoseCount
+use scene_config.FrameUniforms
+use shaders.{skinShader, stockingShader}
+use stocking.{stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
+    stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingToeCap}
+use hosiery.{SheerTights, SheerHigh, VelvetTights, CottonHigh, CottonCrew, fabricParams,
+    canTearAt, tearable, thighV, calfV, weltEnd, releaseV}
+
+def main(): Void = {
+    let silk = fabricParams(SheerHigh);
+    let high = fabricParams(CottonHigh);
+    let crew = fabricParams(CottonCrew);
+    assert(silk.x == high.x && high.x < 0.48 && crew.x > 0.55);
+    assert((silk.y - silk.x) * 1.14 >= 0.025 && (silk.y - silk.x) * 1.14 <= 0.040);
+    assert(high.z >= 0.0012 && high.z <= 0.0022 && high.z == crew.z);
+    assert(high.w == 1.0 && crew.w == 1.0 && high.z > silk.z);
+    assert(fabricParams(VelvetTights).x < 0.0 && fabricParams(VelvetTights).z > 0.0);
+    assert(fabricParams(SheerTights).z == 0.0);
+    assert(canTearAt(SheerTights, 0.46, thighV()));
+    assert(!canTearAt(SheerHigh, 0.46, thighV()));
+    assert(!canTearAt(SheerHigh, 0.43, weltEnd()));
+    assert(releaseV(SheerHigh) > weltEnd() && canTearAt(SheerHigh, 0.38, 0.48));
+    assert(!canTearAt(SheerHigh, 0.06, 0.86));
+    let m = mat4Identity();
+    let z = vec4(0.0, 0.0, 0.0, 0.0);
+    let frame = FrameUniforms {
+        viewProj: m, pelvis: m, leftShin: m, rightShin: m, leftThigh: m, rightThigh: m,
+        hemMotion: z, camPos: z, lightKey: z, pullInfo: z, footPos: z, fabric: high,
+    };
+    for shader in [skinShader(frame), stockingShader(frame)] {
+        assert(strLen(emitWgslShader(shader)) > 0 && strLen(emitMslShader(shader)) > 0);
+        assert(arrayGet(emitSpirvVertex(shader), 0) == 119734787i32);
+        assert(arrayGet(emitSpirvFragment(shader), 0) == 119734787i32)
+    };
+
+    let model = generateModel();
+    let skin = model.skin;
+    assert(arrayLen(model.skinPoses) == skin.vertexCount * 6 * modelPoseCount());
+    for course in [thighV(), calfV()] {
+        let left = cell 0;
+        let right = cell 0;
+        let v = cell 0;
+        while (@v < skin.vertexCount) {
+            if (abs(meshVertUv(skin, @v).y - course) < 0.000001) {
+                let p = meshVertPos(skin, @v);
+                assert(abs(p.y - (if (course == thighV()) 0.463 else 0.260)) < 0.012);
+                if (p.x < 0.0) { left <- @left + 1 } else { right <- @right + 1 }
+            };
+            v <- @v + 1
+        };
+        assert(@left > 16 && @right > 16)
+    };
+    let (host, stats) = headlessGpuHost();
+    let stub = () -> gpuCreateBuffer(host, 16, bufStorage());
+    let sim = stockingSimCreate(host, model.nylonInitCapVerts, modelPoseCount(), skin.vertexCount,
+        model.colliderSkin, model.colliderPoses, model.nylonBase, model.nylonBaseSeamSources,
+        model.nylonPoses, stub(), stub(), stub(), stub(), stub());
+    assert(stockingToeCap(sim).indexCount > 0);
+    let before = @(stats.kernelDispatches);
+    let count = stockingIndexCount(sim);
+    let a = vec3(0.045, 0.38, 0.048);
+    let b = vec3(0.059, 0.36, 0.046);
+    for style in [VelvetTights, CottonHigh, CottonCrew] {
+        sim.style <- style;
+        assert(!tearable(style) && !canTearAt(style, 0.38, 0.48));
+        stockingSeedTears(host, sim, true, 0);
+        assert(stockingCutSegment(host, sim, 10, a, b, 1) == -1);
+        stockingSampleStressPeaks(host, sim, 1, true);
+        assert(!stockingApplyReadyStressFracture(host, sim, a, 1, true, 0.016));
+        assert(stockingIndexCount(sim) == count && @(stats.kernelDispatches) == before)
+    };
+    sim.style <- SheerHigh;
+    stockingSeedTears(host, sim, false, 0);
+    let seeded = stockingIndexCount(sim);
+    assert(@(stats.kernelDispatches) > before && seeded > count);
+    gpuFrame(host, () -> {
+        let tip = stockingCutSegment(host, sim, -1, vec3(0.03, 0.46, 0.044), vec3(0.06, 0.46, 0.044), 1);
+        assert(tip == -1 && stockingIndexCount(sim) == seeded)
+    });
+    printLn("Hosiery geometry, shader backends, intact guards and protected welt passed")
+}

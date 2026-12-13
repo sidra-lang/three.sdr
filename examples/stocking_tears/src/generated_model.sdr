@@ -6,10 +6,13 @@ use model_coefficients.{
     nylonControls, nylonTriangles, nylonControlValues, nylonControlFaces, poseLandmarks
 }
 use surface_model.{GeneratedSurface, generateSurface, modelIntegers, modelPoseCount}
+use cuff_mesh.cuffMesh
 use studio_model.{StudioModel, buildStudio}
 
 pub data GeneratedModel {
     skin: MeshData,
+    colliderSkin: MeshData,
+    colliderPoses: MutArray Float32,
     nylonBase: MeshData,
     nylonBaseSeamSources: MutArray Int,
     nylonInitCapVerts: Int,
@@ -63,14 +66,20 @@ pub def generateModel(): GeneratedModel = {
         arraySet(landmarks, @i, floatToF32(intToFloat(arrayGet(raw, @i)) * 0.00005));
         i <- @i + 1
     };
+    // Keep the original area sampling of the polar collider. Extra render
+    // courses would otherwise bias its per-slice centreline estimates.
+    let baseSkin = stampLegSign(body.neutral);
+    let (skin, poses) = cuffMesh(baseSkin, body.posePositionsNormals);
     GeneratedModel {
-        skin: stampLegSign(body.neutral),
+        skin: skin,
+        colliderSkin: baseSkin,
+        colliderPoses: body.posePositionsNormals,
         nylonBase: clothStamped,
         nylonBaseSeamSources: cloth.seamSources,
         nylonInitCapVerts: nylonCap,
         studio: studio,
-        skinContacts: meshSpatialNearest(body.neutral, clothStamped, 64.0),
-        skinPoses: body.posePositionsNormals,
+        skinContacts: meshSpatialNearest(skin, clothStamped, 64.0),
+        skinPoses: poses,
         nylonPoses: padPoses(cloth, nylonCap),
         poseMeta: landmarks,
         nylonProxy: cloth.coarse,

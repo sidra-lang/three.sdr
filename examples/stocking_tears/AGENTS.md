@@ -22,6 +22,9 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/surface_model.sdr` | Loop subdivision (`three.geometry.LoopPlan`) + demo 6-channel periodic-U seam unwrapping |
 | `src/studio_model.sdr` | Knife-pleat skirt (outer/lining/hem rim), waistband, studio floor, waist crop cap, and pull gizmo geometry |
 | `src/generated_model.sdr` | 4-pose anatomy + stocking rest mesh & contact table assembly |
+| `src/hosiery.sdr` | Style ADT, physical gauges, material coordinates and shared tear limits |
+| `src/cuff_mesh.sdr` | Pose-invariant subdivision at welt and skin compression courses |
+| `src/fabric.sdr` | Typed shader IR for soft-tissue displacement, ribbed cotton, velvet, folds and welt relief |
 | `src/materials.sdr` | Seamless procedural weave/tartan/skin textures via `three.texture` |
 | `src/xpbd.sdr` | Staged variational conservative cloth XPBD combinators (`GridTopo`, 2-color edges, 3-color dihedral, warp sweep, Coulomb friction, seam velocity) |
 | `src/fracture.sdr` | Dynamic `FractureMesh` topological vertex splitting, conformal Red-Green refinement, exact conformal plane splitting, geodesic weights, and rim marking |
@@ -66,5 +69,5 @@ After any geometry, shader, physics, or interaction edit:
 1. Rebuild with `make showcase` (and `make site` before opening a PR).
 2. Verify in a real WebGPU browser with **0 console / WGSL / WebGPU validation errors**:
    - All 4 articulated poses (`pose0`..`pose3`) — check skin, stocking fit, skirt drape, and leg/waist silhouette from front, side, back, and 3/4 views.
-   - Appearance modes: black sheer (`black`) and white sheer (`white`).
+   - Appearance modes: `tights`, `sheer`, `velvet`, `cotton`, `crew` (keys 5–9), each in `black` and `white`. Check the protected welt, intact-style guards, and both mobile HUD orientations.
    - Interactions: stocking pull & stress fracture, blade cut (`mode_cut`), `sample` / `repair`, `pin`, `wind`, skirt drag, orbit rotation, and two-finger pinch zoom.

@@ -1346,9 +1346,9 @@ pub def fractureSplitCutPath(fm: FractureMesh, path: Vec Int): Vec (Int, Int) = 
     }
 }
 
-/// Find the nearest active vertex in `fm` to world point `p` satisfying `filterFn(v)`.
+/// Find the nearest active vertex in `fm` to world point `p` within 90 mm satisfying `filterFn(v)`.
 /// Uses expanding 3D spatial-grid search in O(1) with exact full-mesh fallback.
-pub def fractureNearestVert(fm: FractureMesh, p: Vec3, filterFn: (Int) -> Bool): Int = {
+pub def fractureNearestLocal(fm: FractureMesh, p: Vec3, filterFn: (Int) -> Bool): Int = {
     let searchBox = (r: Float) -> {
         let cands: Vec Int = vecNew();
         fQueryGridTris(fm, p.x - r, p.x + r, p.y - r, p.y + r, p.z - r, p.z + r, cands);
@@ -1373,22 +1373,26 @@ pub def fractureNearestVert(fm: FractureMesh, p: Vec3, filterFn: (Int) -> Bool):
         @bestV
     };
     let r1 = searchBox(0.030);
-    if (r1 >= 0) r1 else {
-        let r2 = searchBox(0.090);
-        if (r2 >= 0) r2 else {
-            let nV = @(fm.activeVertCount);
-            let bestV = cell -1;
-            let bestD2 = cell 1.0e30;
-            let i = cell 0;
-            while (@i < nV) {
-                if (filterFn(@i)) {
-                    let d2 = len3Sq(meshVertPos(fm.mesh, @i) - p);
-                    if (d2 < @bestD2) { bestD2 <- d2; bestV <- @i }
-                };
-                i <- @i + 1
+    if (r1 >= 0) r1 else searchBox(0.090)
+}
+
+/// Unbounded lookup for initial picks. Blade segments must stay local even
+/// when the entire search neighbourhood is inside a protected cuff.
+pub def fractureNearestVert(fm: FractureMesh, p: Vec3, filterFn: (Int) -> Bool): Int = {
+    let local = fractureNearestLocal(fm, p, filterFn);
+    if (local >= 0) local else {
+        let nV = @(fm.activeVertCount);
+        let bestV = cell -1;
+        let bestD2 = cell 1.0e30;
+        let i = cell 0;
+        while (@i < nV) {
+            if (filterFn(@i)) {
+                let d2 = len3Sq(meshVertPos(fm.mesh, @i) - p);
+                if (d2 < @bestD2) { bestD2 <- d2; bestV <- @i }
             };
-            @bestV
-        }
+            i <- @i + 1
+        };
+        @bestV
     }
 }
 
