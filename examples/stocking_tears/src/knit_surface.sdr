@@ -475,7 +475,7 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
             let t = (e * (vb - v) - f * (va - v)) * selectF(det <~ f32(0.0), f32(-1.0), f32(1.0));
             tx := val(tx) + t.x; ty := val(ty) + t.y; tz := val(tz) + t.z
         });
-        let lifted = kSmoothstep(f32(0.0006), f32(0.0040), lift);
+        let lifted = kSmoothstep(f32(0.0008), f32(0.0045), lift);
         let faceSum = kVec3(val(nx), val(ny), val(nz));
         let nWeight = selectF(norm3(faceSum) >~ f32(1.0e-9), lifted, f32(0.0));
         let n = normalize3(rn * (f32(1.0) - nWeight) + normalize3(faceSum * f32(10000.0)) * nWeight);
@@ -823,20 +823,27 @@ pub def syncKnitSurface(host: GpuHost, s: KnitSurface, fm: FractureMesh): Void =
         let a = i32ToInt(arrayGet(fm.mesh.indices, tb + 0));
         let b = i32ToInt(arrayGet(fm.mesh.indices, tb + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, tb + 2));
-        let e0 = ksAcquireEdge(s, a, b);
-        let e1 = ksAcquireEdge(s, b, c);
-        let e2 = ksAcquireEdge(s, c, a);
-        arraySet(s.triEdgeIds, tb + 0, e0);
-        arraySet(s.triEdgeIds, tb + 1, e1);
-        arraySet(s.triEdgeIds, tb + 2, e2);
-        let ab = cap + e0;
-        let bc = cap + e1;
-        let ca = cap + e2;
         let fb = @t * 12;
-        writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
-        writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
-        writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
-        writeSubTri(s.facesCpu, fb + 9, ab, bc, ca);
+        if (a == b || b == c || c == a) {
+            writeSubTri(s.facesCpu, fb + 0, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 3, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 6, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 9, 0, 0, 0)
+        } else {
+            let e0 = ksAcquireEdge(s, a, b);
+            let e1 = ksAcquireEdge(s, b, c);
+            let e2 = ksAcquireEdge(s, c, a);
+            arraySet(s.triEdgeIds, tb + 0, e0);
+            arraySet(s.triEdgeIds, tb + 1, e1);
+            arraySet(s.triEdgeIds, tb + 2, e2);
+            let ab = cap + e0;
+            let bc = cap + e1;
+            let ca = cap + e2;
+            writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
+            writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
+            writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
+            writeSubTri(s.facesCpu, fb + 9, ab, bc, ca)
+        };
         t <- @t + 1
     };
 
@@ -922,22 +929,29 @@ pub def syncKnitSurfaceIncremental(
         let a = i32ToInt(arrayGet(fm.mesh.indices, tb + 0));
         let b = i32ToInt(arrayGet(fm.mesh.indices, tb + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, tb + 2));
-        let e0 = ksAcquireEdge(s, a, b);
-        let e1 = ksAcquireEdge(s, b, c);
-        let e2 = ksAcquireEdge(s, c, a);
-        arraySet(s.triEdgeIds, tb + 0, e0);
-        arraySet(s.triEdgeIds, tb + 1, e1);
-        arraySet(s.triEdgeIds, tb + 2, e2);
-        markE(e0); markE(e1); markE(e2);
-        markV(a); markV(b); markV(c);
-        let ab = cap + e0;
-        let bc = cap + e1;
-        let ca = cap + e2;
         let fb = t * 12;
-        writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
-        writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
-        writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
-        writeSubTri(s.facesCpu, fb + 9, ab, bc, ca)
+        if (a == b || b == c || c == a) {
+            writeSubTri(s.facesCpu, fb + 0, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 3, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 6, 0, 0, 0);
+            writeSubTri(s.facesCpu, fb + 9, 0, 0, 0)
+        } else {
+            let e0 = ksAcquireEdge(s, a, b);
+            let e1 = ksAcquireEdge(s, b, c);
+            let e2 = ksAcquireEdge(s, c, a);
+            arraySet(s.triEdgeIds, tb + 0, e0);
+            arraySet(s.triEdgeIds, tb + 1, e1);
+            arraySet(s.triEdgeIds, tb + 2, e2);
+            markE(e0); markE(e1); markE(e2);
+            markV(a); markV(b); markV(c);
+            let ab = cap + e0;
+            let bc = cap + e1;
+            let ca = cap + e2;
+            writeSubTri(s.facesCpu, fb + 0, a, ab, ca);
+            writeSubTri(s.facesCpu, fb + 3, b, bc, ab);
+            writeSubTri(s.facesCpu, fb + 6, c, ca, bc);
+            writeSubTri(s.facesCpu, fb + 9, ab, bc, ca)
+        }
     };
 
     // 3. Any vertex whose `isTornRim` changed may reclassify its incident boundary edges

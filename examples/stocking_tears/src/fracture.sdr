@@ -239,6 +239,58 @@ def fDetachTri(fm: FractureMesh, t: Int, trackDirty: Bool): Void = {
     }
 }
 
+/// Retire a completely severed scrap triangle in O(1): detaches from adjacency, spatial grid & area,
+/// zeros its indices to `(0, 0, 0)`, and marks it dirty so GPU coloring/hinges/KnitSurface drop it cleanly.
+def fRemoveTri(fm: FractureMesh, t: Int): Void = {
+    if (arrayGet(fm.triGridCell, t) >= 0) {
+        let b = t * 3;
+        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+        fDetachTri(fm, t, true);
+        arraySet(fm.mesh.indices, b + 0, 0i32);
+        arraySet(fm.mesh.indices, b + 1, 0i32);
+        arraySet(fm.mesh.indices, b + 2, 0i32);
+        fMarkDirtyTri(fm, t);
+        let markAfterDetach = (v: Int) -> {
+            let tw = arrayGet(fm.seamTwin, v);
+            if (arrayGet(fm.vTriHead, v) >= 0) {
+                arraySet(fm.isTornRim, v, 1);
+                if (tw >= 0 && arrayGet(fm.vTriHead, tw) >= 0) {
+                    arraySet(fm.isTornRim, tw, 1);
+                    fMarkDirtyVert(fm, tw)
+                }
+            } else {
+                arraySet(fm.isTornRim, v, 0);
+                if (tw >= 0) {
+                    arraySet(fm.seamTwin, v, -1);
+                    arraySet(fm.seamTwin, tw, -1);
+                    if (arrayGet(fm.seamSources, v) != v) {
+                        arraySet(fm.seamSources, v, v);
+                        fMarkDirtySeamVert(fm, v)
+                    };
+                    if (arrayGet(fm.seamSources, tw) != tw) {
+                        arraySet(fm.seamSources, tw, tw);
+                        fMarkDirtySeamVert(fm, tw);
+                        let ct = cell arrayGet(fm.vTriHead, tw);
+                        while (@ct >= 0) {
+                            fMarkDirtyTri(fm, @ct / 3);
+                            ct <- arrayGet(fm.cNext, @ct)
+                        }
+                    };
+                    if (arrayGet(fm.vTriHead, tw) >= 0) {
+                        arraySet(fm.isTornRim, tw, 1);
+                        fMarkDirtyVert(fm, tw)
+                    }
+                }
+            }
+        };
+        markAfterDetach(a);
+        markAfterDetach(bI);
+        markAfterDetach(c)
+    }
+}
+
 /// Single authoritative mutator for triangle `t`'s vertices `(a, b, c)`.
 /// Keeps `vTriHead`, spatial grid, `areaSum`, and dirty sets strictly in sync in O(1).
 def fSetTri(fm: FractureMesh, t: Int, a: Int, bI: Int, c: Int, trackDirty: Bool): Void = {
@@ -713,15 +765,19 @@ pub def fractureRebuildPoseCaches(fm: FractureMesh): Void = {
         let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
         let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-        let a3 = fTriAreaThird(fm.mesh.verts, a, bI, c);
-        arraySet(fm.triArea3, @t, a3);
-        if (a3 > 0.0) {
-            arraySet(fm.areaSum, a, arrayGet(fm.areaSum, a) + a3);
-            arraySet(fm.areaSum, bI, arrayGet(fm.areaSum, bI) + a3);
-            arraySet(fm.areaSum, c, arrayGet(fm.areaSum, c) + a3)
+        if (a != bI && bI != c && c != a) {
+            let a3 = fTriAreaThird(fm.mesh.verts, a, bI, c);
+            arraySet(fm.triArea3, @t, a3);
+            if (a3 > 0.0) {
+                arraySet(fm.areaSum, a, arrayGet(fm.areaSum, a) + a3);
+                arraySet(fm.areaSum, bI, arrayGet(fm.areaSum, bI) + a3);
+                arraySet(fm.areaSum, c, arrayGet(fm.areaSum, c) + a3)
+            };
+            let cellIdx = fTriGridCellFor(fm, a, bI, c);
+            fAttachGrid(fm, @t, cellIdx)
+        } else {
+            arraySet(fm.triArea3, @t, 0.0)
         };
-        let cellIdx = fTriGridCellFor(fm, a, bI, c);
-        fAttachGrid(fm, @t, cellIdx);
         t <- @t + 1
     }
 }
@@ -1461,64 +1517,141 @@ def fBladeVertices(fm: FractureMesh, cuts: Map Int Int, faces: Vec Int): Vec Int
     verts
 }
 
-// Prevent any candidate cut edge from detaching a small isolated scrap (< 64 faces).
-// Runs a bounded O(1) BFS (budget = 64 faces) on each side of every candidate cut edge
-// without crossing `cuts`: if either side exhausts fewer than 64 faces, un-cut the edge
-// so the scrap stays attached to the surrounding sheet. Strictly O(k_local).
-def fKeepBladeAttached(fm: FractureMesh, cuts: Map Int Int, faces: Vec Int): Void = {
-    let key = (a: Int, b: Int) -> fEdgeKey(fm.capVerts, a, b);
-    let maxIsland = 64;
-    let isStranded = (seedTri: Int) -> {
-        let vis = fNextTriStamp(fm);
-        let q: Vec Int = vecNew();
-        arraySet(fm.triStamp, seedTri, vis);
-        vecPush(q, seedTri);
-        let head = cell 0;
-        while (@head < vecLen(q) && vecLen(q) < maxIsland) {
-            let t = vecGetOr(q, @head, 0);
-            head <- @head + 1;
-            let k = cell 0;
-            while (@k < 3 && vecLen(q) < maxIsland) {
-                let a = fBladeVertex(fm, t, @k);
-                let b = fBladeVertex(fm, t, @k + 1);
-                if (!mapContains(cuts, key(a, b))) {
-                    let u = fAcrossEdge(fm, t, a, b);
-                    if (u >= 0 && arrayGet(fm.triStamp, u) != vis) {
-                        arraySet(fm.triStamp, u, vis);
-                        vecPush(q, u)
-                    }
-                };
-                k <- @k + 1
-            }
-        };
-        vecLen(q) < maxIsland
-    };
-
-    // Collect unique candidate cut edge pairs `(a, b, t0, t1)`
-    let seenEdges: Map Int Int = mapWithCapacity(vecLen(faces) + 16);
-    let candEdges: Vec (Int, Int, Int, Int) = vecNew();
-    for t in faces {
-        let k = cell 0;
-        while (@k < 3) {
-            let a = fBladeVertex(fm, t, @k);
-            let b = fBladeVertex(fm, t, @k + 1);
-            let ek = key(a, b);
-            if (mapContains(cuts, ek) && !mapContains(seenEdges, ek)) {
-                mapInsert(seenEdges, ek, 1);
-                let u = fAcrossEdge(fm, t, a, b);
-                if (u >= 0) vecPush(candEdges, (a, b, t, u))
+def fAcrossCanonicalEdge(fm: FractureMesh, t: Int, a: Int, b: Int): Int = {
+    let ca = arrayGet(fm.seamSources, a);
+    let cb = arrayGet(fm.seamSources, b);
+    let other = cell -1;
+    let scan = (root: Int) -> {
+        let corner = cell arrayGet(fm.vTriHead, root);
+        while (@corner >= 0 && @other < 0) {
+            let u = @corner / 3;
+            if (u != t) {
+                let (x, y) = fTriOtherVerts(fm.mesh.indices, u, root);
+                let cx = arrayGet(fm.seamSources, x);
+                let cy = arrayGet(fm.seamSources, y);
+                if ((cx == cb && arrayGet(fm.seamSources, root) == ca)
+                    || (cy == cb && arrayGet(fm.seamSources, root) == ca)) {
+                    other <- u
+                }
             };
-            k <- @k + 1
+            corner <- arrayGet(fm.cNext, @corner)
         }
     };
+    scan(a);
+    let tw = arrayGet(fm.seamTwin, a);
+    if (@other < 0 && tw >= 0) scan(tw);
+    @other
+}
 
-    for item in candEdges {
-        let (a, b, t0, t1) = item;
-        let ek = key(a, b);
-        if (mapContains(cuts, ek)) {
-            if (isStranded(t0) || isStranded(t1)) {
-                let _ = mapRemove(cuts, ek);
-                ()
+// Unravel unanchored 1-triangle ears (`<= 1` interior canonical edge) created along a fresh cut.
+// Physically, a single triangle bounded on two sides by cut edges has no interlocked stitch loops
+// anchoring its apex; peeling these locally eliminates 1-triangle-wide dangling whiskers & razor tips
+// while leaving normal slit rims (which have 2 interior edges per triangle) 100% untouched.
+def fPruneUnanchoredEars(fm: FractureMesh, seedTris: Vec Int, filterFn: (Int) -> Bool): Void = {
+    let q: Vec Int = vecNew();
+    let inQ = fNextTriStamp(fm);
+    let enqueue = (t: Int) -> {
+        if (t >= 0 && arrayGet(fm.triGridCell, t) >= 0 && arrayGet(fm.triStamp, t) != inQ) {
+            let b = t * 3;
+            let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+            let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+            let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+            if (a != bI && bI != c && c != a && filterFn(a) && filterFn(bI) && filterFn(c)
+                && (arrayGet(fm.isTornRim, a) > 0 || arrayGet(fm.isTornRim, bI) > 0 || arrayGet(fm.isTornRim, c) > 0)) {
+                arraySet(fm.triStamp, t, inQ);
+                vecPush(q, t)
+            }
+        }
+    };
+    for t in seedTris { enqueue(t) };
+    let head = cell 0;
+    while (@head < vecLen(q)) {
+        let t = vecGetOr(q, @head, 0);
+        head <- @head + 1;
+        arraySet(fm.triStamp, t, 0);
+        if (arrayGet(fm.triGridCell, t) >= 0) {
+            let b = t * 3;
+            let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
+            let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
+            let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
+            if (a != bI && bI != c && c != a) {
+                let u0 = fAcrossCanonicalEdge(fm, t, a, bI);
+                let u1 = fAcrossCanonicalEdge(fm, t, bI, c);
+                let u2 = fAcrossCanonicalEdge(fm, t, c, a);
+                let deg = (if (u0 >= 0) 1 else 0) + (if (u1 >= 0) 1 else 0) + (if (u2 >= 0) 1 else 0);
+                if (deg <= 1) {
+                    fRemoveTri(fm, t);
+                    if (u0 >= 0) enqueue(u0);
+                    if (u1 >= 0) enqueue(u1);
+                    if (u2 >= 0) enqueue(u2)
+                }
+            }
+        }
+    }
+}
+
+// Prune any completely severed floating island or zero-width pinch-vertex scrap (< budget
+// edge-connected triangles) right after splitting, in strictly O(k_local) time.
+def fPruneDetachedIslands(fm: FractureMesh, seedVerts: Vec Int, splits: Vec (Int, Int), filterFn: (Int) -> Bool): Void = {
+    let actT = @(fm.activeTriCount);
+    let budget0 = actT / 3;
+    let budget = if (budget0 > 500) 500 else if (budget0 > 16) budget0 else 16;
+    let seedTris: Vec Int = vecNew();
+    let collectGen = fNextTriStamp(fm);
+    let pushVertTris = (v: Int) -> {
+        let c = cell arrayGet(fm.vTriHead, v);
+        while (@c >= 0) {
+            let t = @c / 3;
+            if (arrayGet(fm.triGridCell, t) >= 0 && arrayGet(fm.triStamp, t) != collectGen) {
+                arraySet(fm.triStamp, t, collectGen);
+                vecPush(seedTris, t)
+            };
+            c <- arrayGet(fm.cNext, @c)
+        }
+    };
+    for v in seedVerts { pushVertTris(v) };
+    for pr in splits {
+        let (p, ch) = pr;
+        pushVertTris(p);
+        pushVertTris(ch)
+    };
+
+    fPruneUnanchoredEars(fm, seedTris, filterFn);
+
+    let safeGen = fNextTriStamp(fm);
+    for seed in seedTris {
+        if (arrayGet(fm.triGridCell, seed) >= 0 && arrayGet(fm.triStamp, seed) != safeGen) {
+            let visGen = fNextTriStamp(fm);
+            let q: Vec Int = vecNew();
+            arraySet(fm.triStamp, seed, visGen);
+            vecPush(q, seed);
+            let reachedMain = cell false;
+            let head = cell 0;
+            while (@head < vecLen(q) && !@reachedMain) {
+                let t = vecGetOr(q, @head, 0);
+                head <- @head + 1;
+                let k = cell 0;
+                while (@k < 3 && !@reachedMain) {
+                    let a = fBladeVertex(fm, t, @k);
+                    let b = fBladeVertex(fm, t, @k + 1);
+                    let u = fAcrossCanonicalEdge(fm, t, a, b);
+                    if (u >= 0 && arrayGet(fm.triGridCell, u) >= 0) {
+                        let st = arrayGet(fm.triStamp, u);
+                        if (st == safeGen) {
+                            reachedMain <- true
+                        } else if (st != visGen) {
+                            arraySet(fm.triStamp, u, visGen);
+                            vecPush(q, u);
+                            if (vecLen(q) >= budget) reachedMain <- true
+                        }
+                    };
+                    k <- @k + 1
+                }
+            };
+            if (@reachedMain) {
+                for t in q { arraySet(fm.triStamp, t, safeGen) }
+            } else {
+                for t in q { fRemoveTri(fm, t) }
             }
         }
     }
@@ -1807,9 +1940,8 @@ pub def fractureSliceByPlane(
             }
         };
 
-        // 5. Topology cleanup: prevent single-face tongues & stranded isolated scraps
+        // 5. Topology cleanup: prevent single-face tongues
         fShortenBlade(fm, cutEdges, cutFaces);
-        fKeepBladeAttached(fm, cutEdges, cutFaces);
         let touchedVerts = fBladeVertices(fm, cutEdges, cutFaces);
 
         let bestTipV = cell -1;
@@ -1819,8 +1951,11 @@ pub def fractureSliceByPlane(
             if (sv > @bestTipS) { bestTipS <- sv; bestTipV <- v }
         };
 
-        // 6. Split each touched vertex's incident triangle fan across `cutEdges` in O(degree)
+        // 6. Split each touched vertex's incident triangle fan across `cutEdges`,
+        //    then cleanly prune any completely severed floating islands or pinch-vertex scraps.
         fSplitVerticesAcrossCutEdges(fm, touchedVerts, cutEdges, splits);
+        fPruneDetachedIslands(fm, touchedVerts, splits, filterFn);
+        if (@bestTipV >= 0 && arrayGet(fm.vTriHead, @bestTipV) < 0) bestTipV <- -1;
         (edgeSplits, splits, @bestTipV)
     }
 }
@@ -1888,18 +2023,21 @@ pub def fractureUpdateRimLocal(
             vecPush(evalList, v)
         }
     };
-    // Collect seedVerts and their 1-ring neighbors (plus seam twins)
-    for sv in seedVerts {
-        addEval(sv);
-        let tw = arrayGet(fm.seamTwin, sv);
-        if (tw >= 0) addEval(tw);
-        let c = cell arrayGet(fm.vTriHead, sv);
+    // Collect seedVerts and their 1-ring neighbors (plus seam twins and their 1-ring)
+    let addRing = (root: Int) -> {
+        addEval(root);
+        let c = cell arrayGet(fm.vTriHead, root);
         while (@c >= 0) {
-            let (o1, o2) = fTriOtherVerts(fm.mesh.indices, @c / 3, sv);
+            let (o1, o2) = fTriOtherVerts(fm.mesh.indices, @c / 3, root);
             addEval(o1);
             addEval(o2);
             c <- arrayGet(fm.cNext, @c)
         }
+    };
+    for sv in seedVerts {
+        addRing(sv);
+        let tw = arrayGet(fm.seamTwin, sv);
+        if (tw >= 0) addRing(tw)
     };
 
     for v in evalList {
@@ -1952,22 +2090,24 @@ pub def fractureComputeRim(fm: FractureMesh, rimOut: MutArray Float32): Vec Int 
         let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
         let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
         let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-        let ca = arrayGet(fm.seamSources, a);
-        let cb = arrayGet(fm.seamSources, bI);
-        let cc = arrayGet(fm.seamSources, c);
-        let ra = isRimCanon(a, ca);
-        let rb = isRimCanon(bI, cb);
-        let rc = isRimCanon(c, cc);
-        if (ra || rb || rc) {
-            vecPush(rimTris, @t);
-            let inc = (u: Int, w: Int) -> {
-                let key = fEdgeKey(fm.capVerts, u, w);
-                let prev = match mapGet(edgeCount, key) { Some(n) -> n, None -> 0 };
-                mapInsert(edgeCount, key, prev + 1)
-            };
-            if (ra || rb) inc(ca, cb);
-            if (rb || rc) inc(cb, cc);
-            if (rc || ra) inc(cc, ca)
+        if (a != bI && bI != c && c != a) {
+            let ca = arrayGet(fm.seamSources, a);
+            let cb = arrayGet(fm.seamSources, bI);
+            let cc = arrayGet(fm.seamSources, c);
+            let ra = isRimCanon(a, ca);
+            let rb = isRimCanon(bI, cb);
+            let rc = isRimCanon(c, cc);
+            if (ra || rb || rc) {
+                vecPush(rimTris, @t);
+                let inc = (u: Int, w: Int) -> {
+                    let key = fEdgeKey(fm.capVerts, u, w);
+                    let prev = match mapGet(edgeCount, key) { Some(n) -> n, None -> 0 };
+                    mapInsert(edgeCount, key, prev + 1)
+                };
+                if (ra || rb) inc(ca, cb);
+                if (rb || rc) inc(cb, cc);
+                if (rc || ra) inc(cc, ca)
+            }
         };
         t <- @t + 1
     };

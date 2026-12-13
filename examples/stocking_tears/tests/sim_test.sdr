@@ -225,33 +225,43 @@ def main(): Void = {
         fj <- @fj + 1
     };
     let ntB = @(blade.activeTriCount);
+    let liveTrisB = cell 0;
+    let firstLiveB = cell -1;
     let areasSafe = cell true;
     let conforming = cell true;
     let allVerts = @(blade.activeVertCount);
     fj <- 0;
     while (@fj < ntB) {
-        if (arrayGet(blade.triArea3, @fj) * 6.0 <= 1.0e-8) areasSafe <- false;
-        let corner = (idx: Int) -> meshVertPos(blade.mesh, i32ToInt(arrayGet(blade.mesh.indices, @fj * 3 + idx % 3)));
-        let eIdx = cell 0;
-        while (@eIdx < 3) {
-            let aP = corner(@eIdx);
-            let dP = corner(@eIdx + 1) - aP;
-            let d2 = len3Sq(dP);
-            let vi2 = cell 0;
-            while (@vi2 < allVerts) {
-                let pV = meshVertPos(blade.mesh, @vi2);
-                let s = dot3(pV - aP, dP) / d2;
-                if (s > 0.001 && s < 0.999 && len3Sq(pV - aP - s * dP) < 1.0e-14) conforming <- false;
-                vi2 <- @vi2 + 1
-            };
-            eIdx <- @eIdx + 1
+        if (arrayGet(blade.triGridCell, @fj) >= 0) {
+            liveTrisB <- @liveTrisB + 1;
+            if (@firstLiveB < 0) firstLiveB <- @fj;
+            if (arrayGet(blade.triArea3, @fj) * 6.0 <= 1.0e-8) areasSafe <- false;
+            let corner = (idx: Int) -> meshVertPos(blade.mesh, i32ToInt(arrayGet(blade.mesh.indices, @fj * 3 + idx % 3)));
+            let eIdx = cell 0;
+            while (@eIdx < 3) {
+                let aP = corner(@eIdx);
+                let dP = corner(@eIdx + 1) - aP;
+                let d2 = len3Sq(dP);
+                let vi2 = cell 0;
+                while (@vi2 < allVerts) {
+                    if (arrayGet(blade.vTriHead, @vi2) >= 0) {
+                        let pV = meshVertPos(blade.mesh, @vi2);
+                        let s = dot3(pV - aP, dP) / d2;
+                        if (s > 0.001 && s < 0.999 && len3Sq(pV - aP - s * dP) < 1.0e-14) conforming <- false
+                    };
+                    vi2 <- @vi2 + 1
+                };
+                eIdx <- @eIdx + 1
+            }
         };
         fj <- @fj + 1
     };
     let seenB: MutArray Bool = arrayNew(ntB, false);
     let qB: Vec Int = vecNew();
-    vecPush(qB, 0);
-    arraySet(seenB, 0, true);
+    if (@firstLiveB >= 0) {
+        vecPush(qB, @firstLiveB);
+        arraySet(seenB, @firstLiveB, true)
+    };
     fj <- 0;
     while (@fj < vecLen(qB)) {
         let t = vecGetOr(qB, @fj, 0);
@@ -268,8 +278,8 @@ def main(): Void = {
         };
         fj <- @fj + 1
     };
-    check("Exact plane splitting preserves original rest vertices, leaves 0 T-junctions, safe FEM areas & 0 scraps",
-        e1 >= 4 && f1 >= 4 && f3 >= 4 && @origPreserved && @areasSafe && @conforming && vecLen(qB) == ntB);
+    check("Exact plane splitting preserves original rest vertices, leaves 0 T-junctions, safe FEM areas & 0 floating scraps",
+        e1 >= 4 && f1 >= 4 && f3 >= 4 && @origPreserved && @areasSafe && @conforming && vecLen(qB) == @liveTrisB && @liveTrisB > 0);
 
     // 5. Incremental Rim, Area-Mass, KnitSurface, TriColorTable & HingeColorTable Exact Equivalence
     let fmInc = fractureMeshCreate(cyl, cylSeam, cyl.vertexCount + 2048);
@@ -433,10 +443,25 @@ def main(): Void = {
         };
         cIdx <- @cIdx + 1
     };
-    check("Incremental rim, tips, KnitSurface rings, TriColorTable & HingeColorTable match rebuild with 0 conflicts",
-        @rimMatches && @tipCntInc == vecLen(tipsRef) && @ringMatches
-        && @colorOk && @colorTris == actT
-        && @hingeOk && @hingeCntInc == @hingeCntRef && @hingeCntInc > 0);
+    let liveT = cell 0;
+    let ti5 = cell 0;
+    while (@ti5 < actT) {
+        if (arrayGet(fmInc.triGridCell, @ti5) >= 0) liveT <- @liveT + 1;
+        ti5 <- @ti5 + 1
+    };
+    let incAllOk = @rimMatches && @tipCntInc == vecLen(tipsRef) && @ringMatches
+        && @colorOk && @colorTris == @liveT
+        && @hingeOk && @hingeCntInc == @hingeCntRef && @hingeCntInc > 0;
+    if (!incAllOk) {
+        printLn("  inc dbg: rim=" + (if (@rimMatches) "ok" else "BAD")
+            + " tips=" + intToStr(@tipCntInc) + "/" + intToStr(vecLen(tipsRef))
+            + " ring=" + (if (@ringMatches) "ok" else "BAD")
+            + " colorOk=" + (if (@colorOk) "ok" else "BAD")
+            + " colorTris=" + intToStr(@colorTris) + "/" + intToStr(@liveT) + "(actT=" + intToStr(actT) + ")"
+            + " hingeOk=" + (if (@hingeOk) "ok" else "BAD")
+            + " hingeCnt=" + intToStr(@hingeCntInc) + "/" + intToStr(@hingeCntRef))
+    };
+    check("Incremental rim, tips, KnitSurface rings, TriColorTable & HingeColorTable match rebuild with 0 conflicts", incAllOk);
 
     if (@gFailed > 0) {
         printLn("FAILED: " + intToStr(@gFailed) + " check(s)");
