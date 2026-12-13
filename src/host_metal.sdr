@@ -167,6 +167,7 @@ pub data MetalState {
     readbacks: Map Int MetalReadbackSlot,
     framePool: Cell (Option Ptr),
     cmdBuf: Cell (Option Ptr),
+    computeEnc: Cell (Option Ptr),
     renderEnc: Cell (Option Ptr),
     drawable: Cell (Option Ptr),
     curPipe: Cell (Option MetalRenderPipe),
@@ -311,6 +312,10 @@ def buildMetalHost(st: MetalState): GpuHost = {
 
         copyBuffer: (srcId, srcOff, dstId, dstOff, byteSize) -> match (@(st.cmdBuf), getBuf(srcId), getBuf(dstId)) {
             (Some(cb), Some(src), Some(dst)) if (i32ToInt(byteSize) > 0) -> {
+                match @(st.computeEnc) {
+                    Some(ce) -> { msg0_v(ce, c_sel("endEncoding")); st.computeEnc <- None },
+                    None -> (),
+                };
                 let blit = msg0(cb, c_sel("blitCommandEncoder"));
                 msg5_v_blit(
                     blit, c_sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
@@ -530,7 +535,8 @@ def buildMetalHost(st: MetalState): GpuHost = {
             st.framePool <- Some(c_pool_push());
             let cb = msg0(st.queue, c_sel("commandBuffer"));
             let _ = msg0(cb, c_sel("retain"));
-            st.cmdBuf <- Some(cb)
+            st.cmdBuf <- Some(cb);
+            st.computeEnc <- None
         },
 
         kernelCompile: (sig, entry, mslSrc) -> match mapGet(st.kernelSigMap, sig) {
@@ -569,7 +575,14 @@ def buildMetalHost(st: MetalState): GpuHost = {
 
         kernelDispatch: (pid, bufIds, scalarBits, gridX, gridY, blockSize, wgX) -> match (@(st.cmdBuf), vecGet(st.computePipes, i32ToInt(pid) - 1)) {
             (Some(cb), Some(pso)) -> {
-                let enc = msg0(cb, c_sel("computeCommandEncoder"));
+                let enc = match @(st.computeEnc) {
+                    Some(existing) -> existing,
+                    None -> {
+                        let e = msg0(cb, c_sel("computeCommandEncoder"));
+                        st.computeEnc <- Some(e);
+                        e
+                    },
+                };
                 msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
                 let nb = arrayLen(bufIds);
                 let i = cell 0;
@@ -583,8 +596,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                 };
                 let ns = arrayLen(scalarBits);
                 let scBytes = if (ns < 1) 4 else ns * 4;
-                let scFp = foreignAlloc(scBytes);
-                withForeign(scFp, (sp) -> {
+                let fillScalars = (sp: ScopedPtr) -> {
                     if (ns == 0) writeI32Le(sp, 0, 0);
                     let j = cell 0;
                     while (@j < ns) {
@@ -592,7 +604,13 @@ def buildMetalHost(st: MetalState): GpuHost = {
                         j <- @j + 1
                     };
                     msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, scBytes, nb)
-                });
+                };
+                if (scBytes <= 256) {
+                    withStack(256, fillScalars)
+                } else {
+                    let scFp = foreignAlloc(scBytes);
+                    withForeign(scFp, fillScalars)
+                };
                 withStack(16, (dsp) -> {
                     writeI32Le(dsp, 0, i32ToInt(gridX));
                     writeI32Le(dsp, 4, i32ToInt(blockSize));
@@ -603,8 +621,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                 let gy = i32ToInt(gridY);
                 let tgCount = MtlSize { w: i32ToInt(wgX), h: if (gy > 1) gy else 1, d: 1 };
                 let tgSize  = MtlSize { w: i32ToInt(blockSize), h: 1, d: 1 };
-                msg2_v_szsz(enc, c_sel("dispatchThreadgroups:threadsPerThreadgroup:"), tgCount, tgSize);
-                msg0_v(enc, c_sel("endEncoding"))
+                msg2_v_szsz(enc, c_sel("dispatchThreadgroups:threadsPerThreadgroup:"), tgCount, tgSize)
             },
             _ -> (),
         },
@@ -612,6 +629,10 @@ def buildMetalHost(st: MetalState): GpuHost = {
         beginRenderPass: (clearColor, r, g, b, a, clearDepth) -> match @(st.cmdBuf) {
             None -> (),
             Some(cb) -> {
+                match @(st.computeEnc) {
+                    Some(ce) -> { msg0_v(ce, c_sel("endEncoding")); st.computeEnc <- None },
+                    None -> (),
+                };
                 let resolveTexOpt = match st.layer {
                     Some(layerPtr) -> match msg0_opt(layerPtr, c_sel("nextDrawable")) {
                         None -> None,
@@ -733,6 +754,10 @@ def buildMetalHost(st: MetalState): GpuHost = {
         },
 
         submitFrame: () -> {
+            match @(st.computeEnc) {
+                Some(ce) -> { msg0_v(ce, c_sel("endEncoding")); st.computeEnc <- None },
+                None -> (),
+            };
             match @(st.cmdBuf) {
                 None -> (),
                 Some(cb) -> {
@@ -800,6 +825,7 @@ def initMetalState(layer: Option Ptr, width: Int, height: Int): Option MetalStat
                 readbacks: mapNew(),
                 framePool: cell None,
                 cmdBuf: cell None,
+                computeEnc: cell None,
                 renderEnc: cell None,
                 drawable: cell None,
                 curPipe: cell None,

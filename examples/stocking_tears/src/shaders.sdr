@@ -19,7 +19,7 @@ use three.shader_ir.{
     sMin, sMax, sPow, sPowF, sAtan2, sClampF, sClampI, sMix, sMix2, sMix3,
     sSmoothstep, sSmoothstepF, sSelect, sSelectF, sSelect3,
     sDot2, sLen2, sDot3, sCross3, sNorm3,
-    sVar3, sGet3, sSet3,
+    sVarF, sVar3, sGetF, sGet3, sSetF, sSet3,
     sIf, sIfElse, sDiscard,
     sAcesToneMap, sValueNoise2, sFbm2, sOrenNayarDiffuse, sGgxNdf
 }
@@ -210,9 +210,13 @@ pub def skinShader(uSample: FrameUniforms): ShaderProgram =
                     + sSmoothstepF(0.82, 0.91, y2(uv)) * frontF * 0.80,
                     0.0, 1.0
                 );
-                let veinWarp = sFbm2(sVec2(x2(uv) * 16.0 + legId * 3.1, y2(uv) * 28.0));
-                let veinLine = sExp(-sq((sAbs(sSin(x2(uv) * 24.0 + veinWarp * 3.8 + y2(uv) * 5.0))) / 0.14));
-                let albedo = sMix3(albBlush, s3(0.62, 0.73, 0.76), veinZone * veinLine * 0.036);
+                let albedoV = sVar3(albBlush);
+                sIf(sGtF(veinZone, 0.0), () -> {
+                    let veinWarp = sFbm2(sVec2(x2(uv) * 16.0 + legId * 3.1, y2(uv) * 28.0));
+                    let veinLine = sExp(-sq((sAbs(sSin(x2(uv) * 24.0 + veinWarp * 3.8 + y2(uv) * 5.0))) / 0.14));
+                    sSet3(albedoV, sMix3(albBlush, s3(0.62, 0.73, 0.76), veinZone * veinLine * 0.036))
+                });
+                let albedo = sGet3(albedoV);
 
                 let kneeHollow = (
                     sExp(-sq((dyK + 0.026) / 0.022)) * sExp(-sq((medial + 0.48) / 0.28))
@@ -356,33 +360,47 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let legAngle   = (x2(uv) - 0.5) * 6.2831853;
                 let frontFace  = sSmoothstepF(0.16, 0.76, sCos(legAngle));
-                let kneeZone   = sExp(-sq((y2(uv) - 0.48) / 0.038)) * frontFace;
-                let ankleFoldV = y2(uv) - 0.008 * sq(sSin(legAngle));
-                let ankleZone  = sExp(-sq((ankleFoldV - 0.819) / 0.022)) * frontFace;
-                let wrA        = sPowF(0.5 + 0.5 * sSin(y2(uv) * 610.0 + nWarp * 3.5), 6.0);
-                let wrB        = sPowF(0.5 + 0.5 * sSin(y2(uv) * 930.0 - nWarp * 2.7), 7.0);
-                let ankleFold  = sPowF(0.5 + 0.5 * sSin(ankleFoldV * 638.0 + nWarp * 3.5), 6.0);
-                let jointWrinkle = kneeZone * 0.26 * (wrA * 0.65 + wrB * 0.35) + ankleZone * 0.34 * ankleFold;
+                let jwV = sVarF(sF(0.0));
+                sIf(sGtF(frontFace, 0.0), () -> {
+                    let kneeZone   = sExp(-sq((y2(uv) - 0.48) / 0.038)) * frontFace;
+                    let ankleFoldV = y2(uv) - 0.008 * sq(sSin(legAngle));
+                    let ankleZone  = sExp(-sq((ankleFoldV - 0.819) / 0.022)) * frontFace;
+                    let wrA        = sPowF(0.5 + 0.5 * sSin(y2(uv) * 610.0 + nWarp * 3.5), 6.0);
+                    let wrB        = sPowF(0.5 + 0.5 * sSin(y2(uv) * 930.0 - nWarp * 2.7), 7.0);
+                    let ankleFold  = sPowF(0.5 + 0.5 * sSin(ankleFoldV * 638.0 + nWarp * 3.5), 6.0);
+                    sSetF(jwV, kneeZone * 0.26 * (wrA * 0.65 + wrB * 0.35) + ankleZone * 0.34 * ankleFold)
+                });
+                let jointWrinkle = sGetF(jwV);
                 let wrinkleHighlight = jointWrinkle * (1.0 - liftedTent) * 0.85;
 
-                // Broken final-course stitch fragments along a split lip.
+                // Broken final-course stitch fragments & dropped-stitch ladders (skip snag/rung ALU when intact).
                 let wale = x2(knitUv) * 8.0;
                 let course = y2(knitUv) * 10.0;
                 let ends = sValueNoise2(sVec2(wale * 0.85, course * 0.84));
-                let snag = sValueNoise2(sVec2(wale * 0.24, course * 0.37));
-                let tip = sSmoothstepF(0.57, 0.99, rimAttr);
                 let strand = sSmoothstepF(0.26, 0.71, loopCover + (ends - 0.5) * 0.65);
-                let broken = tip * (1.0 - strand) * (0.40 + 0.59 * snag);
-                let microLip = sSmoothstepF(0.38, 0.86, rimAttr) * (0.4 + 0.6 * strand)
-                    * (0.56 + 0.44 * ends) * sSelectF(isFront, 1.0, 0.35);
-
-                // Dropped stitches follow the intact jersey course spacing.
-                let courseAA = 1.0 - sSmoothstepF(0.30, 0.85, y2(footprint));
-                let lane = sSmoothstepF(0.18, 0.83, runVal);
-                let ladderMask = lane * (0.60 + 0.40 * snag);
-                let phase = course + 0.27 * (nWarp - 0.5) + 0.13 * (ends - 0.5);
-                let rung = sSmoothstepF(0.42, 0.97, sCos(phase * 6.2831853));
-                let ladderRungs = sMix(sF(0.26), rung, courseAA) * (0.48 + 0.52 * ends);
+                let brokenV      = sVarF(sF(0.0));
+                let microLipV    = sVarF(sF(0.0));
+                let ladderMaskV  = sVarF(sF(0.0));
+                let ladderRungsV = sVarF(sF(0.0));
+                sIf(sOr(sGtF(rimAttr, 0.38), sGtF(runVal, 0.18)), () -> {
+                    let snag = sValueNoise2(sVec2(wale * 0.24, course * 0.37));
+                    let tip = sSmoothstepF(0.57, 0.99, rimAttr);
+                    sSetF(brokenV, tip * (1.0 - strand) * (0.40 + 0.59 * snag));
+                    sSetF(microLipV, sSmoothstepF(0.38, 0.86, rimAttr) * (0.4 + 0.6 * strand)
+                        * (0.56 + 0.44 * ends) * sSelectF(isFront, 1.0, 0.35));
+                    let lane = sSmoothstepF(0.18, 0.83, runVal);
+                    sSetF(ladderMaskV, lane * (0.60 + 0.40 * snag));
+                    sIf(sGtF(lane, 0.0), () -> {
+                        let courseAA = 1.0 - sSmoothstepF(0.30, 0.85, y2(footprint));
+                        let phase = course + 0.27 * (nWarp - 0.5) + 0.13 * (ends - 0.5);
+                        let rung = sSmoothstepF(0.42, 0.97, sCos(phase * 6.2831853));
+                        sSetF(ladderRungsV, sMix(sF(0.26), rung, courseAA) * (0.48 + 0.52 * ends))
+                    })
+                });
+                let broken      = sGetF(brokenV);
+                let microLip    = sGetF(microLipV);
+                let ladderMask  = sGetF(ladderMaskV);
+                let ladderRungs = sGetF(ladderRungsV);
                 let runBorder = sExp(-sq((runVal - 0.29) / 0.13)) * strand;
                 let runAlphaScale = 1.0 - ladderMask * (0.67 - 0.47 * ladderRungs);
 

@@ -72,9 +72,12 @@ export class ThreeWebGpuHost {
     this.slabEpoch = 0;
     this.kernelSigToId = new Map();
     this.kernelMeta = new Map();
+    this.dynOffsets = [0, 0];
 
     this.msaaTex = null;
+    this.msaaView = null;
     this.depthTex = null;
+    this.depthView = null;
     this.targetW = 0;
     this.targetH = 0;
     this.encoder = null;
@@ -84,22 +87,25 @@ export class ThreeWebGpuHost {
   }
 
   makeSlab(cap, usage) {
+    const cpu = new Uint8Array(cap);
     return {
       cap,
       usage,
       cursor: 0,
-      cpu: new Uint8Array(cap),
+      cpu,
+      u32: new Uint32Array(cpu.buffer),
+      i32: new Int32Array(cpu.buffer),
       gpu: this.device.createBuffer({ size: cap, usage }),
     };
   }
 
-  allocSlab(key, needBytes, align) {
+  allocSlabOff(key, needBytes, align) {
     let slab = this[key];
     const off = Math.ceil(slab.cursor / align) * align;
     const end = off + needBytes;
     if (end <= slab.cap) {
       slab.cursor = end;
-      return { slab, off };
+      return off;
     }
     if (slab.cursor > 0) {
       this.device.queue.writeBuffer(slab.gpu, 0, slab.cpu, 0, Math.ceil(slab.cursor / 4) * 4);
@@ -111,15 +117,17 @@ export class ThreeWebGpuHost {
     this[key] = slab;
     this.slabEpoch++;
     slab.cursor = needBytes;
-    return { slab, off: 0 };
+    return 0;
   }
 
   flushSlabs() {
-    for (const slab of [this.dimsSlab, this.scSlab]) {
-      if (slab.cursor > 0) {
-        this.device.queue.writeBuffer(slab.gpu, 0, slab.cpu, 0, Math.ceil(slab.cursor / 4) * 4);
-        slab.cursor = 0;
-      }
+    if (this.dimsSlab.cursor > 0) {
+      this.device.queue.writeBuffer(this.dimsSlab.gpu, 0, this.dimsSlab.cpu, 0, Math.ceil(this.dimsSlab.cursor / 4) * 4);
+      this.dimsSlab.cursor = 0;
+    }
+    if (this.scSlab.cursor > 0) {
+      this.device.queue.writeBuffer(this.scSlab.gpu, 0, this.scSlab.cpu, 0, Math.ceil(this.scSlab.cursor / 4) * 4);
+      this.scSlab.cursor = 0;
     }
   }
 
@@ -142,10 +150,12 @@ export class ThreeWebGpuHost {
       size: [w, h], sampleCount: this.sampleCount, format: this.format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
+    this.msaaView = this.msaaTex.createView();
     this.depthTex = this.device.createTexture({
       size: [w, h], sampleCount: this.sampleCount, format: "depth24plus",
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
+    this.depthView = this.depthTex.createView();
   }
 
   destroy() {
@@ -185,16 +195,24 @@ export class ThreeWebGpuHost {
         const buf = self.buffers.get(id | 0);
         if (!buf) return;
         const n = Math.min(count | 0, arr.length);
-        const view = arr instanceof Float32Array ? arr.subarray(0, n) : new Float32Array(arr.slice(0, n));
-        self.device.queue.writeBuffer(buf, byteOffset | 0, view);
+        if (n <= 0) return;
+        if (arr instanceof Float32Array) {
+          self.device.queue.writeBuffer(buf, byteOffset | 0, arr, 0, n);
+        } else {
+          self.device.queue.writeBuffer(buf, byteOffset | 0, new Float32Array(arr.slice(0, n)));
+        }
       },
 
       three_host_write_buffer_i32(id, byteOffset, arr, count) {
         const buf = self.buffers.get(id | 0);
         if (!buf) return;
         const n = Math.min(count | 0, arr.length);
-        const view = arr instanceof Int32Array ? arr.subarray(0, n) : new Int32Array(arr.slice(0, n));
-        self.device.queue.writeBuffer(buf, byteOffset | 0, view);
+        if (n <= 0) return;
+        if (arr instanceof Int32Array) {
+          self.device.queue.writeBuffer(buf, byteOffset | 0, arr, 0, n);
+        } else {
+          self.device.queue.writeBuffer(buf, byteOffset | 0, new Int32Array(arr.slice(0, n)));
+        }
       },
 
       three_host_copy_buffer(srcId, srcOff, dstId, dstOff, byteSize) {
@@ -217,7 +235,10 @@ export class ThreeWebGpuHost {
           slot.staging.destroy();
           self.readbacks.delete(bid);
         }
-        for (const meta of self.kernelMeta.values()) meta.bgCache.clear();
+        for (const meta of self.kernelMeta.values()) {
+          meta.bgCache.clear();
+          meta.lastBg = null;
+        }
       },
 
       three_host_readback_poll_f32(id, byteOffset, count, requestNow) {
@@ -410,7 +431,10 @@ export class ThreeWebGpuHost {
           layout,
           compute: { module: mod, entryPoint: entry || "k_main" },
         }));
-        self.kernelMeta.set(id, { bgl, storageBindings, bgCache: new Map(), epoch: -1 });
+        self.kernelMeta.set(id, {
+          bgl, storageBindings, bgCache: new Map(), epoch: -1,
+          lastBg: null, lastScBytes: -1, lastBufIds: new Int32Array(storageBindings.length),
+        });
         self.kernelSigToId.set(sig, id);
         return id;
       },
@@ -421,49 +445,76 @@ export class ThreeWebGpuHost {
         const meta = self.kernelMeta.get(pid);
         if (!self.encoder || !pipe || !meta) return;
 
-        const scCount = Math.max(1, scalarBits.length);
+        const scLen = scalarBits.length;
+        const scCount = scLen > 0 ? scLen : 1;
         const scBytes = scCount * 4;
-        const dimsAlloc = self.allocSlab("dimsSlab", 16, self.uniformAlign);
-        const scAlloc = self.allocSlab("scSlab", scBytes, self.storageAlign);
+        const dimsOff = self.allocSlabOff("dimsSlab", 16, self.uniformAlign);
+        const scOff = self.allocSlabOff("scSlab", scBytes, self.storageAlign);
 
-        const dimsView = new Uint32Array(dimsAlloc.slab.cpu.buffer, dimsAlloc.off, 4);
-        dimsView[0] = gridX >>> 0;
-        dimsView[1] = blockSize >>> 0;
-        dimsView[2] = gridY >>> 0;
-        dimsView[3] = 0;
+        const dimsU32 = self.dimsSlab.u32;
+        const dBase = dimsOff >>> 2;
+        dimsU32[dBase] = gridX >>> 0;
+        dimsU32[dBase + 1] = blockSize >>> 0;
+        dimsU32[dBase + 2] = gridY >>> 0;
+        dimsU32[dBase + 3] = 0;
 
-        const scView = new Int32Array(scAlloc.slab.cpu.buffer, scAlloc.off, scCount);
-        if (scalarBits.length > 0) scView.set(scalarBits);
-        else scView[0] = 0;
+        const scI32 = self.scSlab.i32;
+        const sBase = scOff >>> 2;
+        if (scLen > 0) scI32.set(scalarBits, sBase);
+        else scI32[sBase] = 0;
 
         if (meta.epoch !== self.slabEpoch) {
           meta.bgCache.clear();
+          meta.lastBg = null;
           meta.epoch = self.slabEpoch;
         }
-        let bgKey = `${scBytes}:`;
-        for (let i = 0; i < meta.storageBindings.length; i++) {
-          const idx = meta.storageBindings[i] - 2;
-          bgKey += `${idx < bufIds.length ? (bufIds[idx] | 0) : -1},`;
-        }
-        let bg = meta.bgCache.get(bgKey);
-        if (!bg) {
-          const entries = [
-            { binding: 0, resource: { buffer: self.dimsSlab.gpu, offset: 0, size: 16 } },
-            { binding: 1, resource: { buffer: self.scSlab.gpu, offset: 0, size: scBytes } },
-          ];
-          for (let i = 0; i < meta.storageBindings.length; i++) {
-            const b = meta.storageBindings[i];
-            const idx = b - 2;
+
+        const sb = meta.storageBindings;
+        const sbLen = sb.length;
+        const lastIds = meta.lastBufIds;
+        let bg = meta.lastBg;
+        if (bg !== null && meta.lastScBytes === scBytes) {
+          for (let i = 0; i < sbLen; i++) {
+            const idx = sb[i] - 2;
             const bid = idx < bufIds.length ? (bufIds[idx] | 0) : -1;
-            const gb = bid >= 0 ? self.buffers.get(bid) : null;
-            if (gb) entries.push({ binding: b, resource: { buffer: gb } });
+            if (lastIds[i] !== bid) { bg = null; break; }
           }
-          bg = self.device.createBindGroup({ layout: meta.bgl, entries });
-          meta.bgCache.set(bgKey, bg);
+        } else {
+          bg = null;
         }
+
+        if (bg === null) {
+          let bgKey = `${scBytes}:`;
+          for (let i = 0; i < sbLen; i++) {
+            const idx = sb[i] - 2;
+            const bid = idx < bufIds.length ? (bufIds[idx] | 0) : -1;
+            lastIds[i] = bid;
+            bgKey += `${bid},`;
+          }
+          bg = meta.bgCache.get(bgKey) || null;
+          if (bg === null) {
+            const entries = [
+              { binding: 0, resource: { buffer: self.dimsSlab.gpu, offset: 0, size: 16 } },
+              { binding: 1, resource: { buffer: self.scSlab.gpu, offset: 0, size: scBytes } },
+            ];
+            for (let i = 0; i < sbLen; i++) {
+              const b = sb[i];
+              const bid = lastIds[i];
+              const gb = bid >= 0 ? self.buffers.get(bid) : null;
+              if (gb) entries.push({ binding: b, resource: { buffer: gb } });
+            }
+            bg = self.device.createBindGroup({ layout: meta.bgl, entries });
+            meta.bgCache.set(bgKey, bg);
+          }
+          meta.lastBg = bg;
+          meta.lastScBytes = scBytes;
+        }
+
         if (!self.computePass) self.computePass = self.encoder.beginComputePass();
         self.computePass.setPipeline(pipe);
-        self.computePass.setBindGroup(0, bg, [dimsAlloc.off, scAlloc.off]);
+        self.dynOffsets[0] = dimsOff;
+        self.dynOffsets[1] = scOff;
+        self.computePass.setBindGroup(0, bg, self.dynOffsets);
         self.computePass.dispatchWorkgroups(Math.max(1, wgX | 0), Math.max(1, gridY | 0), 1);
       },
 
@@ -472,14 +523,14 @@ export class ThreeWebGpuHost {
         self.endComputePass();
         self.pass = self.encoder.beginRenderPass({
           colorAttachments: [{
-            view: self.msaaTex.createView(),
+            view: self.msaaView,
             resolveTarget: self.context.getCurrentTexture().createView(),
             clearValue: { r, g, b, a },
             loadOp: clearColor ? "clear" : "load",
             storeOp: "discard",
           }],
           depthStencilAttachment: {
-            view: self.depthTex.createView(),
+            view: self.depthView,
             depthClearValue: 1.0,
             depthLoadOp: clearDepth ? "clear" : "load",
             depthStoreOp: "store",

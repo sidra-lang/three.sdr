@@ -595,8 +595,8 @@ pub def skirtClothCreate(
     }
 }
 
-/// Dispatch one frame of fixed-step `h = 1/360 s` pure variational XPBD cloth simulation.
-pub def skirtClothStep(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
+/// Dispatch pure physics substeps (`h = 1/360 s`) without final render-normal/hem/bound passes.
+pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
     let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 2, 10);
     let invH2 = 1.0 / (hSafe * hSafe);
     let isActive = p.pinch.active || p.wind.strength > 0.001;
@@ -624,10 +624,19 @@ pub def skirtClothStep(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): V
         dispatchKernel(host, sim.velSeamKernel, velArgs);
         sub <- @sub + 1
     };
+    dispatchKernel(host, sim.normalsKernel, ())
+}
 
-    dispatchKernel(host, sim.normalsKernel, ());
+/// Recompute skirt hem light profile and inner radial bound (only needed after settling, before stocking/render).
+pub def skirtClothFinalize(host: GpuHost, sim: SkirtClothSim): Void = {
     dispatchKernel(host, sim.hemKernel, ());
     dispatchKernel(host, sim.boundKernel, ())
+}
+
+/// Dispatch one frame of fixed-step `h = 1/360 s` pure variational XPBD cloth simulation.
+pub def skirtClothStep(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
+    skirtClothSubsteps(host, sim, p);
+    skirtClothFinalize(host, sim)
 }
 
 pub def skirtClothReset(host: GpuHost, sim: SkirtClothSim): Void = {
