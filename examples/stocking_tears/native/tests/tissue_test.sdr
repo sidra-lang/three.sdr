@@ -69,9 +69,58 @@ def main(): Void = match metalOffscreenHost(32,32) {
             assert(count == n);
             a
         };
+        // Drive the actual non-fracturing layer. Measure air gaps rather
+        // than the prescribed handle or the rendered wall thickness.
+        for height in [0.401,0.601] {
+            let sleeve = createLayer(host,data0,zero(12),zero(12),1);
+            let coupling = bindLayer(sleeve,zero(12),zero(12),zero(1),1,zero(12),zero(12),zero(4),1);
+            setBones(sleeve,0,standingPose(0.0,0.0,0.0,0.0));
+            uploadBones(host,sleeve,1);
+            let drive = (mm: Float,frames: Int) -> {
+                let f = cell 0;
+                while (@f < frames) {
+                    let drag = vec3(0.5,mm*0.001*minF(1.0,intToFloat(@f+1)/16.0),if (mm == 0.0) -1.0 else 1.0);
+                    gpuFrame(host,() -> {
+                        let t = cell 0;
+                        while (@t < 6) {
+                            solveLayer(host,sleeve,coupling,Tick {
+                                slot: 0, a: 0, b: 0, step: footwork(0,0,1.0), top: height,
+                                cotton: 1.0, solid: true, finger: drag, knit: 0.0,
+                            });
+                            t <- @t+1
+                        }
+                    });
+                    f <- @f+1
+                };
+                let grid = read(sleeve.shell,nodes()*8);
+                let band = read(sleeve.ring,columns()*20);
+                let slide = f32ToFloat(arrayGet(band,(columns()+12)*10))*1000.0;
+                let peak = cell 0.0;
+                let j = cell 0;
+                while (@j < nodes()) {
+                    let z = f32ToFloat(arrayGet(grid,8* @j+2))*1000.0;
+                    assert(z >= 0.0 && z < 8.01);
+                    let row = (@j%samples())/columns();
+                    if (row >= 75 && row < 97 && @j >= samples()) peak <- maxF(@peak,z);
+                    if (row >= 98) assert(z == 0.0);
+                    j <- @j+1
+                };
+                printLn("Cuff mm "+floatToStr(slide)+" ankle peak mm "+floatToStr(@peak));
+                (slide,@peak)
+            };
+            let (_,flat) = drive(0.0,40);
+            for cycle in [0,1] {
+                let (drag,peak) = drive(24.0,30);
+                let (stay,fold) = drive(0.0,60);
+                let _ = drive(-21.0,30);
+                let (back,relaxed) = drive(0.0,60);
+                assert(drag > 15.0 && stay > 5.0 && stay < drag && abs(back) < 2.0);
+                assert(peak > flat+0.5 && fold > relaxed+0.3)
+            }
+        };
         let run = (fps: Int) -> {
             let layer = createLayer(host,data0,zero(12),zero(12),1);
-            let c = bindLayer(layer,zero(12),zero(12),zero(1),1,zero(12),zero(12),zero(2),1);
+            let c = bindLayer(layer,zero(12),zero(12),zero(1),1,zero(12),zero(12),zero(4),1);
             let i = cell 0;
             let carry = cell 0.0;
             let peak = cell 0.0;
@@ -105,7 +154,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                         let finger = if (t >= 180 && t < 360) vec3(0.5,slide,1.0) else vec3(0.0,0.0,-1.0);
                         solveLayer(host,layer,c,Tick {
                             slot: @slot, a: 0, b: 1, step: footwork(0,1,blend(t)), top: 0.401,
-                            cotton: 0.0, finger: finger, knit: 0.0,
+                            cotton: 0.0, solid: false, finger: finger, knit: 0.0,
                         });
                         slot <- @slot+1
                     }
@@ -217,7 +266,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
         let last = gpuCreateBufferF32(host,mesh,bufStorage());
         let live = gpuCreateBufferF32(host,mesh,bufStorage() | bufCopySrc() | bufCopyDst());
         let mass = gpuCreateBufferF32(host,arrayNew(1,1.0f32),bufStorage());
-        let c = bindLayer(test,live,last,mass,1,zero(12),zero(12),zero(2),1);
+        let c = bindLayer(test,live,last,mass,1,zero(12),zero(12),zero(4),1);
         setBones(test,0,standingPose(0.0,0.0,0.0,0.0));
         uploadBones(host,test,1);
         let sample = (gap: Float) -> {
@@ -226,7 +275,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
             gpuWriteBufferF32(host,live,0,mesh,12);
             gpuFrame(host,() -> solveLayer(host,test,c,Tick {
                 slot: 0, a: 0, b: 0, step: footwork(0,0,1.0), top: -1.0,
-                cotton: 0.0, finger: vec3(0.0,0.0,-1.0), knit: 1.0,
+                cotton: 0.0, solid: false, finger: vec3(0.0,0.0,-1.0), knit: 1.0,
             }));
             let vector = (data1: MutArray Float32,base: Int) -> {
                 let at = (k: Int) -> f32ToFloat(arrayGet(data1,base+k));

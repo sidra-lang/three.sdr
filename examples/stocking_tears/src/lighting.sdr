@@ -6,7 +6,7 @@ use three.shader_ir.{
     x2, y2, x3, y3, z3, x4, y4, z4, w4, xy4, xyz4,
     sNorm3, sCross3, sDot3, sLen3, sSelect3, sSelectF, sSelect, sGtF, sLtF, sGe,
     sMax, sMin, sAbs, sClampF, sClampI, sF2I, sI2F, sSqrt, sPowF, sAtan2,
-    sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
+    sCos, sSin, sFract, sVarF, sSetF, sGetF, sIf, sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
 }
 use photometry.{shCoefficient, keyRadiance, gaussShort, gaussLong}
 use std.math.{sin, cos, sqrt}
@@ -52,6 +52,33 @@ pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF = {
     let dzdu = (vy*sDpdx(z)-vx*sDpdy(z))*inv;
     let dzdv = (ux*sDpdy(z)-uy*sDpdx(z))*inv;
     let hi = sF2I(size)-1;
+    // PCSS. Search in light projection with receiver-plane compensation,
+    // then estimate the emitter's angular footprint from metric depth.
+    let radius = sVarF(sF(0.0065));
+    sIf(sGtF(size,1500.0),() -> {
+        let linear = (depth: SF) -> 2.16/(2.7-1.9*depth);
+        let count = cell sF(0.0); let sumZ = cell sF(0.0);
+        let k = cell 0;
+        while (@k < 12) {
+            let angle = intToFloat(@k)*2.39996323;
+            let r = 0.022*sqrt(intToFloat(@k)/12.0);
+            let i = sF2I(x2(pt)+0.5+size*(r*cos(angle)));
+            let j = sF2I(y2(pt)+0.5+size*(r*sin(angle)));
+            let t = sDepthLoad(sm,sClampI(i,sI(0),hi),sClampI(j,sI(0),hi));
+            let bias = (sI2F(i)-x2(pt))*dzdu+(sI2F(j)-y2(pt))*dzdv;
+            let hit = sSelectF(sLtF(t-z-sClampF(bias,-0.018,0.018),-0.00025),1.0,0.0);
+            count <- @count+hit;
+            sumZ <- @sumZ+linear(t)*hit;
+            k <- @k+1
+        };
+        let receiver = linear(z);
+        let blocker = (@sumZ+receiver*0.45)/(@count+0.45);
+        sSetF(radius,sClampF(0.345*(receiver-blocker)/(receiver*blocker),0.0014,0.019))
+    });
+    let width = sGetF(radius);
+    // Stationary dither in light space breaks up coherent PCSS spokes.
+    let phase = sFract(52.982*sFract(x2(pt)*0.06711+y2(pt)*0.005837))*sSelectF(sGtF(size,1500.0),6.2831853,0.0);
+    let cx = sCos(phase); let cy = sSin(phase);
     let sum = cell sF(0.0);
     let weights = cell 0.0;
     let tap = cell 0;
@@ -59,8 +86,8 @@ pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF = {
         let a = intToFloat(@tap)*2.39996323;
         let r = sqrt(intToFloat(@tap)/24.0);
         let w = 1.0-0.65*r*r;
-        let tx = sF2I(x2(pt)+0.5+size*(0.0065*r*cos(a)));
-        let ty = sF2I(y2(pt)+0.5+size*(0.0065*r*sin(a)));
+        let tx = sF2I(x2(pt)+0.5+size*width*(cx*(r*cos(a))-cy*(r*sin(a))));
+        let ty = sF2I(y2(pt)+0.5+size*width*(cx*(r*sin(a))+cy*(r*cos(a))));
         let slope = (sI2F(tx)-x2(pt))*dzdu + (sI2F(ty)-y2(pt))*dzdv;
         let blocker = sDepthLoad(sm,sClampI(tx,sI(0),hi),sClampI(ty,sI(0),hi));
         sum <- @sum + sSelectF(sGe(blocker,z+sClampF(slope,-0.012,0.012)),w,0.0);

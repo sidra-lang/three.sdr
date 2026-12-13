@@ -22,31 +22,9 @@ def shell(f: S4, v: SF): (SF, SF) = {
     (depth * t * t * (3.0 - 2.0 * t), depth * 6.0 * t * (1.0 - t) / 0.0013)
 }
 
-// Transverse folds bunch at the instep and Achilles and die out around
-// the malleoli. The back of the flexing knee has a softer, longer wavelength.
-def folds(uv: S2, cotton: SF): (SF, SF) = {
-    let a = (x2(uv) - 0.5) * 6.2831853;
-    let front = sCos(a);
-    let v = y2(uv);
-    let ankle = v - 0.798 - 0.009 * sSin(a * 2.0) - 0.008 * front;
-    let knee = v - 0.488 + 0.007 * sSin(a);
-    let roll = (d: SF, width: Float, freq: Float, phase: SF) -> {
-        let env = sExp(-sq(d / width));
-        let p = d * freq + phase;
-        let r = 0.5 + 0.5 * sCos(p);
-        (env * sq(r), -env * r * (freq * sSin(p) + 2.0 * d * r / (width * width)))
-    };
-    let (h1, s1) = roll(ankle, 0.036, 336.0, sSin(3.0 * a));
-    let (h2, s2) = roll(knee, 0.028, 277.0, 1.4 * sSin(a * 2.0));
-    let lower = (0.00065 + cotton * 0.00115) * (0.26 + 0.74 * sq(front));
-    let upper = (0.00045 + cotton * 0.00055) * sSmoothstepF(0.0, 0.85, -front);
-    (lower * h1 + upper * h2, lower * s1 / 0.80 + upper * s2 / 1.08)
-}
-
 pub def fabricOffset(f: S4, uv: S2): SF = {
-    let (cloth, _) = shell(f, y2(uv));
-    let (fold, _) = folds(uv, w4(f));
-    cloth + sSmoothstepF(0.0001, 0.0005, cloth) * fold
+    let (cloth, _) = shell(f,y2(uv));
+    cloth
 }
 
 pub def contactNormal(f: S4, uv: S2, n: S3, up: S3): S3 = {
@@ -67,7 +45,8 @@ pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
     let a = (x2(uv) - 0.5) * 6.2831853;
     let heel = sSmoothstepF(0.32, 0.86, -sCos(a)) * sExp(-sq((v - 0.864) / 0.032));
     let reinforce = sMax(heel, sSmoothstepF(0.910, 0.931, v + 0.004 * sCos(a)));
-    let slub = w4(stitch) - 0.5;
+    let variance = sMax(sF(0.0),0.5*w4(stitch)-sq(y4(stitch)-0.5)-sq(z4(stitch)-0.5));
+    let slub = (x4(stitch)-0.48)*0.42;
     let loops = x4(stitch) - 0.48;
     let warp = 0.22 * sSin(3.0 * a + 32.0 * v) + 0.055 * slub;
     let phase = x2(uv) * ribCount(f) * 6.2831853 + warp;
@@ -75,9 +54,8 @@ pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
     let rib = ribAA * (cotton * (0.15 + 0.85 * band) + 0.18 * sheerBand) * (1.0 - reinforce);
     let ribSlope = rib * sSin(phase) * (0.17 + 0.31 * groove);
     let relief = (0.32 + 0.34 * cotton) * (1.0 - 0.28 * reinforce);
-    let (height, slope) = folds(uv, cotton);
     let n = sNorm3(n0 + tangent * (ribSlope - (y4(stitch) - 0.5) * relief)
-                    + up * (slope + (z4(stitch) - 0.5) * relief));
+                    + up * ((z4(stitch) - 0.5) * relief));
     let nv = sClampF(sDot3(n, eye), 0.0, 1.0);
     let nl = sClampF(sDot3(n, key), 0.0, 1.0);
     let diffuse = sOrenNayarDiffuse(n, key, eye) * 0.85 + nl * 0.15;
@@ -87,7 +65,7 @@ pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
     let charlie = 0.573 * sPowF(1.0 - nh * nh, 0.8);
     let fuzz = sPowF(1.0 - nv, 2.8) * (0.40 + 0.60 * nl);
     let sheen = (0.046 - 0.019 * cotton) * charlie * (0.32 + nl)
-        + (0.026 + 0.013 * cotton) * fuzz
+        + (0.026 + 0.013 * cotton + 0.06*variance) * fuzz
         + sheerBand * 0.012 * sPowF(nh, 7.0);
     let ivory = sMix3(s3(0.965, 0.934, 0.916), s3(0.924, 0.879, 0.810), cotton);
     // Linear diffuse reflectance. Preserve fibre relief separately from the dye.
@@ -96,7 +74,7 @@ pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
     let stitchShade = 1.0 + loops * (0.12 + 0.12 * cotton) + slub * (0.21 + 0.20 * cotton);
     let binding = sExp(-sq((v - y4(f) + 0.0017) / 0.0007));
     let cavity = 1.0 + rib * (0.065 - 0.32 * sq(groove)) - 0.12 * binding
-        + 31.0 * height - 0.055 * reinforce;
+        - 0.055 * reinforce;
     let taut = sExp(-sq((v - 0.48) / 0.033)) * sSmoothstepF(0.35, 0.90, sCos(a))
         + 0.56 * sExp(-sq((v - 0.35) / 0.055));
     let warmth = s3(0.003, 0.0015, 0.001) * (taut * (1.0 - cotton) * nv);

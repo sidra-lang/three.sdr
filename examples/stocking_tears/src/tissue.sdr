@@ -17,13 +17,14 @@ use three.compute.{
 }
 use three.gpu.{GpuHost, BufferId, gpuBufferAsWgBuf, gpuCreateBufferF32, gpuWriteBufferF32,
     bufStorage, bufCopyDst, bufCopySrc}
+use sock_shell.{shellPredict, shellProject}
 use fascia.{columns, rows, nodes, samples, firstV, pitch, stepSeconds, writeBones}
 use stocking_kernels.stepVertex
 use stance.{Footwork, Stance}
 
 pub data Tick {
     slot: Int, a: Int, b: Int, step: Footwork,
-    top: Float, cotton: Float, finger: Vec3, knit: Float,
+    top: Float, cotton: Float, solid: Bool, finger: Vec3, knit: Float,
 }
 
 def load(h: WgHandleF, i: ExprI): V = v3(h @ i,h @ (i+i32(1)),h @ (i+i32(2)))
@@ -112,7 +113,7 @@ def predictor(rest: WgBuf, bones: WgBuf, state: WgBuf, predicted: WgBuf): Kernel
 // One material sector per lane. Six courses share one normal multiplier.
 // The lane owns all those samples. Angular diffusion reads last tick's
 // immutable snapshot (the last word of each sector).
-def band(pred: WgBuf, ring: WgBuf, rest: WgBuf): Kernel Tick =
+def band(pred: WgBuf, ring: WgBuf, rest: WgBuf, backing: WgBuf): Kernel Tick =
     compileKernel("cuff_contact",2*columns(),() -> {
         let p = useWgBufF(pred);
         let h = useWgBufF(ring);
@@ -121,6 +122,7 @@ def band(pred: WgBuf, ring: WgBuf, rest: WgBuf): Kernel Tick =
         let (pc,cotton) = kParamF(0.0);
         let (pf,finger) = kParamVec3(vec3(-1.0,0.0,0.0));
         let lane = threadId();
+        let memory = useWgBufF(backing);
         let b = lane*i32(10);
         let leg = lane/i32(columns());
         let col = kWrapInt(lane,columns());
@@ -164,8 +166,14 @@ def band(pred: WgBuf, ring: WgBuf, rest: WgBuf): Kernel Tick =
         // stiffness and the handle spring into the tangential inverse mass.
         let sleeve = f32(6.5)*area;
         let handle = grip*f32(10.0);
+        // Dry friction in the backing resists up to 3.5 mm elastic
+        // extension. Re-gripping starts at the current arrested course.
+        let saved = (memory @ (lane*i32(3)))*same*cotton;
+        let held = (memory @ (lane*i32(3)+i32(1)))*same;
+        let origin = selectF(held >~ f32(0.0),memory @ (lane*i32(3)+i32(2)),x);
+        let aim = kClampF(finger.y+origin*cotton,f32(-0.021),f32(0.027));
         let denom = f32(2.35)+handle;
-        let px = (x+prev(2)*f32(0.54)+lap*f32(0.37)+handle*finger.y)/denom;
+        let px = (x+prev(2)*f32(0.54)+lap*f32(0.37)+handle*aim+saved*f32(1.35))/denom;
         let wx = f32(1.0)/(sleeve*denom);
         // N_theta = K (r/r_free - 1). Convert N/m to pressure and
         // pressure to a force on this sector, before applying inverse mass.
@@ -208,6 +216,11 @@ def band(pred: WgBuf, ring: WgBuf, rest: WgBuf): Kernel Tick =
             let down = unit(axial-n*dot(axial,n));
             store(p,j+i32(6),load(p,j+i32(6))-(n*normal+down*drag)*(wt*weight(k)*inv))
         });
+        let limit = f32(0.0035);
+        let arrested = nx-kClampF(nx-saved,f32(-0.001),limit);
+        kWrite(memory,lane*i32(3),cotton*kMaxF(f32(0.0),arrested));
+        kWrite(memory,lane*i32(3)+i32(1),grip);
+        kWrite(memory,lane*i32(3)+i32(2),origin);
         kWrite(h,b,nx); kWrite(h,b+i32(1),nz);
         kWrite(h,b+i32(2),nx-x); kWrite(h,b+i32(3),nz-z);
         // Finite tangential stress relaxation of the knit backing.
@@ -391,9 +404,10 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let e = sample(x1); let f = sample(x1+i32(columns()));
         let du = mix(e-a,f-c,ty);
         let dv = mix(c-a,f-e,tx);
+        let (psolid,solid) = kParamF(0.0);
         let w = if (body) f32(1.0) else {
             let height = useWgBufF(lift);
-            f32(1.0)-kSmoothstep(f32(0.001),f32(0.008),height @ (i*i32(2)))
+            f32(1.0)-kSmoothstep(f32(0.001),f32(0.008),height @ (i*i32(4)))
         };
         let gain = w*kSmoothstep(f32(0.0),f32(2.0),y)*(f32(1.0)-kSmoothstep(f32(intToFloat(rows()-3)),f32(intToFloat(rows()-1)),y));
         let displacement = mix(mix(a,e,tx),mix(c,f,tx),ty)*gain;
@@ -410,17 +424,45 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let shift = (c0: ExprI) -> cuff @ ((leg*i32(columns())+c0)*i32(10));
         let slide = (shift(x0)+(shift(x1)-shift(x0))*tx)/selectF(top >~ f32(0.5),f32(0.88),f32(1.14));
         let warp = f32(1.0)-kSmoothstep(f32(0.035),f32(0.115),kAbs(v-top));
-        store(output,b,pose(m,slot,leg,p,p.y,1.0)+displacement);
-        store(output,b+i32(3),n);
-        kWrite(output,b+i32(6),u); kWrite(output,b+i32(7),v-warp*slide);
-        store(output,b+i32(8),unit(tu));
+        let cloth = if (body) {
+            let field = useWgBufF(lift);
+            let at = (j: ExprI) -> load(field,(row+j)*i32(8));
+            let left = at(x0); let right = at(x1);
+            let low = at(x0+i32(columns())); let far = at(x1+i32(columns()));
+            let q = mix(mix(left,right,tx),mix(low,far,tx),ty);
+            let factor = solid*gain*kSmoothstep(f32(0.0),f32(0.016),v-top);
+            // Central slopes remain continuous across chart cells.
+            // Clamp axial neighbours before selecting the adjacent leg.
+            let jm = selectI(y <~ f32(1.0),i32(0),i32(0-columns()));
+            let jp = selectI(y >=~ f32(intToFloat(rows()-2)),i32(columns()),i32(2*columns()));
+            let xm = kWrapInt(x0-i32(1),columns()); let xp = kWrapInt(x1+i32(1),columns());
+            let ux = mix(right-at(xm),at(xp)-left,tx);
+            let lx = mix(far-at(xm+i32(columns())),at(xp+i32(columns()))-low,tx);
+            let uy = mix(low-at(x0+jm),far-at(x1+jm),tx);
+            let ly = mix(at(x0+jp)-left,at(x1+jp)-right,tx);
+            let sx = mix(ux,lx,ty).z/(dx*f32(2.0));
+            let sy = mix(uy,ly,ty).z/(dy*f32(2.0));
+            // Render the visible envelope in the Eulerian chart. The
+            // independent shell translates material UVs, not skin pores.
+            let scale = f32(1.14)-f32(0.26)*kSmoothstep(f32(0.43),f32(0.58),v);
+            let shiftV = warp*slide+(q.y/scale-warp*slide)*factor;
+            let shiftU = q.x*factor/(dx*f32(intToFloat(columns())));
+            let normal0 = unit(n-(axis*sx+down*sy)*factor);
+            (q.z*factor,shiftV,shiftU,normal0)
+        } else (f32(0.0),warp*slide,f32(0.0),n);
+        let (gap,offset,turn,face) = cloth;
+        store(output,b,pose(m,slot,leg,p,p.y,1.0)+displacement+n*gap);
+        store(output,b+i32(3),face);
+        kWrite(output,b+i32(6),u-turn); kWrite(output,b+i32(7),v-offset);
+        store(output,b+i32(8),unit(tu-face*dot(face,tu)));
         // Preserve sign for leg picking. The unused magnitude carries
         // the inverse cloth warp so skin pores stay in skin coordinates.
-        kWrite(output,b+i32(11),if (body) sign*(f32(1.0)+warp*slide) else sign);
-        (kernel,args: Tick) -> { setParamI(kernel,ps,args.slot); setParamF(kernel,pt,args.top) }
+        kWrite(output,b+i32(11),if (body) sign*(f32(1.0)+offset) else sign);
+        (kernel,args: Tick) -> { setParamI(kernel,ps,args.slot); setParamF(kernel,pt,args.top); setParamF(kernel,psolid,if (args.solid) 1.0 else 0.0) }
     })
 
 pub data Layer {
+    shell: BufferId, advance: Kernel Vec3, constrain: Kernel Vec3,
     state: BufferId, ring: BufferId, solved: BufferId, predicted: BufferId,
     rest: BufferId, bones: BufferId, packets: MutArray Float32,
     predict: Kernel Tick, band: Kernel Tick, volume: Kernel Void, skin: Kernel Tick,
@@ -440,11 +482,15 @@ pub def createLayer(host: GpuHost, data0: MutArray Float32, skin: BufferId,
     let solved = init(8*nodes()); let ring = init(20*columns());
     let p = buf(predicted,10*nodes()); let s = buf(state,16*nodes());
     let r = buf(ring,20*columns()); let b = buf(bones,18*60);
+    let shell = init(8*nodes());
+    let cloth = buf(shell,8*nodes()); let tmp = buf(init(8*nodes()),8*nodes());
     Layer {
+        shell: shell, advance: shellPredict(cloth,tmp,r,p,buf(ref,26*nodes())),
+        constrain: shellProject(cloth,tmp,p),
         rest: ref, state: state, predicted: predicted, solved: solved, ring: ring, bones: bones, packets: packets,
-        predict: predictor(buf(ref,26*nodes()),b,s,p), band: band(p,r,buf(ref,26*nodes())),
+        predict: predictor(buf(ref,26*nodes()),b,s,p), band: band(p,r,buf(ref,26*nodes()),buf(init(columns()*6),columns()*6)),
         volume: project(p,buf(solved,8*nodes()),s,r),
-        skin: embed(buf(skin,count*12),buf(world,count*12),s,b,r,r,true,count),
+        skin: embed(buf(skin,count*12),buf(world,count*12),s,b,r,cloth,true,count),
     }
 }
 
@@ -457,8 +503,8 @@ pub def bindLayer(layer: Layer, live: BufferId, rest: BufferId, mass: BufferId, 
     Coupling {
         contact: contact(buf(layer.predicted,10*nodes()),s,buf(layer.solved,8*nodes()),buf(layer.rest,26*nodes()),
                          buf(live,cap*12),last,buf(mass,cap)),
-        knit: embed(buf(surface,count*12),dst,s,b,r,buf(lift,count*2),false,count),
-        toe: embed(last,dst,s,b,r,r,true,cap),
+        knit: embed(buf(surface,count*12),dst,s,b,r,buf(lift,count*4),false,count),
+        toe: embed(last,dst,s,b,r,buf(layer.shell,8*nodes()),true,cap),
     }
 }
 
@@ -469,6 +515,11 @@ pub def uploadBones(host: GpuHost, layer: Layer, count: Int): Void =
 pub def solveLayer(host: GpuHost, layer: Layer, c: Coupling, t: Tick): Void = {
     dispatchKernel(host,layer.predict,t);
     dispatchKernel(host,layer.band,t);
+    if (t.solid) {
+        let style = vec3(t.top,t.cotton,0.0);
+        dispatchKernel(host,layer.advance,style);
+        dispatchKernel(host,layer.constrain,style)
+    };
     dispatchKernel(host,c.contact,t);
     dispatchKernel(host,layer.volume,())
 }

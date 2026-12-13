@@ -1,0 +1,74 @@
+// Two crossing thread families. Integrate the projected width of a
+// round filament over a distribution of loop inclinations. The atlas stores
+// mean open fractions, never logarithmic density or display-encoded colour.
+use std.math.{sqrt, sin, cos, abs}
+use three.math.{clampF, pi, vec4}
+use three.texture.{TexImage, texGenerate}
+use three.shader_ir.{SF, S3, STex2D, SSampler2D, sVec2, sSampleLevel, sF,
+    sClampF, sMax, sSqrt, sAbs, sDot3, sExp, x4, y4}
+
+pub def apertureSize(): Int = 64
+
+// Per-covered-area bounds in cosine-normalised units.
+pub def reflectionLimit(): Float = 0.91
+pub def forwardLimit(): Float = 0.075
+
+def width(p: Float, strain: Float, slope: Float, course: Bool): Float = {
+    let tilt = (if (course) 0.34 else 0.23)*sin(p*2.0*pi());
+    let t = slope+tilt;
+    let gauge = if (course) 0.335 else 0.273;
+    gauge*(1.0+0.085*cos(p*4.0*pi()))*sqrt(1.0+t*t)/strain
+}
+
+// Midpoint angular integration. Reference additionally traces the finite
+// number of uniformly spaced rays over the projected cell.
+pub def openness(strain: Float, slope: Float, course: Bool, samples: Int, rays: Int): Float = {
+    let sum = cell 0.0;
+    let i = cell 0;
+    while (@i < samples) {
+        let w = width((intToFloat(@i)+0.5)/intToFloat(samples),strain,slope,course);
+        if (rays == 0) sum <- @sum+clampF(1.0-w,0.0,1.0)
+        else {
+            let r = cell 0;
+            while (@r < rays) {
+                let x = (intToFloat(@r)+0.5)/intToFloat(rays);
+                if (2.0*abs(x-0.5) > w) sum <- @sum+1.0/intToFloat(rays);
+                r <- @r+1
+            }
+        };
+        i <- @i+1
+    };
+    @sum/intToFloat(samples)
+}
+
+pub def apertureAtlas(): TexImage = {
+    let n = apertureSize();
+    let f = (x: Float) -> (x*intToFloat(n)-0.5)/intToFloat(n-1);
+    texGenerate(n,n,(x,y) -> {
+        let slope = f(x)*10.0;
+        let strain = 0.4+f(y)*2.1;
+        vec4(openness(strain,slope,true,16,0),openness(strain,slope,false,16,0),0.0,1.0)
+    })
+}
+
+// C = F' F in the reference course/wale frame. Reconstruct the
+// perpendicular pitches from the Jacobian and the shear cosine.
+pub def transmission(atlas: STex2D, sampler: SSampler2D, eye: S3, n: S3, t: S3, b: S3,
+                     j: SF, lu0: SF, shear: SF, white: SF): SF = {
+    let lu = sClampF(lu0,0.25,4.0);
+    let c = sClampF(shear,-0.88,0.88);
+    let sn = sSqrt(1.0-c*c);
+    let nv = sMax(sAbs(sDot3(n,eye)),sF(0.035));
+    let x = sDot3(eye,t);
+    let y = sDot3(eye,b);
+    let fetch = (slope: SF, pitch: SF) -> {
+        let u = sClampF(sAbs(slope)/nv,0.0,10.0)*0.1;
+        let v = sClampF((pitch-0.4)/2.1,0.0,1.0);
+        let size = intToFloat(apertureSize());
+        sSampleLevel(atlas,sampler,sVec2((u*(size-1.0)+0.5)/size,(v*(size-1.0)+0.5)/size),sF(0.0))
+    };
+    let open = x4(fetch(x*sn-y*c,lu*sn))*y4(fetch(y,j/lu));
+    // Dyed filament leakage through the covered part of the cell.
+    let leak = (0.072+white*0.018)*sExp(-0.55/(nv*sSqrt(j)));
+    sClampF(open+(1.0-open)*leak,0.0,1.0)
+}

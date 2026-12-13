@@ -1,0 +1,106 @@
+// Real Metal smoke matrix and subpixel motion regression. This checks
+// live draws and photometry. Silhouettes still need visual inspection.
+use std.option.{Some, None}
+use std.math.sqrt
+use std.str.floatToStr
+use three.host_metal.{metalOffscreenHost, metalReadPixel}
+use scene.stockingAppCallbacks
+
+def main(): Void = match metalOffscreenHost(280,540) {
+    None -> printLn("SKIP outfit matrix, Metal device unavailable"),
+    Some((host,state)) -> {
+        let app = stockingAppCallbacks(host);
+        app.onInit(host,280.0,540.0);
+        let advance = (steps: Int) -> {
+            let i = cell 0;
+            while (@i < steps) { app.onStep(host,0.05); i <- @i+1 }
+        };
+        let luma = (x: Int,y: Int) -> match metalReadPixel(state,x,y) {
+            None -> panic("missing Metal output"),
+            Some((r,g,b,_)) -> (intToFloat(r)*0.2126+intToFloat(g)*0.7152+intToFloat(b)*0.0722)/255.0,
+        };
+        let cases = cell 0;
+        for pose in ["pose0","pose1","pose2","pose3"] {
+            app.onAction(pose);
+            app.onAction("view1");
+            advance(30);
+            for turn in [0.0,0.7854,0.7854,1.5708] {
+                app.onPointerDown(100.0,100.0,2);
+                app.onPointerMove(100.0-turn/0.0065,100.0,2);
+                app.onPointerUp(100.0-turn/0.0065,100.0,2);
+                advance(10);
+                for style in ["tights","sheer","velvet","cotton","crew"] {
+                    app.onAction(style);
+                    app.onAction("black");
+                    advance(2);
+                    let black = arrayNew(50,0.0);
+                    let sample = (i: Int) -> luma(65+(i%10)*16,233+i/10*26);
+                    let i = cell 0;
+                    while (@i < 50) { arraySet(black,@i,sample(@i)); i <- @i+1 };
+                    app.onAction("white");
+                    advance(1);
+                    let change = cell 0.0;
+                    i <- 0;
+                    while (@i < 50) {
+                        let delta = sample(@i)-arrayGet(black,@i);
+                        if (delta > @change) change <- delta;
+                        i <- @i+1
+                    };
+                    assert(@change > 0.04);
+                    cases <- @cases+2
+                }
+            }
+        };
+        assert(@cases == 160);
+        app.onAction("pose0"); app.onAction("view1"); app.onAction("black");
+        advance(32);
+        for style in ["crew","cotton","velvet","tights"] {
+            app.onAction(style); advance(18);
+            let prev = arrayNew(64,0.0);
+            let error = cell 0.0;
+            let j = cell 0;
+            app.onPointerDown(40.0,80.0,2);
+            while (@j < 14) {
+                app.onPointerMove(40.0-0.32*intToFloat(@j),80.0,2);
+                advance(1);
+                let i = cell 0;
+                while (@i < 64) {
+                    // Interior of the left leg, excluding boundaries.
+                    let y = if (style == "crew") 195 else 281;
+                    let v = luma(118+ @i%8,y+ @i/8*2);
+                    let d = v-arrayGet(prev,@i);
+                    if (@j > 0) error <- @error+d*d;
+                    arraySet(prev,@i,v);
+                    i <- @i+1
+                };
+                j <- @j+1
+            };
+            app.onPointerUp(36.0,80.0,2);
+            let rms = sqrt(@error/(64.0*13.0));
+            printLn(style+" Metal subpixel luma RMS "+floatToStr(rms));
+            assert(rms < 0.02);
+            app.onAction("view1"); advance(12)
+        };
+        printLn("160 Metal outfit frames passed");
+        // Exercise the desktop-only guide, diffuse and resolve pipelines
+        // on real Metal, and transition back below one pixel.
+        match metalOffscreenHost(960,900) {
+            None -> assert(false),
+            Some((desktop,canvas)) -> {
+                let scene = stockingAppCallbacks(desktop);
+                scene.onInit(desktop,960.0,900.0);
+                scene.onAction("view1"); scene.onAction("crew");
+                scene.onWheel(-850.0);
+                let i = cell 0;
+                while (@i < 14) { scene.onStep(desktop,0.05); i <- @i+1 };
+                match metalReadPixel(canvas,590,720) {
+                    Some((r,g,b,_)) -> assert(r > 40 && r > b && g > 20),
+                    None -> assert(false),
+                };
+                scene.onAction("view1");
+                i <- 0;
+                while (@i < 10) { scene.onStep(desktop,0.05); i <- @i+1 }
+            },
+        }
+    },
+}
