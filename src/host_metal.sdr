@@ -68,6 +68,8 @@ extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, fp: Ptr): Int64
 extern "fclose" def c_fclose(fp: Ptr): Int32
 
+extern "objc_msgSend" def msg1_v_double(obj: Ptr, sel: Ptr, value: Float): Void
+extern "objc_msgSend" def msg3_v_bias(obj: Ptr, sel: Ptr, bias: Float32, slope: Float32, limit: Float32): Void
 extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def msg0_opt(obj: Ptr, sel: Ptr): Option Ptr
 extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
@@ -123,6 +125,8 @@ def printNsError(prefix: String, errSp: ScopedPtr): Void = {
 
 data MetalRenderPipe {
     pso: Ptr,
+    bias: Float32,
+    slope: Float32,
     cull: Int,
     depthTest: Bool,
     depthWrite: Bool,
@@ -158,7 +162,7 @@ pub data MetalState {
     dsTestNoWrite: Ptr,
     dsNone: Ptr,
     buffers: Vec (Option Ptr),
-    textures: Vec Ptr,
+    textures: Vec (Option Ptr),
     samplers: Vec Ptr,
     renderPipes: Vec MetalRenderPipe,
     computePipes: Vec Ptr,
@@ -260,7 +264,10 @@ def buildMetalHost(st: MetalState): GpuHost = {
         Some(optPtr) -> optPtr,
         None -> None,
     };
-    let getTex = (id: Int32) -> vecGet(st.textures, i32ToInt(id) - 1);
+    let getTex = (id: Int32) -> match vecGet(st.textures, i32ToInt(id) - 1) {
+        Some(opt) -> opt,
+        None -> None,
+    };
     let getSmp = (id: Int32) -> vecGet(st.samplers, i32ToInt(id) - 1);
 
     GpuHost {
@@ -389,19 +396,29 @@ def buildMetalHost(st: MetalState): GpuHost = {
             None -> 0.0f32,
         },
 
-        createTexture2D: (w, h, _fmt, mips, storage) -> {
+        pixelSize: (axis) -> intToI32(if (axis == 0i32) @(st.width) else @(st.height)),
+        destroyTexture: (id) -> match getTex(id) {
+            None -> (),
+            Some(t) -> {
+                msg0_v(t, c_sel("release"));
+                vecSet(st.textures, i32ToInt(id) - 1, None)
+            },
+        },
+        releaseGroup: (id) -> vecSet(st.bindGroups, i32ToInt(id) - 1, MetalBindGroup { entries: vecNew() }),
+        createTexture2D: (w, h, fmt, mips, storage) -> {
             let td = mtlNew("MTLTextureDescriptor");
             msg1_v_i64(td, c_sel("setTextureType:"), 2);
-            msg1_v_i64(td, c_sel("setPixelFormat:"), 70); // RGBA8Unorm
+            // RGBA8Unorm / RGBA16Float / Depth32Float
+            msg1_v_i64(td, c_sel("setPixelFormat:"), if (fmt == 1i32) 115 else if (fmt == 2i32) 252 else 70);
             msg1_v_i64(td, c_sel("setWidth:"), i32ToInt(w));
             msg1_v_i64(td, c_sel("setHeight:"), i32ToInt(h));
             let ml = i32ToInt(mips);
             msg1_v_i64(td, c_sel("setMipmapLevelCount:"), if (ml < 1) 1 else ml);
-            msg1_v_i64(td, c_sel("setStorageMode:"), 0); // Shared
-            msg1_v_i64(td, c_sel("setUsage:"), if (storage != 0i32) 3 else 1);
+            msg1_v_i64(td, c_sel("setStorageMode:"), if (fmt == 0i32) 0 else 2);
+            msg1_v_i64(td, c_sel("setUsage:"), if (fmt != 0i32) 5 else if (storage != 0i32) 3 else 1);
             let tex = msg1_p(st.device, c_sel("newTextureWithDescriptor:"), td);
             msg0_v(td, c_sel("release"));
-            vecPush(st.textures, tex);
+            vecPush(st.textures, Some(tex));
             intToI32(vecLen(st.textures))
         },
 
@@ -447,7 +464,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
             intToI32(vecLen(st.samplers))
         },
 
-        createRenderPipeline: (label, mslSrc, vsEntry, fsEntry, blendMode, cullMode, depthTest, depthWrite, topology, vertexLayout) -> {
+        createRenderPipeline: (label, mslSrc, vsEntry, fsEntry, blendMode, cullMode, depthTest, depthWrite, topology, vertexLayout, layout, bias, slope) -> {
             let pool = c_pool_push();
             let resId = match compileMslLibrary(st.device, mslSrc, label) {
                 None -> 0i32,
@@ -458,16 +475,16 @@ def buildMetalHost(st: MetalState): GpuHost = {
                         (Some(vsFn), Some(fsFn)) -> {
                             let pd = mtlNew("MTLRenderPipelineDescriptor");
                             msg1_v_p(pd, c_sel("setVertexFunction:"), vsFn);
-                            msg1_v_p(pd, c_sel("setFragmentFunction:"), fsFn);
-                            msg1_v_i64(pd, c_sel("setRasterSampleCount:"), 4);
-                            msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
+                            if (layout != 2i32) msg1_v_p(pd, c_sel("setFragmentFunction:"), fsFn);
+                            msg1_v_i64(pd, c_sel("setRasterSampleCount:"), if (layout == 0i32) 4 else 1);
+                            if (layout != 3i32) msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
                             if (vertexLayout == 0i32) {
                                 msg1_v_p(pd, c_sel("setVertexDescriptor:"), makeStdVertexDesc())
                             };
 
                             let cas = msg0(pd, c_sel("colorAttachments"));
                             let ca0 = msg1_i64(cas, c_sel("objectAtIndexedSubscript:"), 0);
-                            msg1_v_i64(ca0, c_sel("setPixelFormat:"), 80);
+                            if (layout != 2i32) msg1_v_i64(ca0, c_sel("setPixelFormat:"), if (layout == 0i32) 80 else 115);
                             if (blendMode != 0i32) {
                                 msg1_v_b(ca0, c_sel("setBlendingEnabled:"), true);
                                 let srcRgb = if (blendMode == 2i32) 1 else 4;
@@ -490,9 +507,9 @@ def buildMetalHost(st: MetalState): GpuHost = {
                                 None -> 0i32,
                                 Some(pso) -> {
                                     vecPush(st.renderPipes, MetalRenderPipe {
-                                        pso: pso,
+                                        pso: pso, bias: floatToF32(intToFloat(i32ToInt(bias))), slope: slope,
                                         cull: i32ToInt(cullMode),
-                                        depthTest: depthTest != 0i32,
+                                        depthTest: layout != 3i32 && depthTest != 0i32,
                                         depthWrite: depthWrite != 0i32,
                                         topology: i32ToInt(topology),
                                     });
@@ -512,7 +529,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
             resId
         },
 
-        createRenderPipelineSpirv: (_l, _v, _f, _ve, _fe, _bl, _cu, _dt, _dw, _tp, _vl) -> 0i32,
+        createRenderPipelineSpirv: (_l, _v, _f, _ve, _fe, _bl, _cu, _dt, _dw, _tp, _vl, _target, _bias, _slope) -> 0i32,
 
         createBindGroup: (_pid, _gi, entriesArr, entryCount) -> {
             let ents: Vec MetalBindEntry = vecNew();
@@ -626,6 +643,51 @@ def buildMetalHost(st: MetalState): GpuHost = {
             _ -> (),
         },
 
+        // The default Metal viewport covers the actual attachment, including
+        // shadow maps whose size is independent of the screen's content scale.
+        beginOffscreen: (color, depth, flags, r, g, b, a, z) -> match @(st.cmdBuf) {
+            None -> (),
+            Some(cb) -> {
+                match @(st.computeEnc) {
+                    Some(ce) -> { msg0_v(ce, c_sel("endEncoding")); st.computeEnc <- None },
+                    None -> (),
+                };
+                let ops = i32ToInt(flags);
+                let pass = msg0(c_objc_class("MTLRenderPassDescriptor"), c_sel("renderPassDescriptor"));
+                let attach = (item: Ptr, texture: Ptr, bits: Int) -> {
+                    msg1_v_p(item, c_sel("setTexture:"), texture);
+                    msg1_v_i64(item, c_sel("setLoadAction:"), if ((bits & 1) == 1) 1 else 2);
+                    msg1_v_i64(item, c_sel("setStoreAction:"), if ((bits & 2) == 2) 1 else 0)
+                };
+                if (color != 0i32) {
+                    match getTex(color) {
+                        Some(t) -> {
+                            let colors = msg0(pass, c_sel("colorAttachments"));
+                            let item = msg1_i64(colors, c_sel("objectAtIndexedSubscript:"), 0);
+                            attach(item, t, ops);
+                            msg1_v_clr(item, c_sel("setClearColor:"), MtlClearColor {
+                                r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
+                            })
+                        },
+                        None -> panic("missing color attachment"),
+                    }
+                };
+                if (depth != 0i32) {
+                    match getTex(depth) {
+                        Some(t) -> {
+                            let item = msg0(pass, c_sel("depthAttachment"));
+                            attach(item, t, ops >> 2);
+                            msg1_v_double(item, c_sel("setClearDepth:"), f32ToFloat(z))
+                        },
+                        None -> panic("missing depth attachment"),
+                    }
+                };
+                let enc = msg1_p(cb, c_sel("renderCommandEncoderWithDescriptor:"), pass);
+                msg1_v_i64(enc, c_sel("setFrontFacingWinding:"), 1);
+                st.renderEnc <- Some(enc)
+            },
+        },
+
         beginRenderPass: (clearColor, r, g, b, a, clearDepth) -> match @(st.cmdBuf) {
             None -> (),
             Some(cb) -> {
@@ -677,6 +739,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
         setPipeline: (pid) -> match (@(st.renderEnc), vecGet(st.renderPipes, i32ToInt(pid) - 1)) {
             (Some(enc), Some(rp)) -> {
                 msg1_v_p(enc, c_sel("setRenderPipelineState:"), rp.pso);
+                msg3_v_bias(enc, c_sel("setDepthBias:slopeScale:clamp:"), rp.bias, rp.slope, 0.0f32);
                 let mtlCull = if (rp.cull == 1) 2 else if (rp.cull == 2) 1 else 0;
                 msg1_v_i64(enc, c_sel("setCullMode:"), mtlCull);
                 let ds = if (!rp.depthTest) st.dsNone
@@ -849,6 +912,23 @@ pub def metalLayerHost(caMetalLayer: Ptr, width: Int, height: Int): Option (GpuH
     match initMetalState(Some(caMetalLayer), width, height) {
         None -> None,
         Some(st) -> Some((buildMetalHost(st), st)),
+    }
+
+/// Read one resolved BGRA8 offscreen pixel in RGBA order after submission.
+/// Synchronous diagnostic path only. A layer-backed host has no resolve texture.
+pub def metalReadPixel(st: MetalState, x: Int, y: Int): Option (Int,Int,Int,Int) =
+    match @(st.resolveColorTex) {
+        Some(tex) if (x >= 0 && y >= 0 && x < @(st.width) && y < @(st.height)) -> {
+            let region = MtlRegion {
+                origin: MtlOrigin { x: x, y: y, z: 0 },
+                size: MtlSize { w: 1, h: 1, d: 1 },
+            };
+            Some(withStack(4, sp -> {
+                msg4_v_sp_i64_reg_i64(tex, c_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), sp, 4, region, 0);
+                (byteAt(sp,2),byteAt(sp,1),byteAt(sp,0),byteAt(sp,3))
+            }))
+        },
+        _ -> None,
     }
 
 /// Export the last offscreen rendered frame from `MetalState` directly to a binary P6 `.ppm` image.

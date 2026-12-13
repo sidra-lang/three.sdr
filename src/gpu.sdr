@@ -4,6 +4,7 @@
 // `three.host.webGpuHost()` on WebGPU (`wasm-gc`), and `three.host_metal` on macOS/iOS.
 // Shares GPU buffer handles zero-copy with `kernel.webgpu` compute kernels.
 
+use std.option.{Option, Some, None}
 use std.generic.{Unit, Prod, Field}
 use kernel.webgpu.{WgBuf, wgBufFromExternal}
 use three.math.{Vec2, Vec3, Vec4, Mat4, mat4WriteF32, alignUp}
@@ -44,10 +45,14 @@ pub def bufCopySrc(): Int32 = 32i32
 
 pub data TexFormat : Eq {
     TexRgba8Unorm,
+    TexRgba16Float,
+    TexDepth32Float,
 }
 
 pub def texFormatCode(fmt: TexFormat): Int32 = match fmt {
     TexRgba8Unorm -> 0i32,
+    TexRgba16Float -> 1i32,
+    TexDepth32Float -> 2i32,
 }
 
 pub data BlendMode : Eq {
@@ -125,7 +130,41 @@ pub data ShaderSource {
     ShaderMsl(String),
 }
 
+/// One color attachment per pipeline. Offscreen targets are sampled at 1x.
+pub data TargetLayout : Eq {
+    CanvasMsaa,
+    HdrDepth,
+    DepthOnly,
+    HdrOnly,
+}
+
+def targetCode(layout: TargetLayout): Int32 = match layout {
+    CanvasMsaa -> 0i32,
+    HdrDepth -> 1i32,
+    DepthOnly -> 2i32,
+    HdrOnly -> 3i32,
+}
+
+pub data Attachment {
+    texture: TextureId,
+    load: Bool,
+    store: Bool,
+}
+
+pub data PassDesc {
+    color: Option Attachment,
+    depth: Option Attachment,
+    clearColor: Vec4,
+    clearDepth: Float,
+}
+
+pub def clearedTexture(tex: TextureId): Option Attachment =
+    Some(Attachment { texture: tex, load: false, store: true })
+
 pub data RenderPipelineDesc {
+    target: TargetLayout,
+    depthBias: Int,
+    slopeBias: Float,
     label: String,
     shader: ShaderSource,
     vsEntry: String,
@@ -142,6 +181,9 @@ pub data RenderPipelineDesc {
 pub def renderPipelineIr(label: String, prog: ShaderProgram): RenderPipelineDesc = RenderPipelineDesc {
     label: label,
     shader: ShaderIr(prog),
+    target: CanvasMsaa,
+    depthBias: 0,
+    slopeBias: 0.0,
     vsEntry: "vs_main",
     fsEntry: "fs_main",
     blend: BlendOpaque,
@@ -263,11 +305,15 @@ pub data GpuHost {
     destroyBuffer: (Int32) -> Void,
     readbackPollF32: (Int32, Int32, Int32, Int32) -> Int32,
     readbackElemF32: (Int32, Int32) -> Float32,
+    pixelSize: (Int32) -> Int32,
+    destroyTexture: (Int32) -> Void,
+    releaseGroup: (Int32) -> Void,
+    beginOffscreen: (Int32, Int32, Int32, Float32, Float32, Float32, Float32, Float32) -> Void,
     createTexture2D: (Int32, Int32, Int32, Int32, Int32) -> Int32,
     writeTextureRgba8: (Int32, Int32, Int32, Int32, MutArray Int32) -> Void,
     createSampler: (Int32, Int32) -> Int32,
-    createRenderPipeline: (String, String, String, String, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
-    createRenderPipelineSpirv: (String, MutArray Int32, MutArray Int32, String, String, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
+    createRenderPipeline: (String, String, String, String, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Float32) -> Int32,
+    createRenderPipelineSpirv: (String, MutArray Int32, MutArray Int32, String, String, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Float32) -> Int32,
     createBindGroup: (Int32, Int32, MutArray Int32, Int32) -> Int32,
     beginFrame: () -> Void,
     kernelCompile: (String, String, String) -> Int32,
@@ -337,6 +383,17 @@ pub def gpuReadbackF32(
     k
 }
 
+pub def gpuPixelSize(host: GpuHost): (Int, Int) =
+    (i32ToInt(host.pixelSize(0i32)), i32ToInt(host.pixelSize(1i32)))
+
+pub def gpuTarget(host: GpuHost, w: Int, h: Int, fmt: TexFormat): TextureId = {
+    assert(w > 0 && h > 0 && fmt != TexRgba8Unorm);
+    TextureId(host.createTexture2D(intToI32(w), intToI32(h), texFormatCode(fmt), 1i32, 0i32))
+}
+
+pub def gpuDestroyTexture(host: GpuHost, TextureId(id): TextureId): Void = host.destroyTexture(id)
+pub def gpuReleaseGroup(host: GpuHost, BindGroupId(id): BindGroupId): Void = host.releaseGroup(id)
+
 /// Allocate an RGBA8 2D texture with explicit `mipLevels >= 1` (levels uploaded via `gpuWriteTextureRgba8Level`).
 pub def gpuCreateTextureRgba8Mips(host: GpuHost, width: Int, height: Int, mipLevels: Int): TextureId =
     TextureId(host.createTexture2D(
@@ -373,20 +430,20 @@ pub def gpuCreateRenderPipeline(host: GpuHost, d: RenderPipelineDesc): RenderPip
         ShaderIr(prog) -> match host.backend {
             BackendVulkan -> RenderPipelineId(host.createRenderPipelineSpirv(
                 d.label, emitSpirvVertex(prog), emitSpirvFragment(prog),
-                d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+                d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl, targetCode(d.target), intToI32(d.depthBias), floatToF32(d.slopeBias)
             )),
             BackendMetal -> RenderPipelineId(host.createRenderPipeline(
-                d.label, emitMslShader(prog), d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+                d.label, emitMslShader(prog), d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl, targetCode(d.target), intToI32(d.depthBias), floatToF32(d.slopeBias)
             )),
             _ -> RenderPipelineId(host.createRenderPipeline(
-                d.label, emitWgslShader(prog), d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+                d.label, emitWgslShader(prog), d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl, targetCode(d.target), intToI32(d.depthBias), floatToF32(d.slopeBias)
             )),
         },
         ShaderWgsl(src) -> RenderPipelineId(host.createRenderPipeline(
-            d.label, src, d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+            d.label, src, d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl, targetCode(d.target), intToI32(d.depthBias), floatToF32(d.slopeBias)
         )),
         ShaderMsl(src) -> RenderPipelineId(host.createRenderPipeline(
-            d.label, src, d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl
+            d.label, src, d.vsEntry, d.fsEntry, bl, cu, dt, dw, tp, vl, targetCode(d.target), intToI32(d.depthBias), floatToF32(d.slopeBias)
         )),
     }
 }
@@ -484,6 +541,23 @@ pub def gpuDrawRange(host: GpuHost, pipe: RenderPipelineId, bg: BindGroupId, mes
     gpuDrawMeshRange(host, mesh, range)
 }
 
+/// A depth-only pass omits the color attachment. Flags pack load and store
+/// independently for each attachment. Texture dimensions define the viewport.
+pub def gpuOffscreen(host: GpuHost, pass: PassDesc, body: () -> Void): Void = {
+    let pack = (opt: Option Attachment) -> match opt {
+        None -> (0i32, 0),
+        Some(at) -> (textureRawId(at.texture), (if (at.load) 1 else 0) + (if (at.store) 2 else 0)),
+    };
+    let (c, cf) = pack(pass.color);
+    let (d, df) = pack(pass.depth);
+    assert(c != d);
+    let k = pass.clearColor;
+    host.beginOffscreen(c, d, intToI32(cf + df * 4), floatToF32(k.x), floatToF32(k.y),
+        floatToF32(k.z), floatToF32(k.w), floatToF32(pass.clearDepth));
+    body();
+    host.endRenderPass()
+}
+
 /// Scoped clear render pass combinator (`gpuRenderPass(host, r, g, b, a, () -> { ... })`).
 pub def gpuRenderPass(host: GpuHost, r: Float, g: Float, b: Float, a: Float, body: () -> Void): Void = {
     gpuBeginRenderPassClear(host, r, g, b, a);
@@ -505,6 +579,7 @@ pub def gpuFrame(host: GpuHost, body: () -> Void): Void = {
 pub data HeadlessStats {
     buffers: Cell Int,
     textures: Cell Int,
+    offscreenPasses: Cell Int,
     pipelines: Cell Int,
     kernelDispatches: Cell Int,
     drawCalls: Cell Int,
@@ -516,6 +591,7 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
     let stats = HeadlessStats {
         buffers: cell 0,
         textures: cell 0,
+        offscreenPasses: cell 0,
         pipelines: cell 0,
         kernelDispatches: cell 0,
         drawCalls: cell 0,
@@ -535,11 +611,16 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
         destroyBuffer: (_id) -> (),
         readbackPollF32: (_id, _off, _n, _req) -> 0i32,
         readbackElemF32: (_id, _i) -> 0.0f32,
+        pixelSize: (axis) -> if (axis == 0i32) 1280i32 else 720i32,
+        destroyTexture: (_id) -> stats.textures <- @(stats.textures) - 1,
+        releaseGroup: (_id) -> (),
+        beginOffscreen: (_c, _d, _op, _r, _g, _b, _a, _z) ->
+            stats.offscreenPasses <- @(stats.offscreenPasses) + 1,
         createTexture2D: (_w, _h, _fmt, _mips, _st) -> { stats.textures <- @(stats.textures) + 1; alloc() },
         writeTextureRgba8: (_id, _mip, _w, _h, _px) -> (),
         createSampler: (_lin, _rep) -> alloc(),
-        createRenderPipeline: (_l, _w, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
-        createRenderPipelineSpirv: (_l, _vsW, _fsW, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
+        createRenderPipeline: (_l, _w, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl, _layout, _bias, _slope) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
+        createRenderPipelineSpirv: (_l, _vsW, _fsW, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl, _layout, _bias, _slope) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
         createBindGroup: (_pid, _gi, _ent, _n) -> alloc(),
         beginFrame: () -> (),
         kernelCompile: (_sig, _e, _w) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },

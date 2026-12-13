@@ -1,0 +1,162 @@
+// Camera-independent studio geometry and incident illumination.
+use three.math.{Vec3, Mat4, vec3, mat4LookAt, mat4Perspective}
+use three.shader_ir.{
+    SUniform, SDepth2D, STex2D, SSampler2D, SF, S2, S3, S4,
+    sF, sI, s2, s3, s3v, sVec2, sVec3, sVec4From3F, sField4, sFieldM4,
+    x2, y2, x3, y3, z3, x4, y4, z4, w4, xy4, xyz4,
+    sNorm3, sCross3, sDot3, sLen3, sSelect3, sSelectF, sSelect, sGtF, sLtF, sGe,
+    sMax, sMin, sAbs, sClampF, sClampI, sF2I, sI2F, sSqrt, sPowF, sAtan2,
+    sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
+}
+use photometry.{shCoefficient, gaussShort, gaussLong}
+use std.math.{sin, cos, sqrt}
+
+pub def keyPosition(side: Float): Vec3 = vec3(0.84*side,1.19,1.12)
+pub def lightMatrix(side: Float): Mat4 =
+    mat4Perspective(0.82,1.0,0.8,2.7) * mat4LookAt(keyPosition(side),vec3(0.0,0.425,0.0),vec3(0.0,1.0,0.0))
+
+pub def keyRay(u: SUniform, p: S3): S3 = xyz4(sField4(u,"lightKey")) - p
+
+pub def dx3(p: S3): S3 = sVec3(sDpdx(x3(p)),sDpdx(y3(p)),sDpdx(z3(p)))
+pub def dy3(p: S3): S3 = sVec3(sDpdy(x3(p)),sDpdy(y3(p)),sDpdy(z3(p)))
+
+// Normal curvature along the projected light vector, independent of screen scale.
+pub def curvature(p: S3, n: S3, l: S3): SF = {
+    let x = dx3(p);
+    let y = dy3(p);
+    let a = sDot3(sCross3(l,y),n);
+    let b = sDot3(sCross3(x,l),n);
+    let dp = x*a+y*b;
+    let dn = dx3(n)*a+dy3(n)*b;
+    sClampF(sDot3(dp,dn)/sMax(sDot3(dp,dp),sF(1.0e-18)),0.0,200.0)
+}
+
+pub def projectLight(u: SUniform, p: S3): S4 =
+    sFieldM4(u,"lightVP") * sVec4From3F(p,1.0)
+
+def shadowUv(q: S4): S2 = xy4(q)/sMax(sF(0.001),w4(q))*s2(0.5,-0.5)+s2(0.5,0.5)
+
+// Receiver-plane PCF. The 2x2 inverse Jacobian gives the depth of the
+// receiver at each tap. Cap the correction at grazing incidence. A fixed
+// spiral avoids temporal noise. The footprint is expressed in light UV.
+pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF = {
+    let size = x4(sField4(u,"optics"));
+    let q = projectLight(u,p+n*(0.85/size));
+    let uv = shadowUv(q);
+    let z = z4(q)/sMax(sF(0.001),w4(q))-0.00014;
+    let pt = uv*size-s2(0.5,0.5);
+    let ux = sDpdx(x2(pt)); let uy = sDpdy(x2(pt));
+    let vx = sDpdx(y2(pt)); let vy = sDpdy(y2(pt));
+    let det = ux*vy-vx*uy;
+    let inv = sSelectF(sLtF(det,0.0),-1.0,1.0)/sMax(sAbs(det),sF(0.00001));
+    let dzdu = (vy*sDpdx(z)-vx*sDpdy(z))*inv;
+    let dzdv = (ux*sDpdy(z)-uy*sDpdx(z))*inv;
+    let hi = sF2I(size)-1;
+    let sum = cell sF(0.0);
+    let weights = cell 0.0;
+    let tap = cell 0;
+    while (@tap < 24) {
+        let a = intToFloat(@tap)*2.39996323;
+        let r = sqrt(intToFloat(@tap)/24.0);
+        let w = 1.0-0.65*r*r;
+        let tx = sF2I(x2(pt)+0.5+size*(0.0065*r*cos(a)));
+        let ty = sF2I(y2(pt)+0.5+size*(0.0065*r*sin(a)));
+        let slope = (sI2F(tx)-x2(pt))*dzdu + (sI2F(ty)-y2(pt))*dzdv;
+        let blocker = sDepthLoad(sm,sClampI(tx,sI(0),hi),sClampI(ty,sI(0),hi));
+        sum <- @sum + sSelectF(sGe(blocker,z+sClampF(slope,-0.012,0.012)),w,0.0);
+        weights <- @weights+w;
+        tap <- @tap+1
+    };
+    let border = sMax(sAbs(x2(uv)-0.5),sAbs(y2(uv)-0.5));
+    sMix(@sum / @weights,sF(1.0),sSmoothstepF(0.485,0.5,border))
+}
+
+pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3): SF = {
+    let q = projectLight(u,p);
+    let t = sSampleLevel(layer,sampler,shadowUv(q),sF(0.0));
+    // The near field tolerates sub-mm depth error. As the knit lifts,
+    // use the perspective light depth test and attenuate only behind it.
+    let dz = z4(q)/sMax(w4(q),sF(0.001))-y4(t);
+    let attached = sSmoothstepF(-0.0015,0.0,dz);
+    let detached = sSmoothstepF(0.0,0.0015,dz);
+    1.0-x4(t)*sMix(attached,detached,sSmoothstepF(0.001,0.007,z4(t)))
+}
+
+pub def diffuseSky(n: S3): S3 = {
+    let x=x3(n); let y=y3(n); let z=z3(n);
+    let c = (i: Int) -> s3v(shCoefficient(i));
+    c(0)+(c(1)*x+c(2)*y+c(3)*z)*(2.0/3.0)
+        +(c(4)*(x*y)+c(5)*(y*z)+c(6)*(3.0*z*z-1.0)+c(7)*(x*z)+c(8)*(x*x-y*y))*0.25
+}
+
+pub def reflection(env: STex2D, dfg: STex2D, sampler: SSampler2D, n: S3, v: S3, r: SF): (S3,SF) = {
+    let nv=sClampF(sDot3(n,v),0.001,1.0);
+    let dir=n*(2.0*nv)-v;
+    let t=dir/sMax(sF(0.001),sAbs(x3(dir))+sAbs(y3(dir))+sAbs(z3(dir)));
+    let fold=(x: SF,y: SF)->(1.0-sAbs(y))*sSelectF(sLtF(x,0.0),-1.0,1.0);
+    let uv=sVec2(sSelect(sLtF(z3(t),0.0),fold(x3(t),y3(t)),x3(t)),
+        sSelect(sLtF(z3(t),0.0),fold(y3(t),x3(t)),y3(t)))*0.5+s2(0.5,0.5);
+    let ab=sSampleLevel(dfg,sampler,sVec2(nv,r),sF(0.0));
+    let f=0.028*x4(ab)+y4(ab);
+    let compensation=1.0+0.028*(1.0/sMax(z4(ab),sF(0.1))-1.0);
+    (xyz4(sSampleLevel(env,sampler,uv,r*6.0))*(f*compensation),sClampF(f*compensation,0.0,1.0))
+}
+
+def boxFrame(u: SUniform): (S3,S3,S3) = {
+    let axis=sNorm3(xyz4(sField4(u,"lightKey"))-s3(0.0,0.425,0.0));
+    let x=sNorm3(sCross3(s3(0.0,1.0,0.0),axis));
+    (x*0.30,sCross3(axis,x)*0.47,axis)
+}
+
+// Vector irradiance of a polygon clipped against the tangent horizon.
+// Edge angles subtend solid angle on the unit sphere.
+def edge(n: S3, a: S3, b: S3): SF = {
+    let cross=sCross3(a,b);
+    let len=sMax(sLen3(cross),sF(0.0000001));
+    sDot3(n,cross)*(sAtan2(len,sDot3(a,b))/len)
+}
+
+pub def boxDiffuse(u: SUniform, p: S3, n: S3): SF = {
+    let (x,y,axis)=boxFrame(u);
+    let d=keyRay(u,p);
+    let acc=cell sF(0.0);
+    let enter=cell n;
+    let leave=cell n;
+    let clip=(a: S3,b: S3)->{
+        let na=sDot3(a,n); let nb=sDot3(b,n);
+        let insideA=sGtF(na,0.0); let insideB=sGtF(nb,0.0);
+        let f=sAbs(na)/sMax(sAbs(na)+sAbs(nb),sF(0.000001));
+        let cut=sMix3(a,b,f);
+        enter <- sSelect3(insideA,@enter,sSelect3(insideB,cut,@enter));
+        leave <- sSelect3(insideB,@leave,sSelect3(insideA,cut,@leave));
+        acc <- @acc+edge(n,sSelect3(insideA,a,cut),sSelect3(insideB,b,cut))
+    };
+    let a=d-x-y; let b=d+x-y; let c=d+x+y; let e=d-x+y;
+    clip(a,b); clip(b,c); clip(c,e); clip(e,a);
+    let integral=(@acc+edge(n,@leave,@enter))*(12.0/6.283185307);
+    sSelect(sGtF(sDot3(d,axis),0.0),sMax(sF(0.0),integral),sF(0.0))
+}
+
+// Tensor Gauss-Legendre quadrature of both GGX lobes on the finite emitter.
+// We integrate the actual Smith term, without fitting or external LTC assets.
+pub def boxSpec(u: SUniform,p: S3,n: S3,v: S3,wide: SF,fine: SF,weight: SF): SF = {
+    let (x,y,axis)=boxFrame(u);
+    let d=keyRay(u,p);
+    let nv=sClampF(sDot3(n,v),0.001,1.0);
+    let sum=cell sF(0.0);
+    for (a,wa) in gaussShort() {
+        for (b,wb) in gaussLong() {
+            let q=d+x*a+y*b;
+            let rr=sMax(sDot3(q,q),sF(0.0001));
+            let l=q/sSqrt(rr);
+            let h=sNorm3(v+l);
+            let nl=sClampF(sDot3(n,l),0.0,1.0);
+            let nh=sClampF(sDot3(n,h),0.0,1.0);
+            let f=0.028+0.972*sPowF(1.0-sClampF(sDot3(h,v),0.0,1.0),5.0);
+            let brdf=(r: SF)->sGgxNdf(nh,r)*sSmithGgx(nv,nl,r);
+            let omega=sMax(sDot3(axis,l),sF(0.0))*(wa*wb*0.30*0.47*12.0)/rr;
+            sum <- @sum+omega*nl*f*sMix(brdf(wide),brdf(fine),weight)
+        }
+    };
+    @sum
+}

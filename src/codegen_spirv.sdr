@@ -23,12 +23,12 @@ use kernel.ir.{
 use three.shader_ir.{
     ShaderProgram, SValTy, StF32, StI32, StBool, StVec2, StVec3, StVec4, StMat4,
     SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
-    SBindingDecl, SbUniform, SbStorageF32, SbStorageU32, SbTexture2D, SbSampler2D,
-    SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I,
+    SBindingDecl, SbUniform, SbStorageF32, SbStorageU32, SbDepth2D, SbTexture2D, SbSampler2D,
+    SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuLog2, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I,
     SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr,
     StClamp, StMix, StSmoothstep, StSelect,
     SRVal, SrLitF, SrLitI, SrLitB, SrVertAttr, SrVertId, SrFrontFacing, SrReadVary,
-    SrUniformField, SrStorageLoadF, SrStorageLoadU, SrTexSample,
+    SrUniformField, SrStorageLoadF, SrStorageLoadU, SrDepthLoad, SrTexLevel, SrTexSample,
     SrMakeVec2, SrMakeVec3, SrMakeVec4, SrSwizzle, SrUnary, SrBinary, SrTernary, SrLoadVar,
     SStmt, SsLet, SsVar, SsStore, SsWriteVary, SsIf, SsDiscard, SsReturn
 }
@@ -74,6 +74,10 @@ data SpvBuilder {
     tVec4: Int,
     tMat4: Int,
     tUVec3: Int,
+    tBVec2: Int,
+    tBVec3: Int,
+    tBVec4: Int,
+    tIVec2: Int,
     tImage2D: Int,
     tSampler: Int,
     tSampledImg: Int,
@@ -187,6 +191,10 @@ def spvNew(): SpvBuilder = {
     let tVec4       = alloc(); pushOp(types, 23, [tVec4, tF32, 4]);
     let tMat4       = alloc(); pushOp(types, 24, [tMat4, tVec4, 4]);
     let tUVec3      = alloc(); pushOp(types, 23, [tUVec3, tU32, 3]);
+    let tBVec2 = alloc(); pushOp(types, 23, [tBVec2, tBool, 2]);
+    let tBVec3 = alloc(); pushOp(types, 23, [tBVec3, tBool, 3]);
+    let tBVec4 = alloc(); pushOp(types, 23, [tBVec4, tBool, 4]);
+    let tIVec2 = alloc(); pushOp(types, 23, [tIVec2, tI32, 2]);
     let tImage2D    = alloc(); pushOp(types, 25, [tImage2D, tF32, 1, 0, 0, 0, 1, 0]);
     let tSampler    = alloc(); pushOp(types, 26, [tSampler]);
     let tSampledImg = alloc(); pushOp(types, 27, [tSampledImg, tImage2D]);
@@ -244,7 +252,10 @@ def spvNew(): SpvBuilder = {
         glslId: glslId,
         tVoid: tVoid, tBool: tBool, tI32: tI32, tU32: tU32, tF32: tF32,
         tVec2: tVec2, tVec3: tVec3, tVec4: tVec4, tMat4: tMat4, tUVec3: tUVec3,
-        tImage2D: tImage2D, tSampler: tSampler, tSampledImg: tSampledImg, tFnVoid: tFnVoid,
+        tBVec2: tBVec2,
+        tBVec3: tBVec3,
+        tBVec4: tBVec4,
+        tIVec2: tIVec2, tImage2D: tImage2D, tSampler: tSampler, tSampledImg: tSampledImg, tFnVoid: tFnVoid,
         tArrF32: tArrF32, tArrU32: tArrU32, tArrI32: tArrI32,
         tPtrFnF32: tPtrFnF32, tPtrFnI32: tPtrFnI32, tPtrFnVec2: tPtrFnVec2, tPtrFnVec3: tPtrFnVec3, tPtrFnVec4: tPtrFnVec4,
         tPtrInF32: tPtrInF32, tPtrInI32: tPtrInI32, tPtrInBool: tPtrInBool,
@@ -523,6 +534,25 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
             pushOp(b.body, 124, [b.tI32, res, uVal]);
             res
         },
+        // Non-comparison Vulkan depth fetches use a sampled float image.
+        SrDepthLoad(tb, x, y) -> {
+            let tv = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> b.cZeroI };
+            let img = spvAlloc(b); pushOp(b.body, 61, [b.tImage2D, img, tv]);
+            let xy = spvAlloc(b); pushOp(b.body, 80, [b.tIVec2, xy, envVal(e, x), envVal(e, y)]);
+            let rgba = spvAlloc(b); pushOp(b.body, 95, [b.tVec4, rgba, img, xy, 2, b.cZeroI]);
+            let res = spvAlloc(b); pushOp(b.body, 81, [b.tF32, res, rgba, 0]);
+            res
+        },
+        SrTexLevel(tb, smpB, uvId, lod) -> {
+            let tVar = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> b.cZeroI };
+            let sVar = match mapGet(e.bindVars, smpB) { Some(v) -> v, None -> b.cZeroI };
+            let img = spvAlloc(b); pushOp(b.body, 61, [b.tImage2D, img, tVar]);
+            let smp = spvAlloc(b); pushOp(b.body, 61, [b.tSampler, smp, sVar]);
+            let comb = spvAlloc(b); pushOp(b.body, 86, [b.tSampledImg, comb, img, smp]);
+            let res = spvAlloc(b); pushOp(b.body, 88, [b.tVec4, res, comb, envVal(e, uvId), 2, envVal(e, lod)]);
+            res
+        },
+
         SrTexSample(tb, smpB, uvId) -> {
             let tVar = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> b.cZeroI };
             let sVar = match mapGet(e.bindVars, smpB) { Some(v) -> v, None -> b.cZeroI };
@@ -574,6 +604,7 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
                 SuNot -> pushOp(b.body, 168, [b.tBool, res, va]),
                 SuAbs -> emitSpvGlsl1(b, rt, res, 4, va),
                 SuSqrt -> emitSpvGlsl1(b, rt, res, 31, va),
+                SuLog2 -> emitSpvGlsl1(b, rt, res, 30, va),
                 SuExp -> emitSpvGlsl1(b, rt, res, 27, va),
                 SuSin -> emitSpvGlsl1(b, rt, res, 13, va),
                 SuCos -> emitSpvGlsl1(b, rt, res, 14, va),
@@ -585,7 +616,7 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
                 SuDpdx -> pushOp(b.body, 207, [rt, res, va]),
                 SuDpdy -> pushOp(b.body, 208, [rt, res, va]),
                 SuI2F -> pushOp(b.body, 111, [b.tF32, res, va]),
-                SuF2I -> pushOp(b.body, 109, [b.tI32, res, va]),
+                SuF2I -> pushOp(b.body, 110, [b.tI32, res, va]),
             };
             res
         },
@@ -645,7 +676,16 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
                     emitSpvGlsl3(b, rt, res, 46, va, vc, tArg)
                 },
                 StSmoothstep -> emitSpvGlsl3(b, rt, res, 49, va, vc, vd),
-                StSelect     -> pushOp(b.body, 169, [rt, res, va, vc, vd]),
+                StSelect -> {
+                    // SPIR-V 1.3 requires one boolean per selected component.
+                    let cond = match dstTy {
+                        StVec2 -> { let id = spvAlloc(b); pushOp(b.body,80,[b.tBVec2,id,va,va]); id },
+                        StVec3 -> { let id = spvAlloc(b); pushOp(b.body,80,[b.tBVec3,id,va,va,va]); id },
+                        StVec4 -> { let id = spvAlloc(b); pushOp(b.body,80,[b.tBVec4,id,va,va,va,va]); id },
+                        _ -> va,
+                    };
+                    pushOp(b.body,169,[rt,res,cond,vc,vd])
+                },
             };
             res
         },
@@ -743,6 +783,13 @@ def declareSpvBindings(b: SpvBuilder, bindings: Vec SBindingDecl, bindVars: Map 
             },
             SbStorageF32 -> declareSpvSsbo(b, b.tArrF32, bd.binding, true),
             SbStorageU32 -> declareSpvSsbo(b, b.tArrU32, bd.binding, true),
+            SbDepth2D -> {
+                let vId = spvAlloc(b);
+                pushOp(b.types, spvOpVariable(), [b.tPtrImg2D, vId, 0]);
+                pushOp(b.decos, spvOpDecorate(), [vId, 34, 0]);
+                pushOp(b.decos, spvOpDecorate(), [vId, 33, bd.binding]);
+                vId
+            },
             SbTexture2D -> {
                 let vId = spvAlloc(b);
                 pushOp(b.types, spvOpVariable(), [b.tPtrImg2D, vId, 0]);
@@ -817,7 +864,7 @@ pub def emitSpirvFragment(prog: ShaderProgram): MutArray Int32 = {
     let frontVar = if (prog.fsUsesFrontFacing) {
         let v = spvAlloc(b);
         pushOp(b.types, spvOpVariable(), [b.tPtrInBool, v, 1]);
-        pushOp(b.decos, spvOpDecorate(), [v, 11, 15]); // BuiltIn FrontFacing
+        pushOp(b.decos, spvOpDecorate(), [v, 11, 17]); // BuiltIn FrontFacing
         vecPush(iface, v);
         v
     } else b.cZeroI;
@@ -947,7 +994,7 @@ def emitCompRVal(e: CompSpvEnv, dstTy: ScalarTy, rv: RVal): Int = {
                 OpFloor -> emitSpvGlsl1(b, b.tF32, r, 8, va),
                 OpCeil  -> emitSpvGlsl1(b, b.tF32, r, 9, va),
                 OpI2F   -> pushOp(b.body, 111, [b.tF32, r, va]),
-                OpF2I   -> pushOp(b.body, 109, [b.tI32, r, va]),
+                OpF2I   -> pushOp(b.body, 110, [b.tI32, r, va]),
                 OpNot   -> pushOp(b.body, 168, [b.tBool, r, va]),
             };
             r
@@ -1042,11 +1089,11 @@ def emitCompStmts(e: CompSpvEnv, stmts: Vec Stmt): Void = {
                     let mergeL = spvAlloc(b);
                     pushOp(b.body, 249, [hdrL]);
                     pushOp(b.body, 248, [hdrL]);
-                    pushOp(b.body, 246, [mergeL, contL, 0]); // OpLoopMerge
                     let cur = spvAlloc(b); pushOp(b.body, 61, [b.tI32, cur, ivPtr]);
-                    mapInsert(e.valIds, iterId, cur);
-                    mapInsert(e.valTys, iterId, TyI32);
+                    // The eDSL reads the iterator via RvLoadLocal.
+                    mapInsert(e.varPtrs, iterId, ivPtr);
                     let cond = spvAlloc(b); pushOp(b.body, 177, [b.tBool, cond, cur, cVal(e, endId)]);
+                    pushOp(b.body, 246, [mergeL, contL, 0]); // Immediately precede the branch.
                     pushOp(b.body, 250, [cond, bodyL, mergeL]);
                     pushOp(b.body, 248, [bodyL]);
                     emitCompStmts(e, bodyStmts);
@@ -1064,8 +1111,8 @@ def emitCompStmts(e: CompSpvEnv, stmts: Vec Stmt): Void = {
                     let mergeL = spvAlloc(b);
                     pushOp(b.body, 249, [hdrL]);
                     pushOp(b.body, 248, [hdrL]);
-                    pushOp(b.body, 246, [mergeL, contL, 0]);
                     emitCompStmts(e, condStmts);
+                    pushOp(b.body, 246, [mergeL, contL, 0]);
                     pushOp(b.body, 250, [cVal(e, condId), bodyL, mergeL]);
                     pushOp(b.body, 248, [bodyL]);
                     emitCompStmts(e, bodyStmts);

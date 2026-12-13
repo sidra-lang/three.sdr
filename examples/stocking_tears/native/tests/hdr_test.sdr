@@ -1,0 +1,70 @@
+// Evaluate the error on the GPU before any 8-bit quantization.
+use std.option.{None, Some}
+use std.str.intToStr
+use three.math.vec4
+use three.geometry.meshPlane
+use three.gpu.{
+    gpuFrame, gpuTarget, TexRgba16Float, HdrOnly, BlendPremultiplied,
+    gpuOffscreen, PassDesc, Attachment, clearedTexture, gpuRenderPass, gpuDraw,
+    gpuCreateRenderPipeline, RenderPipelineDesc, renderPipelineIr, CullNone,
+    gpuBindGroup, BindTexture, BindSampler, gpuUploadMesh, gpuCreateSamplerDesc,
+    SamplerDesc, FilterLinear, WrapClamp, gpuDestroyTexture, gpuReleaseGroup
+}
+use three.host_metal.{metalOffscreenHost, metalReadPixel}
+use three.shader_ir.{
+    compileShader, sVec4From3F, sStdVertIn, sVec3, sF, s2, s4, x2, y2, x4, y4, z4,
+    sSampleLevel, sTex2D, sSampler2D, sAbs, sMax, sSmithGgx, sGgxNdf
+}
+
+def main(): Void = match metalOffscreenHost(32,32) {
+    None -> printLn("SKIP HDR readback, Metal device unavailable"),
+    Some((h,state)) -> {
+        let plane = gpuUploadMesh(h,meshPlane(2.0,2.0,1,1),false);
+        let vert = () -> {
+            let uv = sStdVertIn().uv;
+            sVec4From3F(sVec3(x2(uv)*2.0-1.0,y2(uv)*2.0-1.0,sF(0.0)),1.0)
+        };
+        let src = compileShader("premul", () -> (vert, () -> s4(0.15,0.03,0.08,0.42)));
+        let probe = compileShader("measure", () -> {
+            let tex = sTex2D(0,"hdr");
+            let sampler = sSampler2D(1,"linearClamp");
+            (vert, () -> {
+                let actual = sSampleLevel(tex,sampler,s2(0.5,0.5),sF(0.0));
+                let err = sMax(sAbs(x4(actual)-(0.15+2.4*0.58)),
+                    sMax(sAbs(y4(actual)-(0.03+0.65*0.58)),sAbs(z4(actual)-(0.08+0.04*0.58))));
+                let ndf = sGgxNdf(sF(1.0),sF(0.2));
+                let vis = sSmithGgx(sF(1.0),sF(1.0),sF(0.2));
+                sVec4From3F(sVec3(err*400.0,sAbs(ndf*0.005026548-1.0)*100.0,vis*2.0),1.0)
+            })
+        });
+        let color = gpuTarget(h,32,32,TexRgba16Float);
+        let a = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+            ..renderPipelineIr("blend",src), target: HdrOnly, blend: BlendPremultiplied,
+            depthTest: false, depthWrite: false, cull: CullNone,
+        });
+        let b = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+            ..renderPipelineIr("probe",probe), depthTest: false, depthWrite: false, cull: CullNone,
+        });
+        let sampler = gpuCreateSamplerDesc(h,SamplerDesc { filter: FilterLinear, wrap: WrapClamp, anisotropy: 1 });
+        let ga = gpuBindGroup(h,a,0,[]);
+        let gb = gpuBindGroup(h,b,0,[BindTexture(0,color),BindSampler(1,sampler)]);
+        let pass = PassDesc { color: clearedTexture(color), depth: None,
+            clearColor: vec4(2.4,0.65,0.04,1.0), clearDepth: 1.0 };
+        gpuFrame(h, () -> {
+            gpuOffscreen(h,pass,() -> ());
+            gpuOffscreen(h,PassDesc { ..pass, color: Some(Attachment { texture: color, load: true, store: true }) },
+                () -> gpuDraw(h,a,ga,plane));
+            gpuRenderPass(h,0.0,0.0,0.0,1.0,() -> gpuDraw(h,b,gb,plane))
+        });
+        match metalReadPixel(state,16,16) {
+            Some((r,g,blue,_)) -> {
+                printLn("HDR max error in units of 1/102000 = " + intToStr(r));
+                assert(r < 204 && g < 10 && blue >= 127 && blue <= 128)
+            },
+            None -> assert(false),
+        };
+        gpuReleaseGroup(h,ga);
+        gpuReleaseGroup(h,gb);
+        gpuDestroyTexture(h,color)
+    },
+}

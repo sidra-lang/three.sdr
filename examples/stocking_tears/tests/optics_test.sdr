@@ -1,0 +1,90 @@
+// Independent uniform midpoint quadrature for the emitter at normal view.
+// All lengths in metres, rectangular aperture 0.60 x 0.94.
+use std.option.{None, Some}
+use std.result.{Ok, Err}
+use sys.env.getEnv
+use sys.fs.writeFileBytes
+use three.codegen_spirv.spirvWordsToBytes
+use std.math.{sqrt, abs, pow}
+use std.str.floatToStr
+use three.math.{pi, maxF}
+use photometry.{gaussShort, gaussLong, integrateDfg, skinDiffusion}
+use three.gpu.{headlessGpuHost, gpuCreateBuffer, bufStorage, gpuBufferAsWgBuf}
+use three.compute.{kernelMsl, kernelWgsl, kernelSpirv}
+use cuff_trial.{cuffTrial, trialWords, patchReference}
+
+def specular(d: Float, offset: Float, rough: Float, count: Int): Float = {
+    let a2 = rough*rough*rough*rough;
+    let value = (x: Float, y: Float) -> {
+        let u = 0.30*x+offset;
+        let rr = d*d+u*u+0.47*0.47*y*y;
+        let nl = d/sqrt(rr);
+        let nh2 = 0.5*(1.0+nl);
+        let den = (1.0-nh2)+nh2*a2;
+        let ndf = a2/(pi()*den*den);
+        let smith = 0.5/(nl+sqrt(a2+(1.0-a2)*nl*nl));
+        let f = 0.028+0.972*pow(1.0-sqrt(nh2),5.0);
+        12.0*0.30*0.47*nl*nl*ndf*smith*f/rr
+    };
+    let sum = cell 0.0;
+    if (count == 0) {
+        for (x,a) in gaussShort() {
+            for (y,b) in gaussLong() { sum <- @sum+a*b*value(x,y) }
+        }
+    } else {
+        let dx = 2.0/intToFloat(count);
+        let i = cell 0;
+        while (@i < count*count) {
+            let u = (j: Int) -> (intToFloat(j)+0.5)*dx-1.0;
+            sum <- @sum+dx*dx*value(u(@i % count),u(@i/count));
+            i <- @i+1
+        }
+    };
+    @sum
+}
+
+def main(): Void = {
+    let worst = cell 0.0;
+    for d in [1.2,1.5,1.8] {
+        for offset in [0.0,0.15,0.30] {
+            for r in [0.34,0.40,0.46,0.56,0.62] {
+                let ref = specular(d,offset,r,128);
+                worst <- maxF(@worst,abs(specular(d,offset,r,0)/ref-1.0))
+            }
+        }
+    };
+    printLn("Rectangular emitter max relative error (45 cases) " + floatToStr(@worst));
+    assert(@worst < 0.015);
+    // Unit environment with a white Lambert substrate. Integrate the
+    // directional GGX reflectance, include multiple scattering and reserve
+    // energy for the interface and the maximum grazing fuzz.
+    for nv in [0.05,0.15,0.35,0.6,0.85,1.0] {
+        for rough in [0.34,0.41,0.46,0.55,0.62] {
+            let (a,b) = integrateDfg(nv,rough,8192);
+            let (lowA,lowB) = integrateDfg(nv,rough,128);
+            let reflected = (0.028*a+b)*(1.0+0.028*(1.0/maxF(0.1,a+b)-1.0));
+            let diffuse = (1.0-reflected)*0.972;
+            let total = reflected + diffuse + 0.022*pow(1.0-nv,3.4);
+            assert(a+b <= 1.002 && reflected >= 0.0 && reflected < 1.0);
+            assert(abs(0.028*(a-lowA)+b-lowB) < 0.025);
+            assert(total >= 0.971 && total <= 1.001)
+        }
+    };
+    let lut = skinDiffusion();
+    let at = (x: Int,y: Int) -> i32ToInt(arrayGet(lut.pixels,y*128+x)) & 255;
+    assert(at(64,63) > at(64,0)+32 && at(0,0) == 0 && at(127,0) >= 253);
+    let (r,p) = patchReference();
+    assert(abs(r-0.064125) < 0.000001 && abs(p-677.3) < 0.2);
+    let (h,_) = headlessGpuHost();
+    let n = trialWords();
+    let k = cuffTrial(gpuBufferAsWgBuf(gpuCreateBuffer(h,4*n,bufStorage()),n));
+    assert(strLen(kernelWgsl(k)) > 1000 && strLen(kernelMsl(k)) > 1000 && arrayLen(kernelSpirv(k)) > 256);
+    match getEnv("THREE_SPIRV_TEST_DIR") {
+        Some(dir) -> match writeFileBytes(dir+"/trial.comp",spirvWordsToBytes(kernelSpirv(k))) {
+            Ok(_) -> (),
+            Err(message) -> panic(message),
+        },
+        None -> (),
+    };
+    printLn("White furnace, diffusion LUT, ring equilibrium and kernel lowering passed")
+}

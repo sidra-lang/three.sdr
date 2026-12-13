@@ -1,0 +1,22 @@
+use std.option.{Some, None}
+use three.host_metal.metalOffscreenHost
+use three.gpu.{gpuCreateBufferF32, bufStorage, bufCopySrc, gpuFrame, gpuReadbackF32, gpuBufferAsWgBuf}
+use three.compute.dispatchKernel
+use cuff_trial.{cuffTrial, trialWords, checkPatch}
+
+def main(): Void = match metalOffscreenHost(32,32) {
+    None -> printLn("SKIP cuff readback, Metal device unavailable"),
+    Some((host,_)) -> {
+        let n = trialWords();
+        let out: MutArray Float32 = arrayNewZeroed(n);
+        let buf = gpuCreateBufferF32(host,out,bufStorage() | bufCopySrc());
+        let trial = cuffTrial(gpuBufferAsWgBuf(buf,n));
+        gpuFrame(host, () -> {
+            dispatchKernel(host,trial,());
+            let _ = gpuReadbackF32(host,buf,0,out,n,true);
+            ()
+        });
+        assert(gpuReadbackF32(host,buf,0,out,n,false) == n);
+        checkPatch(out)
+    },
+}

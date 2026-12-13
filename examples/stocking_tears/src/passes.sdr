@@ -1,0 +1,100 @@
+// Studio resource ownership. Resize only screen-sized attachments and
+// rebind the display view. Neither resizing nor edits specialize a pipeline.
+use std.option.{Some, None}
+use three.math.{vec4, Vec4}
+use three.geometry.meshPlane
+use three.gpu.{
+    GpuHost, GpuMesh, SamplerId, TextureId, BindGroupId, RenderPipelineId, BufferId,
+    SamplerDesc, FilterLinear, WrapClamp, BindBuffer, BindSampler, BindTexture,
+    RenderPipelineDesc, renderPipelineIr, HdrDepth, DepthOnly, CullNone, CullBack,
+    gpuPixelSize, gpuTarget, TexRgba16Float, TexDepth32Float, gpuDestroyTexture, gpuReleaseGroup,
+    gpuCreateRenderPipeline, gpuCreateSamplerDesc, gpuBindGroup, gpuUploadMesh,
+    PassDesc, Attachment, clearedTexture
+}
+use three.texture.gpuUploadTexImage
+use scene_config.FrameUniforms
+use photometry.{studioOct, studioDfg, skinDiffusion}
+use shaders.{depthShader, veilShader, displayShader}
+
+pub data Film {
+    width: Int, height: Int,
+    hdr: TextureId, z: TextureId,
+    display: BindGroupId,
+}
+
+pub data StudioPasses {
+    film: Cell Film,
+    screen: GpuMesh,
+    tone: RenderPipelineId,
+    clampSampler: SamplerId,
+    shadow: TextureId, size: Int,
+    layer: TextureId, layerZ: TextureId,
+    body: RenderPipelineId, bodyBg: BindGroupId,
+    skirt: RenderPipelineId, skirtBg: BindGroupId,
+    veil: RenderPipelineId, veilBg: Cell BindGroupId,
+    env: TextureId, dfg: TextureId, lut: TextureId,
+    side: Cell Float, agx: Cell Float,
+}
+
+def createFilm(host: GpuHost, w: Int, h: Int, tone: RenderPipelineId, sampler: SamplerId, u: BufferId): Film = {
+    let hdr = gpuTarget(host,w,h,TexRgba16Float);
+    Film {
+        width: w, height: h, hdr: hdr, z: gpuTarget(host,w,h,TexDepth32Float),
+        display: gpuBindGroup(host,tone,0,[BindBuffer(0,u),BindTexture(1,hdr),BindSampler(2,sampler)]),
+    }
+}
+
+pub def ensureFilm(host: GpuHost, passes: StudioPasses, u: BufferId): Film = {
+    let (w,h) = gpuPixelSize(host);
+    let old = @(passes.film);
+    if (old.width == w && old.height == h) old else {
+        let next = createFilm(host,w,h,passes.tone,passes.clampSampler,u);
+        gpuReleaseGroup(host,old.display);
+        gpuDestroyTexture(host,old.hdr);
+        gpuDestroyTexture(host,old.z);
+        passes.film <- next;
+        next
+    }
+}
+
+pub def newStudio(host: GpuHost, frame: FrameUniforms, u: BufferId, lift: BufferId, narrow: Bool): StudioPasses = {
+    let (w,h) = gpuPixelSize(host);
+    let size = if (narrow) 1024 else 2048;
+    let sampler = gpuCreateSamplerDesc(host,SamplerDesc { filter: FilterLinear, wrap: WrapClamp, anisotropy: 1 });
+    let depth = (skirt: Bool) -> gpuCreateRenderPipeline(host,RenderPipelineDesc {
+        ..renderPipelineIr(if (skirt) "pleat_depth" else "body_depth",depthShader(frame,skirt)),
+        target: DepthOnly, depthBias: 1, slopeBias: 1.4, cull: if (skirt) CullNone else CullBack,
+    });
+    let body = depth(false);
+    let skirt = depth(true);
+    let veil = gpuCreateRenderPipeline(host,RenderPipelineDesc {
+        ..renderPipelineIr("veil",veilShader(frame)), target: HdrDepth, cull: CullNone,
+    });
+    let tone = gpuCreateRenderPipeline(host,RenderPipelineDesc {
+        ..renderPipelineIr("display",displayShader(frame)), depthTest: false, depthWrite: false, cull: CullNone,
+    });
+    StudioPasses {
+        film: cell createFilm(host,w,h,tone,sampler,u), tone: tone,
+        screen: gpuUploadMesh(host,meshPlane(2.0,2.0,1,1),false),
+        clampSampler: sampler, size: size, shadow: gpuTarget(host,size,size,TexDepth32Float),
+        layer: gpuTarget(host,size/2,size/2,TexRgba16Float),
+        layerZ: gpuTarget(host,size/2,size/2,TexDepth32Float),
+        body: body, bodyBg: gpuBindGroup(host,body,0,[BindBuffer(0,u)]),
+        skirt: skirt, skirtBg: gpuBindGroup(host,skirt,0,[BindBuffer(0,u)]),
+        veil: veil, veilBg: cell gpuBindGroup(host,veil,0,[BindBuffer(0,u),BindBuffer(1,lift)]),
+        env: studioOct(host), dfg: gpuUploadTexImage(host,studioDfg(),false),
+        lut: gpuUploadTexImage(host,skinDiffusion(),false),
+        side: cell (-1.0), agx: cell 1.0,
+    }
+}
+
+pub def shadowPass(studio: StudioPasses): PassDesc = PassDesc {
+    color: None, depth: clearedTexture(studio.shadow),
+    clearColor: vec4(0.0,0.0,0.0,0.0), clearDepth: 1.0,
+}
+
+pub def scenePass(color: TextureId, z: TextureId, bg: Vec4): PassDesc = PassDesc {
+    color: clearedTexture(color),
+    depth: Some(Attachment { texture: z, load: false, store: false }),
+    clearColor: bg, clearDepth: 1.0,
+}

@@ -1,16 +1,22 @@
 // Check the actual solver entrypoints as well as the material policy.
 // Tests use real pose controls with a headless GPU to observe submissions.
 use std.math.abs
+use std.option.{None, Some}
+use std.result.{Ok, Err}
+use sys.env.getEnv
+use sys.fs.writeFileBytes
+use std.str.intToStr
 use three.math.{vec3, mat4Identity, vec4}
 use three.geometry.{meshVertUv, meshVertPos}
 use three.gpu.{headlessGpuHost, gpuCreateBuffer, gpuFrame, bufStorage}
 use three.codegen_wgsl.emitWgslShader
 use three.codegen_msl.emitMslShader
-use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment}
+use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment, spirvWordsToBytes}
 use generated_model.generateModel
 use surface_model.modelPoseCount
 use scene_config.FrameUniforms
-use shaders.{skinShader, stockingShader}
+use shaders.{skinShader, stockingShader, displayShader, veilShader, depthShader,
+    floorShader, waistCapShader, skirtShader, gizmoShader}
 use stocking.{stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
     stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingToeCap}
 use hosiery.{SheerTights, SheerHigh, VelvetTights, CottonHigh, CottonCrew, fabricParams,
@@ -34,13 +40,28 @@ def main(): Void = {
     let m = mat4Identity();
     let z = vec4(0.0, 0.0, 0.0, 0.0);
     let frame = FrameUniforms {
-        viewProj: m, pelvis: m, leftShin: m, rightShin: m, leftThigh: m, rightThigh: m,
+        viewProj: m, lightVP: m, optics: z, pelvis: m, leftShin: m, rightShin: m, leftThigh: m, rightThigh: m,
         hemMotion: z, camPos: z, lightKey: z, pullInfo: z, footPos: z, fabric: high,
     };
-    for shader in [skinShader(frame), stockingShader(frame)] {
+    // Optional export to a temporary directory for the official Vulkan validator.
+    let stage = cell 0;
+    for shader in [skinShader(frame), stockingShader(frame), displayShader(frame),
+            veilShader(frame), depthShader(frame,false), depthShader(frame,true),
+            floorShader(frame), waistCapShader(frame), skirtShader(frame), gizmoShader(frame)] {
         assert(strLen(emitWgslShader(shader)) > 0 && strLen(emitMslShader(shader)) > 0);
-        assert(arrayGet(emitSpirvVertex(shader), 0) == 119734787i32);
-        assert(arrayGet(emitSpirvFragment(shader), 0) == 119734787i32)
+        let save = (words: MutArray Int32, suffix: String) -> {
+            assert(arrayGet(words,0) == 119734787i32);
+            match getEnv("THREE_SPIRV_TEST_DIR") {
+                None -> (),
+                Some(dir) -> match writeFileBytes(dir+"/"+intToStr(@stage)+suffix,spirvWordsToBytes(words)) {
+                    Ok(_) -> (),
+                    Err(message) -> panic(message),
+                },
+            }
+        };
+        save(emitSpirvVertex(shader),".vert");
+        save(emitSpirvFragment(shader),".frag");
+        stage <- @stage+1
     };
 
     let model = generateModel();

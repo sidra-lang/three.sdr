@@ -283,13 +283,33 @@ export class ThreeWebGpuHost {
         return slot && slot.cpu && i >= 0 && i < slot.cpu.length ? slot.cpu[i] : 0;
       },
 
-      three_host_create_texture_2d(width, height, _fmtCode, mipLevels, _isStorage) {
+      three_host_pixel_size(axis) { return axis ? self.canvas.height : self.canvas.width; },
+      three_host_destroy_texture(id) {
+        self.textures.get(id)?.tex.destroy();
+        self.textures.delete(id);
+      },
+      three_host_release_group(id) { self.bindGroups.delete(id); },
+      three_host_begin_offscreen(color, depth, ops, r, g, b, a, z) {
+        self.endComputePass();
+        self.pass = self.encoder.beginRenderPass({
+          colorAttachments: color ? [{
+            view: self.textures.get(color).view, clearValue: {r, g, b, a},
+            loadOp: ops & 1 ? "load" : "clear", storeOp: ops & 2 ? "store" : "discard",
+          }] : [],
+          depthStencilAttachment: depth ? {
+            view: self.textures.get(depth).view, depthClearValue: z,
+            depthLoadOp: ops & 4 ? "load" : "clear", depthStoreOp: ops & 8 ? "store" : "discard",
+          } : undefined,
+        });
+      },
+
+      three_host_create_texture_2d(width, height, fmtCode, mipLevels, _isStorage) {
         const w = Math.max(1, width | 0);
         const h = Math.max(1, height | 0);
         const tex = self.device.createTexture({
           size: [w, h],
           mipLevelCount: Math.max(1, mipLevels | 0),
-          format: "rgba8unorm",
+          format: ["rgba8unorm", "rgba16float", "depth32float"][fmtCode],
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
         });
         const id = self.allocId();
@@ -327,7 +347,7 @@ export class ThreeWebGpuHost {
 
       three_host_create_render_pipeline(
         label, wgsl, vsEntry, fsEntry,
-        blendMode, cullMode, depthTest, depthWrite, topology, vertexLayoutKind
+        blendMode, cullMode, depthTest, depthWrite, topology, vertexLayoutKind, target, bias, slope
       ) {
         const mod = self.device.createShaderModule({ label, code: wgsl });
         mod.getCompilationInfo?.().then((info) => {
@@ -344,21 +364,22 @@ export class ThreeWebGpuHost {
             entryPoint: vsEntry || "vs_main",
             buffers: vertexLayoutKind === 1 ? [] : STANDARD_VERTEX_LAYOUT,
           },
-          fragment: {
+          fragment: target === 2 ? undefined : {
             module: mod,
             entryPoint: fsEntry || "fs_main",
-            targets: [{ format: self.format, blend: makeBlendState(blendMode | 0) }],
+            targets: [{ format: target ? "rgba16float" : self.format, blend: makeBlendState(blendMode | 0) }],
           },
           primitive: {
             topology: TOPOLOGIES[topology | 0] || "triangle-list",
             cullMode: CULL_MODES[cullMode | 0] || "none",
           },
-          depthStencil: {
-            format: "depth24plus",
+          depthStencil: target === 3 ? undefined : {
+            format: target ? "depth32float" : "depth24plus",
+            depthBias: bias, depthBiasSlopeScale: slope,
             depthWriteEnabled: Boolean(depthWrite),
             depthCompare: depthTest ? "less-equal" : "always",
           },
-          multisample: { count: self.sampleCount },
+          multisample: { count: target ? 1 : self.sampleCount },
         }));
         return id;
       },

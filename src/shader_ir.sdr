@@ -142,6 +142,7 @@ pub data SBindingKind {
     SbUniform(SStructMeta),
     SbStorageF32,
     SbStorageU32,
+    SbDepth2D,
     SbTexture2D,
     SbSampler2D,
 }
@@ -157,7 +158,7 @@ pub data SUnaryOp : Eq {
     SuNot,
     SuAbs,
     SuSqrt,
-    SuExp,
+    SuExp, SuLog2,
     SuSin,
     SuCos,
     SuFloor,
@@ -211,6 +212,8 @@ pub data SRVal {
     SrUniformField(Int, Int, String, SFieldTy),
     SrStorageLoadF(Int, Int),
     SrStorageLoadU(Int, Int),
+    SrDepthLoad(Int, Int, Int),
+    SrTexLevel(Int, Int, Int, Int),
     SrTexSample(Int, Int, Int),
     SrMakeVec2(Int, Int),
     SrMakeVec3(Int, Int, Int),
@@ -353,6 +356,7 @@ pub opaque data SVary4(Int)
 pub opaque data SUniform(Int, SStructMeta)
 pub opaque data SStorageF32(Int)
 pub opaque data SStorageU32(Int)
+pub opaque data SDepth2D(Int)
 pub opaque data STex2D(Int)
 pub opaque data SSampler2D(Int)
 
@@ -385,6 +389,18 @@ pub def sStorageU32(binding: Int, name: String): SStorageU32 = {
     vecPush(getProg().bindings, SBindingDecl { binding: binding, name: name, kind: SbStorageU32 });
     SStorageU32(binding)
 }
+
+/// Single-sample depth. Coordinates for loads are integer texels, level zero.
+pub def sDepth2D(binding: Int, name: String): SDepth2D = {
+    vecPush(getProg().bindings, SBindingDecl { binding: binding, name: name, kind: SbDepth2D });
+    SDepth2D(binding)
+}
+
+pub def sDepthLoad(SDepth2D(tb): SDepth2D, SI(x): SI, SI(y): SI): SF =
+    SF(sEmit(StF32, SrDepthLoad(tb, x, y)))
+
+pub def sSampleLevel(STex2D(tb): STex2D, SSampler2D(sb): SSampler2D, S2(uv): S2, SF(lod): SF): S4 =
+    S4(sEmit(StVec4, SrTexLevel(tb, sb, uv, lod)))
 
 /// Declare a sampled 2D float texture binding.
 pub def sTex2D(binding: Int, name: String): STex2D = {
@@ -644,6 +660,7 @@ pub def sF2I(SF(a): SF): SI = SI(sEmit(StI32, SrUnary(SuF2I, a)))
 
 pub def sAbs(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuAbs, x)))
 pub def sSqrt(SF(x): SF): SF  = SF(sEmit(StF32, SrUnary(SuSqrt, x)))
+pub def sLog2(SF(x): SF): SF = SF(sEmit(StF32, SrUnary(SuLog2, x)))
 pub def sExp(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuExp, x)))
 pub def sSin(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuSin, x)))
 pub def sCos(SF(x): SF): SF   = SF(sEmit(StF32, SrUnary(SuCos, x)))
@@ -870,8 +887,19 @@ pub def sOrenNayarDiffuse(n: S3, l: S3, v: S3): SF = {
 
 /// Trowbridge-Reitz GGX normal distribution function.
 pub def sGgxNdf(ndh: SF, rough: SF): SF = {
-    let a = rough * rough;
+    let r = sClampF(rough, 0.045, 1.0);
+    let a = r * r;
     let a2 = a * a;
-    let d = (ndh * ndh) * (a2 - 1.0) + 1.0;
-    a2 / (3.14159265 * d * d + 0.0001)
+    let c = sClampF(ndh, 0.0, 1.0);
+    let c2 = c * c;
+    let d = (1.0 - c2) + c2 * a2;
+    a2 / sMax(sF(1.0e-12), 3.14159265 * d * d)
+}
+
+/// Height-correlated Smith visibility G/(4 NoV NoL), perceptual roughness.
+pub def sSmithGgx(noV: SF, noL: SF, rough: SF): SF = {
+    let r = sClampF(rough, 0.045, 1.0);
+    let a2 = r * r * r * r;
+    let g = (c: SF) -> sSqrt(a2 + (1.0 - a2) * c * c);
+    0.5 / sMax(sF(0.00001), noL * g(noV) + noV * g(noL))
 }

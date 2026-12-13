@@ -1,4 +1,4 @@
-.PHONY: check verify test showcase shader_lab shader_lab-metal stocking-metal site serve serve-site
+.PHONY: check verify test test-spirv showcase shader_lab shader_lab-metal stocking-metal site serve serve-site
 
 check:
 	MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
@@ -9,6 +9,12 @@ verify:
 test:
 	MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 	cd examples/stocking_tears && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+	if [ "$$(uname -s)" = Darwin ]; then cd examples/stocking_tears/native && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test; fi
+
+test-spirv:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	(cd examples/stocking_tears && MACOSX_DEPLOYMENT_TARGET=14.0 THREE_SPIRV_TEST_DIR="$$tmp" sidra test); \
+	for shader in "$$tmp"/*; do spirv-val --target-env vulkan1.1 "$$shader"; done
 
 showcase:
 	cd examples/stocking_tears && sidra build --target wasm-gc -o build/web/stocking_tears.wasm
