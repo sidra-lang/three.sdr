@@ -914,7 +914,10 @@ pub def fractureRefineLocal(
                 let e2 = len3Sq(qA - qC);
                 let maxE = if (e0 >= e1 && e0 >= e2) e0 else if (e1 >= e2) e1 else e2;
                 let minE = if (e0 <= e1 && e0 <= e2) e0 else if (e1 <= e2) e1 else e2;
-                if (maxE > minE2 && minE > minE2 * 0.36) {
+                // Edge lengths alone admit arbitrarily flat elements. A red
+                // split quarters their already sub-cell material support.
+                let twiceArea = arrayGet(fm.triArea3, ti) * 6.0;
+                if (maxE > minE2 && minE > minE2 * 0.36 && twiceArea > minE2 * 0.5) {
                     markEdge(a, bI);
                     markEdge(bI, c);
                     markEdge(c, a);
@@ -1543,10 +1546,10 @@ def fAcrossCanonicalEdge(fm: FractureMesh, t: Int, a: Int, b: Int): Int = {
     @other
 }
 
-// Unravel unanchored 1-triangle ears (`<= 1` interior canonical edge) created along a fresh cut.
-// Physically, a single triangle bounded on two sides by cut edges has no interlocked stitch loops
-// anchoring its apex; peeling these locally eliminates 1-triangle-wide dangling whiskers & razor tips
-// while leaving normal slit rims (which have 2 interior edges per triangle) 100% untouched.
+// A one-face ear has only one supporting edge. A one-face-wide
+// ribbon can have two, but all three corners then lie on free lips.
+// Test actual canonical boundaries: a historical rim flag alone can
+// survive refinement even at an interior vertex.
 def fPruneUnanchoredEars(fm: FractureMesh, seedTris: Vec Int, filterFn: (Int) -> Bool): Void = {
     let q: Vec Int = vecNew();
     let inQ = fNextTriStamp(fm);
@@ -1579,23 +1582,115 @@ def fPruneUnanchoredEars(fm: FractureMesh, seedTris: Vec Int, filterFn: (Int) ->
                 let u1 = fAcrossCanonicalEdge(fm, t, bI, c);
                 let u2 = fAcrossCanonicalEdge(fm, t, c, a);
                 let deg = (if (u0 >= 0) 1 else 0) + (if (u1 >= 0) 1 else 0) + (if (u2 >= 0) 1 else 0);
-                if (deg <= 1) {
+                let free = (v: Int) -> {
+                    let (torn, _) = fEvalVertRimTip(fm, v);
+                    torn
+                };
+                if (deg <= 1 || (deg == 2 && free(a) && free(bI) && free(c))) {
                     fRemoveTri(fm, t);
-                    if (u0 >= 0) enqueue(u0);
-                    if (u1 >= 0) enqueue(u1);
-                    if (u2 >= 0) enqueue(u2)
+                    // Removing a bridge may have closed two distinct boundaries.
+                    let expose = (u: Int) -> if (u >= 0) { vecPush(seedTris, u); enqueue(u) };
+                    expose(u0); expose(u1); expose(u2)
                 }
             }
         }
     }
 }
 
-// Prune any completely severed floating island or zero-width pinch-vertex scrap (< budget
-// edge-connected triangles) right after splitting, in strictly O(k_local) time.
+// Follow the next oriented boundary half-edge by rotating around its head. Use
+// the triangle fan, not just the vertex: two lips can meet at a crack tip.
+def fNextLipCorner(fm: FractureMesh, corner: Int): Int = {
+    let t = cell (corner / 3);
+    let k = cell ((corner + 1) % 3);
+    let pivot = arrayGet(fm.seamSources, fBladeVertex(fm, @t, @k));
+    let result = cell -1;
+    while (true) {
+        let a = fBladeVertex(fm, @t, @k);
+        let b = fBladeVertex(fm, @t, @k + 1);
+        let u = fAcrossCanonicalEdge(fm, @t, a, b);
+        if (u < 0) { result <- @t * 3 + @k; break };
+        if (u == corner / 3) break;
+        t <- u;
+        k <- 0;
+        while (@k < 3 && arrayGet(fm.seamSources, fBladeVertex(fm, u, @k)) != pivot) {
+            k <- @k + 1
+        };
+        if (@k == 3 || arrayGet(fm.seamSources, fBladeVertex(fm, u, @k + 2)) != arrayGet(fm.seamSources, b)) break
+    };
+    @result
+}
+
+def fMaterialV(fm: FractureMesh, i: Int): Float =
+    f32ToFloat(arrayGet(fm.mesh.verts, i * 12 + 7))
+
+// A contractible free boundary surrounds material only when its signed UV
+// area agrees with the incident face. Slit banks cancel and holes have the
+// opposite winding. Integrate -v du with periodic, face-local U differences.
+def fScrapBounds(fm: FractureMesh, start: Int, seen: Map Int Int, filterFn: (Int) -> Bool): Option (Float, Float) = {
+    let stepU = (a: Int, b: Int) -> {
+        let d = f32ToFloat(arrayGet(fm.mesh.verts, b * 12 + 6)) - f32ToFloat(arrayGet(fm.mesh.verts, a * 12 + 6));
+        if (d > 0.5) d - 1.0 else if (d < -0.5) d + 1.0 else d
+    };
+    let t = start / 3;
+    let x = fBladeVertex(fm, t, 0);
+    let y = fBladeVertex(fm, t, 1);
+    let z = fBladeVertex(fm, t, 2);
+    let v = (i: Int) -> fMaterialV(fm, i);
+    let orient = stepU(x, y) * (v(z) - v(x)) - stepU(x, z) * (v(y) - v(x));
+    let v0 = v(fBladeVertex(fm, t, start % 3));
+    let low = cell v0;
+    let high = cell v0;
+    let corner = cell start;
+    let area = cell 0.0;
+    let winding = cell 0.0;
+    while (@corner >= 0 && !mapContains(seen, @corner)) {
+        mapInsert(seen, @corner, 1);
+        let a = fBladeVertex(fm, @corner / 3, @corner % 3);
+        let b = fBladeVertex(fm, @corner / 3, @corner % 3 + 1);
+        if (!filterFn(a) || (arrayGet(fm.isTornRim, a) == 0 && arrayGet(fm.isTornRim, b) == 0)) { corner <- -1; break };
+        if (v(a) < @low) low <- v(a);
+        if (v(a) > @high) high <- v(a);
+        let du = stepU(a, b);
+        winding <- @winding + du;
+        area <- @area - (v(a) + v(b) - 2.0 * v0) * du;
+        corner <- fNextLipCorner(fm, @corner)
+    };
+    if (@corner == start && @winding > -0.5 && @winding < 0.5
+        && ((orient > 0.0 && @area > 0.5 * orient) || (orient < 0.0 && @area < 0.5 * orient))) {
+        Some((@low, @high))
+    } else None
+}
+
+// Every material V extremum of a detached swatch lies on its boundary.
+// Verify containment before committing any removal. This also rejects
+// rounding residuals when opposite banks were refined independently.
+def fRemoveComponent(fm: FractureMesh, seed: Int, low: Float, high: Float): Void = {
+    let q: Vec Int = vecNew();
+    let stamp = fNextTriStamp(fm);
+    arraySet(fm.triStamp, seed, stamp);
+    vecPush(q, seed);
+    let head = cell 0;
+    let inside = cell true;
+    while (@inside && @head < vecLen(q)) {
+        let t = vecGetOr(q, @head, 0);
+        head <- @head + 1;
+        let k = cell 0;
+        while (@k < 3) {
+            let a = fBladeVertex(fm, t, @k);
+            let v = fMaterialV(fm, a);
+            if (v < low - 1.0e-7 || v > high + 1.0e-7) { inside <- false; break };
+            let u = fAcrossCanonicalEdge(fm, t, a, fBladeVertex(fm, t, @k + 1));
+            if (u >= 0 && arrayGet(fm.triStamp, u) != stamp) {
+                arraySet(fm.triStamp, u, stamp);
+                vecPush(q, u)
+            };
+            k <- @k + 1
+        }
+    };
+    if (@inside) { for t in q { fRemoveTri(fm, t) } }
+}
+
 def fPruneDetachedIslands(fm: FractureMesh, seedVerts: Vec Int, splits: Vec (Int, Int), filterFn: (Int) -> Bool): Void = {
-    let actT = @(fm.activeTriCount);
-    let budget0 = actT / 3;
-    let budget = if (budget0 > 500) 500 else if (budget0 > 16) budget0 else 16;
     let seedTris: Vec Int = vecNew();
     let collectGen = fNextTriStamp(fm);
     let pushVertTris = (v: Int) -> {
@@ -1618,41 +1713,21 @@ def fPruneDetachedIslands(fm: FractureMesh, seedVerts: Vec Int, splits: Vec (Int
 
     fPruneUnanchoredEars(fm, seedTris, filterFn);
 
-    let safeGen = fNextTriStamp(fm);
-    for seed in seedTris {
-        if (arrayGet(fm.triGridCell, seed) >= 0 && arrayGet(fm.triStamp, seed) != safeGen) {
-            let visGen = fNextTriStamp(fm);
-            let q: Vec Int = vecNew();
-            arraySet(fm.triStamp, seed, visGen);
-            vecPush(q, seed);
-            let reachedMain = cell false;
-            let head = cell 0;
-            while (@head < vecLen(q) && !@reachedMain) {
-                let t = vecGetOr(q, @head, 0);
-                head <- @head + 1;
-                let k = cell 0;
-                while (@k < 3 && !@reachedMain) {
-                    let a = fBladeVertex(fm, t, @k);
-                    let b = fBladeVertex(fm, t, @k + 1);
-                    let u = fAcrossCanonicalEdge(fm, t, a, b);
-                    if (u >= 0 && arrayGet(fm.triGridCell, u) >= 0) {
-                        let st = arrayGet(fm.triStamp, u);
-                        if (st == safeGen) {
-                            reachedMain <- true
-                        } else if (st != visGen) {
-                            arraySet(fm.triStamp, u, visGen);
-                            vecPush(q, u);
-                            if (vecLen(q) >= budget) reachedMain <- true
-                        }
-                    };
-                    k <- @k + 1
+    let seen: Map Int Int = mapWithCapacity(128);
+    for t in seedTris {
+        let k = cell 0;
+        while (@k < 3 && arrayGet(fm.triGridCell, t) >= 0) {
+            let a = fBladeVertex(fm, t, @k);
+            let b = fBladeVertex(fm, t, @k + 1);
+            let corner = t * 3 + @k;
+            if (arrayGet(fm.isTornRim, a) > 0 && !mapContains(seen, corner)
+                && fAcrossCanonicalEdge(fm, t, a, b) < 0) {
+                match fScrapBounds(fm, corner, seen, filterFn) {
+                    Some((low, high)) -> fRemoveComponent(fm, t, low, high),
+                    None -> (),
                 }
             };
-            if (@reachedMain) {
-                for t in q { arraySet(fm.triStamp, t, safeGen) }
-            } else {
-                for t in q { fRemoveTri(fm, t) }
-            }
+            k <- @k + 1
         }
     }
 }
@@ -1681,9 +1756,11 @@ pub def fractureSliceByPlane(
         let pNorm = normalize3(planeN);
         let nNorm = normalize3(nAvg);
         let midPt = 0.5 * (p0 + p1);
-        let epsSnap = 0.00025;
-        let sMin = -padStart;
-        let sMax = segLen + 0.0015;
+        // Snap in material distance only. A percentage of edge length
+        // would displace successive cuts differently on adjacent cells.
+        let epsSnap = 0.00020;
+        let sMin = -padStart - 0.0006;
+        let sMax = segLen + 0.0020;
 
         let phiOf = (v: Int) -> dot3(meshVertPos(fm.mesh, v) - p0, pNorm);
         let sideOf = (phi: Float) -> if (phi > epsSnap) 1 else if (phi < -epsSnap) -1 else 0;
@@ -1827,10 +1904,9 @@ pub def fractureSliceByPlane(
                         let fHi = phiOf(hi);
                         let denom = fLo - fHi;
                         let tRaw = if (denom != 0.0) fLo / denom else 0.5;
-                        let tClamped = if (tRaw < 0.20) 0.20 else if (tRaw > 0.80) 0.80 else tRaw;
                         let m = @(fm.activeVertCount);
                         fm.activeVertCount <- m + 1;
-                        fInterpEdgeVert(fm.mesh.verts, lo, hi, m, tClamped);
+                        fInterpEdgeVert(fm.mesh.verts, lo, hi, m, tRaw);
                         arraySet(fm.originVert, m, intToI32(m));
                         arraySet(fm.seamSources, m, m);
                         arraySet(fm.seamTwin, m, -1);
@@ -1839,7 +1915,7 @@ pub def fractureSliceByPlane(
                         fMarkDirtyRestVert(fm, m);
                         fMarkDirtySeamVert(fm, m);
                         mapInsert(edgeMid, key, m);
-                        vecPush(edgeSplits, (m, lo, hi, tClamped));
+                        vecPush(edgeSplits, (m, lo, hi, tRaw));
                         m
                     },
                 }

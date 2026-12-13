@@ -21,6 +21,7 @@ use three.compute.{
     useVec3Buf, kReadVec3, kWriteVec3,
     kSmoothstep, kClampStep
 }
+use knit_surface.kIsLipEdge
 use xpbd.{MeshTriStepArgs, kApplyCoulombFriction}
 use collider.{
     CollidePoseArgs, kAzimuthU, kSampleGridBilinear, kSampleRingPair0, kSamplePolarField,
@@ -29,7 +30,6 @@ use collider.{
 use scene_config.{tearW, tearH, sceneCenterZ, hemProfileBins, skirtBoundSpec}
 use stance.Footwork
 
-pub def batchCap(): Int = 4096
 pub def stressPeakChunks(): Int = 256
 pub def knitHz(): Float = 360.0
 
@@ -48,6 +48,7 @@ pub data KnitElastaneSpec {
     detMinFrac: Float,
     rayleigh: Float,
     maxStep: Float,
+    edgeTension: Float,
     kBend: Float,
     curlKappa: Float,
     bendMaxAngle: Float,
@@ -67,7 +68,8 @@ pub def knitElastaneConfig(): KnitElastaneSpec = KnitElastaneSpec {
     detMinFrac: 0.14,
     rayleigh: 0.38,
     maxStep: 0.014,
-    kBend: 0.065,
+    edgeTension: 10.0,
+    kBend: 0.001,
     curlKappa: 980.0,
     bendMaxAngle: 1.45,
     bendRayleigh: 0.50,
@@ -145,6 +147,7 @@ pub def buildKnitElastaneKernel(
     restBuf: WgBuf,
     prevPosBuf: WgBuf,
     invMassBuf: WgBuf,
+    ringBuf: WgBuf,
     spec: KnitElastaneSpec
 ): Kernel MeshTriStepArgs = {
     let sHVal = if (spec.preHoop > 0.5) spec.preHoop else 1.0;
@@ -155,6 +158,7 @@ pub def buildKnitElastaneKernel(
     let detMinVal = if (spec.detMinFrac > 0.05) spec.detMinFrac else 0.25;
     let rayVal = if (spec.rayleigh > 0.0) spec.rayleigh else 0.0;
     compileKernel("stocking_knit_elastane", maxBucketSize, () -> {
+        let ring = useWgBufI(ringBuf);
         let hTris    = useWgBufI(triVertsBuf);
         let live     = useMeshVerts(liveBuf, 0);
         let rest     = useMeshVerts(restBuf, 0);
@@ -185,7 +189,9 @@ pub def buildKnitElastaneKernel(
                 let twoA = kNorm3(nRaw);
                 let u1 = kNorm3(uR);
 
-                ifThen(kMinF(twoA, u1 * u1) >~ f32(1.0e-8), () -> {
+                // Only exclude numerically singular elements (square metres).
+                // Exact plane cuts routinely make sub-0.01 mm² triangles.
+                ifThen(kMinF(twoA, u1 * u1) >~ f32(1.0e-12), () -> {
                     let (nR, b00, b01, b10, b11) = kComputeKnitDmInv(uR, vR, nRaw, twoA, u1, sHVal, sVVal);
                     let effArea = (twoA * f32(0.5)) * f32(invSVH);
                     let ray = f32(rayVal);
@@ -268,9 +274,21 @@ pub def buildKnitElastaneKernel(
                     let p1d = p1c + gA1 * (dLamA * w1);
                     let p2d = p2c + gA2 * (dLamA * w2);
 
-                    let dx0 = p0d - pInit0;
-                    let dx1 = p1d - pInit1;
-                    let dx2 = p2d - pInit2;
+                    // Effective line energy gamma * length of the relaxed
+                    // terminal course. Opposed tangents cancel on straight
+                    // lips and add at convex corners. Solve the lagged
+                    // length quadratic implicitly, applying equal and opposite
+                    // impulses, with half a stitch as the core radius.
+                    let tension = (a: ExprI, b: ExprI, d: KVec3, w: ExprF) -> {
+                        let line = kIsLipEdge(ring, a, b) * f32(spec.edgeTension);
+                        d * (line / (invH2 * kMaxF(kNorm3(d), f32(0.0001)) + line * w))
+                    };
+                    let t01 = tension(i0, i1, p1d - p0d, w0 + w1);
+                    let t12 = tension(i1, i2, p2d - p1d, w1 + w2);
+                    let t20 = tension(i2, i0, p0d - p2d, w2 + w0);
+                    let dx0 = p0d - pInit0 + (t01 - t20) * w0;
+                    let dx1 = p1d - pInit1 + (t12 - t01) * w1;
+                    let dx2 = p2d - pInit2 + (t20 - t12) * w2;
                     let mStep = kMaxF(kNorm3(dx0), kMaxF(kNorm3(dx1), kNorm3(dx2))) + f32(1.0e-8);
                     let sLim = kMinF(f32(1.0), f32(spec.maxStep) / mStep);
 
@@ -342,10 +360,12 @@ pub def buildKnitBendKernel(
                 let twoA1R = kNorm3(kCross3(eR, r2 - r0));
                 let twoA2R = kNorm3(kCross3(r3 - r0, eR));
 
-                ifThen(kMinF(eRLen, kMinF(twoA1R, twoA2R)) >~ f32(1.0e-7), () -> {
+                // Both arguments are in m². Keep the shell active at the
+                // sub-millimetre scale where the lips actually curl.
+                ifThen(kMinF(eRLen * eRLen, kMinF(twoA1R, twoA2R)) >~ f32(1.0e-9), () -> {
                     let sumTwoAR = twoA1R + twoA2R;
                     // Discrete shell stiffness factor 3|e|^2 / (4(A_L + A_R)) = 3|e|^2 / (2(2A_L + 2A_R))
-                    let geomFac = kMinF(f32(4.0), (f32(1.5) * eRLen * eRLen) / kMaxF(sumTwoAR, f32(1.0e-8)));
+                    let geomFac = kMinF(f32(4.0), (f32(1.5) * eRLen * eRLen) / sumTwoAR);
                     // Dual centroid distance in unstretched knit metric
                     let hDualU = (sumTwoAR * f32(sMeanInv / 3.0)) / kMaxF(eRLen, f32(1.0e-6));
                     // Worn leg rest dihedral angle so stretched intact fabric exerts zero leg-flattening torque
@@ -366,14 +386,14 @@ pub def buildKnitBendKernel(
                     let n1Len = kNorm3(n1);
                     let n2Len = kNorm3(n2);
 
-                    ifThen(kMinF(eLen, kMinF(n1Len, n2Len)) >~ f32(1.0e-6), () -> {
+                    ifThen(kMinF(eLenSq, kMinF(n1Len, n2Len)) >~ f32(1.0e-9), () -> {
                         // Unstretched knit area ratio is 1 / (preHoop * preVert) ~= 0.34.
                         // Stretched 50D nylon (areaJ >= 0.58) is an ultra-thin taut membrane that hugs
                         // knee/shin contours without bagging; only truly relaxed rims & slack flaps
                         // (areaJ < 0.58) thicken into 3D curled loops with spontaneous outward curvature.
-                        let areaJ = (n1Len + n2Len) / kMaxF(sumTwoAR, f32(1.0e-8));
+                        let areaJ = (n1Len + n2Len) / sumTwoAR;
                         let relaxCurl = f32(1.0) - kSmoothstep(f32(0.36), f32(0.58), areaJ);
-                        let kEff = (f32(0.002) + f32(kBendVal) * relaxCurl) * geomFac;
+                        let kEff = f32(kBendVal) * (f32(0.01) + relaxCurl) * geomFac;
                         let theta0 = thetaRest * (f32(1.0) - relaxCurl)
                             - kMinF(f32(curlVal) * hDualU * relaxCurl, f32(maxAngVal));
 
@@ -633,38 +653,21 @@ pub def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
     })
 }
 
-pub def buildCopySplitKernel(liveBuf: WgBuf, velBuf: WgBuf, splitPairsBuf: WgBuf): Kernel Int =
-    compileKernel("stocking_copy_splits", batchCap(), () -> {
-        let live   = useMeshVerts(liveBuf, 0);
-        let vel    = useVec3Buf(velBuf);
-        let hPairs = useWgBufI(splitPairsBuf);
-        let (pCnt, count) = kParamI(0);
-
-        let tid = threadId();
-        ifThen(tid <~ count, () -> {
-            let src = hPairs @ (tid * i32(2) + i32(0));
-            let dst = hPairs @ (tid * i32(2) + i32(1));
-            kSetVertPos(live, dst, kVertPos(live, src));
-            kSetVertNormal(live, dst, kVertNormal(live, src));
-            kWriteVec3(vel, dst, kReadVec3(vel, src))
-        });
-        (k, n: Int) -> setParamI(k, pCnt, n)
-    })
-
-pub def buildInterpMidKernel(liveBuf: WgBuf, velBuf: WgBuf, interpMidBuf: WgBuf): Kernel Int =
-    compileKernel("stocking_interp_mids", batchCap(), () -> {
+pub def buildInterpMidKernel(capVerts: Int, liveBuf: WgBuf, velBuf: WgBuf, interpMidBuf: WgBuf): Kernel (Int, Int) =
+    compileKernel("stocking_interp_mids", capVerts, () -> {
         let live  = useMeshVerts(liveBuf, 0);
         let vel   = useVec3Buf(velBuf);
         let hMids = useWgBufI(interpMidBuf);
+        let (pOff, off) = kParamI(0);
         let (pCnt, count) = kParamI(0);
 
         let tid = threadId();
         ifThen(tid <~ count, () -> {
-            let base = tid * i32(4);
-            let dst = hMids @ (base + i32(0));
-            let pA  = hMids @ (base + i32(1));
-            let pB  = hMids @ (base + i32(2));
-            let w1  = kClampF(i2f(hMids @ (base + i32(3))) * f32(1.0 / 65536.0), f32(0.0), f32(1.0));
+            let dst = tid + off;
+            let base = dst * i32(3);
+            let pA  = hMids @ base;
+            let pB  = hMids @ (base + i32(1));
+            let w1  = kClampF(i2f(hMids @ (base + i32(2))) * f32(1.0 / 65536.0), f32(0.0), f32(1.0));
             let w0  = f32(1.0) - w1;
             let pos = kVertPos(live, pA) * w0 + kVertPos(live, pB) * w1;
             let nrm = kNormVec3(kVertNormal(live, pA) * w0 + kVertNormal(live, pB) * w1);
@@ -673,7 +676,11 @@ pub def buildInterpMidKernel(liveBuf: WgBuf, velBuf: WgBuf, interpMidBuf: WgBuf)
             kSetVertNormal(live, dst, nrm);
             kWriteVec3(vel, dst, vv)
         });
-        (k, n: Int) -> setParamI(k, pCnt, n)
+        (k, args: (Int, Int)) -> {
+            let (offset, n) = args;
+            setParamI(k, pOff, offset);
+            setParamI(k, pCnt, n)
+        }
     })
 
 pub def buildZeroVelKernel(capVerts: Int, velBuf: WgBuf): Kernel Void =
