@@ -9,12 +9,11 @@ use three.shader_ir.{
 
 def sq(x: SF): SF = x * x
 
-// Compact C2 bump and its derivative. The two lobes have equal integrated
-// displacement to first order in thickness/radius (both widths are 19 mm).
-def lobe(d: SF): (SF, SF) = {
-    let t = sClampF(d / 0.019, -1.0, 1.0);
+// Compact C2 displacement and its slope in metres along the leg.
+def lobe(d: SF, radius: SF): (SF, SF) = {
+    let t = sClampF(d / radius, -1.0, 1.0);
     let q = 1.0 - t * t;
-    (q * q * q, (-6.0 / 0.019) * t * q * q)
+    (q * q * q, -6.0 * t * q * q / radius)
 }
 
 def profile(f: S4, uv: S2, leg: SF): (SF, SF) = {
@@ -23,10 +22,13 @@ def profile(f: S4, uv: S2, leg: SF): (SF, SF) = {
     let compliance = 0.94 + 0.14 * medial - 0.055 * sq(medial);
     let calf = sGtF(x4(f), 0.5);
     let d = (y2(uv) - x4(f)) * sSelectF(calf, 0.88, 1.14);
-    let squeeze = sSelect(calf, sF(0.00085), 0.0035 + 0.00085 * w4(f)) * compliance;
-    let (rise, dr) = lobe(d + 0.0145);
-    let (groove, dg) = lobe(d - 0.0045);
-    (squeeze * (rise - groove), squeeze * (dr - dg))
+    // Thigh pressure peaks under the binding. Spread the small skin return
+    // over 36 mm above it, keeping the lateral contour almost straight.
+    let squeeze = sSelect(calf, sF(0.00085), 0.00115 + 0.00030 * w4(f)) * compliance;
+    let riseScale = sSelect(calf, sF(1.0), 0.19 + 0.12 * medial);
+    let (rise, dr) = lobe(d + 0.0145, sSelectF(calf, 0.019, 0.0215));
+    let (groove, dg) = lobe(d - 0.0045, sSelectF(calf, 0.019, 0.0185));
+    (squeeze * (riseScale * rise - groove), squeeze * (riseScale * dr - dg))
 }
 
 // Rounded return of the doubled edge. The relief reaches the outer wall
