@@ -1,0 +1,128 @@
+// Insert material courses only where the silhouette needs them. Cutting each
+// triangle into V slabs avoids T junctions, including on the periodic seam.
+// All four poses use exactly the same edge stencils, computed once at startup.
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.option.{Some, None}
+use three.geometry.{MeshData, meshVertUv}
+use surface_model.modelPoseCount
+use hosiery.{thighV, calfV, weltEnd}
+
+pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray Float32) = {
+    let cuts: Vec Float = vecNew();
+    for top in [thighV(), calfV()] {
+        for delta in [-0.035, -0.028, -0.022, -0.017, -0.013, -0.010, -0.007,
+                      -0.004, -0.002, 0.0, 0.00055, 0.0013, 0.003, 0.006, 0.010,
+                      0.014, 0.019, 0.024] {
+            vecPush(cuts, top + delta)
+        };
+        if (top == thighV()) {
+            vecPush(cuts, weltEnd() - 0.002);
+            vecPush(cuts, weltEnd())
+        }
+    };
+    let edges: Vec (Int, Int, Float) = vecNew();
+    let faces: Vec Int = vecNew();
+    let atV = (i: Int) -> meshVertUv(skin, i).y;
+    // Edges are always ordered by increasing V. Both incident triangles
+    // reference one new vertex for the same edge/course intersection.
+    let shared: Map Int Int = mapNew();
+    let onEdge = (a: Int, b: Int, course: Int, v: Float) -> {
+        let key = (a * skin.vertexCount + b) * vecLen(cuts) + course;
+        match mapGet(shared, key) {
+            Some(idx) -> idx,
+            None -> {
+                let t = (v - atV(a)) / (atV(b) - atV(a));
+                let idx = skin.vertexCount + vecLen(edges);
+                vecPush(edges, (a, b, t));
+                mapInsert(shared, key, idx);
+                idx
+            },
+        }
+    };
+    let emit = (a: Int, b: Int, c: Int, flip: Bool) -> {
+        if (a != b && a != c && b != c) {
+            vecPush(faces, a);
+            vecPush(faces, if (flip) c else b);
+            vecPush(faces, if (flip) b else c)
+        }
+    };
+    let corner = (i: Int) -> i32ToInt(arrayGet(skin.indices, i));
+    let i = cell 0;
+    while (@i < skin.indexCount) {
+        let p = corner(@i);
+        let q = corner(@i + 1);
+        let r = corner(@i + 2);
+        let (a, b, c) = if (atV(p) <= atV(q) && atV(p) <= atV(r)) (p, q, r)
+            else if (atV(q) <= atV(r)) (q, r, p) else (r, p, q);
+        let flip = atV(c) < atV(b);
+        let (mid, end) = if (flip) (c, b) else (b, c);
+        let lo = atV(a);
+        let hi = atV(end);
+        let vm = atV(mid);
+        let left = cell a;
+        let right = cell a;
+        let passed = cell false;
+        if (hi > thighV() - 0.035 && lo < calfV() + 0.024) {
+            let course = cell 0;
+            for v in cuts {
+                if (v > lo && v < hi && v != vm) {
+                    if (v > vm && !@passed) {
+                        emit(@left, mid, @right, flip);
+                        left <- mid;
+                        passed <- true
+                    };
+                    let l = if (@passed) onEdge(mid, end, @course, v) else onEdge(a, mid, @course, v);
+                    let h = onEdge(a, end, @course, v);
+                    emit(@left, l, @right, flip);
+                    emit(l, h, @right, flip);
+                    left <- l;
+                    right <- h
+                };
+                course <- @course + 1
+            }
+        };
+        if (!@passed) {
+            emit(@left, mid, @right, flip);
+            left <- mid
+        };
+        emit(@left, end, @right, flip);
+        i <- @i + 3
+    };
+
+    let count = skin.vertexCount + vecLen(edges);
+    let expand = (src: MutArray Float32, slices: Int, stride: Int) -> {
+        let out: MutArray Float32 = arrayNewZeroed(slices * count * stride);
+        let slice = cell 0;
+        while (@slice < slices) {
+            let srcBase = @slice * skin.vertexCount * stride;
+            let dstBase = @slice * count * stride;
+            let j = cell 0;
+            while (@j < skin.vertexCount * stride) {
+                arraySet(out, dstBase + @j, arrayGet(src, srcBase + @j));
+                j <- @j + 1
+            };
+            for (a, b, t) in edges {
+                let k = cell 0;
+                while (@k < stride) {
+                    let x = f32ToFloat(arrayGet(src, srcBase + a * stride + @k));
+                    let y = f32ToFloat(arrayGet(src, srcBase + b * stride + @k));
+                    arraySet(out, dstBase + @j, floatToF32(x + (y - x) * t));
+                    j <- @j + 1;
+                    k <- @k + 1
+                }
+            };
+            slice <- @slice + 1
+        };
+        out
+    };
+    let indices: MutArray Int32 = arrayNewZeroed(vecLen(faces));
+    i <- 0;
+    while (@i < vecLen(faces)) {
+        arraySet(indices, @i, intToI32(vecGetOr(faces, @i, 0)));
+        i <- @i + 1
+    };
+    (MeshData { verts: expand(skin.verts, 1, 12), indices: indices,
+                vertexCount: count, indexCount: vecLen(faces) },
+     expand(poses, modelPoseCount(), 6))
+}

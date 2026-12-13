@@ -1,0 +1,131 @@
+// The skin, welt and opaque knit share one continuous outer boundary.
+// Evaluate in material space so compression moves with the leg, even in swing.
+use three.shader_ir.{
+    SF, S2, S3, S4, sF, s3, x2, y2, x4, y4, z4, w4,
+    sMax, sClampF, sSmoothstepF, sGtF, sSelectF, sSelect,
+    sSin, sCos, sExp, sMix, sMix3, sPowF, sNorm3, sDot3,
+    sOrenNayarDiffuse
+}
+
+def sq(x: SF): SF = x * x
+
+// Compact C2 bump and its derivative. The two lobes have equal integrated
+// displacement to first order in thickness/radius (both widths are 19 mm).
+def lobe(d: SF): (SF, SF) = {
+    let t = sClampF(d / 0.019, -1.0, 1.0);
+    let q = 1.0 - t * t;
+    (q * q * q, (-6.0 / 0.019) * t * q * q)
+}
+
+def profile(f: S4, uv: S2, leg: SF): (SF, SF) = {
+    let angle = (x2(uv) - 0.5) * 6.2831853;
+    let medial = -sSin(angle) * (2.0 * leg - 1.0);
+    let compliance = 0.94 + 0.14 * medial - 0.055 * sq(medial);
+    let calf = sGtF(x4(f), 0.5);
+    let d = (y2(uv) - x4(f)) * sSelectF(calf, 0.88, 1.14);
+    let squeeze = sSelect(calf, sF(0.00085), 0.0035 + 0.00085 * w4(f)) * compliance;
+    let (rise, dr) = lobe(d + 0.0145);
+    let (groove, dg) = lobe(d - 0.0045);
+    (squeeze * (rise - groove), squeeze * (dr - dg))
+}
+
+// Rounded return of the doubled edge. The relief reaches the outer wall
+// over just 1.3 mm and tapers back to the body below the binding course.
+def shell(f: S4, v: SF): (SF, SF) = {
+    let high = sGtF(x4(f), 0.0);
+    let cotton = w4(f);
+    let end = v - y4(f);
+    let t = sClampF((v - x4(f)) / 0.0013, 0.0, 1.0);
+    let body = sSelect(high, cotton, sF(1.0));
+    let edge = 1.0 - sSmoothstepF(-0.002, 0.0, end);
+    let depth = z4(f) * sMix(body, 1.0 + 0.30 * cotton, edge);
+    (depth * t * t * (3.0 - 2.0 * t), depth * 6.0 * t * (1.0 - t) / 0.0013)
+}
+
+// Transverse folds bunch at the instep and Achilles and die out around
+// the malleoli. The back of the flexing knee has a softer, longer wavelength.
+def folds(uv: S2, cotton: SF): (SF, SF) = {
+    let a = (x2(uv) - 0.5) * 6.2831853;
+    let front = sCos(a);
+    let v = y2(uv);
+    let ankle = v - 0.798 - 0.009 * sSin(a * 2.0) - 0.008 * front;
+    let knee = v - 0.488 + 0.007 * sSin(a);
+    let roll = (d: SF, width: Float, freq: Float, phase: SF) -> {
+        let env = sExp(-sq(d / width));
+        let p = d * freq + phase;
+        let r = 0.5 + 0.5 * sCos(p);
+        (env * sq(r), -env * r * (freq * sSin(p) + 2.0 * d * r / (width * width)))
+    };
+    let (h1, s1) = roll(ankle, 0.036, 336.0, sSin(3.0 * a));
+    let (h2, s2) = roll(knee, 0.028, 277.0, 1.4 * sSin(a * 2.0));
+    let lower = (0.00065 + cotton * 0.00115) * (0.26 + 0.74 * sq(front));
+    let upper = (0.00045 + cotton * 0.00055) * sSmoothstepF(0.0, 0.85, -front);
+    (lower * h1 + upper * h2, lower * s1 / 0.80 + upper * s2 / 1.08)
+}
+
+pub def fabricOffset(f: S4, uv: S2, leg: SF): SF = {
+    let (soft, _) = profile(f, uv, leg);
+    let (cloth, _) = shell(f, y2(uv));
+    let (fold, _) = folds(uv, w4(f));
+    soft + cloth + sSmoothstepF(0.0001, 0.0005, cloth) * fold
+}
+
+pub def contactNormal(f: S4, uv: S2, leg: SF, n: S3, up: S3): S3 = {
+    let (_, slope) = profile(f, uv, leg);
+    let (_, lip) = shell(f, y2(uv));
+    sNorm3(n + up * (slope + lip))
+}
+
+// An integer number of ribs around the circumference keeps the UV seam
+// closed. Filter before Nyquist, retaining the mean diffuse colour at distance.
+pub def ribCount(f: S4): SF = sSelectF(sGtF(x4(f), 0.5), 56.0, 76.0)
+
+pub def knitLight(f: S4, uv: S2, stitch: S4, ribAA: SF, n0: S3, tangent: S3,
+                  up: S3, eye: S3, key: S3, fill: S3, rim: S3, white: SF): S3 = {
+    let v = y2(uv);
+    let cotton = w4(f);
+    let band = 1.0 - sSmoothstepF(-0.0018, 0.0018, v - y4(f));
+    let sheerBand = band * (1.0 - cotton);
+    let a = (x2(uv) - 0.5) * 6.2831853;
+    let heel = sSmoothstepF(0.32, 0.86, -sCos(a)) * sExp(-sq((v - 0.864) / 0.032));
+    let reinforce = sMax(heel, sSmoothstepF(0.910, 0.931, v + 0.004 * sCos(a)));
+    let slub = w4(stitch) - 0.5;
+    let loops = x4(stitch) - 0.48;
+    let warp = 0.22 * sSin(3.0 * a + 32.0 * v) + 0.055 * slub;
+    let phase = x2(uv) * ribCount(f) * 6.2831853 + warp;
+    let groove = 0.5 - 0.5 * sCos(phase);
+    let rib = ribAA * (cotton * (0.15 + 0.85 * band) + 0.18 * sheerBand) * (1.0 - reinforce);
+    let ribSlope = rib * sSin(phase) * (0.17 + 0.31 * groove);
+    let relief = (0.32 + 0.34 * cotton) * (1.0 - 0.28 * reinforce);
+    let (height, slope) = folds(uv, cotton);
+    let n = sNorm3(n0 + tangent * (ribSlope - (y4(stitch) - 0.5) * relief)
+                    + up * (slope + (z4(stitch) - 0.5) * relief));
+    let nv = sClampF(sDot3(n, eye), 0.0, 1.0);
+    let nl = sClampF(sDot3(n, key), 0.0, 1.0);
+    let diffuse = sOrenNayarDiffuse(n, key, eye) * 0.85 + nl * 0.15;
+    let bounce = sClampF((sDot3(n, fill) + 0.35) / 1.35, 0.0, 1.0);
+    let back = sClampF(sDot3(n, rim), 0.0, 1.0);
+
+    // Broad Charlie distribution (inverse roughness ~1.6), no dielectric
+    // specular stripe. Combed cotton has a more grazing fibre halo.
+    let nh = sClampF(sDot3(n, sNorm3(key + eye)), 0.0, 1.0);
+    let charlie = 0.573 * sPowF(1.0 - nh * nh, 0.8);
+    let fuzz = sPowF(1.0 - nv, 2.8) * (0.28 + 0.44 * nl + 0.70 * back);
+    let sheen = (0.082 - 0.060 * cotton) * charlie * (0.32 + nl)
+        + (0.046 + 0.020 * cotton) * fuzz
+        + sheerBand * 0.025 * sPowF(nh, 7.0);
+    let ivory = sMix3(s3(0.965, 0.934, 0.916), s3(0.924, 0.879, 0.810), cotton);
+    let coal = sMix3(s3(0.081, 0.078, 0.088), s3(0.094, 0.092, 0.098), cotton);
+    let yarn = sMix3(coal, ivory, white);
+    let stitchShade = 1.0 + loops * (0.12 + 0.12 * cotton) + slub * (0.21 + 0.20 * cotton);
+    let binding = sExp(-sq((v - y4(f) + 0.0017) / 0.0007));
+    let cavity = 1.0 + rib * (0.065 - 0.32 * sq(groove)) - 0.12 * binding
+        + 31.0 * height - 0.055 * reinforce;
+    let taut = sExp(-sq((v - 0.48) / 0.033)) * sSmoothstepF(0.35, 0.90, sCos(a))
+        + 0.56 * sExp(-sq((v - 0.35) / 0.055));
+    let warmth = s3(0.011, 0.005, 0.003) * (taut * (1.0 - cotton) * nv);
+    let scatter = s3(0.036, 0.023, 0.011) * (white * (1.0 - nl) * (0.55 + 0.45 * cotton));
+    let lighting = s3(0.32, 0.32, 0.34) + s3(1.03, 1.0, 0.98) * diffuse
+        + s3(0.28, 0.29, 0.32) * bounce + s3(0.14, 0.14, 0.15) * back;
+    ((yarn + warmth) * lighting * stitchShade + scatter + s3(1.0, 0.98, 0.96) * (sheen * (1.0 + slub))) * cavity
+}
