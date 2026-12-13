@@ -1,0 +1,256 @@
+use std.option.{Some, None}
+use std.math.{abs, sqrt}
+use std.str.{floatToStr, intToStr}
+use three.host_metal.metalOffscreenHost
+use three.math.{vec3, dot3, cross3, len3, normalize3, maxF, minF, clampF}
+use three.gpu.{gpuCreateBufferF32, bufStorage, bufCopySrc, bufCopyDst, gpuWriteBufferF32, gpuFrame, gpuReadbackF32, BufferId}
+use generated_model.generateModel
+use fascia.{nodes, columns, samples, ticks, atlas}
+use stance.{footwork, standingPose}
+use tissue.{Tick, createLayer, bindLayer, solveLayer, setBones, uploadBones}
+
+
+// Independent post-projection check. Search every column on the other
+// leg and both orientations. Reject a point only beyond the axial window
+// or contact radius, then test the signed distance to its nearest plane.
+def separation(state: MutArray Float32, pred: MutArray Float32, hist: MutArray Int): (Float,Int) = {
+    let i = cell 0;
+    let worst = cell 0.0;
+    let sites = cell 0;
+    let at = (j: Int,k: Int) -> f32ToFloat(arrayGet(state,j*16+k))+f32ToFloat(arrayGet(state,j*16+k+6));
+    let normal = (j: Int,k: Int) -> f32ToFloat(arrayGet(pred,j*10+k+3));
+    while (@i < nodes()) {
+        let a = @i;
+        let x = at(a,0); let y = at(a,1); let z = at(a,2);
+        if (abs(x) < 0.055) {
+            let nearest = cell -1;
+            let best = cell 0.000256;
+            let other = (1-a/samples())*samples();
+            let center = (a%samples())/columns();
+            let j = cell (if (center > 5) (center-5)*columns() else 0);
+            while (@j < samples() && @j < (center+6)*columns()) {
+                let b = other+ @j;
+                let dx = x-at(b,0); let dy = y-at(b,1); let dz = z-at(b,2);
+                let ds = dx*dx+dy*dy+dz*dz;
+                if (ds < @best) { best <- ds; nearest <- b };
+                j <- @j+1
+            };
+            if (@nearest >= 0) {
+                let b = @nearest;
+                let dir = vec3(normal(b,0),normal(b,1),normal(b,2));
+                let facing = dot3(dir,vec3(normal(a,0),normal(a,1),normal(a,2)));
+                let depth = -dot3(dir,vec3(x-at(b,0),y-at(b,1),z-at(b,2)));
+                if (facing < -0.5 && depth > 0.0) {
+                    worst <- maxF(@worst,depth);
+                    let bin = floatToInt(minF(200.0,depth*100000.0));
+                    arraySet(hist,bin,arrayGet(hist,bin)+1);
+                    sites <- @sites+1
+                }
+            }
+        };
+        i <- @i+1
+    };
+    (@worst,@sites)
+}
+
+def main(): Void = match metalOffscreenHost(32,32) {
+    None -> printLn("SKIP tissue readback, Metal device unavailable"),
+    Some((host,_)) -> {
+        let model = generateModel();
+        let data0 = atlas(model.colliderSkin,model.colliderPoses,model.nylonBase);
+        let zero = (n: Int) -> gpuCreateBufferF32(host,arrayNewZeroed(n),bufStorage() | bufCopySrc());
+        let read = (buf: BufferId,n: Int) -> {
+            let a: MutArray Float32 = arrayNewZeroed(n);
+            gpuFrame(host,() -> {
+                let _ = gpuReadbackF32(host,buf,0,a,n,true);
+                ()
+            });
+            let count = gpuReadbackF32(host,buf,0,a,n,false);
+            assert(count == n);
+            a
+        };
+        let run = (fps: Int) -> {
+            let layer = createLayer(host,data0,zero(12),zero(12),1);
+            let c = bindLayer(layer,zero(12),zero(12),zero(1),1,zero(12),zero(12),zero(2),1);
+            let i = cell 0;
+            let carry = cell 0.0;
+            let peak = cell 0.0;
+            let worstDepth = cell 0.0;
+            let countPairs = cell 0;
+            let minDet = cell 1.0;
+            let maxVolume = cell 0.0;
+            let hist: MutArray Int = arrayNewZeroed(201);
+            let output: MutArray Float = arrayNewZeroed(90*4);
+            let mm = (a: Float) -> " "+floatToStr(a*1000.0);
+            let ref = cell 0.0;
+            let residual = cell 0.0;
+            let noise = cell 0.0;
+            let baseline: MutArray Float = arrayNewZeroed(nodes()*3);
+            while (@i < 1080) {
+                let (count,r) = ticks(1.0/intToFloat(fps),@carry);
+                carry <- r;
+                let slot = cell 0;
+                let blend = (t: Int) -> clampF(intToFloat(t-600)/404.0,0.0,1.0);
+                while (@slot < count) {
+                    let f = footwork(0,1,blend(@i+ @slot));
+                    setBones(layer,@slot,standingPose(0.0,0.0,0.0,f.balance));
+                    slot <- @slot+1
+                };
+                uploadBones(host,layer,count);
+                gpuFrame(host,() -> {
+                    slot <- 0;
+                    while (@slot < count) {
+                        let t = @i+ @slot;
+                        let slide = 0.010*clampF(intToFloat(t-180)/144.0,0.0,1.0);
+                        let finger = if (t >= 180 && t < 360) vec3(0.5,slide,1.0) else vec3(0.0,0.0,-1.0);
+                        solveLayer(host,layer,c,Tick {
+                            slot: @slot, a: 0, b: 1, step: footwork(0,1,blend(t)), top: 0.401,
+                            cotton: 0.0, finger: finger, knit: 0.0,
+                        });
+                        slot <- @slot+1
+                    }
+                });
+                i <- @i+count;
+                if (@i%12 == 0) {
+                    let band = read(layer.ring,20*columns());
+                    let x = (j: Int) -> f32ToFloat(arrayGet(band,36*10+j));
+                    let state = read(layer.state,nodes()*16);
+                    let pred = read(layer.predicted,nodes()*10);
+                    let sol = read(layer.solved,nodes()*8);
+                    let minJ = cell 10.0;
+                    let err = cell 0.0;
+                    let volume = cell 0.0;
+                    let rms = cell 0.0;
+                    let contact = cell 0.0;
+                    let j = cell 0;
+                    while (@j < nodes()) {
+                        let id = @j/10/columns()*10*columns()+(@j/10)%columns()+ @j%10*columns();
+                        let s = (k: Int) -> f32ToFloat(arrayGet(state,id*16+k));
+                        let n = (k: Int) -> f32ToFloat(arrayGet(pred,id*10+k+3));
+                        let jac = 1.0+dot3(vec3(s(0),s(1),s(2)),vec3(n(0),n(1),n(2)))/0.024;
+                        minJ <- minF(@minJ,jac);
+                        volume <- @volume+jac-1.0;
+                        if (@j%10 == 9) { err <- maxF(@err,abs(@volume/10.0)); volume <- 0.0 };
+                        if (@i == 180) {
+                            arraySet(baseline,id*3,s(0));
+                            arraySet(baseline,id*3+1,s(1));
+                            arraySet(baseline,id*3+2,s(2))
+                        };
+                        if (@i >= 480 && @i <= 600) {
+                            let delta = (k: Int) -> s(k)-arrayGet(baseline,id*3+k);
+                            let shift = vec3(delta(0),delta(1),delta(2));
+                            residual <- maxF(@residual,len3(shift));
+                            rms <- @rms+dot3(shift,shift)
+                        };
+                        contact <- maxF(@contact,f32ToFloat(arrayGet(sol,id*8+6)));
+                        j <- @j+1
+                    };
+                    peak <- maxF(@peak,@contact);
+                    assert(@minJ > 0.0 && @err < 0.02);
+                    minDet <- minF(@minDet,@minJ);
+                    maxVolume <- maxF(@maxVolume,@err);
+                    let k = (@i/12-1)*4;
+                    arraySet(output,k,x(0)); arraySet(output,k+1,x(1));
+                    arraySet(output,k+2,x(6)); arraySet(output,k+3,@contact);
+                    if (@i == 180) {
+                        ref <- x(1);
+                        assert(x(1) < -0.0009 && x(1) > -0.0015 && x(5) > 0.0)
+                    };
+                    if (@i == 192) assert(x(6) > 0.0004 && abs(x(4)) < 0.00015);
+                    if (@i == 324) assert(x(4) > 0.005 && x(0) > 0.008 && x(0) > x(6));
+                    if (@i == 192 || @i == 324 || @i == 600) {
+                        if (fps == 60) printLn("tick "+intToStr(@i)+" sleeve / radius / anchor / skin mm"+mm(x(0))+mm(x(1))+mm(x(4))+mm(x(6)))
+                    };
+                    if (@i >= 480 && @i <= 600) {
+                        residual <- maxF(@residual,maxF(abs(x(1)- @ref),maxF(abs(x(0)),abs(x(6)))));
+                        noise <- maxF(@noise,sqrt(@rms/intToFloat(nodes())))
+                    };
+                    if (fps == 60 && @i >= 612) {
+                        let (worst,sites) = separation(state,pred,hist);
+                        worstDepth <- maxF(@worstDepth,worst);
+                        countPairs <- @countPairs+sites
+                    }
+                }
+            };
+            assert(@peak > 0.0001 && @residual < 0.0003 && @noise < 0.0001);
+            printLn(intToStr(fps)+" Hz min J "+floatToStr(@minDet)+" max |dV/V| "+floatToStr(@maxVolume)
+                    +" recovery / RMS vs equilibrium mm"+mm(@residual)+mm(@noise));
+            if (fps == 60) {
+                let bin = cell 0; let total = cell 0;
+                while (@total*100 < @countPairs*95) {
+                    total <- @total+arrayGet(hist,@bin);
+                    bin <- @bin+1
+                };
+                let bound = intToFloat(@bin)*0.00001;
+                printLn("Post-projection opposed planes n="+intToStr(@countPairs)+" P95 upper / max mm"+mm(bound)+mm(@worstDepth));
+                assert(@countPairs > 0 && bound < 0.0005 && @worstDepth < 0.0015)
+            };
+            output
+        };
+        let ref = run(60);
+        let error = cell 0.0;
+        for fps in [30,120] {
+            let test = run(fps);
+            let i = cell 0;
+            while (@i < arrayLen(ref)) {
+                error <- maxF(@error,abs(arrayGet(test,@i)-arrayGet(ref,@i)));
+                i <- @i+1
+            }
+        };
+        printLn("Maximum matched replay difference mm "+floatToStr(@error*1000.0));
+        assert(@error < 0.0005);
+        // Prescribe the FEM predictor for one real material site. Check the
+        // returned displacement impulse before volume projection and verify
+        // separation clears BOTH normal and shear traction in the same tick.
+        let id = samples()+32*columns()+12;
+        let j = cell 0;
+        while (@j < nodes()) {
+            arraySet(data0,25*nodes()+ @j,floatToF32(if (@j == id) 0.0 else -1.0));
+            j <- @j+1
+        };
+        let test = createLayer(host,data0,zero(12),zero(12),1);
+        let mesh: MutArray Float32 = arrayNewZeroed(12);
+        let n = (k: Int) -> f32ToFloat(arrayGet(data0,id*6+k+3));
+        let normal = normalize3(vec3(n(0),n(1),n(2)));
+        let tangent = normalize3(cross3(normal,vec3(1.0,0.0,0.0)));
+        arraySet(mesh,3,floatToF32(normal.x)); arraySet(mesh,4,floatToF32(normal.y)); arraySet(mesh,5,floatToF32(normal.z));
+        let last = gpuCreateBufferF32(host,mesh,bufStorage());
+        let live = gpuCreateBufferF32(host,mesh,bufStorage() | bufCopySrc() | bufCopyDst());
+        let mass = gpuCreateBufferF32(host,arrayNew(1,1.0f32),bufStorage());
+        let c = bindLayer(test,live,last,mass,1,zero(12),zero(12),zero(2),1);
+        setBones(test,0,standingPose(0.0,0.0,0.0,0.0));
+        uploadBones(host,test,1);
+        let sample = (gap: Float) -> {
+            let point = gap*normal+(if (gap > 0.0) -0.0007 else 0.0007)*tangent;
+            arraySet(mesh,0,floatToF32(point.x)); arraySet(mesh,1,floatToF32(point.y)); arraySet(mesh,2,floatToF32(point.z));
+            gpuWriteBufferF32(host,live,0,mesh,12);
+            gpuFrame(host,() -> solveLayer(host,test,c,Tick {
+                slot: 0, a: 0, b: 0, step: footwork(0,0,1.0), top: -1.0,
+                cotton: 0.0, finger: vec3(0.0,0.0,-1.0), knit: 1.0,
+            }));
+            let vector = (data1: MutArray Float32,base: Int) -> {
+                let at = (k: Int) -> f32ToFloat(arrayGet(data1,base+k));
+                vec3(at(0),at(1),at(2))
+            };
+            let contact = read(test.solved,nodes()*8);
+            let predicted = read(test.predicted,nodes()*10);
+            let d = vector(contact,id*8)-vector(predicted,id*10+6);
+            let impulse = f32ToFloat(arrayGet(contact,id*8+7));
+            let reaction = vector(read(live,12),0)-point;
+            let world = vector(predicted,id*10+3);
+            let axis = cross3(normal,world);
+            let turn = cross3(axis,reaction);
+            (d,reaction+turn+(1.0/(1.0+dot3(world,normal)))*cross3(axis,turn),impulse)
+        };
+        let _ = sample(0.003);
+        let (d,reaction,impulse) = sample(-0.0004);
+        assert(impulse > 0.0 && dot3(d,tangent) > 0.0 && dot3(reaction,tangent) < 0.0);
+        let m = 0.065+0.95*(2.0/(0.014*0.014)+2.0/(0.0068*0.0068))/(360.0*360.0);
+        let residual = len3(m*reaction+24.0*d);
+        assert(residual < 0.0000001);
+        let (released,air,free) = sample(0.003);
+        assert(free == 0.0 && len3(air) < 0.0000001 && len3(released) < 0.0000001);
+        printLn("FEM contact balance residual "+floatToStr(residual)+" separated multiplier "+floatToStr(free))
+
+    },
+}
