@@ -1,0 +1,57 @@
+// Pile direction is stored in the material frame. Compression and tilt
+// recover independently even when the camera is looking elsewhere.
+use kernel.edsl.{ExprF,f32,i32,threadId,kMaxF,kMinF,kAbs,kExp,kWrite,(@),selectF,(>~)}
+use kernel.webgpu.{WgBuf,useWgBufF}
+use kernel.linalg.{dot3,cross3,norm3}
+use three.compute.*
+use three.math.{Vec3,vec3}
+use three.shader_ir.*
+
+pub def tiltRate(): Float = 0.89
+pub def crushRate(): Float = 1.38
+pub def combRate(): Float = 32.0
+pub def contrast(): Float = 0.38
+pub data Stroke { root: Vec3, travel: Vec3, dt: Float, clear: Bool }
+
+pub def brush(n: Int,world: WgBuf,memory: WgBuf): Kernel Stroke =
+    compileKernel("pile_relaxation",n,() -> {
+        let draw = useMeshVerts(world,0); let h = useWgBufF(memory);
+        let (pt,dt) = kParamF(0.0);
+        let (pr,root) = kParamVec3(vec3(0.0,0.0,0.0));
+        let (pd,d) = kParamVec3(vec3(0.0,0.0,0.0));
+        let (pc,clear) = kParamBool(false);
+        let i = threadId();
+        let (u,v) = kVertUv(draw,i);
+        let a = kAbs(u-root.x);
+        let du = kMinF(a,kAbs(f32(1.0)-a))*f32(23.0);
+        let dv = (v-root.y)*f32(67.0);
+        let same = selectF(kVertTangentW(draw,i)*root.z >~ f32(0.0),f32(1.0),f32(0.0));
+        let pressure = same*kExp(-(du*du+dv*dv));
+        let t = kVertTangent(draw,i); let b = cross3(kVertNormal(draw,i),t);
+        let scale = f32(1.0)/kMaxF(f32(0.008),norm3(d));
+        let strength = kMinF(f32(1.0),norm3(d)*f32(95.0));
+        let load = pressure*f32(combRate());
+        let integrate = (j: Int,goal: ExprF,rate: Float) -> {
+            let k = i*i32(3)+i32(j);
+            let decay = f32(rate)+load;
+            let a = kExp(-dt*decay);
+            kWrite(h,k,(h @ k)*(f32(1.0)-clear)*a+goal*load/decay*(f32(1.0)-a))
+        };
+        integrate(0,dot3(d,t)*scale,tiltRate());
+        integrate(1,dot3(d,b)*scale,tiltRate());
+        integrate(2,f32(0.48)+strength*f32(0.52),crushRate());
+        (k,s: Stroke) -> {
+            setParamF(k,pt,s.dt); setParamBool(k,pc,s.clear);
+            setParamVec3(k,pr,s.root); setParamVec3(k,pd,s.travel)
+        }
+    })
+
+pub def napLight(c: S3,state: S3,t: S3,b: S3,n: S3,v: S3,l: S3,sky: S3): S3 = {
+    let lean = t*x3(state)+b*y3(state);
+    let compression = z3(state);
+    let alignment = sDot3(lean,sNorm3(l+v));
+    let pile = sNorm3(n*(1.0-compression*0.45)+lean);
+    let grazing = 1.0-sClampF(sAbs(sDot3(pile,v)),0.0,1.0);
+    let rim = grazing*grazing*(1.0-0.78*compression);
+    c*(1.0+contrast()*alignment-0.23*compression)+sky*(0.028*rim)
+}

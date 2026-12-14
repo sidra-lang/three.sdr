@@ -1,11 +1,14 @@
 // Topological Fracture + 2D Orthotropic Knit Elastane Stocking Solver (`stocking`).
 //
 // Owns the dynamic `FractureMesh` lifecycle, `KnitSurface` GPU render subdivision, GPU buffer
-// growth, stress-driven Mode-I crack propagation, blade slashing, ladder stamping, and 360 Hz stepping.
+// growth, stress-driven Mode-I crack propagation, blade slashing, stitch withdrawal, and 360 Hz stepping.
 // All GPU compute kernel definitions live in `stocking_kernels.sdr`.
 
+use nap.{Stroke,brush}
 use tissue.{Layer, Coupling, bindLayer, createLayer, solveLayer, finishLayer}
 use contact.{Step,Contact,destroyContacts}
+use clearance.{surfaceContact,updateGrid}
+use garment.{Filament,GarmentSpec}
 use hosiery.garmentFor
 use std.math.{sin, cos}
 use std.option.{Option, Some, None}
@@ -41,12 +44,14 @@ use tri_coloring.{
 use hinge_coloring.{
     HingeColorTable, hingeColorTotalSlots, hingeColorCreate, hingeColorBuildFull, hingeColorApplyDirty
 }
-use hosiery.{Hosiery, SheerTights, SheerHigh, tearable, canTearAt, fabricParams}
-use scene_config.{tearW, tearH}
+use hosiery.{Hosiery, SheerTights, SheerHigh, tearable, canTearAt, fabricParams, releaseV}
+use ladder.{Network,Front,front,join,bridge,network,withdraw,rodKernel,capacity,releaseRatio}
+use fracture.{nextWale,shareEdge}
+use stitches.{Cells,cells}
 use stocking_kernels.{
-    KnitStep, stressPeakChunks, knitHz, knitElastaneConfig,
-    StockingPoseArgs, StockingPullParams, StressPeakArgs, RunStampArgs,
-    buildKnitElastaneKernel, buildKnitBendKernel, buildKnitStressPeaksKernel, buildRunStampKernel,
+    KnitStep, gripReach, stressPeakChunks, knitHz, knitElastaneConfig,
+    StockingPoseArgs, StockingPullParams, StressPeakArgs,
+    buildKnitElastaneKernel, buildKnitBendKernel, buildKnitStressPeaksKernel,
     buildBlockSolve, buildInterpMidKernel, buildZeroVelKernel, buildResetLiveKernel,
     buildPoseMorphKernel, buildStockingPredictKernel
 }
@@ -61,15 +66,16 @@ data StockingFixed {
     poseCount: Int,
     skinBuf: BufferId,
     poseSkinBuf: BufferId,
-    runBuf: BufferId,
+    rods: BufferId,
     stressPeaksBuf: BufferId,
-    runStampKernel: Kernel RunStampArgs,
+    net: Network,
     scatter: GpuScatter,
 }
 
 /// Dynamically growable GPU buffers + render subdivision surface + compute kernels.
 data StockingGpu {
-    world: BufferId,
+    cells: Cells, pile: BufferId, brush: Kernel Stroke,
+    guard: Kernel (Int,Int,GarmentSpec), world: BufferId, tensile: Kernel Int,
     coupling: Coupling,
     capVerts: Int,
     capTris: Int,
@@ -120,7 +126,7 @@ pub data StockingSim {
     fixed: StockingFixed,
     gpu: Cell StockingGpu,
     cpu: Cell StockingCpu,
-    runClock: Cell Float,
+
     bufferGen: Cell Int,
     retiredContacts: Cell (Vec Contact),
     retiredBufs: Cell (Vec BufferId),
@@ -133,7 +139,7 @@ pub data StockingSim {
 // The opaque band is a prefix of the SAME subdivided draw index buffer.
 // Only a pattern reset can change that prefix. Cuts stay below the welt.
 pub def stockingOpaqueCount(sim: StockingSim): Int =
-    if (tearable(@(sim.style))) @(sim.fixed.weltIndices) else stockingIndexCount(sim)
+    if (garmentFor(@(sim.style)).surface == Filament) @(sim.fixed.weltIndices) else stockingIndexCount(sim)
 
 def resetPattern(sim: StockingSim, fm: FractureMesh): Void = {
     let f = fabricParams(@(sim.style));
@@ -169,9 +175,9 @@ pub def stockingDrawBuf(sim: StockingSim): BufferId = (@(sim.gpu)).world
 pub def stockingIndexBuf(sim: StockingSim): BufferId = (@(sim.gpu)).surface.indices
 pub def stockingLiftBuf(sim: StockingSim): BufferId = (@(sim.gpu)).liftBuf
 pub def stockingRimBuf(sim: StockingSim): BufferId = (@(sim.gpu)).rimBuf
-pub def stockingRunBuf(sim: StockingSim): BufferId = sim.fixed.runBuf
+pub def stockingRods(sim: StockingSim): BufferId = sim.fixed.rods
 pub def stockingBufferGen(sim: StockingSim): Int = @(sim.bufferGen)
-pub def stockingSetRunClock(sim: StockingSim, t: Float): Void = sim.runClock <- t
+
 
 // ============================================================================
 // GPU Bundle Construction & Dynamic Capacity Growth
@@ -225,9 +231,13 @@ def buildStockingGpu(
     let count = knitSurfaceCapacity(capVerts,capTris);
     let world = gpuCreateBuffer(host,count*48,bufStorage() | bufVertex());
     let (skinPose,knitPose) = buildPoseMorphKernel(fixed.skinVertCount,capVerts,wgSkin,gpuBufferAsWgBuf(fixed.layer.body.state,fixed.skinVertCount*6),wgRest,wgLive,wgVel,wgPoseSkin,wgPoseStock,wgOrigin);
+    let pile = gpuCreateBuffer(host,count*12,bufStorage());
     StockingGpu {
-        world: world,
-        coupling: bindLayer(host,fixed.layer,liveBuf,snapshotBuf,capVerts,indexBuf,capTris,rimBuf,surface.vertices,world,count),
+        guard: surfaceContact(fixed.layer.grid,gpuBufferAsWgBuf(world,count*12)),
+        cells: cells(host,gpuBufferAsWgBuf(world,count*12),gpuBufferAsWgBuf(surface.indices,capTris*12),gpuBufferAsWgBuf(rimBuf,count)),
+        pile: pile, brush: brush(count,gpuBufferAsWgBuf(world,count*12),gpuBufferAsWgBuf(pile,count*3)),
+        world: world, tensile: rodKernel(wgLive,wgSnapshot,gpuBufferAsWgBuf(fixed.rods,capacity()*8)),
+        coupling: bindLayer(host,fixed.layer,liveBuf,restBuf,snapshotBuf,capVerts,indexBuf,capTris,rimBuf,surface.vertices,world,count),
         capVerts: capVerts,
         capTris: capTris,
         poseStockBuf: poseStockBuf,
@@ -426,6 +436,8 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.snapshotBuf, newSnapshot);
 
 
+        rebindKernelBuf(gpu0.tensile,gpu0.liveBuf,newLiveBuf);
+        rebindKernelBuf(gpu0.tensile,gpu0.snapshotBuf,newSnapshot);
         rebindKernelBuf(gpu0.velSeamKernel, gpu0.liveBuf, newLiveBuf);
         rebindKernelBuf(gpu0.velSeamKernel, gpu0.snapshotBuf, newSnapshot);
         rebindKernelBuf(gpu0.velSeamKernel, gpu0.velBuf, newVelBuf);
@@ -444,9 +456,19 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             hingeColor: hingeColorCreate(newCapV, newCapT),
         };
         let newWorld = gpuCreateBuffer(host,drawCap*48,bufStorage() | bufVertex());
+        let pile = gpuCreateBuffer(host,drawCap*12,bufStorage());
+        vecPush(ret,gpu0.pile);
+        rebindKernelBuf(gpu0.brush,gpu0.pile,pile);
+        rebindKernelBuf(gpu0.brush,gpu0.world,newWorld);
+        rebindKernelBuf(gpu0.cells.collect,gpu0.world,newWorld);
+        rebindKernelBuf(gpu0.cells.collect,gpu0.surface.indices,newSurface.indices);
+        rebindKernelBuf(gpu0.cells.collect,gpu0.rimBuf,newRimBuf);
+        rebindKernelBuf(gpu0.guard,gpu0.world,newWorld);
         sim.gpu <- StockingGpu {
-            world: newWorld,
-            coupling: bindLayer(host,sim.fixed.layer,newLiveBuf,newSnapshot,newCapV,newIndexBuf,newCapT,newRimBuf,newSurface.vertices,newWorld,drawCap),
+            guard: gpu0.guard,
+            cells: gpu0.cells, pile: pile, brush: gpu0.brush,
+            world: newWorld, tensile: gpu0.tensile,
+            coupling: bindLayer(host,sim.fixed.layer,newLiveBuf,newRestBuf,newSnapshot,newCapV,newIndexBuf,newCapT,newRimBuf,newSurface.vertices,newWorld,drawCap),
             blockBuf: blocks, solve: gpu0.solve,
             capVerts: newCapV,
             capTris: newCapT,
@@ -740,29 +762,71 @@ def syncTopologyToGpu(
     }
 }
 
-def stampOrientedRun(
-    host: GpuHost, sim: StockingSim, vTip: Int, dirU: Float, dirV: Float,
-    runPos: Float, runNeg: Float, halfW: Float, strength: Float
-): Void = {
+def dropSeed(sim: StockingSim,v: Int,sign: Float): Void = {
+    let net = sim.fixed.net;
     let fm = (@(sim.cpu)).fm;
-    if (vTip >= 0 && vTip < @(fm.activeVertCount)) {
-        let uv = meshVertUv(fm.mesh, vTip);
-        let mag = len3(vec3(dirU, dirV, 0.0));
-        let nu = if (mag > 1.0e-5) dirU / mag else 0.0;
-        let nv = if (mag > 1.0e-5) dirV / mag else 1.0;
-        dispatchKernel(host, sim.fixed.runStampKernel, RunStampArgs {
-            leg: vertLeg(fm, vTip), u: uv.x, v: uv.y, dirU: nu, dirV: nv,
-            runPos: runPos, runNeg: runNeg, halfW: halfW, strength: strength,
-            clearAll: false, startTime: @(sim.runClock),
-        })
+    if (v >= 0 && vertInTearableZone(sim,fm,v,vertLeg(fm,v))) {
+        let known = cell false;
+        for f in @(net.tips) { if (@(f.tip) == v) known <- true };
+        if (!@known) vecPush(@(net.tips),front(v,sign))
     }
 }
 
-def stampTipRun(host: GpuHost, sim: StockingSim, vTip: Int, runUp: Float, runDown: Float): Void =
-    stampOrientedRun(host, sim, vTip, 0.0, 1.0, runDown, runUp, 0.00086, 0.78)
+// Only change the shell fan when entering a new coarse edge. Within
+// that edge each unlinked course owns its own material length and anchors.
+def extend(host: GpuHost,sim: StockingSim,f: Front,pitch: Float): Bool = {
+    let v = @(f.tip);
+    let cpu = @(sim.cpu);
+    let fm0 = cpu.fm;
+    let leg = vertLeg(fm0,v);
+    let next = nextWale(fm0,v,f.direction,j -> vertInTearableZone(sim,fm0,j,leg));
+    if (next < 0 || arrayGet(cpu.tipSlot,v) < 0) false else {
+        fractureBeginEdit(fm0);
+        let grew = stockingEnsureCapacity(host,sim,8,8,true);
+        let fm = (@(sim.cpu)).fm;
+        let path: Vec Int = vecNew();
+        vecPush(path,v); vecPush(path,next);
+        let splits = fractureSplitCutPath(fm,path);
+        if (grew || vecLen(splits) > 0) syncTopologyToGpu(host,sim,splits,true,grew);
+        let child = cell (-1);
+        for (a,b) in splits { if (a == v) child <- b };
+        if (@child < 0) false else {
+            let len = len3(meshVertPos(fm.mesh,v)-meshVertPos(fm.mesh,next));
+            let n = floatToInt(len/pitch+0.5);
+            let same = @(f.origin) < 0 || shareEdge(fm,@(f.origin),v);
+            join(sim.fixed.net,f,if (same) v else @child,if (same) @child else v,next,if (n < 1) 1 else n);
+            true
+        }
+    }
+}
 
-def stampCrossSnag(host: GpuHost, sim: StockingSim, vTip: Int, dirU: Float, dirV: Float, lenPos: Float, lenNeg: Float): Void =
-    stampOrientedRun(host, sim, vTip, dirU, dirV, lenPos, lenNeg, 0.00058, 0.46)
+pub def advanceLoops(host: GpuHost,sim: StockingSim,steps: Int): Void = {
+    let net = sim.fixed.net;
+    let spec = garmentFor(@(sim.style));
+    match spec.stitch {
+        None -> (),
+        Some(s) -> {
+            for f in @(net.tips) {
+                let i = cell 0;
+                while (@i < steps && @(f.tip) >= 0 && @(net.count) < capacity()) {
+                    let q = @(f.slip);
+                    let tc = (spec.pre.x-1.0)*0.235+ @(f.load);
+                    let next = withdraw(s,q,tc,(spec.pre.y-1.0)*0.4+ @(f.axial));
+                    if (next.dropped == q.dropped) f.slip <- next
+                    else if (@(f.used) < @(f.edgeRows) || extend(host,sim,f,s.pitch)) {
+                        f.slip <- next;
+                        bridge(net,f,s)
+                    } else f.tip <- -1;
+                    i <- @i+1
+                }
+            };
+            if (@(net.dirty)) {
+                gpuWriteBufferF32(host,sim.fixed.rods,0,net.rods,@(net.count)*8);
+                net.dirty <- false
+            }
+        },
+    }
+}
 
 def findNearestByUv(sim: StockingSim, fm: FractureMesh, leg: Int, targetU: Float, targetV: Float): Int = {
     let nV = @(fm.activeVertCount);
@@ -837,8 +901,7 @@ pub def stockingSimCreate(
         si <- @si + 1
     };
 
-    let runElems       = 2 * tearW() * tearH() * 2;
-    let runBuf         = gpuCreateBuffer(host, runElems * 4, bufStorage() | bufCopyDst());
+    let rods = gpuCreateBuffer(host,capacity()*32,bufStorage() | bufCopyDst());
     let stressPeaksBuf = gpuCreateBufferF32(host, arrayNewZeroed(stressPeakChunks() * 8), bufStorage() | bufCopySrc());
 
     let fixed = StockingFixed {
@@ -849,9 +912,9 @@ pub def stockingSimCreate(
         poseCount: poseCount,
         skinBuf: skinBuf,
         poseSkinBuf: poseSkinBuf,
-        runBuf: runBuf,
+        rods: rods,
         stressPeaksBuf: stressPeaksBuf,
-        runStampKernel: buildRunStampKernel(gpuBufferAsWgBuf(runBuf, runElems)),
+        net: network(),
         scatter: createGpuScatter(host),
     };
 
@@ -897,7 +960,7 @@ pub def stockingSimCreate(
         fixed: fixed,
         gpu: cell gpu,
         cpu: cell cpu,
-        runClock: cell 0.0,
+
         bufferGen: cell 1,
         retiredContacts: cell vecNew(),
         retiredBufs: cell vecNew(),
@@ -978,7 +1041,10 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
         // moving handle or the global stress maximum, for this decision.
         sim.tearableGrip <- vertInTearableZone(sim,cpu.fm,seedV,leg);
         let pwTmp: MutArray Float32 = arrayNewZeroed(gpu.capVerts);
-        let touched = fractureGeodesicWeights(cpu.fm, seedV, 0.020, 0.011, pwTmp);
+        // The double-knit cuff spreads the same grip over more courses.
+        let f = fabricParams(@(sim.style));
+        let band = 1.0-three.math.smoothstep(f.y-0.006,f.y+0.016,meshVertUv(cpu.fm.mesh,seedV).y);
+        let touched = fractureGeodesicWeights(cpu.fm,seedV,0.020+0.011*band,0.011+0.005*band,pwTmp);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
@@ -1035,6 +1101,8 @@ def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams, fit: 
                 hb <- @hb + 1
             }
         };
+        let n = @(sim.fixed.net.count);
+        if (n > 0) dispatchKernel(host,gpu.tensile,n);
         solveLayer(host,sim.fixed.layer,gpu.coupling,Step {
             active: activeV, triangles: @(cpu.fm.activeTriCount), material: garmentFor(p.style), grip: p.active,
         });
@@ -1053,7 +1121,7 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         resetPattern(sim,cpu.fm);
         dispatchKernel(host,gpu.coupling.reset,());
         sim.fixed.parity <- 0;
-        sim.runClock <- -1.0;
+        sim.fixed.net.tips <- vecNew(); sim.fixed.net.count <- 0; sim.fixed.net.dirty <- false;
         sim.fractureCooldownSec <- 0.0;
         let stridePose = gpu.capVerts * 6;
         let i = cell 0;
@@ -1068,25 +1136,18 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
             i <- @i + 1
         };
         fractureRebuildPoseCaches(cpu.fm);
-        dispatchKernel(host, sim.fixed.runStampKernel, RunStampArgs {
-            leg: 0, u: 0.5, v: 0.5, dirU: 0.0, dirV: 1.0,
-            runPos: 0.01, runNeg: 0.01, halfW: 0.001, strength: 0.0, clearAll: true, startTime: 0.0,
-        });
-
-        let cutAndRun = (leg: Int, u: Float, v: Float, angleDeg: Float, halfLen: Float, rUp: Float, rDn: Float, snagH: Float) -> {
+        let cut = (leg: Int,u: Float,v: Float,angle: Float,len: Float) -> {
             let vc = findNearestByUv(sim, (@(sim.cpu)).fm, leg, u, v);
-            let (tipA, tipB) = cutAngleSlitAtVert(host, sim, leg, vc, angleDeg, halfLen, false);
-            if (rUp > 0.01) stampTipRun(host, sim, tipA, rUp, 0.015);
-            if (rDn > 0.01) stampTipRun(host, sim, tipB, 0.015, rDn);
-            if (snagH > 0.005) stampCrossSnag(host, sim, vc, 1.0, 0.04, snagH, snagH * 0.72)
+            let (a,b) = cutAngleSlitAtVert(host,sim,leg,vc,angle,len,false);
+            if (a != b) { dropSeed(sim,a,-1.0); dropSeed(sim,b,1.0) }
         };
 
         if (rich && tearable(@(sim.style))) {
-            cutAndRun(1, 0.562, if (@(sim.style) == SheerHigh) 0.555 else 0.375, 8.0, 0.011, 0.06, 0.14, 0.07);
-            cutAndRun(1, 0.592, 0.495, 34.0, 0.010, 0.05, 0.10, 0.09);
-            cutAndRun(1, 0.555, 0.635, 82.0, 0.010, 0.03, 0.07, 0.12);
-            cutAndRun(0, 0.440, if (@(sim.style) == SheerHigh) 0.475 else 0.425, -14.0, 0.010, 0.05, 0.10, 0.07);
-            cutAndRun(0, 0.438, 0.635, -55.0, 0.010, 0.04, 0.08, 0.10)
+            cut(1, 0.562, if (@(sim.style) == SheerHigh) 0.555 else 0.375, 8.0, 0.011);
+            cut(1, 0.592, 0.495, 34.0, 0.010);
+            cut(1, 0.555, 0.635, 82.0, 0.010);
+            cut(0, 0.440, if (@(sim.style) == SheerHigh) 0.475 else 0.425, -14.0, 0.010);
+            cut(0, 0.438, 0.635, -55.0, 0.010)
         };
         syncTopologyToGpu(host, sim, vecNew(), false, true)
     });
@@ -1128,13 +1189,15 @@ pub def stockingApplyReadyStressFracture(
 
     let nChunks = stressPeakChunks();
     let got = gpuReadbackF32(host, sim.fixed.stressPeaksBuf, 0, sim.stressPeaksCpu, nChunks * 8, false);
-    if (!tearable(@(sim.style)) || !activePull || !@(sim.tearableGrip) || got < nChunks * 8 || cd1 > 0.0) false
+    if (!activePull || !@(sim.tearableGrip) || got >= nChunks*8) {
+        for f in @(sim.fixed.net.tips) { f.load <- 0.0; f.axial <- 0.0 }
+    };
+    if (!tearable(@(sim.style)) || !activePull || !@(sim.tearableGrip) || got < nChunks * 8) false
     else {
         let cpu0 = @(sim.cpu);
         let fm0 = cpu0.fm;
         let actT = @(fm0.activeTriCount);
-        let sigmaTip = 740000.0*garmentFor(@(sim.style)).fractureEnergy;
-        let sigmaIntact = 860000.0*garmentFor(@(sim.style)).fractureEnergy;
+        let energy = garmentFor(@(sim.style)).fractureEnergy;
         let tipBuf = cpu0.tipBuf;
         let nTips = @(cpu0.tipCount);
 
@@ -1148,7 +1211,7 @@ pub def stockingApplyReadyStressFracture(
             let base = @ci * 8;
             let s1 = f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 0));
             let tIdx = floatToInt(f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 1)) + 0.5);
-            if (s1 > sigmaTip * 0.9 && tIdx >= 0 && tIdx < actT) {
+            if (s1 > 0.0 && tIdx >= 0 && tIdx < actT) {
                 let ib = tIdx * 3;
                 let i0 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
                 let i1 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 1));
@@ -1175,9 +1238,23 @@ pub def stockingApplyReadyStressFracture(
                         };
                         ti <- @ti + 1
                     };
-                    let thresh = if (@nearTip >= 0) sigmaTip else sigmaIntact;
-                    let ratio = s1 / thresh;
-                    if (ratio > @bestRatio) {
+                    let course2 = f32ToFloat(arrayGet(sim.stressPeaksCpu,base+5));
+                    let ratio = releaseRatio(energy,course2,s1,@nearTip >= 0);
+                    // The peak belongs to a material triangle. Transfer its
+                    // tensile load only to neighbouring unsupported stitches.
+                    for f in @(sim.fixed.net.tips) {
+                        let v = @(f.tip);
+                        if (v >= 0 && vertLeg(fm0,v) == grabLeg) {
+                            let d = len3(meshVertPos(fm0.mesh,v)-cRest);
+                            let pull = (k: Int) -> three.math.minF(0.30,
+                                f32ToFloat(arrayGet(sim.stressPeaksCpu,base+k))*0.0000016);
+                            let weight = 1.0-three.math.smoothstep(0.006,0.047,d);
+                            f.load <- three.math.maxF(@(f.load),weight*pull(6));
+                            f.axial <- three.math.maxF(@(f.axial),weight*pull(7))
+                        }
+                    };
+                    // A readback can complete after the grip has moved.
+                    if (ratio > @bestRatio && len3Sq(cRest-grabWorld) < gripReach()*gripReach()) {
                         bestRatio <- ratio;
                         bestTri <- tIdx;
                         bestTip <- @nearTip;
@@ -1192,7 +1269,7 @@ pub def stockingApplyReadyStressFracture(
             ci <- @ci + 1
         };
 
-        if (@bestRatio < 1.0 || @bestTri < 0) false else {
+        if (cd1 > 0.0 || @bestRatio < 1.0 || @bestTri < 0) false else {
             let e1 = @bestE1;
             let calcCrackDir = (fm: FractureMesh, vRef: Int) -> {
                 let n = normalize3(meshVertNormal(fm.mesh, vRef));
@@ -1228,9 +1305,7 @@ pub def stockingApplyReadyStressFracture(
                 } else vecNew();
                 if (vecLen(splits) > 0) {
                     let newTip = vecGetOr(extPath, vecLen(extPath) - 1, vTip);
-                    if (crackDir.y >= 0.0) stampTipRun(host, sim, newTip, 0.055, 0.012)
-                    else stampTipRun(host, sim, newTip, 0.012, 0.065);
-                    stampCrossSnag(host, sim, newTip, 1.0, crackDir.y * 0.20, 0.07, 0.05);
+                    dropSeed(sim,newTip,if (crackDir.y >= 0.0) -1.0 else 1.0);
                     syncTopologyToGpu(host, sim, splits, true, grew);
                     stockingSetPinch(host, sim, grabWorld, grabLeg);
                     sim.fractureCooldownSec <- 0.32;
@@ -1255,9 +1330,9 @@ pub def stockingApplyReadyStressFracture(
                     fractureSplitCutPath(fm, full)
                 } else vecNew();
                 if (vecLen(splits) > 0) {
-                    stampTipRun(host, sim, vecGetOr(full, 0, vc), 0.055, 0.012);
-                    stampTipRun(host, sim, vecGetOr(full, vecLen(full) - 1, vc), 0.012, 0.065);
-                    stampCrossSnag(host, sim, vc, 1.0, crackDir.y * 0.18, 0.08, 0.06);
+                    let a = vecGetOr(full,0,vc); let b = vecGetOr(full,vecLen(full)-1,vc);
+                    let sign = if (meshVertUv(fm.mesh,a).y > meshVertUv(fm.mesh,b).y) 1.0 else -1.0;
+                    dropSeed(sim,a,sign); dropSeed(sim,b,-sign);
                     syncTopologyToGpu(host, sim, splits, true, grew);
                     stockingSetPinch(host, sim, grabWorld, grabLeg);
                     sim.fractureCooldownSec <- 0.32;
@@ -1273,11 +1348,15 @@ pub def stockingApplyReadyStressFracture(
 
 /// Phase B (run AFTER `stockingStepCloth`): evaluate GPU Cauchy principal stress peaks and queue readback.
 pub def stockingSampleStressPeaks(host: GpuHost, sim: StockingSim, grabLeg: Int, activePull: Bool): Void = {
-    if (tearable(@(sim.style)) && activePull && @(sim.tearableGrip) && @(sim.fractureCooldownSec) <= 0.0) {
+    if (tearable(@(sim.style)) && activePull && @(sim.tearableGrip)) {
         let actT = @((@(sim.cpu)).fm.activeTriCount);
         if (actT > 0) {
             let lSign = if (grabLeg == 1) 1.0 else -1.0;
-            dispatchKernel(host, (@(sim.gpu)).stressPeaksKernel, StressPeakArgs { spec: garmentFor(@(sim.style)), triCount: actT, legSign: lSign });
+            let grip = meshVertPos((@(sim.cpu)).fm.mesh,stockingPinchSeed(sim));
+            dispatchKernel(host, (@(sim.gpu)).stressPeaksKernel, StressPeakArgs {
+                spec: garmentFor(@(sim.style)), triCount: actT, legSign: lSign,
+                grip: grip, release: releaseV(@(sim.style)),
+            });
             let _ = gpuReadbackF32(host, sim.fixed.stressPeaksBuf, 0, sim.stressPeaksCpu, stressPeakChunks() * 8, true);
             ()
         }
@@ -1316,13 +1395,7 @@ def cutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Vec3, p1: Vec3
             let (edgeSplits, splits, tipV) = fractureSliceByPlane(fm, pStart, p1, nAvg, planeN, padStart, 0.0065, filt);
             syncInterpVerts(host, sim, edgeSplits, true);
             if (vecLen(splits) > 0) {
-                if (tipV >= 0) {
-                    if (tDir.y > 0.55 || tDir.y < -0.55) {
-                        stampTipRun(host, sim, tipV, 0.032, 0.042)
-                    } else {
-                        stampCrossSnag(host, sim, tipV, 1.0, tDir.y * 0.25, 0.045, 0.035)
-                    }
-                };
+                dropSeed(sim,tipV,if (tDir.y > 0.0) -1.0 else 1.0);
                 syncTopologyToGpu(host, sim, splits, true, grew);
                 tipV
             } else {
@@ -1358,5 +1431,9 @@ pub def stockingFinish(host: GpuHost,sim: StockingSim,slot: Int): Void = {
     let gpu = @(sim.gpu);
     let fm = (@(sim.cpu)).fm;
     updateKnitSurface(host,gpu.surface,@(fm.activeVertCount));
-    finishLayer(host,sim.fixed.layer,gpu.coupling,slot,stockingDrawVerts(sim))
+    finishLayer(host,sim.fixed.layer,gpu.coupling,slot,stockingDrawVerts(sim));
+    updateGrid(host,sim.fixed.layer.grid);
+    let active = @(fm.activeVertCount);
+    dispatchKernelCount(host,gpu.guard,(gpu.capVerts,active,garmentFor(@(sim.style))),
+        active+ @(gpu.surface.edgeCount))
 }

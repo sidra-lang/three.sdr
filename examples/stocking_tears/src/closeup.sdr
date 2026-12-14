@@ -1,10 +1,11 @@
 // Desktop-only transient attachments. Allocate on first close-up and
-// retain pipelines across resizes. Reuse the film depth attachment.
+// retain pipelines across resizes. Half-resolution irradiance, full-resolution oil.
+use std.list.listFilter
 use std.option.{Option, Some, None}
 use three.math.vec4
 use three.gpu.{GpuHost, GpuMesh, TextureId, BufferId, RenderPipelineId, BindGroupId,
     BindEntry, BindBuffer, BindTexture, BindSampler, gpuBindGroup, gpuReleaseGroup,
-    gpuTarget, TexRgba16Float, gpuDestroyTexture, gpuCreateRenderPipeline, renderPipelineIr,
+    gpuTarget, gpuTargetMsaa, TexDepth32Float, TexRgba16Float, gpuDestroyTexture, gpuCreateRenderPipeline, renderPipelineIr,
     RenderPipelineDesc, HdrDepthMsaa, HdrOnly, CullNone, PassDesc, clearedTexture, gpuOffscreen, gpuResolvePass, gpuDraw}
 use diffusion.{guideShader, diffuseShader}
 use shaders.{skinProgram, DiffuseSkin, ResolveSkin}
@@ -19,7 +20,7 @@ data Filters {
 }
 
 data Targets {
-    w: Int, h: Int, guide: TextureId, a: TextureId, b: TextureId,
+    w: Int, h: Int, ms: TextureId,z: TextureId,guide: TextureId, a: TextureId, b: TextureId,
     hBg: BindGroupId, vBg: BindGroupId, resolveBg: BindGroupId,
 }
 
@@ -62,6 +63,7 @@ pub def prepareSkin(host: GpuHost, c: Closeup, studio: StudioPasses, film: Film,
     match @(c.targets) {
         Some(t) if (!active || t.w != film.width || t.h != film.height) -> {
             gpuReleaseGroup(host,t.hBg); gpuReleaseGroup(host,t.vBg); gpuReleaseGroup(host,t.resolveBg);
+            gpuDestroyTexture(host,t.ms); gpuDestroyTexture(host,t.z);
             gpuDestroyTexture(host,t.a); gpuDestroyTexture(host,t.b); gpuDestroyTexture(host,t.guide);
             c.targets <- None
         },
@@ -72,14 +74,21 @@ pub def prepareSkin(host: GpuHost, c: Closeup, studio: StudioPasses, film: Film,
         let views = match @(c.targets) {
             Some(t) -> t,
             None -> {
-                let target = () -> gpuTarget(host,film.width,film.height,TexRgba16Float);
+                let w = (film.width+1)/2; let h = (film.height+1)/2;
+                let target = () -> gpuTarget(host,w,h,TexRgba16Float);
                 let guide = target(); let a = target(); let b = target();
                 let bind = (pipe: RenderPipelineId,tex: TextureId) -> gpuBindGroup(host,pipe,0,[
                     BindBuffer(0,c.u),BindTexture(1,tex),BindTexture(2,guide),BindSampler(3,studio.clampSampler)]);
                 let t = Targets {
+                    ms: gpuTargetMsaa(host,w,h,TexRgba16Float),z: gpuTargetMsaa(host,w,h,TexDepth32Float),
                     w: film.width, h: film.height, guide: guide, a: a, b: b,
                     hBg: bind(p.horizontal,a), vBg: bind(p.vertical,b),
-                    resolveBg: gpuBindGroup(host,p.resolve,0,Cons(BindTexture(13,a),c.entries)),
+                    resolveBg: gpuBindGroup(host,p.resolve,0,Cons(BindTexture(13,a),
+                        listFilter(c.entries,entry -> match entry {
+                            BindBuffer(i,_) -> i == 0,
+                            BindTexture(i,_) -> i == 3 || i == 8 || i == 9,
+                            BindSampler(_,_) -> true,
+                        }))),
                 };
                 c.targets <- Some(t);
                 t
@@ -89,8 +98,8 @@ pub def prepareSkin(host: GpuHost, c: Closeup, studio: StudioPasses, film: Film,
         let color = (tex: TextureId) -> PassDesc {
             color: clearedTexture(tex),depth: None,clearColor: clear,clearDepth: 1.0,
         };
-        gpuResolvePass(host,film.ms,film.z,views.guide,clear,()->gpuDraw(host,p.guide,p.guideBg,skin));
-        gpuResolvePass(host,film.ms,film.z,views.a,clear,()->gpuDraw(host,p.source,p.sourceBg,skin));
+        gpuResolvePass(host,views.ms,views.z,views.guide,clear,()->gpuDraw(host,p.guide,p.guideBg,skin));
+        gpuResolvePass(host,views.ms,views.z,views.a,clear,()->gpuDraw(host,p.source,p.sourceBg,skin));
         gpuOffscreen(host,color(views.b),()->gpuDraw(host,p.horizontal,views.hBg,studio.screen));
         gpuOffscreen(host,color(views.a),()->gpuDraw(host,p.vertical,views.vBg,studio.screen));
         (p.resolve,views.resolveBg)

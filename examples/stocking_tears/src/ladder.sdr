@@ -1,0 +1,116 @@
+// A dropped loop trades interlock for a tensile bridge. The shell has
+// separate fans on the two sides, so it supplies no cross-gap stiffness.
+use std.vec.{Vec,vecNew,vecPush}
+use three.math.{maxF,clampF,Vec3}
+use garment.Stitch
+use kernel.edsl.{f32,i32,f2i,kMaxF,kMinF,forRangeStep,(@),ifThen,(>~)}
+use kernel.linalg.norm3
+use kernel.webgpu.{WgBuf,useWgBufF}
+use three.compute.*
+use xpbd.stepInvMass
+
+// Area of a triangular cohesive traction law in N/m times opening
+// displacement. Gc is energy per length, not per tessellation edge.
+pub def cost(g: Vec3,course2: Float,length: Float): Float =
+    length*(g.y+(g.x-g.y)*clampF(course2,0.0,1.0))
+
+pub def releaseRatio(g: Vec3,course2: Float,traction: Float,tip: Bool): Float = {
+    let opening = g.z*(if (tip) 1.0 else 0.86);
+    if (g.x <= 0.0 || g.y <= 0.0) 0.0 else 0.5*traction*opening/cost(g,course2,1.0)
+}
+
+pub data Slip {
+    travel: Float, speed: Float, dropped: Int,
+    left: Float, right: Float, // extra natural length returned to the two banks
+}
+pub def locked(): Slip = Slip { travel: 0.0,speed: 0.0,dropped: 0,left: 0.0,right: 0.0 }
+
+pub def tension(q: Slip,course: Float,wale: Float): Float = {
+    // Effective tensile stiffness of the loaded neighbours, N/m.
+    let tc = maxF(0.0,course-14.0*q.left);
+    let tw = maxF(0.0,wale-14.0*q.right);
+    tc+0.62*tw
+}
+
+pub def drive(s: Stitch,q: Slip,course: Float,wale: Float): Float = {
+    tension(q,course,wale)-s.bend*(1.0+0.24*q.travel/s.pitch)-s.friction
+}
+
+pub def withdraw(s: Stitch,q: Slip,course: Float,wale: Float): Slip = {
+    let h = 1.0/360.0;
+    // Backward drag, unilateral Coulomb slip, no reverse re-knitting.
+    let v = clampF((0.001*q.speed+h*drive(s,q,course,wale))/(0.001+h*0.88),0.0,0.28);
+    let x = q.travel+h*v;
+    if (x < s.pitch) Slip { ..q,travel: x,speed: v } else {
+        let share = (s.loopLength-s.bridge)*0.5;
+        Slip { travel: x-s.pitch,speed: v,dropped: q.dropped+1,left: q.left+share,right: q.right+share }
+    }
+}
+
+// Each span ends at the next still-supported stitch. Resolving the
+// next fan updates its shared end. Mesh IDs survive buffer growth.
+pub data Front {
+    tip: Cell Int, direction: Float, slip: Cell Slip, load: Cell Float, axial: Cell Float,
+    origin: Cell Int, twin: Cell Int, edgeRows: Cell Int, used: Cell Int,
+    start: Cell (Vec Int),
+}
+pub def front(v: Int,sign: Float): Front = Front {
+    tip: cell v,direction: sign,slip: cell locked(), load: cell 0.0, axial: cell 0.0,
+    origin: cell (-1),twin: cell (-1),edgeRows: cell 0,used: cell 0,start: cell vecNew(),
+}
+pub def capacity(): Int = 4096
+pub data Network {
+    tips: Cell (Vec Front), rods: MutArray Float32, count: Cell Int, dirty: Cell Bool,
+}
+pub def network(): Network = Network {
+    tips: cell vecNew(), rods: arrayNewZeroed(capacity()*8), count: cell 0, dirty: cell false,
+}
+pub def join(net: Network,f: Front,a: Int,b: Int,next: Int,rows: Int): Void = {
+    for i in @(f.start) {
+        arraySet(net.rods,i+2,intToF32(a)); arraySet(net.rods,i+3,intToF32(b))
+    };
+    f.start <- vecNew(); f.origin <- a; f.twin <- b; f.tip <- next;
+    f.used <- 0; f.edgeRows <- rows; net.dirty <- true
+}
+pub def bridge(net: Network,f: Front,s: Stitch): Void = {
+    let i = @(net.count)*8;
+    let t = (intToFloat(@(f.used))+0.38)/intToFloat(@(f.edgeRows));
+    vecPush(@(f.start),i);
+    arraySet(net.rods,i,intToF32(@(f.origin)));
+    arraySet(net.rods,i+1,intToF32(@(f.twin)));
+    arraySet(net.rods,i+2,intToF32(@(f.tip)));
+    arraySet(net.rods,i+3,intToF32(@(f.tip)));
+    arraySet(net.rods,i+4,floatToF32(t));
+    arraySet(net.rods,i+5,floatToF32(s.bridge));
+    arraySet(net.rods,i+6,intToF32((@(f.slip)).dropped));
+    f.used <- @(f.used)+1; net.count <- @(net.count)+1; net.dirty <- true
+}
+
+// A single ordered sweep over sparse, overlapping anchors. Transpose
+// interpolation distributes the same impulse with opposite signs.
+// The two coincident nodes at a supported tip cancel exactly.
+pub def rodKernel(liveBuf: WgBuf,snapshot: WgBuf,rods: WgBuf): Kernel Int =
+    compileKernel("tensile_bridges",1,() -> {
+        let live = useMeshVerts(liveBuf,0);
+        let old = useWgBufF(snapshot); let h = useWgBufF(rods);
+        let (pc,count) = kParamI(0);
+        forRangeStep(i32(0),count,i32(1),j -> {
+            let at = (k: Int) -> h @ (j*i32(8)+i32(k));
+            let a = f2i(at(0)); let b = f2i(at(1)); let c = f2i(at(2)); let d = f2i(at(3));
+            let t = at(4); let r = f32(1.0)-t;
+            let gap = (kVertPos(live,b)-kVertPos(live,a))*r+(kVertPos(live,d)-kVertPos(live,c))*t;
+            let len = norm3(gap);
+            ifThen(len >~ at(5),() -> {
+                let wa = stepInvMass(old,a); let wb = stepInvMass(old,b);
+                let wc = stepInvMass(old,c); let wd = stepInvMass(old,d);
+                let mass = (wa+wb)*r*r+(wc+wd)*t*t;
+                let lambda = kMinF(f32(0.00004),(len-at(5))/(mass+f32(129600.0/480.0)));
+                let dp = gap*(lambda/kMaxF(len,f32(0.000001)));
+                kSetVertPos(live,a,kVertPos(live,a)+dp*(r*wa));
+                kSetVertPos(live,b,kVertPos(live,b)-dp*(r*wb));
+                kSetVertPos(live,c,kVertPos(live,c)+dp*(t*wc));
+                kSetVertPos(live,d,kVertPos(live,d)-dp*(t*wd))
+            })
+        });
+        (k,n: Int) -> setParamI(k,pc,n)
+    })

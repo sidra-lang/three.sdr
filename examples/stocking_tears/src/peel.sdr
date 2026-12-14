@@ -1,0 +1,115 @@
+// Keep one set of screen-sized layers. Change its size or binding
+// generation independently of mesh ownership and shader compilation.
+use std.vec.{Vec,vecNew,vecPush}
+use std.list.listAppend
+use three.math.vec4
+use three.gpu.*
+use three.geometry.{meshPlane,SubMeshRange}
+use scene_config.FrameUniforms
+use passes.{StudioPasses,Film}
+use shaders.{stockingShader,depthProgram,displayShader}
+use yarn.rungShader
+
+data Pipes { sheet: RenderPipelineId, rod: RenderPipelineId }
+data Slice {
+    pipes: Pipes, cloth: BindGroupId, rods: BindGroupId,
+    light: TextureId, trans: TextureId, z: TextureId, tail: Bool,
+}
+data Stack {
+    generation: Int, w: Int,h: Int,n: Int,block: TextureId, slices: Vec Slice,
+    tone: RenderPipelineId, display: BindGroupId,
+}
+pub data Peeler {
+    exact: Pipes, tail: Pipes, strip: GpuMesh,
+    body: RenderPipelineId,bodyBg: BindGroupId,
+    skirt: RenderPipelineId,skirtBg: BindGroupId,
+    one: RenderPipelineId,two: RenderPipelineId,four: RenderPipelineId,
+    active: Cell (Option Stack),
+}
+
+pub def peeler(h: GpuHost,frame: FrameUniforms,u: BufferId): Peeler = {
+    let pair = (tail: Bool) -> {
+        let fmt = ColorTarget { format: TexRgba16Float,blend: if (tail) BlendAdditive else BlendOpaque };
+        let pipe = (rod: Bool) -> {
+            let program = if (rod) rungShader(frame,tail) else stockingShader(frame,tail);
+            gpuCreateRenderPipelineMrt(h,RenderPipelineDesc {
+                ..renderPipelineIr(if (rod) "bridges" else "silk",program),
+                cull: CullNone,depthTest: !tail,depthWrite: !tail,
+            },[fmt,fmt])
+        };
+        Pipes { sheet: pipe(false),rod: pipe(true) }
+    };
+    let z = (skirt: Bool) -> gpuCreateRenderPipeline(h,RenderPipelineDesc {
+        ..renderPipelineIr("opaque_camera",depthProgram(frame,skirt,true)),target: DepthOnly,cull: CullNone,
+    });
+    let body = z(false); let skirt = z(true);
+    let display = (n: Int) -> gpuCreateRenderPipeline(h,RenderPipelineDesc {
+        ..renderPipelineIr("composite",displayShader(frame,n)),target: CanvasOnly,cull: CullNone,depthTest: false,depthWrite: false,
+    });
+    Peeler { exact: pair(false),tail: pair(true),strip: gpuUploadMesh(h,meshPlane(1.0,1.0,8,1),false),
+        body: body,bodyBg: gpuBindGroup(h,body,0,[BindBuffer(0,u)]),
+        skirt: skirt,skirtBg: gpuBindGroup(h,skirt,0,[BindBuffer(0,u)]),
+        one: display(1),two: display(2),four: display(4),active: cell None }
+}
+
+def release(h: GpuHost,s: Stack): Void = {
+    gpuReleaseGroup(h,s.display);
+    for p in s.slices {
+        gpuReleaseGroup(h,p.cloth); gpuReleaseGroup(h,p.rods);
+        gpuDestroyTexture(h,p.light); gpuDestroyTexture(h,p.trans); gpuDestroyTexture(h,p.z)
+    };
+    gpuDestroyTexture(h,s.block)
+}
+
+pub def prepare(h: GpuHost,p: Peeler,film: Film,studio: StudioPasses,n: Int,gen: Int,
+        u: BufferId,world: BufferId,rods: BufferId,entries: List BindEntry): Void = {
+    let changed = match @(p.active) {
+        None -> true,
+        Some(s) -> s.w != film.width || s.h != film.height || s.generation != gen || s.n != n,
+    };
+    if (changed) {
+        match @(p.active) { Some(s) -> release(h,s),None -> () };
+        let z = () -> gpuTarget(h,film.width,film.height,TexDepth32Float);
+        let color = () -> gpuTarget(h,film.width,film.height,TexRgba16Float);
+        let block = z();
+        let prev = cell block;
+        let slices: Vec Slice = vecNew();
+        let bindings = cell [BindBuffer(0,u),BindTexture(1,film.hdr),BindSampler(2,studio.clampSampler)];
+        let i = cell 0;
+        while (@i <= n) {
+            let tail = @i == n;
+            let pipes = if (tail) p.tail else p.exact;
+            let a = color(); let b = color(); let depth = z();
+            let span = [BindTexture(11,block),BindTexture(12,@prev)];
+            let pair = [BindTexture(3+2* @i,a),BindTexture(4+2* @i,b)];
+            bindings <- listAppend(@bindings,pair);
+            vecPush(slices,Slice {
+                pipes: pipes,light: a,trans: b,z: depth,tail: tail,
+                cloth: gpuBindGroup(h,pipes.sheet,0,listAppend(entries,span)),
+                rods: gpuBindGroup(h,pipes.rod,0,listAppend([BindBuffer(0,u),BindBuffer(1,world),BindBuffer(2,rods)],span)),
+            });
+            prev <- depth; i <- @i+1
+        };
+        let tone = if (n == 1) p.one else if (n == 2) p.two else p.four;
+        p.active <- Some(Stack { generation: gen,w: film.width,h: film.height,n: n,block: block,slices: slices,
+            tone: tone,display: gpuBindGroup(h,tone,0,@bindings) })
+    }
+}
+
+pub def present(h: GpuHost,p: Peeler,ps: StudioPasses,mesh: GpuMesh,r: SubMeshRange,rods: Int,
+                opaque: () -> Void): Void = match @(p.active) {
+    None -> panic("missing camera layers"),
+    Some(s) -> {
+        let clear = vec4(0.0,0.0,0.0,0.0);
+        gpuOffscreen(h,PassDesc { color: None,depth: clearedTexture(s.block),clearDepth: 1.0,clearColor: clear },opaque);
+        for layer in s.slices {
+            let a = ColorAttachment { texture: layer.light,clear: clear };
+            let b = ColorAttachment { texture: layer.trans,clear: if (layer.tail) clear else vec4(1.0,1.0,1.0,1.0) };
+            gpuOffscreenMrt(h,[a,b],layer.z,1.0,() -> {
+                gpuDrawRange(h,layer.pipes.sheet,layer.cloth,mesh,r);
+                gpuDrawInstanced(h,layer.pipes.rod,layer.rods,p.strip,rods*3)
+            })
+        };
+        gpuPresent(h,() -> gpuDraw(h,s.tone,s.display,ps.screen))
+    },
+}

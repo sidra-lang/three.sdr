@@ -250,7 +250,8 @@ def resolve(l: Layout,x: WgBuf,ids: WgBuf,hits: WgBuf,memory: WgBuf,impulses: Wg
                     // For textile/textile, use just the two half-gauges.
                     let knit = i32(l.skin+l.skirt);
                     let thickness = (v: ExprI) -> gauge(h,v)-selectF(v >=~ knit,f32(0.00085),f32(0.0));
-                    let gap = dot(rel,n)-selectF(t <~ skinT,gauge(h,i),thickness(i)+thickness(a));
+                    let faceGauge = thickness(a)*w.x+thickness(b)*w.y+thickness(c)*w.z;
+                    let gap = dot(rel,n)-selectF(t <~ skinT,gauge(h,i),thickness(i)+faceGauge);
                     ifThen(gap <~ f32(0.0),() -> {
                         let wa = weight(h,a)*w.x; let wb = weight(h,b)*w.y; let wc = weight(h,c)*w.z;
                         let denom = kMaxF(wi+wa*w.x+wb*w.y+wc*w.z,f32(1.0e-6));
@@ -265,7 +266,9 @@ def resolve(l: Layout,x: WgBuf,ids: WgBuf,hits: WgBuf,memory: WgBuf,impulses: Wg
                         let ms = selectF(skirt,f32(pleated().staticMu),mu.x);
                         let mk = selectF(skirt,f32(pleated().kineticMu),mu.y);
                         let friction = slip*selectF(len >~ ms*normal,mk*normal/kMaxF(len,f32(1.0e-9)),f32(1.0));
-                        let impulse = (n*normal-friction)*(selectF(t <~ skinT,f32(1.0),f32(0.18))/denom);
+                        let cushion = kSmoothstep(f32(0.0011),f32(0.0022),thickness(i)+faceGauge);
+                        let self = f32(0.18)+cushion*f32(0.14);
+                        let impulse = (n*normal-friction)*(selectF(t <~ skinT,f32(1.0),self)/denom);
                         scatter(delta,i,impulse*wi);
                         scatter(delta,a,impulse*(-wa)); scatter(delta,b,impulse*(-wb)); scatter(delta,c,impulse*(-wc));
                         store(hist,j,friction*f32(0.15)); store(hist,j+i32(3),n);
@@ -417,12 +420,14 @@ def reverseSupport(l: Layout,x: WgBuf,ids: WgBuf,segments: WgBuf,entries: WgBuf,
             let (a,b,c) = corners(f,val(target));
             let w = closest(p,base(h,a),base(h,b),base(h,c));
             let rel = interpolate(trial(h,a),trial(h,b),trial(h,c),w)-trial(h,i);
-            let gap = dot(rel,normal)-gauge(h,a)*f32(0.65);
+            let g = gauge(h,a)*w.x+gauge(h,b)*w.y+gauge(h,c)*w.z;
+            let plush = kSmoothstep(f32(0.0012),f32(0.00165),g);
+            let gap = dot(rel,normal)-g*(f32(0.65)+f32(0.35)*plush);
             ifThen(gap <~ f32(0.0),() -> {
                 let wa = weight(h,a)*w.x; let wb = weight(h,b)*w.y; let wc = weight(h,c)*w.z;
                 let wi = weight(h,i);
                 let denom = kMaxF(wi+wa*w.x+wb*w.y+wc*w.z,f32(1.0e-6));
-                let impulse = normal*(f32(-0.08)*kMaxF(gap,f32(-0.0004))/denom);
+                let impulse = normal*((f32(-0.08)-plush*f32(0.10))*kMaxF(gap,f32(-0.0004))/denom);
                 scatter(delta,i,impulse*(-wi)); scatter(delta,a,impulse*wa);
                 scatter(delta,b,impulse*wb); scatter(delta,c,impulse*wc)
             })
