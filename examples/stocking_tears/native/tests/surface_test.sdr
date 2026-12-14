@@ -1,0 +1,61 @@
+// A convex peak between the supporting samples can cross a rendered
+// triangle whose controls each pass a point/plane test. Keep clearance
+// over that peak and preserve lifted points, open gaps and other charts.
+use three.gpu.*
+use three.compute.{dispatchKernelCount,kernelWgsl}
+use three.host_metal.metalOffscreenHost
+use clearance.{skinGrid,updateGrid,surfaceContact}
+use hosiery.{garmentFor,CottonCrew,SheerTights}
+use std.math.abs
+use std.str.strContains
+
+def main(): Void = match metalOffscreenHost(32,32) {
+    None -> printLn("SKIP subdivision clearance, Metal unavailable"),
+    Some((h,_)) -> {
+        let mesh = arrayNew(84,0.0f32);
+        let skin = arrayNew(48,0.0f32);
+        for j in [0,1,2,3] {
+            let i = j*12;
+            arraySet(skin,i,if (j == 0) -0.003f32 else if (j == 1) 0.003f32 else 0.0f32);
+            arraySet(skin,i+2,if (j == 2) 0.201f32 else if (j == 3) 0.208f32 else 0.200f32);
+            arraySet(skin,i+5,if (j == 2) -1.0f32 else 1.0f32);
+            arraySet(skin,i+11,if (j == 3) -1.0f32 else 1.0f32)
+        };
+        let body = gpuBufferAsWgBuf(gpuCreateBufferF32(h,skin,bufStorage()),48);
+        let grid = skinGrid(h,body,4);
+        for i in [0,1,2,3,4,5,6] {
+            let z = if (i == 1) 0.230 else if (i == 2) 0.199 else 0.2005;
+            arraySet(mesh,i*12+2,floatToF32(z));
+            arraySet(mesh,i*12+5,if (i == 5) -1.0f32 else 1.0f32);
+            arraySet(mesh,i*12+7,0.71f32);
+            arraySet(mesh,i*12+11,if (i == 2) -3.0f32 else 3.0f32)
+        };
+        let draw = gpuCreateBufferF32(h,mesh,bufStorage() | bufCopySrc() | bufCopyDst());
+        let guard = surfaceContact(grid,gpuBufferAsWgBuf(draw,84));
+        assert(!strContains(kernelWgsl(guard),"@binding(9)"));
+        for style in [CottonCrew,SheerTights] {
+            let material = garmentFor(style);
+            let read = arrayNew(84,0.0f32);
+            gpuWriteBufferF32(h,draw,0,mesh,84);
+            gpuFrame(h,() -> {
+                updateGrid(h,grid);
+                dispatchKernelCount(h,guard,(5,3,material),5);
+                let _ = gpuReadbackF32(h,draw,0,read,84,true);
+                ()
+            });
+            let got = gpuReadbackF32(h,draw,0,read,84,false);
+            assert(got == 84);
+            let z = (i: Int) -> f32ToFloat(arrayGet(read,i*12+2));
+            let gap = 0.00085+0.5*material.thickness;
+            let expected = 0.201+gap;
+            assert(abs(z(0)-expected) < 0.000001);
+            assert(abs(z(1)-0.230) < 0.000001);
+            // The opposite chart only sees its own vertex in the falloff.
+            assert(z(2) > 0.199 && z(2) < 0.208+gap);
+            for i in [3,4] { assert(abs(z(i)-0.2005) < 0.000001) };
+            assert(abs(z(5)-expected-material.optics.z) < 0.000001);
+            assert(abs(z(6)-expected) < 0.000001)
+        };
+        printLn("Posed dermal peak, reverse relief, lifted gap, other chart and inactive capacity passed")
+    },
+}

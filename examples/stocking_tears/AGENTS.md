@@ -34,6 +34,7 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/tri_coloring.sdr` | Incremental `O(k_local)` bitmask conflict-free triangle coloring for GPU FEM buckets |
 | `src/hinge_coloring.sdr` | Incremental `O(k_local)` canonical oriented hinge pool & bitmask conflict-free coloring for GPU thin-shell bending |
 | `src/contact.sdr` | Spatial grid, closest features, contact history, paired impulses and plane limits |
+| `src/clearance.sdr` | Shared gauge profile, posed skin grid and one-sided clearance of the subdivided knit |
 | `src/volume.sdr` | Tetrahedral skin, deep attachment, local block solve and pose volume guard |
 | `src/cloth.sdr` | Knife-pleat skirt XPBD assembly and hem light profile |
 | `src/stocking_kernels.sdr` | Orthotropic membrane block assembly, thin-shell bending, directional stress peaks and pose transport |

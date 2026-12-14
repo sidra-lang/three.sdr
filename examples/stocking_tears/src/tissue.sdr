@@ -14,11 +14,12 @@ use fascia.writeBones
 use garment.pleated
 use studio_model.{skirtColumns,skirtRows}
 use volume.{Tissue,buildTissue,load,store}
+use clearance.{knitGauge,gaugeProfile,SkinGrid,skinGrid}
 use contact.{Contact,Layout,Step,pack,base,corrected,accepted,limit,count,createContact,dispatchContacts}
 use xpbd.{stepPosition,stepInvMass}
 
 pub data Layer {
-    skin: BufferId, mesh: MeshData, shell: BufferId, previous: BufferId, shellCount: Int,
+    grid: SkinGrid, skin: BufferId, mesh: MeshData, shell: BufferId, previous: BufferId, shellCount: Int,
     bones: BufferId, packets: MutArray Float32, body: Tissue, draw: Kernel Int,
 }
 pub data Coupling {
@@ -89,7 +90,7 @@ pub def createLayer(host: GpuHost,mesh: MeshData,skin: BufferId,world: BufferId,
     let bones = gpuCreateBufferF32(host,packets,bufStorage() | bufCopyDst());
     let src = buf(skin,mesh.vertexCount*12);
     let body = buildTissue(host,mesh,src);
-    Layer { skin: skin, mesh: mesh, shell: shell, previous: previous, shellCount: shellCount,
+    Layer { grid: skinGrid(host,buf(world,mesh.vertexCount*12),mesh.vertexCount),skin: skin, mesh: mesh, shell: shell, previous: previous, shellCount: shellCount,
         bones: bones, packets: packets, body: body,
         draw: embed(body,src,buf(world,mesh.vertexCount*12),buf(bones,18*60),true,mesh.vertexCount) }
 }
@@ -192,19 +193,16 @@ pub def bindLayer(host: GpuHost,layer: Layer,live: BufferId,rest: BufferId,snaps
     let gather = compileKernel("pack_shell",cap,() -> {
         let h = useWgBufF(x); let knit = useMeshVerts(buf(live,cap*12),0);
         let old = useWgBufF(buf(snapshotBuf,cap*4)); let lip = useWgBufF(buf(rim,cap));
-        let (pr,r) = kParamF(0.0); let (pe,end) = kParamF(-1.0); let (pd,extra) = kParamF(0.0); let (pg,g) = kParamBool(false);
+        let (pr,profile) = kParamVec3(vec3(0.0,0.0,0.0)); let (pg,g) = kParamBool(false);
         let i = threadId(); let p = stepPosition(old,i);
         let q = kVertPos(knit,i);
         let release = kMaxF(g,kMaxF(lip @ i,kSmoothstep(f32(0.0005),f32(0.001),length(q-p))));
         let pattern = useMeshVerts(buf(rest,cap*12),0);
         let (_,v) = kVertUv(pattern,i);
-        let gauge = r+extra*(f32(1.0)-kSmoothstep(end-f32(0.011),end+f32(0.012),v));
+        let gauge = knitGauge(profile,v);
         pack(h,i+i32(ns+nk),p,stepInvMass(old,i),q,gauge,kVertTangent(knit,i),release);
         (kernel,s: Step) -> {
-            let spec = s.material;
-            setParamF(kernel,pe,spec.optics.y);
-            setParamF(kernel,pd,if (spec.optics.w > 0.5) 0.00032 else (spec.optics.z-spec.thickness)*0.5);
-            setParamF(kernel,pr,0.00085+s.material.thickness*0.5); setParamBool(kernel,pg,s.grip)
+            setParamVec3(kernel,pr,gaugeProfile(s.material)); setParamBool(kernel,pg,s.grip)
         }
     });
     let commit = compileKernelUnit("accept_contact",count(l),() -> {

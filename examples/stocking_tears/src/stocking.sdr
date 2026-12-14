@@ -7,7 +7,8 @@
 use nap.{Stroke,brush}
 use tissue.{Layer, Coupling, bindLayer, createLayer, solveLayer, finishLayer}
 use contact.{Step,Contact,destroyContacts}
-use garment.Filament
+use clearance.{surfaceContact,updateGrid}
+use garment.{Filament,GarmentSpec}
 use hosiery.garmentFor
 use std.math.{sin, cos}
 use std.option.{Option, Some, None}
@@ -74,7 +75,7 @@ data StockingFixed {
 /// Dynamically growable GPU buffers + render subdivision surface + compute kernels.
 data StockingGpu {
     cells: Cells, pile: BufferId, brush: Kernel Stroke,
-    world: BufferId, tensile: Kernel Int,
+    guard: Kernel (Int,Int,GarmentSpec), world: BufferId, tensile: Kernel Int,
     coupling: Coupling,
     capVerts: Int,
     capTris: Int,
@@ -232,6 +233,7 @@ def buildStockingGpu(
     let (skinPose,knitPose) = buildPoseMorphKernel(fixed.skinVertCount,capVerts,wgSkin,gpuBufferAsWgBuf(fixed.layer.body.state,fixed.skinVertCount*6),wgRest,wgLive,wgVel,wgPoseSkin,wgPoseStock,wgOrigin);
     let pile = gpuCreateBuffer(host,count*12,bufStorage());
     StockingGpu {
+        guard: surfaceContact(fixed.layer.grid,gpuBufferAsWgBuf(world,count*12)),
         cells: cells(host,gpuBufferAsWgBuf(world,count*12),gpuBufferAsWgBuf(surface.indices,capTris*12),gpuBufferAsWgBuf(rimBuf,count)),
         pile: pile, brush: brush(count,gpuBufferAsWgBuf(world,count*12),gpuBufferAsWgBuf(pile,count*3)),
         world: world, tensile: rodKernel(wgLive,wgSnapshot,gpuBufferAsWgBuf(fixed.rods,capacity()*8)),
@@ -461,7 +463,9 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         rebindKernelBuf(gpu0.cells.collect,gpu0.world,newWorld);
         rebindKernelBuf(gpu0.cells.collect,gpu0.surface.indices,newSurface.indices);
         rebindKernelBuf(gpu0.cells.collect,gpu0.rimBuf,newRimBuf);
+        rebindKernelBuf(gpu0.guard,gpu0.world,newWorld);
         sim.gpu <- StockingGpu {
+            guard: gpu0.guard,
             cells: gpu0.cells, pile: pile, brush: gpu0.brush,
             world: newWorld, tensile: gpu0.tensile,
             coupling: bindLayer(host,sim.fixed.layer,newLiveBuf,newRestBuf,newSnapshot,newCapV,newIndexBuf,newCapT,newRimBuf,newSurface.vertices,newWorld,drawCap),
@@ -1427,5 +1431,9 @@ pub def stockingFinish(host: GpuHost,sim: StockingSim,slot: Int): Void = {
     let gpu = @(sim.gpu);
     let fm = (@(sim.cpu)).fm;
     updateKnitSurface(host,gpu.surface,@(fm.activeVertCount));
-    finishLayer(host,sim.fixed.layer,gpu.coupling,slot,stockingDrawVerts(sim))
+    finishLayer(host,sim.fixed.layer,gpu.coupling,slot,stockingDrawVerts(sim));
+    updateGrid(host,sim.fixed.layer.grid);
+    let active = @(fm.activeVertCount);
+    dispatchKernelCount(host,gpu.guard,(gpu.capVerts,active,garmentFor(@(sim.style))),
+        active+ @(gpu.surface.edgeCount))
 }

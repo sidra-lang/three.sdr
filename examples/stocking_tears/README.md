@@ -10,6 +10,10 @@ Select tights or thigh-high sheer, cut a short slit below the reinforced courses
 
 This is a reduced model. The free-end curl and slack arc are reconstructed from the solved endpoints. The model does not integrate torsional modes of every filament. The active network holds up to 4,096 rungs, then stops adding rows until repair. The intact micro-knit follows the shell.
 
+## Subdivision clearance
+
+After both meshes have been posed, `clearance.sdr` builds a grid of the displaced skin points. The local normal is a weighted average over the same leg. The highest nearby projection along that normal bounds both the original knit controls and their subdivided edge samples. This accounts for skin peaks between individually feasible controls, including a fold with inward-facing relief. The kernel preserves tangential motion, split topology, material coordinates and lifted gaps. It runs once per frame before camera, emitter and yarn draws. Contact reactions still come from the mechanical surface at 360 Hz. A local surface bound cannot prove non-intersection for every possible gesture.
+
 ## Optics
 
 The opaque scene retains a linear 4× MSAA resolve. A separate camera depth bounds the interval of visible fabric. The front one (narrow), two (desktop) or four (desktop macro) layers each write radiance and RGB throughput to MRT. The remainder accumulates opacity-weighted colour and optical depth. Resolve starts at the background and walks toward the camera, applying `L + T * behind` before the single display transform. The tail approximates order. The emitter has two depth-tested sheets per leg. It uses scalar interception, with the geometric rungs also present in the foreground light pass.
