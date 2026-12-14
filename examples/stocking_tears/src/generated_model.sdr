@@ -11,6 +11,8 @@ use studio_model.{StudioModel, buildStudio}
 
 pub data GeneratedModel {
     skin: MeshData,
+    colliderSkin: MeshData,
+    colliderPoses: MutArray Float32,
     nylonBase: MeshData,
     fullIndices: MutArray Int32,
     nylonBaseSeamSources: MutArray Int,
@@ -51,13 +53,11 @@ def stampLegSign(mesh: MeshData): MeshData = {
     mesh
 }
 
-pub def generateModel(): GeneratedModel = modelForViewport(false)
-
-pub def modelForViewport(compact: Bool): GeneratedModel = {
-    let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false,compact);
-    let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true,compact);
+pub def generateModel(): GeneratedModel = {
+    let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
+    let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
     let (pattern, positions, seam) = knitPattern(stampLegSign(cloth.neutral),cloth.posePositionsNormals,cloth.seamSources);
-    let nylonCap = pattern.vertexCount + (if (compact) 6000 else 16000);
+    let nylonCap = pattern.vertexCount + 16000;
     let fitted = GeneratedSurface { ..cloth, neutral: pattern, posePositionsNormals: positions, seamSources: seam };
     let studio = buildStudio(body.neutral);
     let raw = modelIntegers(poseLandmarks(), modelPoseCount() * 8);
@@ -67,10 +67,14 @@ pub def modelForViewport(compact: Bool): GeneratedModel = {
         arraySet(landmarks, @i, floatToF32(intToFloat(arrayGet(raw, @i)) * 0.00005));
         i <- @i + 1
     };
+    // Keep the original area sampling of the polar collider. Extra render
+    // courses would otherwise bias its per-slice centreline estimates.
     let baseSkin = stampLegSign(body.neutral);
-    let (skin, poses) = cuffMesh(baseSkin, body.posePositionsNormals,compact);
+    let (skin, poses) = cuffMesh(baseSkin, body.posePositionsNormals);
     GeneratedModel {
         skin: skin,
+        colliderSkin: baseSkin,
+        colliderPoses: body.posePositionsNormals,
         nylonBase: pattern,
         fullIndices: cloth.neutral.indices,
         nylonBaseSeamSources: seam,

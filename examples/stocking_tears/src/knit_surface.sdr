@@ -461,20 +461,12 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let interior = selectF(kind ==~ i32(1), f32(1.0), f32(0.0));
         let degree = kMaxF(f32(1.0), i2f(nCorners));
         let beta = selectF(degree <~ f32(3.5), f32(0.5625), f32(0.375));
-        // A sliding fold can have zero radial height relative to
-        // its original point. Use its full displacement for subdivision.
-        let w = kSmoothstep(f32(0.0005),f32(0.003),kMaxF(lift,norm3(delta)*f32(0.35)));
+        let w = kSmoothstep(f32(0.0005), f32(0.003), lift);
         let avg = kVec3(val(dx), val(dy), val(dz)) * (interior / degree);
         let normal = rn * dot3(avg, rn);
         let shear = f32(0.65) * (f32(1.0) - w) * val(closed);
-        let fold = kSmoothstep(f32(0.004),f32(0.016),norm3(delta));
-        let dp = (avg-normal)*shear+avg*((beta+f32(0.18)*fold*val(closed))*w);
-        // Respect the current contact plane during subdivision. A
-        // tangentially displaced cuff need not share the rest normal.
-        let supported = selectF(kVertTangentW(live,i) >~ f32(0.0),f32(1.0),f32(0.0));
-        let support = kVertNormal(live,i)*supported;
-        let filtered = (offset: KVec3) -> p+offset+support*kMaxF(f32(0.0),-dot3(offset,support));
-        kSetVertPos(draw,i+cap,filtered(dp));
+        let dp = (avg - normal) * shear + avg * (beta * w);
+        kSetVertPos(draw, i + cap, p + dp);
         // The scratch normal is unused by the position stencil. Divide by
         // valence to distribute each measure equally to incident faces.
         let inv = f32(1.0)/kMaxF(val(mass),f32(1.0e-10));
@@ -486,7 +478,7 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
             let outer = (v: ExprI) -> kVertPos(live, nextLip(ring, v, i));
             let lip = p * f32(0.375) + (kVertPos(live, a) + kVertPos(live, b)) * f32(0.25)
                 + (outer(a) + outer(b)) * f32(0.0625);
-            kSetVertPos(draw,i+cap,filtered(lip-p))
+            kSetVertPos(draw, i + cap, lip)
         });
         (k, c: Int) -> setParamI(k, pCap, c)
     })
@@ -538,7 +530,7 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
             let t = (e * (vb - v) - f * (va - v)) * selectF(det <~ f32(0.0), f32(-1.0), f32(1.0));
             tx := val(tx) + t.x; ty := val(ty) + t.y; tz := val(tz) + t.z
         });
-        let lifted = kSmoothstep(f32(0.0008),f32(0.0045),kMaxF(lift,norm3(p-r)*f32(0.45)));
+        let lifted = kSmoothstep(f32(0.0008), f32(0.0045), lift);
         let faceSum = kVec3(val(nx), val(ny), val(nz));
         let nWeight = selectF(norm3(faceSum) >~ f32(1.0e-9), lifted, f32(0.0));
         let n = normalize3(rn * (f32(1.0) - nWeight) + normalize3(faceSum * f32(10000.0)) * nWeight);
@@ -581,8 +573,7 @@ def buildMidpoints(capInit: Int, maxEdges: Int, edgeBuf: WgBuf, ringBuf: WgBuf, 
             let pa = read3(a, 0); let pb = read3(b, 0);
             let na = read3(a, 3); let nb = read3(b, 3);
             let lift = ((optical @ (a * i32(4))) + (optical @ (b * i32(4)))) * f32(0.5);
-            let turn = f32(1.0)-dot3(na,nb);
-            let w = interior*kMaxF(kSmoothstep(f32(0.001),f32(0.005),lift),kSmoothstep(f32(0.01),f32(0.12),turn));
+            let w = interior * kSmoothstep(f32(0.001), f32(0.005), lift);
             let chord = pb - pa;
             let bend = (nb * dot3(chord, nb) - na * dot3(chord, na)) * (f32(0.125) * w);
             writeVertex(draw, m, (pa + pb) * f32(0.5) + bend, normalize3(na + nb),
