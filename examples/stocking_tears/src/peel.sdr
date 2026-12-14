@@ -19,19 +19,31 @@ data Stack {
     generation: Int, w: Int,h: Int,n: Int,block: TextureId, slices: Vec Slice,
     tone: RenderPipelineId, display: BindGroupId,
 }
+data Direct {
+    back: RenderPipelineId, front: RenderPipelineId, bridge: RenderPipelineId,
+    a: BindGroupId, b: BindGroupId, rods: BindGroupId, generation: Int,
+}
 pub data Peeler {
-    exact: Pipes, tail: Pipes, strip: GpuMesh,
+    frame: FrameUniforms, direct: Cell (Option Direct),
+    strip: GpuMesh, desktop: Cell (Option Desktop), active: Cell (Option Stack),
+}
+pub data Desktop {
+    exact: Pipes, tail: Pipes,
     body: RenderPipelineId,bodyBg: BindGroupId,
     skirt: RenderPipelineId,skirtBg: BindGroupId,
-    one: RenderPipelineId,two: RenderPipelineId,four: RenderPipelineId,
-    active: Cell (Option Stack),
+    two: RenderPipelineId,four: RenderPipelineId,
 }
 
-pub def peeler(h: GpuHost,frame: FrameUniforms,u: BufferId): Peeler = {
+pub def peeler(h: GpuHost,frame: FrameUniforms): Peeler = Peeler {
+    frame: frame,direct: cell None,desktop: cell None,active: cell None,
+    strip: gpuUploadMesh(h,meshPlane(1.0,1.0,8,1),false),
+}
+
+def buildDesktop(h: GpuHost,frame: FrameUniforms,u: BufferId): Desktop = {
     let pair = (tail: Bool) -> {
         let fmt = ColorTarget { format: TexRgba16Float,blend: if (tail) BlendAdditive else BlendOpaque };
         let pipe = (rod: Bool) -> {
-            let program = if (rod) rungShader(frame,tail) else stockingShader(frame,tail);
+            let program = if (rod) rungShader(frame,tail,false) else stockingShader(frame,tail,false);
             gpuCreateRenderPipelineMrt(h,RenderPipelineDesc {
                 ..renderPipelineIr(if (rod) "bridges" else "silk",program),
                 cull: CullNone,depthTest: !tail,depthWrite: !tail,
@@ -46,10 +58,10 @@ pub def peeler(h: GpuHost,frame: FrameUniforms,u: BufferId): Peeler = {
     let display = (n: Int) -> gpuCreateRenderPipeline(h,RenderPipelineDesc {
         ..renderPipelineIr("composite",displayShader(frame,n)),target: CanvasOnly,cull: CullNone,depthTest: false,depthWrite: false,
     });
-    Peeler { exact: pair(false),tail: pair(true),strip: gpuUploadMesh(h,meshPlane(1.0,1.0,8,1),false),
+    Desktop { exact: pair(false),tail: pair(true),
         body: body,bodyBg: gpuBindGroup(h,body,0,[BindBuffer(0,u)]),
         skirt: skirt,skirtBg: gpuBindGroup(h,skirt,0,[BindBuffer(0,u)]),
-        one: display(1),two: display(2),four: display(4),active: cell None }
+        two: display(2),four: display(4) }
 }
 
 def release(h: GpuHost,s: Stack): Void = {
@@ -61,14 +73,29 @@ def release(h: GpuHost,s: Stack): Void = {
     gpuDestroyTexture(h,s.block)
 }
 
+// Release all bindings to the old film, even if a direct frame
+// intervenes between two identical desktop dimensions.
+pub def releaseStack(h: GpuHost,p: Peeler): Void = match @(p.active) {
+    Some(s) -> { release(h,s); p.active <- None },
+    None -> (),
+}
+
 pub def prepare(h: GpuHost,p: Peeler,film: Film,studio: StudioPasses,n: Int,gen: Int,
-        u: BufferId,world: BufferId,rods: BufferId,entries: List BindEntry): Void = {
+        u: BufferId,world: BufferId,rods: BufferId,entries: List BindEntry): Desktop = {
+    let d = match @(p.desktop) {
+        Some(d) -> d,
+        None -> {
+            let next = buildDesktop(h,p.frame,u);
+            p.desktop <- Some(next);
+            next
+        },
+    };
     let changed = match @(p.active) {
         None -> true,
         Some(s) -> s.w != film.width || s.h != film.height || s.generation != gen || s.n != n,
     };
     if (changed) {
-        match @(p.active) { Some(s) -> release(h,s),None -> () };
+        releaseStack(h,p);
         let z = () -> gpuTarget(h,film.width,film.height,TexDepth32Float);
         let color = () -> gpuTarget(h,film.width,film.height,TexRgba16Float);
         let block = z();
@@ -78,7 +105,7 @@ pub def prepare(h: GpuHost,p: Peeler,film: Film,studio: StudioPasses,n: Int,gen:
         let i = cell 0;
         while (@i <= n) {
             let tail = @i == n;
-            let pipes = if (tail) p.tail else p.exact;
+            let pipes = if (tail) d.tail else d.exact;
             let a = color(); let b = color(); let depth = z();
             let span = [BindTexture(11,block),BindTexture(12,@prev)];
             let pair = [BindTexture(3+2* @i,a),BindTexture(4+2* @i,b)];
@@ -90,10 +117,11 @@ pub def prepare(h: GpuHost,p: Peeler,film: Film,studio: StudioPasses,n: Int,gen:
             });
             prev <- depth; i <- @i+1
         };
-        let tone = if (n == 1) p.one else if (n == 2) p.two else p.four;
+        let tone = if (n == 2) d.two else d.four;
         p.active <- Some(Stack { generation: gen,w: film.width,h: film.height,n: n,block: block,slices: slices,
             tone: tone,display: gpuBindGroup(h,tone,0,@bindings) })
-    }
+    };
+    d
 }
 
 pub def present(h: GpuHost,p: Peeler,ps: StudioPasses,mesh: GpuMesh,r: SubMeshRange,rods: Int,
@@ -112,4 +140,34 @@ pub def present(h: GpuHost,p: Peeler,ps: StudioPasses,mesh: GpuMesh,r: SubMeshRa
         };
         gpuPresent(h,() -> gpuDraw(h,s.tone,s.display,ps.screen))
     },
+}
+
+// No sampled camera depths or scratch MRTs on a small viewport. Both
+// orientations depth-test against the opaque samples without writing depth.
+pub def drawDirect(h: GpuHost,p: Peeler,mesh: GpuMesh,r: SubMeshRange,count: Int,
+        gen: Int,u: BufferId,world: BufferId,rods: BufferId,entries: List BindEntry): Void = {
+    let bind = (back: RenderPipelineId,front: RenderPipelineId,bridge: RenderPipelineId) -> Direct {
+        back: back,front: front,bridge: bridge,generation: gen,
+        a: gpuBindGroup(h,back,0,entries),b: gpuBindGroup(h,front,0,entries),
+        rods: gpuBindGroup(h,bridge,0,[BindBuffer(0,u),BindBuffer(1,world),BindBuffer(2,rods)]),
+    };
+    let d = match @(p.direct) {
+        Some(d) if (d.generation == gen) -> d,
+        Some(d) -> {
+            gpuReleaseGroup(h,d.a); gpuReleaseGroup(h,d.b); gpuReleaseGroup(h,d.rods);
+            bind(d.back,d.front,d.bridge)
+        },
+        None -> {
+            let sheet = stockingShader(p.frame,false,true);
+            let pipe = (c: CullMode) -> gpuCreateRenderPipeline(h,RenderPipelineDesc {
+                ..renderPipelineIr("direct_silk",if (c == CullNone) rungShader(p.frame,false,true) else sheet),
+                target: HdrDepthMsaa,cull: c,depthWrite: false,blend: BlendPremultiplied,
+            });
+            bind(pipe(CullFront),pipe(CullBack),pipe(CullNone))
+        },
+    };
+    p.direct <- Some(d);
+    gpuDrawRange(h,d.back,d.a,mesh,r);
+    gpuDrawRange(h,d.front,d.b,mesh,r);
+    if (count > 0) gpuDrawInstanced(h,d.bridge,d.rods,p.strip,count*3)
 }

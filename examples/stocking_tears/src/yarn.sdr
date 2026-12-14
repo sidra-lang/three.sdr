@@ -1,10 +1,10 @@
 // Curved strips carry a cylindrical surface frame. The tips and every
 // course span fetch their current endpoints from the solved world mesh.
 use three.shader_ir.*
-use scene_config.{FrameUniforms,veilSize}
+use scene_config.{FrameUniforms}
 use lighting.{projectLight,span as lightSpan}
 use fabric.{fabricOffset,ribCount}
-use layers.{interval,clip,outputs}
+use layers.{interval,clip,layerShader}
 
 def point(h: SStorageF32,i: SI): S3 = sVec3(sLoadF32(h,i),sLoadF32(h,i+1),sLoadF32(h,i+2))
 
@@ -45,7 +45,7 @@ pub def strandShadow(frame: FrameUniforms): ShaderProgram =
         (() -> {
             let (center,d,radius,x,leg,hide) = strand(mesh,rods);
             let light = xyz4(sField4(u,"lightKey"))-center;
-            let pixel = w4(projectLight(u,center))*lightSpan()/intToFloat(veilSize());
+            let pixel = w4(projectLight(u,center))*lightSpan()/x4(sField4(u,"textile"));
             let width = sMax(radius,pixel*0.58);
             let q = projectLight(u,center+sNorm3(sCross3(d,light))*(x*width));
             sWriteVary1(coverage,radius/width);
@@ -53,12 +53,11 @@ pub def strandShadow(frame: FrameUniforms): ShaderProgram =
         },() -> sVec4(sReadVary1(coverage)*0.92,z4(sFragCoord()),sF(0.0),sF(1.0)))
     })
 
-pub def rungShader(frame: FrameUniforms,tail: Bool): ShaderProgram =
-    compileShaderMrt("ladder_rung",() -> {
+pub def rungShader(frame: FrameUniforms,tail: Bool,direct: Bool): ShaderProgram =
+    layerShader("ladder_rung",tail,direct,() -> {
         let u = sUniform(0,"u",frame);
         let mesh = sStorageF32(1,"worldMesh");
         let rods = sStorageF32(2,"rods");
-        let span = interval();
         let delta = sVary3("frameAxis");
         let across = sVary2("cylinder");
         let pos = sVary3("p");
@@ -73,7 +72,7 @@ pub def rungShader(frame: FrameUniforms,tail: Bool): ShaderProgram =
             let q = sFieldM4(u,"viewProj")*sVec4From3F(p,1.0);
             sSelect4(hide,s4(2.0,2.0,2.0,1.0),q)
         },() -> {
-            clip(span);
+            if (!direct) clip(interval());
             let p = sReadVary3(pos);
             let a = sNorm3(sReadVary3(delta));
             let eye = sNorm3(xyz4(sField4(u,"camPos"))-p);
@@ -87,7 +86,7 @@ pub def rungShader(frame: FrameUniforms,tail: Bool): ShaderProgram =
             let light = sMix3(s3(0.013,0.011,0.015),s3(0.87,0.81,0.76),white)
                 *(0.45+0.78*sMax(sDot3(n,l),sF(0.0)))+s3All(1.0)*(0.40*glint+0.049*x*x);
             let alpha = 0.92*y2(c);
-            outputs(tail,light*alpha,alpha,white)
+            (sVec4From3(light*alpha,alpha),white)
         })
     })
 

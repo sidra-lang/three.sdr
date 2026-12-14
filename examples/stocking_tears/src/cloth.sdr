@@ -28,7 +28,7 @@ use three.compute.{
 use garment.{pleated,compliance}
 use xpbd.{
     GridTopo, EdgeStepArgs, DihedralStepArgs, VelStepArgs,
-    xpbdFixedSubsteps, xpbdInitWarpLenKernel, xpbdEdgePairsKernel, xpbdDihedralKernel,
+    xpbdInitWarpLenKernel, xpbdEdgePairsKernel, xpbdDihedralKernel,
     xpbdWarpSweepKernel, xpbdVelSeamKernel
 }
 use scene_config.{sceneCenterZ, waistLevelY, skirtBaseHemY, hemProfileBins}
@@ -516,28 +516,24 @@ pub def skirtClothCreate(
 
 /// Dispatch pure physics substeps (`h = 1/360 s`) without final render-normal/hem passes.
 pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
-    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 0, 18);
+    let hSafe = 1.0/360.0;
     let invH2 = 1.0 / (hSafe * hSafe);
     let predArgs = PredictArgs { dt: hSafe, pinch: p.pinch, wind: p.wind };
 
-    let sub = cell 0;
-    while (@sub < nSub) {
-        dispatchKernel(host, sim.predictKernel, predArgs);
-        let em = cell 0;
-        while (@em < 6) {
-            dispatchKernel(host, sim.edgePairKernel, EdgeStepArgs { mode: @em, invH2: invH2 });
-            em <- @em + 1
-        };
-        let dm = cell 0;
-        while (@dm < 6) {
-            dispatchKernel(host, sim.dihedralKernel, DihedralStepArgs { mode: @dm, invH2: invH2 });
-            dm <- @dm + 1
-        };
-        dispatchKernel(host, sim.warpSweepKernel, ());
-        dispatchKernel(host, sim.layerContactKernel, 0);
-        dispatchKernel(host, sim.layerContactKernel, 1);
-        sub <- @sub + 1
-    }
+    dispatchKernel(host, sim.predictKernel, predArgs);
+    let em = cell 0;
+    while (@em < 6) {
+        dispatchKernel(host, sim.edgePairKernel, EdgeStepArgs { mode: @em, invH2: invH2 });
+        em <- @em + 1
+    };
+    let dm = cell 0;
+    while (@dm < 6) {
+        dispatchKernel(host, sim.dihedralKernel, DihedralStepArgs { mode: @dm, invH2: invH2 });
+        dm <- @dm + 1
+    };
+    dispatchKernel(host, sim.warpSweepKernel, ());
+    dispatchKernel(host, sim.layerContactKernel, 0);
+    dispatchKernel(host, sim.layerContactKernel, 1)
 }
 
 pub def skirtCommit(host: GpuHost, sim: SkirtClothSim, active: Bool): Void =

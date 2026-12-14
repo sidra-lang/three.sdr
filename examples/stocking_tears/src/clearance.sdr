@@ -1,7 +1,7 @@
 // Check the actual posed surface at render frequency. A convex skin
 // feature can cross a chord even with positive gaps at both end points.
 // Keep solver forces and the permanent cloth material coordinates intact.
-use kernel.edsl.{ExprF,f32,i32,threadId,kVar,val,(:=),kMaxF,kMinF,kFloor,f2i,
+use kernel.edsl.{ExprF,f32,i32,threadId,globalId,localId,kMinI,sharedMemF,workgroupBarrier,(==~),kVar,val,(:=),kMaxF,kMinF,kFloor,f2i,
     forRangeStep,ifThen,kWrite,selectI,andB,(<~),(>~),(@)}
 use kernel.webgpu.{WgBuf,useWgBufF,useWgBufI}
 use kernel.linalg.{Vec3 as V,vec3 as v3,dot3 as dot,normalize3 as unit}
@@ -48,8 +48,8 @@ pub def updateGrid(h: GpuHost,g: SkinGrid): Void = {
     dispatchSpatialGrid(h,g.index)
 }
 
-pub def surfaceContact(g: SkinGrid,draw: WgBuf): Kernel (Int,Int,GarmentSpec) =
-    compileKernel("knit_surface_contact",1,() -> {
+pub def surfaceContact(g: SkinGrid,draw: WgBuf): Kernel (Int,Int,Int,GarmentSpec) =
+    compileBlockKernel("knit_surface_contact",1,64,() -> {
         let dermis = useMeshVerts(g.skin,0);
         let knit = useMeshVerts(draw,0);
         let counts = useWgBufI(gpuBufferAsWgBuf(g.index.counts,4096));
@@ -57,7 +57,14 @@ pub def surfaceContact(g: SkinGrid,draw: WgBuf): Kernel (Int,Int,GarmentSpec) =
         let ids = useWgBufI(gpuBufferAsWgBuf(g.index.entries,g.index.capacity));
         let (pc,cap) = kParamI(0); let (pa,active) = kParamI(0);
         let (pg,profile) = kParamVec3(vec3(0.0,0.0,0.0)); let (pr,relief) = kParamF(0.0);
-        let id = threadId();
+        // Eight lanes cooperate on a single posed vertex. Padded lanes
+        // participate in both barriers but never write to the mesh.
+        let (pn,count) = kParamI(1);
+        let index = globalId()/i32(8);
+        let id = kMinI(index,count-i32(1));
+        let lane = globalId()-index*i32(8);
+        let local = localId();
+        let first = local-lane;
         let i = selectI(id <~ active,id,id-active+cap);
         let p = kVertPos(knit,i); let sign = kVertTangentW(knit,i);
         let coord = (x: ExprF) -> f2i(kFloor(x/f32(size())));
@@ -65,7 +72,7 @@ pub def surfaceContact(g: SkinGrid,draw: WgBuf): Kernel (Int,Int,GarmentSpec) =
         let begin = offsets @ bucket;
         let end = begin+(counts @ bucket);
         let radius2 = f32(support()*support());
-        let visit = (fn: (V,V,ExprF) -> Void) -> forRangeStep(begin,end,i32(1),j -> {
+        let visit = (fn: (V,V,ExprF) -> Void) -> forRangeStep(begin+lane,end,i32(8),j -> {
             let k = ids @ j;
             let delta = kVertPos(dermis,k)-p;
             let rr = dot(delta,delta);
@@ -80,20 +87,36 @@ pub def surfaceContact(g: SkinGrid,draw: WgBuf): Kernel (Int,Int,GarmentSpec) =
             let weighted: V = normal*(t*t);
             x := val(x)+weighted.x; y := val(y)+weighted.y; z := val(z)+weighted.z
         });
-        let sum = v3(val(x),val(y),val(z));
-        ifThen(dot(sum,sum) >~ f32(0.000001),() -> {
-            let n = unit(sum);
+        let group = sharedMemF(256);
+        kWrite(group,local,val(x)); kWrite(group,local+i32(64),val(y)); kWrite(group,local+i32(128),val(z));
+        workgroupBarrier();
+        let reduce = (offset: Int) -> {
+            let a = kVar(0.0);
+            forRangeStep(first,first+i32(8),i32(1),j -> a := val(a)+(group @ (j+i32(offset))));
+            val(a)
+        };
+        let sum = v3(reduce(0),reduce(64),reduce(128));
+        let valid = dot(sum,sum) >~ f32(0.000001);
+        let n = unit(sum);
+        let lift = kVar(0.0);
+        ifThen(valid,() -> {
             let (_,v) = kVertUv(knit,i);
             let gap = knitGauge(profile,v)+relief*kMaxF(f32(0.0),-dot(n,kVertNormal(knit,i)));
-            let lift = kVar(0.0);
             visit((delta: V,normal: V,rr: ExprF) -> {
                 let w = f32(1.0)-kSmoothstep(f32(0.000049),radius2,rr);
                 lift := kMaxF(val(lift),(dot(delta,n)+gap)*w)
             });
+        });
+        kWrite(group,local+i32(192),val(lift));
+        workgroupBarrier();
+        ifThen(andB(valid,andB(lane ==~ i32(0),index <~ count)),() -> {
+            forRangeStep(first+i32(1),first+i32(8),i32(1),j ->
+                lift := kMaxF(val(lift),group @ (j+i32(192))));
             kSetVertPos(knit,i,p+n*val(lift))
         });
-        (kernel,args: (Int,Int,GarmentSpec)) -> {
-            let (n,a,material) = args;
+        (kernel,args: (Int,Int,Int,GarmentSpec)) -> {
+            let (n,a,total,material) = args;
+            setParamI(kernel,pn,total);
             setParamI(kernel,pc,n); setParamI(kernel,pa,a);
             setParamVec3(kernel,pg,gaugeProfile(material));
             setParamF(kernel,pr,material.optics.z)

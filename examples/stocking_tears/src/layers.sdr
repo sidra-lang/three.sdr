@@ -32,6 +32,21 @@ pub def outputs(tail: Bool,radiance: S3,alpha: SF,dye: SF): List S4 = {
     } else [sVec4From3(radiance,alpha),sVec4From3F(t,1.0)]
 }
 
+// Share the exact same premultiplied material evaluation between the MSAA
+// source-over path and the depth-peeled radiance / transmission pair.
+pub def layerShader(name: String,tail: Bool,direct: Bool,
+        build: () -> (() -> S4, () -> (S4,SF))): ShaderProgram =
+    if (direct) compileShader(name+"_direct",() -> {
+        let (vs,fs) = build();
+        (vs,() -> { let (color,_) = fs(); color })
+    }) else compileShaderMrt(name,() -> {
+        let (vs,fs) = build();
+        (vs,() -> {
+            let (color,dye) = fs();
+            outputs(tail,xyz4(color),w4(color),dye)
+        })
+    })
+
 pub data Pair { light: STex2D, trans: STex2D }
 pub def pair(i: Int): Pair = Pair {
     light: sTex2D(3+i*2,"light"+intToStr(i)),
