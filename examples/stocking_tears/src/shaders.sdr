@@ -121,7 +121,6 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
         let hemBuf        = sStorageF32(2, "hemBuf");
         let skinTex       = sTex2D(3, "skinTex");
         let texSampler    = sSampler2D(4, "texSampler");
-        let yarnTex = sTex2D(6, "yarnTex");
         let sm = sDepth2D(7,"keyDepth");
         let env = sTex2D(8,"octMap");
         let dfg = sTex2D(9,"dfgMap");
@@ -140,12 +139,8 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
             () -> {
                 let inp = sStdVertIn();
                 let legId = sSelectF(sGtF(w4(inp.tan), 0.0), 1.0, 0.0);
-                let fabric = sField4(u, "fabric");
-                let offset = sVarF(sF(0.0));
-                sIf(sGtF(z4(fabric), 0.0), () -> sSetF(offset, fabricOffset(fabric, inp.uv)));
-                let surface = inp.pos + inp.nrm * sGetF(offset);
                 sWriteVary1(vSlide,sAbs(w4(inp.tan))-1.0);
-                let bp = surface;
+                let bp = inp.pos;
                 sWriteVary3(vPos, bp);
                 sWriteVary3(vLocal, inp.pos);
                 sWriteVary3(vNrm, inp.nrm);
@@ -168,20 +163,11 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
 
                 let f = sField4(u, "fabric");
                 let d = y2(clothUv) - x4(f);
-                let cuff = sGtF(x4(f), 0.0);
-                let welt = sAnd(cuff, sLtF(w4(f), 0.5));
-                let yarnScale = sMix2(s2(56.0, 114.0), s2(26.0, 60.0), w4(f));
-                let ribAA = 1.0 - sSmoothstepF(0.32, 0.88, sFwidth(x2(uv)) * ribCount(f));
-                let fw = sMax(sF(0.00012), sFwidth(d) * 0.55);
-                let top = sSmoothstep(-fw, fw, d);
-                let bottom = 1.0 - sSmoothstep(-fw, fw + 0.001, y2(clothUv) - y4(f) - 0.0025);
-                let coverage = sSelect(cuff, top * sSelect(welt, bottom, sF(1.0)),
-                    sSelectF(sAnd(sGtF(z4(f), 0.0), sLtF(y3(localPos), stockingTopY())), 1.0, 0.0));
                 sIf(sGtF(y3(localPos), bodyCropY()), () -> sDiscard());
 
                 let baseN = sNorm3(worldNrm);
                 let (tDir, bDir) = tangentFrame(baseN, worldTan);
-                let n0 = contactNormal(f, clothUv, baseN, bDir);
+                let n0 = baseN;
                 let dermalSlope = (xy4(skinMicro)-s2(0.5,0.5))*0.26
                     +(xy4(skinBroad)-s2(0.5,0.5))*0.145;
                 let n = sNorm3(n0 - tDir * x2(dermalSlope) - bDir * y2(dermalSlope));
@@ -189,13 +175,6 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let camPos = xyz4(sField4(u, "camPos"));
                 let vDir   = sNorm3(camPos - worldPos);
                 let lDir   = sNorm3(keyRay(u,worldPos));
-
-                // Bounded relief parallax in stitch space (fraction of a loop).
-                let yarnUv = clothUv*yarnScale;
-                let first = sSample2D(yarnTex,texSampler,yarnUv);
-                let parallax = sClampF((x4(first)-0.48)*0.008/sMax(sDot3(baseN,vDir),sF(0.24)),-0.012,0.012);
-                let drift = sVec2(sDot3(tDir,vDir),-sDot3(bDir,vDir))*parallax;
-                let yarn = sSample2D(yarnTex,texSampler,yarnUv+drift);
 
                 let sideSign = sSelectF(sGtF(legId, 0.5), 1.0, -1.0);
                 let angle = (x2(uv) - 0.5) * 6.2831853;
@@ -288,17 +267,58 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let calf = sGtF(x4(f), 0.5);
                 let edge = sSelectF(calf, 0.26, 0.075) * sExp(-sq(d / sSelectF(calf, 0.0031, 0.0013)));
                 let flush = sSelectF(calf, 1.0, 0.12) * sExp(-sq((d + 0.004) / 0.006));
-                let epidermis = (col + s3(0.019, -0.012, -0.009) * flush) * (1.0 - edge);
-                let result = sVar3(epidermis);
-                sIf(sGtF(coverage, 0.0), () -> {
-                    let cloth = knitLight(f, clothUv, yarn, ribAA, n0, tDir, bDir, vDir, lDir, sky, light*rect,
-                        w4(sField4(u, "lightKey")));
-                    sSet3(result, sMix3(epidermis, cloth, coverage))
-                });
+                let load = sClampF(2.0*sDot3(worldTan,tDir)-1.0,0.0,1.0);
+                let epidermis = (col + s3(0.019, -0.012, -0.009) * (flush*load)) * (1.0 - edge*load);
                 if (stage == DiffuseSkin) sVec4From3F(local,1.0)
-                else sVec4From3F(sGet3(result), 1.0)
+                else sVec4From3F(epidermis,1.0)
             }
         )
+    })
+
+// One opaque, two-sided fabric boundary, separate from the dermis.
+// The return at the free course uses the same thickness as the shadow.
+pub def coverShader(frame: FrameUniforms): ShaderProgram =
+    compileShader("knit_cover", () -> {
+        let u = sUniform(0,"u",frame);
+        let hem = sStorageF32(2,"hemBuf");
+        let smp = sSampler2D(4,"texSampler");
+        let tex = sTex2D(6,"yarnTex");
+        let sm = sDepth2D(7,"keyDepth");
+        let p = sVary3("position");
+        let n = sVary3("normal");
+        let t = sVary3("tangent");
+        let material = sVary2("material");
+        (() -> {
+            let i = sStdVertIn();
+            let world = i.pos+i.nrm*fabricOffset(sField4(u,"fabric"),i.uv);
+            sWriteVary3(p,world); sWriteVary3(n,i.nrm);
+            sWriteVary3(t,xyz4(i.tan)); sWriteVary2(material,i.uv);
+            sFieldM4(u,"viewProj")*sVec4From3F(world,1.0)
+        }, () -> {
+            let world = sReadVary3(p);
+            let uv = sReadVary2(material);
+            let f = sField4(u,"fabric");
+            let front = sFrontFacing();
+            let base = sNorm3(sReadVary3(n));
+            let (axis,up) = tangentFrame(base,sReadVary3(t));
+            let face = contactNormal(f,uv,base,up);
+            let normal = sSelect3(front,face,-face);
+            let eye = sNorm3(xyz4(sField4(u,"camPos"))-world);
+            let light = sNorm3(keyRay(u,world));
+            let yarnUv = uv*sMix2(s2(56.0,114.0),s2(26.0,60.0),w4(f));
+            let first = sSample2D(tex,smp,yarnUv);
+            let parallax = sClampF((x4(first)-0.48)*0.008/sMax(sDot3(normal,eye),sF(0.24)),-0.012,0.012);
+            let drift = sVec2(sDot3(axis,eye),-sDot3(up,eye))*parallax;
+            let yarn = sSample2D(tex,smp,yarnUv+drift);
+            let aa = 1.0-sSmoothstepF(0.32,0.88,sFwidth(x2(uv))*ribCount(f));
+            let ao = (0.78+0.22*sampleSkirtHemLight(hem,world))
+                *(0.82+0.18*sSmoothstepF(0.005,0.063,sAbs(x3(world))));
+            let sky = diffuseSky(normal)*ao;
+            let direct = s3(1.0,0.956,0.91)*(keyVisibility(u,sm,world,normal)*boxDiffuse(u,world,normal));
+            let cloth = knitLight(f,uv,yarn,aa,normal,axis,up,eye,light,sky,direct,w4(sField4(u,"lightKey")));
+            sIf(sGtF(y3(world),stockingTopY()),()->sDiscard());
+            sVec4From3F(cloth*sSelectF(front,1.0,0.46),1.0)
+        })
     })
 
 // ============================================================================
@@ -365,7 +385,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let fabric = sField4(u, "fabric");
                 let fromWelt = y2(uv) - y4(fabric);
                 let edgeAA = sMax(sF(0.0001), sFwidth(fromWelt) * 0.55);
-                let belowWelt = sSmoothstep(-edgeAA - 0.003, edgeAA - 0.001, fromWelt);
+                let belowWelt = sSmoothstep(-edgeAA + 0.001, edgeAA + 0.003, fromWelt);
                 sIf(sOr(sGtF(y3(localPos), stockingTopY()), sLtF(belowWelt, 0.001)), () -> sDiscard());
 
                 let lift       = x3(liftStrain);
@@ -753,7 +773,7 @@ pub def depthShader(frame: FrameUniforms, skirt: Bool): ShaderProgram =
             let i = sStdVertIn();
             let p = if (skirt) skinSkirt(u,i.pos) else {
                 let f = sField4(u,"fabric");
-                let offset = sSelect(sGtF(z4(f),0.0),fabricOffset(f,i.uv),sF(0.0));
+                let offset = sSelect(sGtF(sAbs(w4(i.tan)),2.0),fabricOffset(f,i.uv),sF(0.0));
                 i.pos+i.nrm*offset
             };
             projectLight(u,p)

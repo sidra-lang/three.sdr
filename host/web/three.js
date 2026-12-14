@@ -83,7 +83,6 @@ export class ThreeWebGpuHost {
     this.encoder = null;
     this.computePass = null;
     this.pass = null;
-    this.ensureTargets();
   }
 
   makeSlab(cap, usage) {
@@ -289,11 +288,13 @@ export class ThreeWebGpuHost {
         self.textures.delete(id);
       },
       three_host_release_group(id) { self.bindGroups.delete(id); },
-      three_host_begin_offscreen(color, depth, ops, r, g, b, a, z) {
+      three_host_begin_offscreen(color, depth, resolve, ops, r, g, b, a, z) {
         self.endComputePass();
         self.pass = self.encoder.beginRenderPass({
           colorAttachments: color ? [{
-            view: self.textures.get(color).view, clearValue: {r, g, b, a},
+            view: self.textures.get(color).view,
+            resolveTarget: resolve ? self.textures.get(resolve).view : undefined,
+            clearValue: {r, g, b, a},
             loadOp: ops & 1 ? "load" : "clear", storeOp: ops & 2 ? "store" : "discard",
           }] : [],
           depthStencilAttachment: depth ? {
@@ -303,14 +304,14 @@ export class ThreeWebGpuHost {
         });
       },
 
-      three_host_create_texture_2d(width, height, fmtCode, mipLevels, _isStorage) {
+      three_host_create_texture_2d(width, height, fmtCode, mipLevels, _isStorage, sampleCount) {
         const w = Math.max(1, width | 0);
         const h = Math.max(1, height | 0);
         const tex = self.device.createTexture({
           size: [w, h],
-          mipLevelCount: Math.max(1, mipLevels | 0),
+          sampleCount, mipLevelCount: Math.max(1, mipLevels | 0),
           format: ["rgba8unorm", "rgba16float", "depth32float"][fmtCode],
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | (sampleCount > 1 ? 0 : GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST),
         });
         const id = self.allocId();
         self.textures.set(id, { tex, view: tex.createView() });
@@ -367,19 +368,19 @@ export class ThreeWebGpuHost {
           fragment: target === 2 ? undefined : {
             module: mod,
             entryPoint: fsEntry || "fs_main",
-            targets: [{ format: target ? "rgba16float" : self.format, blend: makeBlendState(blendMode | 0) }],
+            targets: [{ format: target && target !== 5 ? "rgba16float" : self.format, blend: makeBlendState(blendMode | 0) }],
           },
           primitive: {
             topology: TOPOLOGIES[topology | 0] || "triangle-list",
             cullMode: CULL_MODES[cullMode | 0] || "none",
           },
-          depthStencil: target === 3 ? undefined : {
+          depthStencil: target === 3 || target === 5 ? undefined : {
             format: target ? "depth32float" : "depth24plus",
             depthBias: bias, depthBiasSlopeScale: slope,
             depthWriteEnabled: Boolean(depthWrite),
             depthCompare: depthTest ? "less-equal" : "always",
           },
-          multisample: { count: target ? 1 : self.sampleCount },
+          multisample: { count: target === 4 ? 4 : target ? 1 : self.sampleCount },
         }));
         return id;
       },
@@ -404,7 +405,6 @@ export class ThreeWebGpuHost {
       },
 
       three_host_begin_frame() {
-        self.ensureTargets();
         self.encoder = self.device.createCommandEncoder();
         self.computePass = null;
         self.pass = null;
@@ -542,10 +542,18 @@ export class ThreeWebGpuHost {
       three_host_begin_render_pass(clearColor, r, g, b, a, clearDepth) {
         if (!self.encoder) return;
         self.endComputePass();
+        const canvas = self.context.getCurrentTexture().createView();
+        if (clearDepth < 0) {
+          self.pass = self.encoder.beginRenderPass({
+            colorAttachments: [{ view: canvas, clearValue: {r, g, b, a}, loadOp: "clear", storeOp: "store" }],
+          });
+          return;
+        }
+        self.ensureTargets();
         self.pass = self.encoder.beginRenderPass({
           colorAttachments: [{
             view: self.msaaView,
-            resolveTarget: self.context.getCurrentTexture().createView(),
+            resolveTarget: canvas,
             clearValue: { r, g, b, a },
             loadOp: clearColor ? "clear" : "load",
             storeOp: "discard",
@@ -676,15 +684,9 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
     three_action: glue.three_action,
   };
 
-  const syncSize = () => {
-    const dims = syncCanvasDims();
-    host.ensureTargets();
-    return dims;
-  };
-
   api.three_init(initW, initH);
 
-  const onResize = () => { const [w, h] = syncSize(); api.three_resize?.(w, h); };
+  const onResize = () => { const [w, h] = syncCanvasDims(); api.three_resize?.(w, h); };
   const prevent = (e) => e.preventDefault();
   const pos = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   const onDown = (e) => {

@@ -5,10 +5,10 @@ use three.math.vec4
 use three.gpu.{GpuHost, GpuMesh, TextureId, BufferId, RenderPipelineId, BindGroupId,
     BindEntry, BindBuffer, BindTexture, BindSampler, gpuBindGroup, gpuReleaseGroup,
     gpuTarget, TexRgba16Float, gpuDestroyTexture, gpuCreateRenderPipeline, renderPipelineIr,
-    RenderPipelineDesc, HdrDepth, HdrOnly, CullNone, PassDesc, clearedTexture, gpuOffscreen, gpuDraw}
+    RenderPipelineDesc, HdrDepthMsaa, HdrOnly, CullNone, PassDesc, clearedTexture, gpuOffscreen, gpuResolvePass, gpuDraw}
 use diffusion.{guideShader, diffuseShader}
 use shaders.{skinProgram, DiffuseSkin, ResolveSkin}
-use passes.{Film, StudioPasses, scenePass}
+use passes.{Film, StudioPasses}
 use scene_config.FrameUniforms
 
 data Filters {
@@ -35,13 +35,13 @@ def filters(host: GpuHost,c: Closeup): Filters = match @(c.pipes) {
     Some(p) -> p,
     None -> {
         let guide = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-            ..renderPipelineIr("skin_guide",guideShader(c.frame)),target: HdrDepth,
+            ..renderPipelineIr("skin_guide",guideShader(c.frame)),target: HdrDepthMsaa,
         });
         let source = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-            ..renderPipelineIr("skin_diffuse",skinProgram(c.frame,DiffuseSkin)),target: HdrDepth,
+            ..renderPipelineIr("skin_diffuse",skinProgram(c.frame,DiffuseSkin)),target: HdrDepthMsaa,
         });
         let resolve = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-            ..renderPipelineIr("skin_resolve",skinProgram(c.frame,ResolveSkin)),target: HdrDepth,
+            ..renderPipelineIr("skin_resolve",skinProgram(c.frame,ResolveSkin)),target: HdrDepthMsaa,
         });
         let blur = (h: Bool) -> gpuCreateRenderPipeline(host,RenderPipelineDesc {
             ..renderPipelineIr("diffusion",diffuseShader(c.frame,h)),target: HdrOnly,
@@ -89,8 +89,8 @@ pub def prepareSkin(host: GpuHost, c: Closeup, studio: StudioPasses, film: Film,
         let color = (tex: TextureId) -> PassDesc {
             color: clearedTexture(tex),depth: None,clearColor: clear,clearDepth: 1.0,
         };
-        gpuOffscreen(host,scenePass(views.guide,film.z,clear),()->gpuDraw(host,p.guide,p.guideBg,skin));
-        gpuOffscreen(host,scenePass(views.a,film.z,clear),()->gpuDraw(host,p.source,p.sourceBg,skin));
+        gpuResolvePass(host,film.ms,film.z,views.guide,clear,()->gpuDraw(host,p.guide,p.guideBg,skin));
+        gpuResolvePass(host,film.ms,film.z,views.a,clear,()->gpuDraw(host,p.source,p.sourceBg,skin));
         gpuOffscreen(host,color(views.b),()->gpuDraw(host,p.horizontal,views.hBg,studio.screen));
         gpuOffscreen(host,color(views.a),()->gpuDraw(host,p.vertical,views.vBg,studio.screen));
         (p.resolve,views.resolveBg)

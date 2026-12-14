@@ -7,6 +7,7 @@ use three.gpu.{gpuCreateBufferF32, bufStorage, bufCopySrc, bufCopyDst, gpuWriteB
 use generated_model.generateModel
 use fascia.{nodes, columns, samples, ticks, atlas}
 use stance.{footwork, standingPose}
+use sock_shell.{shellSamples, shellNodes}
 use tissue.{Tick, createLayer, bindLayer, solveLayer, setBones, uploadBones}
 
 
@@ -69,6 +70,59 @@ def main(): Void = match metalOffscreenHost(32,32) {
             assert(count == n);
             a
         };
+        // Repeat outward pulls on all three intact fabrics and each
+        // free boundary. Read the solved positions and contact impulses.
+        for (height,cotton) in [(-1.0,0.0),(0.401,1.0),(0.601,1.0),(0.401,0.0)] {
+            let layer = createLayer(host,data0,zero(12),zero(12),1);
+            let coupling = bindLayer(layer,zero(12),zero(12),zero(1),1,zero(12),zero(12),zero(4),1);
+            setBones(layer,0,standingPose(0.0,0.0,0.0,0.0));
+            uploadBones(host,layer,1);
+            let solid = cotton > 0.0 || height < 0.0;
+            let empty = vec3(0.0,0.0,-1.0);
+            let drive = (body: Bool,lift: Float) -> {
+                let grip = if (lift > 0.0) vec3(0.5,0.694,1.0) else empty;
+                let t = Tick {
+                    slot: 0, a: 0, b: 0, step: footwork(0,0,1.0), top: height,
+                    cotton: cotton, solid: solid, knit: 0.0,
+                    address: if (body) grip else empty,
+                    finger: if (body) empty else vec3(grip.x,0.0,grip.z),
+                    pull: vec3(0.0,0.0,lift),
+                };
+                let frame = cell 0;
+                while (@frame < 24) {
+                    gpuFrame(host,() -> {
+                        let k = cell 0;
+                        while (@k < 6) { solveLayer(host,layer,coupling,t); k <- @k+1 }
+                    });
+                    frame <- @frame+1
+                };
+                let grid = read(layer.shell,8*shellNodes());
+                let band = read(layer.ring,20*columns());
+                let ring = (j: Int) -> f32ToFloat(arrayGet(band,10*(columns()+12)+j));
+                let z = f32ToFloat(arrayGet(grid,(shellSamples()+70*columns()+12)*8+2));
+                let state = read(layer.state,nodes()*16);
+                let j = (samples()+(if (height > 0.5) 56 else 22)*columns()+12)*16;
+                let dent = len3(vec3(f32ToFloat(arrayGet(state,j)),f32ToFloat(arrayGet(state,j+1)),f32ToFloat(arrayGet(state,j+2))));
+                (z,ring(1),ring(5),dent)
+            };
+            let (_,_,_,rest) = drive(false,0.0);
+            for cycle in [0,1] {
+                if (solid) {
+                    let (peak,_,_,_) = drive(true,0.067);
+                    let (back,_,_,_) = drive(true,0.0);
+                    printLn("Shell lift / return mm "+floatToStr(peak*1000.0)+" "+floatToStr(back*1000.0));
+                    assert(peak > 0.030 && back < 0.002)
+                };
+                if (height > 0.0) {
+                    let (_,peak,pressure,flat) = drive(false,0.067);
+                    let (_,back,contact,dent) = drive(false,0.0);
+                    printLn("Band lift / return / skin unloaded / reloaded mm "+floatToStr(peak*1000.0)
+                        +" "+floatToStr(back*1000.0)+" "+floatToStr(flat*1000.0)+" "+floatToStr(dent*1000.0));
+                    assert(peak > 0.035 && pressure == 0.0 && flat < rest*0.4);
+                    assert(back < 0.0 && contact > 0.0 && abs(dent-rest) < 0.0003)
+                }
+            }
+        };
         // Drive the actual non-fracturing layer. Measure air gaps rather
         // than the prescribed handle or the rendered wall thickness.
         for height in [0.401,0.601] {
@@ -85,23 +139,23 @@ def main(): Void = match metalOffscreenHost(32,32) {
                         while (@t < 6) {
                             solveLayer(host,sleeve,coupling,Tick {
                                 slot: 0, a: 0, b: 0, step: footwork(0,0,1.0), top: height,
-                                cotton: 1.0, solid: true, finger: drag, knit: 0.0,
+                                cotton: 1.0, address: vec3(0.0,0.0,-1.0), pull: vec3(0.0,0.0,0.0), solid: true, finger: drag, knit: 0.0,
                             });
                             t <- @t+1
                         }
                     });
                     f <- @f+1
                 };
-                let grid = read(sleeve.shell,nodes()*8);
+                let grid = read(sleeve.shell,shellNodes()*8);
                 let band = read(sleeve.ring,columns()*20);
                 let slide = f32ToFloat(arrayGet(band,(columns()+12)*10))*1000.0;
                 let peak = cell 0.0;
                 let j = cell 0;
-                while (@j < nodes()) {
+                while (@j < shellNodes()) {
                     let z = f32ToFloat(arrayGet(grid,8* @j+2))*1000.0;
                     assert(z >= 0.0 && z < 8.01);
-                    let row = (@j%samples())/columns();
-                    if (row >= 75 && row < 97 && @j >= samples()) peak <- maxF(@peak,z);
+                    let row = (@j%shellSamples())/columns();
+                    if (row >= 75 && row < 97 && @j >= shellSamples()) peak <- maxF(@peak,z);
                     if (row >= 98) assert(z == 0.0);
                     j <- @j+1
                 };
@@ -154,7 +208,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                         let finger = if (t >= 180 && t < 360) vec3(0.5,slide,1.0) else vec3(0.0,0.0,-1.0);
                         solveLayer(host,layer,c,Tick {
                             slot: @slot, a: 0, b: 1, step: footwork(0,1,blend(t)), top: 0.401,
-                            cotton: 0.0, solid: false, finger: finger, knit: 0.0,
+                            cotton: 0.0, address: vec3(0.0,0.0,-1.0), pull: vec3(0.0,0.0,0.0), solid: false, finger: finger, knit: 0.0,
                         });
                         slot <- @slot+1
                     }
@@ -275,7 +329,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
             gpuWriteBufferF32(host,live,0,mesh,12);
             gpuFrame(host,() -> solveLayer(host,test,c,Tick {
                 slot: 0, a: 0, b: 0, step: footwork(0,0,1.0), top: -1.0,
-                cotton: 0.0, solid: false, finger: vec3(0.0,0.0,-1.0), knit: 1.0,
+                cotton: 0.0, address: vec3(0.0,0.0,-1.0), pull: vec3(0.0,0.0,0.0), solid: false, finger: vec3(0.0,0.0,-1.0), knit: 1.0,
             }));
             let vector = (data1: MutArray Float32,base: Int) -> {
                 let at = (k: Int) -> f32ToFloat(arrayGet(data1,base+k));

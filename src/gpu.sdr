@@ -130,17 +130,21 @@ pub data ShaderSource {
     ShaderMsl(String),
 }
 
-/// One color attachment per pipeline. Offscreen targets are sampled at 1x.
+/// One color attachment per pipeline. Msaa layouts use four transient samples.
 pub data TargetLayout : Eq {
     CanvasMsaa,
+    CanvasOnly,
     HdrDepth,
+    HdrDepthMsaa,
     DepthOnly,
     HdrOnly,
 }
 
 def targetCode(layout: TargetLayout): Int32 = match layout {
     CanvasMsaa -> 0i32,
+    CanvasOnly -> 5i32,
     HdrDepth -> 1i32,
+    HdrDepthMsaa -> 4i32,
     DepthOnly -> 2i32,
     HdrOnly -> 3i32,
 }
@@ -308,8 +312,8 @@ pub data GpuHost {
     pixelSize: (Int32) -> Int32,
     destroyTexture: (Int32) -> Void,
     releaseGroup: (Int32) -> Void,
-    beginOffscreen: (Int32, Int32, Int32, Float32, Float32, Float32, Float32, Float32) -> Void,
-    createTexture2D: (Int32, Int32, Int32, Int32, Int32) -> Int32,
+    beginOffscreen: (Int32, Int32, Int32, Int32, Float32, Float32, Float32, Float32, Float32) -> Void,
+    createTexture2D: (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
     writeTextureRgba8: (Int32, Int32, Int32, Int32, MutArray Int32) -> Void,
     createSampler: (Int32, Int32) -> Int32,
     createRenderPipeline: (String, String, String, String, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Float32) -> Int32,
@@ -388,7 +392,13 @@ pub def gpuPixelSize(host: GpuHost): (Int, Int) =
 
 pub def gpuTarget(host: GpuHost, w: Int, h: Int, fmt: TexFormat): TextureId = {
     assert(w > 0 && h > 0 && fmt != TexRgba8Unorm);
-    TextureId(host.createTexture2D(intToI32(w), intToI32(h), texFormatCode(fmt), 1i32, 0i32))
+    TextureId(host.createTexture2D(intToI32(w), intToI32(h), texFormatCode(fmt), 1i32, 0i32, 1i32))
+}
+
+/// Render-only 4x transient. Never sample, load or store the individual samples.
+pub def gpuTargetMsaa(host: GpuHost, w: Int, h: Int, fmt: TexFormat): TextureId = {
+    assert(w > 0 && h > 0 && fmt != TexRgba8Unorm);
+    TextureId(host.createTexture2D(intToI32(w), intToI32(h), texFormatCode(fmt), 1i32, 0i32, 4i32))
 }
 
 pub def gpuDestroyTexture(host: GpuHost, TextureId(id): TextureId): Void = host.destroyTexture(id)
@@ -398,7 +408,7 @@ pub def gpuReleaseGroup(host: GpuHost, BindGroupId(id): BindGroupId): Void = hos
 pub def gpuCreateTextureRgba8Mips(host: GpuHost, width: Int, height: Int, mipLevels: Int): TextureId =
     TextureId(host.createTexture2D(
         intToI32(width), intToI32(height), texFormatCode(TexRgba8Unorm),
-        intToI32(if (mipLevels < 1) 1 else mipLevels), 0i32
+        intToI32(if (mipLevels < 1) 1 else mipLevels), 0i32, 1i32
     ))
 
 pub def gpuWriteTextureRgba8Level(host: GpuHost, TextureId(id): TextureId, mipLevel: Int, width: Int, height: Int, pixels: MutArray Int32): Void =
@@ -552,8 +562,30 @@ pub def gpuOffscreen(host: GpuHost, pass: PassDesc, body: () -> Void): Void = {
     let (d, df) = pack(pass.depth);
     assert(c != d);
     let k = pass.clearColor;
-    host.beginOffscreen(c, d, intToI32(cf + df * 4), floatToF32(k.x), floatToF32(k.y),
+    host.beginOffscreen(c, d, 0i32, intToI32(cf + df * 4), floatToF32(k.x), floatToF32(k.y),
         floatToF32(k.z), floatToF32(k.w), floatToF32(pass.clearDepth));
+    body();
+    host.endRenderPass()
+}
+
+/// Clear transient 4x HDR and depth, resolving only linear color at pass end.
+/// All three textures must have equal dimensions. Use HdrDepthMsaa pipelines.
+pub def gpuResolvePass(host: GpuHost, color: TextureId, depth: TextureId,
+                       resolve: TextureId, clear: Vec4, body: () -> Void): Void = {
+    let c = textureRawId(color);
+    let d = textureRawId(depth);
+    let r = textureRawId(resolve);
+    assert(c != d && c != r && d != r);
+    host.beginOffscreen(c,d,r,0i32,floatToF32(clear.x),floatToF32(clear.y),
+        floatToF32(clear.z),floatToF32(clear.w),1.0f32);
+    body();
+    host.endRenderPass()
+}
+
+/// Final single-sample color pass. The host depth operation is -1
+/// (no attachment), distinct from 0 (load) and 1 (clear).
+pub def gpuPresent(host: GpuHost, body: () -> Void): Void = {
+    host.beginRenderPass(1i32,0.0f32,0.0f32,0.0f32,1.0f32,-1i32);
     body();
     host.endRenderPass()
 }
@@ -579,6 +611,7 @@ pub def gpuFrame(host: GpuHost, body: () -> Void): Void = {
 pub data HeadlessStats {
     buffers: Cell Int,
     textures: Cell Int,
+    resolves: Cell Int,
     offscreenPasses: Cell Int,
     pipelines: Cell Int,
     kernelDispatches: Cell Int,
@@ -591,6 +624,7 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
     let stats = HeadlessStats {
         buffers: cell 0,
         textures: cell 0,
+        resolves: cell 0,
         offscreenPasses: cell 0,
         pipelines: cell 0,
         kernelDispatches: cell 0,
@@ -614,9 +648,11 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
         pixelSize: (axis) -> if (axis == 0i32) 1280i32 else 720i32,
         destroyTexture: (_id) -> stats.textures <- @(stats.textures) - 1,
         releaseGroup: (_id) -> (),
-        beginOffscreen: (_c, _d, _op, _r, _g, _b, _a, _z) ->
-            stats.offscreenPasses <- @(stats.offscreenPasses) + 1,
-        createTexture2D: (_w, _h, _fmt, _mips, _st) -> { stats.textures <- @(stats.textures) + 1; alloc() },
+        beginOffscreen: (_c, _d, resolve, op, _r, _g, _b, _a, _z) -> {
+            if (resolve != 0i32) { assert(op == 0i32); stats.resolves <- @(stats.resolves)+1 };
+            stats.offscreenPasses <- @(stats.offscreenPasses) + 1
+        },
+        createTexture2D: (_w, _h, _fmt, _mips, _st, _samples) -> { stats.textures <- @(stats.textures) + 1; alloc() },
         writeTextureRgba8: (_id, _mip, _w, _h, _px) -> (),
         createSampler: (_lin, _rep) -> alloc(),
         createRenderPipeline: (_l, _w, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl, _layout, _bias, _slope) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },
