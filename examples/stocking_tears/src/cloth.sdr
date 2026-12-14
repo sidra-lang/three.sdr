@@ -89,7 +89,7 @@ pub data SkirtClothSim {
     warpSweepKernel: Kernel Void,
     collideKernel: Kernel CollidePoseArgs,
     velSeamKernel: Kernel VelStepArgs,
-    normalsKernel: Kernel Void,
+    normalsKernel: Kernel Bool,
     hemKernel: Kernel Void,
     boundKernel: Kernel Void,
     resetKernel: Kernel Void,
@@ -253,9 +253,7 @@ def buildSkirtPredictKernel(
         // Carry the captured patch through the same hinge rotation as the target.
         let fromDir = kNormVec3(grab - pivot);
         let toDir = kNormVec3(target - pivot);
-        let axis = kCross3(fromDir, toDir);
-        let omega = kCross3(axis, dr);
-        let rot = omega + kCross3(axis, omega) * (f32(1.0) / kMaxF(f32(1.0) + kDot3(fromDir, toDir), f32(0.01)));
+        let rot = three.compute.kRotationDelta(fromDir,toDir,0.01,dr);
         let goal = target + dr + rot;
         let grabA = (goal - cur) * (grabW * f32(610.0));
         let cIso = f32(14.0) * (f32(1.0) - isWind * f32(0.74)) + pinchAct * f32(6.0) + grabW * f32(42.0);
@@ -390,14 +388,15 @@ def kSyncSkirtShell(
     })
 }
 
-def buildSkirtNormalsShellKernel(spec: SkirtClothSpec, liveBuf: WgBuf, restBuf: WgBuf): Kernel Void = {
+def buildSkirtNormalsShellKernel(spec: SkirtClothSpec, liveBuf: WgBuf, restBuf: WgBuf): Kernel Bool = {
     let cols = spec.topo.cols;
     let rows = spec.topo.rows;
     let stride = cols + 1;
     let total = stride * (rows + 1);
     let rowsF = intToFloat(rows);
 
-    compileKernelUnit("skirt_normals_shell", total, () -> {
+    compileKernel("skirt_normals_shell", total, () -> {
+        let (output,final) = kParamBool(false);
         let live = useMeshVerts(liveBuf, spec.topo.vertOffset);
         let rest = useMeshVerts(restBuf, spec.topo.vertOffset);
 
@@ -434,33 +433,29 @@ def buildSkirtNormalsShellKernel(spec: SkirtClothSpec, liveBuf: WgBuf, restBuf: 
         let nFinal = kNormVec3(nUnit * valid + rn * (f32(1.0) - valid));
 
         kSetVertNormal(live, tid, nFinal);
-        kSetVertTangent(live, tid, kNormVec3(du), unfold);
-        kSyncSkirtShell(live, spec.liningOffset, spec.rimOffset, stride, tid, row, colRaw, p, nFinal, kNormVec3(dv * f32(-1.0)), vFrac, unfold)
+        // The next predictor reads the outer normal for aerodynamic drag.
+        // The lining, rim and tangent are consumed only by the render passes.
+        ifThen(final >~ f32(0.5),() -> {
+            kSetVertTangent(live,tid,kNormVec3(du),unfold);
+            kSyncSkirtShell(live,spec.liningOffset,spec.rimOffset,stride,tid,row,colRaw,
+                p,nFinal,kNormVec3(dv * f32(-1.0)),vFrac,unfold)
+        });
+        (k,draw: Bool) -> setParamBool(k,output,draw)
     })
 }
 
 def buildSkirtResetShellKernel(spec: SkirtClothSpec, liveBuf: WgBuf, restBuf: WgBuf, velBuf: WgBuf): Kernel Void = {
     let stride = spec.topo.cols + 1;
     let total = stride * (spec.topo.rows + 1);
-    let rowsF = intToFloat(spec.topo.rows);
-
     compileKernelUnit("skirt_reset_shell", total, () -> {
         let live = useMeshVerts(liveBuf, spec.topo.vertOffset);
         let rest = useMeshVerts(restBuf, spec.topo.vertOffset);
         let vel  = useVec3Buf(velBuf);
 
         let tid = threadId();
-        let row = tid / i32(stride);
-        let colRaw = tid - row * i32(stride);
-        let vFrac = i2f(row) / f32(rowsF);
         let rp = kVertPos(rest, tid);
-        let rn = kVertNormal(rest, tid);
-
         kSetVertPos(live, tid, rp);
-        kSetVertNormal(live, tid, rn);
-        kSetVertTangentW(live, tid, f32(0.0));
-        kWriteVec3(vel, tid, kVec3(f32(0.0), f32(0.0), f32(0.0)));
-        kSyncSkirtShell(live, spec.liningOffset, spec.rimOffset, stride, tid, row, colRaw, rp, rn, kVec3(f32(0.0), f32(-1.0), f32(0.0)), vFrac, f32(0.0))
+        kWriteVec3(vel, tid, kVec3(f32(0.0), f32(0.0), f32(0.0)))
     })
 }
 
@@ -600,8 +595,8 @@ pub def skirtClothCreate(
     }
 }
 
-/// Dispatch pure physics substeps (`h = 1/360 s`) without final render-normal/hem/bound passes.
-pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
+/// Always advance aerodynamic normals. Finish the render shell on the last call.
+pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams, last: Bool): Void = {
     let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 0, 18);
     let invH2 = 1.0 / (hSafe * hSafe);
     let isActive = p.pinch.active || p.wind.strength > 0.001;
@@ -629,25 +624,18 @@ pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams
         dispatchKernel(host, sim.velSeamKernel, velArgs);
         sub <- @sub + 1
     };
-    dispatchKernel(host, sim.normalsKernel, ())
+    if (last) skirtClothFinalize(host,sim) else dispatchKernel(host,sim.normalsKernel,false)
 }
 
-/// Recompute skirt hem light profile and inner radial bound (only needed after settling, before stocking/render).
-pub def skirtClothFinalize(host: GpuHost, sim: SkirtClothSim): Void = {
+/// Final substep only. Refresh the outer normals, render shell and lighting bounds.
+def skirtClothFinalize(host: GpuHost, sim: SkirtClothSim): Void = {
+    dispatchKernel(host,sim.normalsKernel,true);
     dispatchKernel(host, sim.hemKernel, ());
     dispatchKernel(host, sim.boundKernel, ())
-}
-
-/// Dispatch one frame of fixed-step `h = 1/360 s` pure variational XPBD cloth simulation.
-pub def skirtClothStep(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
-    skirtClothSubsteps(host, sim, p);
-    skirtClothFinalize(host, sim)
 }
 
 pub def skirtClothReset(host: GpuHost, sim: SkirtClothSim): Void = {
     dispatchKernel(host, sim.initWarpKernel, ());
     dispatchKernel(host, sim.resetKernel, ());
-    dispatchKernel(host, sim.normalsKernel, ());
-    dispatchKernel(host, sim.hemKernel, ());
-    dispatchKernel(host, sim.boundKernel, ())
+    skirtClothFinalize(host,sim)
 }

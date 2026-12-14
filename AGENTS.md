@@ -22,6 +22,7 @@ For API usage patterns and examples, see [`docs/usage-guide.md`](docs/usage-guid
 | `src/codegen_spirv.sdr` | L1 | Zero-dependency binary SPIR-V 1.3 emitter for `ShaderProgram` (Vertex/Fragment) and `KernelIR` (Compute) |
 | `src/texture.sdr` | L1 | Seamless periodic procedural textures (`texGenerate`, `tileValueNoise`, `tileFbm`) and pure-Sidra 2×2 mipmap generation (`texDownsample2x`) |
 | `src/compute.sdr` | L1 | Multi-backend typed `Kernel a` (`KernelIR` -> WGSL / MSL / SPIR-V), opaque shift-proof `Param*` handles, Z3-verified `workgroupCount`, `MeshVertView`/`meshVertSlice`/`Vec3BufView` |
+| `src/scatter.sdr` | L1 | Sparse row uploads for 32-bit storage buffers, coalesced fallback and staging lifetime |
 | `src/spatial.sdr` | L1 | GPU exclusive prefix scans and periodic uniform-grid broad phase over packed 3D AABBs |
 | `src/app.sdr` | L1 | `AppCallbacks`, `mountApp`, pure-Sidra multi-touch pinch/orbit pointer router |
 | `src/host.sdr` | Bridge | Thin private `extern "three_host_*"` WasmGC WebGPU host FFI (`webGpuHost()`, opt-in) |
@@ -44,13 +45,14 @@ Do **not** add engine bloat or app-specific orchestration into `src/`:
 ## 2. Core Architectural Invariants
 
 1. **Zero Host FFI in Core Modules (`src/three.sdr` Umbrella)**:
-   - Every core module (`math`, `camera`, `geometry`, `bvh`, `gpu`, `shader_ir`, `codegen_text`, `codegen_wgsl`, `codegen_msl`, `codegen_spirv`, `texture`, `compute`, `spatial`, `app`) must stay 100% pure Sidra with zero FFI.
+   - Every core module (`math`, `camera`, `geometry`, `bvh`, `gpu`, `shader_ir`, `codegen_text`, `codegen_wgsl`, `codegen_msl`, `codegen_spirv`, `texture`, `compute`, `scatter`, `spatial`, `app`) must stay 100% pure Sidra with zero FFI.
    - All platform hosts (`host`, `host_metal`, `host_macos`, `host_ios`) are **opt-in modules never imported by `src/three.sdr`**, so `wasm-gc` never sees `objc_msgSend`, Linux never links Metal, and `sidra check`/`verify`/`test` run headlessly on every OS.
    - Multi-platform apps keep shared logic in `src/` (importing zero `three.host*`) and place thin platform entrypoints in `web/main.sdr` and `native/main_macos.sdr`.
 2. **Opaque GPU Resource Handles**:
    - GPU resources (`BufferId`, `TextureId`, `SamplerId`, `RenderPipelineId`, `BindGroupId`) are `pub opaque data` in `src/gpu.sdr`. Never expose or pass raw `Int32` IDs across modules.
 3. **Cross-Platform Typed Shader IR First (Single Source of Truth)**:
    - Write render shaders in `three.shader_ir` (`compileShader`, `ShaderStruct`, `renderPipelineIr`) so one pure-Sidra program typechecks under `sidra check` and compiles identically to WGSL (WebGPU), MSL (Apple Metal with std140-exact `packed_float3`), and binary SPIR-V 1.3.
+   - Select render and compute compilers at host construction via `compileShaderIr` and `compileKernelIr`. Keep backend selection out of the shared dispatch path so each web bundle reaches only WGSL.
    - Keep `ShaderWgsl`/`ShaderMsl` strictly as opt-in raw escape hatches.
    - Uniform blocks **must** derive `ShaderStruct` and `Std140Pack` via `std.generic` (`gpuUniform`, `gpuWriteUniform`). Never hand-pack std140 buffers.
    - Bindings use `List BindEntry` (`BindBuffer`, `BindTexture`, `BindSampler`) via `gpuBindGroup` matching the binding indices declared in `compileShader` — and MSL/Metal maps vertex buffer to `buffer(0)` and uniform/storage binding `b` to `buffer(b + 1)`.

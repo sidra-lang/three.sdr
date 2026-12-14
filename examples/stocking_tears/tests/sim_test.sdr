@@ -20,10 +20,11 @@ use xpbd.{
 use fracture.{
     fractureMeshCreate, fractureMeshGrow, fractureBeginEdit, fractureRefineLocal, fractureSliceByPlane,
     fractureSplitCutPath, fractureWalkArcPath, fractureComputeRim, fractureUpdateRimLocal,
-    fractureComputeAreaInvMass, fractureWriteAreaInvMassLocal, fractureBuildSplitNeighbors,
+    fractureComputeAreaInvMass, fractureWriteAreaInvMassLocal,
     fractureGeodesicWeights
 }
-use knit_surface.{createKnitSurface, createGpuScatter, resetGpuScatter, syncKnitSurface, syncKnitSurfaceIncremental}
+use three.scatter.{createGpuScatter, resetGpuScatter}
+use knit_surface.{createKnitSurface, syncKnitSurface, syncKnitSurfaceIncremental}
 use tri_coloring.{triColorTotalSlots, triColorCreate, triColorBuildFull, triColorApplyDirty}
 use hinge_coloring.{hingeColorTotalSlots, hingeColorCreate, hingeColorBuildFull, hingeColorApplyDirty}
 use stocking_kernels.{knitElastaneConfig, buildKnitBendKernel, buildKnitElastaneKernel, buildInterpMidKernel}
@@ -137,7 +138,6 @@ def main(): Void = {
     let tips = fractureComputeRim(fm, rimArr);
     let geoW: MutArray Float32 = arrayNewZeroed(fm.capVerts);
     let _ = fractureGeodesicWeights(fm, vMidParent, 0.025, 0.015, geoW);
-    let _ = fractureBuildSplitNeighbors(fm);
     check("FractureMesh splits interior cut vertices, isolates geodesic grab & marks crisp rim",
         vecLen(splits) == 2
         && @(fm.activeVertCount) == sheet.vertexCount + 2
@@ -397,7 +397,7 @@ def main(): Void = {
     let posed = gpuCreateBufferF32(hInc,arrayNewZeroed(fmInc.capVerts*6),bufStorage());
     let origin = gpuCreateBufferF32(hInc,arrayNewZeroed(fmInc.capVerts),bufStorage());
     let ksInc = createKnitSurface(hInc, fmInc.capVerts, fmInc.capTris, restB, liveB, liftB, rimB, posed, origin);
-    let scInc = createGpuScatter(hInc);
+    let scInc = createGpuScatter(hInc,16384,327680);
     let tcInc = triColorCreate(fmInc.capVerts, fmInc.capTris);
     let hcInc = hingeColorCreate(fmInc.capVerts, fmInc.capTris);
     let rimInc: MutArray Float32 = arrayNewZeroed(fmInc.capVerts);
@@ -466,17 +466,17 @@ def main(): Void = {
     let colorOk = cell true;
     let seenC: MutArray Int = arrayNewZeroed(fmInc.capVerts);
     let cIdx = cell 0;
-    while (@cIdx < @(tcInc.usedColors)) {
-        let off = arrayGet(tcInc.bucketOff, @cIdx);
-        let cnt = arrayGet(tcInc.bucketCnt, @cIdx);
+    while (@cIdx < @(tcInc.table.usedColors)) {
+        let off = arrayGet(tcInc.table.bucketOff, @cIdx);
+        let cnt = arrayGet(tcInc.table.bucketCnt, @cIdx);
         let stamp = @cIdx + 1;
         colorTris <- @colorTris + cnt;
         let j = cell 0;
         while (@j < cnt) {
             let slot = off + @j;
-            let ra = i32ToInt(arrayGet(tcInc.triVertsCpu, slot * 3 + 0));
-            let rb = i32ToInt(arrayGet(tcInc.triVertsCpu, slot * 3 + 1));
-            let rc = i32ToInt(arrayGet(tcInc.triVertsCpu, slot * 3 + 2));
+            let ra = i32ToInt(arrayGet(tcInc.table.packed, slot * 3 + 0));
+            let rb = i32ToInt(arrayGet(tcInc.table.packed, slot * 3 + 1));
+            let rc = i32ToInt(arrayGet(tcInc.table.packed, slot * 3 + 2));
             let a = arrayGet(fmInc.seamSources, ra);
             let bI = arrayGet(fmInc.seamSources, rb);
             let cv = arrayGet(fmInc.seamSources, rc);
@@ -503,23 +503,23 @@ def main(): Void = {
     let hingeNormBad = cell 0;
     let seenH: MutArray Int = arrayNewZeroed(fmInc.capVerts);
     cIdx <- 0;
-    while (@cIdx < @(hcRef.usedColors)) {
-        hingeCntRef <- @hingeCntRef + arrayGet(hcRef.bucketCnt, @cIdx);
+    while (@cIdx < @(hcRef.table.usedColors)) {
+        hingeCntRef <- @hingeCntRef + arrayGet(hcRef.table.bucketCnt, @cIdx);
         cIdx <- @cIdx + 1
     };
     cIdx <- 0;
-    while (@cIdx < @(hcInc.usedColors)) {
-        let off = arrayGet(hcInc.bucketOff, @cIdx);
-        let cnt = arrayGet(hcInc.bucketCnt, @cIdx);
+    while (@cIdx < @(hcInc.table.usedColors)) {
+        let off = arrayGet(hcInc.table.bucketOff, @cIdx);
+        let cnt = arrayGet(hcInc.table.bucketCnt, @cIdx);
         let stamp = @cIdx + 1;
         hingeCntInc <- @hingeCntInc + cnt;
         let j = cell 0;
         while (@j < cnt) {
             let slot = off + @j;
-            let v0 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 0));
-            let v1 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 1));
-            let v2 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 2));
-            let v3 = i32ToInt(arrayGet(hcInc.hingeVertsCpu, slot * 4 + 3));
+            let v0 = i32ToInt(arrayGet(hcInc.table.packed, slot * 4 + 0));
+            let v1 = i32ToInt(arrayGet(hcInc.table.packed, slot * 4 + 1));
+            let v2 = i32ToInt(arrayGet(hcInc.table.packed, slot * 4 + 2));
+            let v3 = i32ToInt(arrayGet(hcInc.table.packed, slot * 4 + 3));
             if (v0 != arrayGet(fmInc.seamSources, v0) || v1 != arrayGet(fmInc.seamSources, v1)
                 || v2 != arrayGet(fmInc.seamSources, v2) || v3 != arrayGet(fmInc.seamSources, v3)) {
                 hingeSeamBad <- @hingeSeamBad + 1;

@@ -226,6 +226,22 @@ let bg = gpuBindGroup(host, pipe, 0, [
 
 ---
 
+### Reusable render targets and display transforms
+
+`gpuMsaaHdrTarget(host,w,h)` creates an `MsaaHdrTarget` with multisampled color
+`ms`, depth `z` and a single-sample HDR image `hdr`. Pass these to
+`gpuResolvePass` in that order. Keep the result of
+`gpuResizeMsaaHdrTarget(host,target,w,h)`. Equal dimensions reuse the images.
+On a size change release any bind groups referencing the old images before
+resizing and bind the new images afterwards. Call
+`gpuDestroyMsaaHdrTarget(host,target)` after the final submission.
+
+Within `compileShader`, `let (vs,uv) = sFullscreenQuadVs()` maps standard mesh
+UVs to the full screen. Use `vs` as the vertex stage and `sReadVary2(uv)`
+in the fragment stage. The UV origin is at the upper left. Both
+`sAgxToneMap` and `sAcesToneMap` produce display-linear RGB. Apply the scalar
+`sSrgbEncode` to each channel only when the destination needs manual encoding.
+
 ### Linear offscreen passes and typed sampling
 
 Use one command frame for compute, shadow, linear scene and presentation.
@@ -512,6 +528,35 @@ example tile operations) stop code generation with a diagnostic.
   Use the same range throughout a request. Integer and float reads share
   one staging slot per buffer. The algorithms below require no CPU readback.
 
+### Sparse storage buffer updates (`three.scatter`)
+
+Create one `createGpuScatter(host,rows,words)` per independently submitted batch.
+The capacities count indices and 32-bit words across all destinations.
+For each update, pass a full CPU mirror, a vector of unique dirty row indices
+and the number of words per row. The destination needs storage and copy-destination usage.
+
+```sidra
+resetGpuScatter(sc);
+gpuFrame(host,() -> {
+    scatterDirtyI32(host,sc,indexBuf,indices,changedFaces,3);
+    scatterDirtyF32(host,sc,positionBuf,positions,changedPoints,3)
+})
+```
+
+Reset the cursors only after submitting the previous batch. Both element types
+use the same bit-preserving copy kernel. Small edits and capacity overflow use
+coalesced writes, including the source rows between nearby edits. Avoid
+overlapping writes to the same destination in one batch since queue writes
+precede encoded dispatches. For contiguous updates use `uploadI32Range` or
+`uploadF32Range` with offset and length in elements. `gpuScatterDestroy(host,sc)`
+releases the staging buffers and leaves destinations owned by the caller.
+
+For mesh kernels, `kSetVertUv` complements `kVertUv`. Use
+`kRotateBetween(from,to,epsilon)` to build a transform between unit directions.
+The epsilon bounds the denominator near opposite directions.
+`kRotationDelta(from,to,epsilon,v)` gives the displacement of a rotated offset.
+CPU picking code can use `pointSegmentDistSq(point,a,b)` on a finite segment.
+
 ### Prefix sums and uniform spatial hashing (`three.spatial`)
 
 ```sidra
@@ -548,6 +593,14 @@ with the host and plan after their last use. The caller owns the inputs.
 ---
 
 ## 7. Headless Testing & Cross-Platform Targets
+
+Custom `GpuHost` implementations supply `compileShaderIr` and `compileKernelIr`.
+The former returns `ShaderText(source)` or `ShaderSpirv(vertexWords,fragmentWords)`.
+The latter receives a `KernelIR` and returns the compiled pipeline handle.
+The web and Metal hosts select WGSL and MSL respectively. The explicit
+`kernelWgsl`, `kernelMsl` and `kernelSpirv` inspection helpers remain available.
+For direct drawing use `gpuDraw` or `gpuDrawRange` with a pipeline and bind
+group. Low-level pipeline setters and numeric format converters are internal.
 
 Use `headlessGpuHost()` in `sidra test` suites to verify math, camera framing, geometry/BVH, `ShaderStruct`/`Std140Pack`, WGSL/MSL/SPIR-V codegen, textures, `Kernel a` compilation, and draw-call recording without a browser:
 

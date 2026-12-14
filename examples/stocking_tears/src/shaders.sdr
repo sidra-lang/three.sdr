@@ -9,7 +9,7 @@ use photometry.keyRadiance
 use lighting.{boxDiffuse, boxSpec, keyVisibility, knitVisibility, keyRay, diffuseSky, reflection, incoming, curvature, dx3, dy3, projectLight}
 use three.shader_ir.{
     ShaderProgram, compileShader,
-    SF, SI, S2, S3, S4, SUniform, SStorageF32,
+    SF, SI, S2, S3, SUniform, SStorageF32, SDepth2D, STex2D, SSampler2D,
     sUniform, sStorageF32, sTex2D, sSampler2D,
     sVary1, sVary2, sVary3, sWriteVary1, sWriteVary2, sWriteVary3,
     sReadVary1, sReadVary2, sReadVary3,
@@ -18,12 +18,12 @@ use three.shader_ir.{
     x2, y2, x3, y3, z3, xz3, x4, y4, z4, w4, xy4, zw4, xyz4,
     sGtF, sLtF, sModI, sAnd, sOr, sNot, sI2F, sF2I,
     sAbs, sSqrt, sExp, sSin, sCos, sFloor, sFract, sFwidth, sFwidth2,
-    sMin, sMax, sPow, sPowF, sAtan2, sClampF, sClampI, sMix, sMix2, sMix3,
+    sMin, sMax, sPowF, sAtan2, sClampF, sClampI, sMix, sMix2, sMix3,
     sSmoothstep, sSmoothstepF, sSelect, sSelectF, sSelect3,
     sDot2, sLen2, sDot3, sCross3, sNorm3,
-    sVar4, sGet4, sSet4, sVarF, sVar3, sGetF, sGet3, sSetF, sSet3,
-    sIf, sIfElse, sDiscard,
-    sDepth2D, sSampleLevel, sDpdx, sDpdy, s4, sLog2, s3All, sClamp3, sAcesToneMap, sValueNoise2, sFbm2
+    sVarF, sVar3, sGetF, sGet3, sSetF, sSet3,
+    sIf, sDiscard,
+    sDepth2D, sSampleLevel, sDpdx, sDpdy, s4, sSrgbEncode, sAgxToneMap, sFullscreenQuadVs, s3All, sClamp3, sAcesToneMap, sValueNoise2, sFbm2
 }
 use materials.mapSize
 use aperture.{transmission,reflectionLimit,forwardLimit}
@@ -140,6 +140,20 @@ def sampleSkirtHemLight(hemBuf: SStorageF32, p: S3): SF = {
 
 pub data SkinStage : Eq { LocalSkin, DiffuseSkin, ResolveSkin }
 
+// Skin can skip diffuse integration on back faces. The translucent
+// membrane needs it on both sides. The branch is resolved while tracing.
+def vertexLight(u: SUniform, sm: SDepth2D, incident: STex2D, sampler: SSampler2D,
+                hem: SStorageF32, p: S3, n: S3, leg: SF, frontOnly: Bool): S2 = {
+    let facing = sDot3(n,sNorm3(xyz4(sField4(u,"camPos"))-p));
+    let energy = sVarF(sF(0.0));
+    let light = sVarF(sF(1.0));
+    sIf(sGtF(facing,-0.18),() -> {
+        if (frontOnly) sSetF(energy,boxDiffuse(u,p,n));
+        sSetF(light,knitVisibility(u,sm,incident,sampler,p,n,leg))
+    });
+    sVec2(hemVisibility(u,hem,p,sGetF(light)),if (frontOnly) sGetF(energy) else boxDiffuse(u,p,n))
+}
+
 pub def skinShader(frame: FrameUniforms): ShaderProgram = skinProgram(frame,LocalSkin)
 
 pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
@@ -161,7 +175,6 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
         let vLeg = sVary1("leg");
         let vTan        = sVary3("worldTan");
         let vSlide = sVary1("clothSlide");
-        let vLocal      = sVary3("localPos");
         let vKey = sVary2("keyLight");
         (
             () -> {
@@ -169,16 +182,8 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let legId = sSelectF(sGtF(w4(inp.tan), 0.0), 1.0, 0.0);
                 sWriteVary1(vSlide,sAbs(w4(inp.tan))-1.0);
                 let bp = inp.pos;
-                let facing = sDot3(inp.nrm,sNorm3(xyz4(sField4(u,"camPos"))-bp));
-                let energy = sVarF(sF(0.0));
-                let light = sVarF(sF(1.0));
-                sIf(sGtF(facing,-0.18),() -> {
-                    sSetF(energy,boxDiffuse(u,bp,inp.nrm));
-                    sSetF(light,knitVisibility(u,sm,incident,clampSampler,bp,inp.nrm,legId))
-                });
-                sWriteVary2(vKey,sVec2(hemVisibility(u,hemBuf,bp,sGetF(light)),sGetF(energy)));
+                sWriteVary2(vKey,vertexLight(u,sm,incident,clampSampler,hemBuf,bp,inp.nrm,legId,true));
                 sWriteVary3(vPos, bp);
-                sWriteVary3(vLocal, inp.pos);
                 sWriteVary3(vNrm, inp.nrm);
                 sWriteVary2(vUv, inp.uv);
                 sWriteVary1(vLeg, legId);
@@ -192,14 +197,13 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let uv = sVec2(x2(clothUv),y2(clothUv)+sReadVary1(vSlide));
                 let legId = sReadVary1(vLeg);
                 let worldTan = sReadVary3(vTan);
-                let localPos = sReadVary3(vLocal);
 
                 let skinMicro = sSample2D(skinTex, texSampler, uv * s2(14.0, 28.0));
                 let skinBroad = sSample2D(skinTex, texSampler, uv * s2(4.5, 9.0));
 
                 let f = sField4(u, "fabric");
                 let d = y2(clothUv) - x4(f);
-                sIf(sGtF(y3(localPos), bodyCropY()), () -> sDiscard());
+                sIf(sGtF(y3(worldPos), bodyCropY()), () -> sDiscard());
 
                 let baseN = sNorm3(worldNrm);
                 let (tDir, bDir) = tangentFrame(baseN, worldTan);
@@ -276,9 +280,9 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let (fineSky,fr) = reflection(env,dfg,clampSampler,n,vDir,fine);
                 let interfaceLoss = sMix(br,fr,oil);
                 let spec = boxSpec(u,worldPos,n,vDir,wide,fine,oil);
-                let skirtAO = 0.78+0.22*sampleSkirtHemLight(hemBuf,localPos);
-                let innerAO = 0.82+0.18*sSmoothstepF(0.005,0.063,sAbs(x3(localPos)));
-                let ao = skirtAO*innerAO*(1.0-0.18*navelOcclusion(localPos,n0));
+                let skirtAO = 0.78+0.22*sampleSkirtHemLight(hemBuf,worldPos);
+                let innerAO = 0.82+0.18*sSmoothstepF(0.005,0.063,sAbs(x3(worldPos)));
+                let ao = skirtAO*innerAO*(1.0-0.18*navelOcclusion(worldPos,n0));
                 // Hemisphere illumination is independent of the key's
                 // direction. Only a local, facing sheet can tell us about
                 // an opening. A backlit lookup sees the opposite surface.
@@ -387,7 +391,6 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
         let vLiftStrain = sVary3("liftStrainRim");
         let vLegId      = sVary1("legId");
         let vTan        = sVary3("worldTan");
-        let vLocal      = sVary3("localPos");
         let vKey = sVary2("keyLight");
         (
             () -> {
@@ -399,14 +402,8 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 sWriteVary2(metric,sVec2(sLoadF32(liftBuf,vid*4+2),sLoadF32(liftBuf,vid*4+3)));
                 let rimV   = sLoadF32(rimBuf, vid);
                 let bp = inp.pos;
-                let vLight = sVarF(sF(1.0));
-                let facing = sDot3(inp.nrm,sNorm3(xyz4(sField4(u,"camPos"))-bp));
-                sIf(sGtF(facing,-0.18),() ->
-                    sSetF(vLight,knitVisibility(u,sm,incident,lookup,bp,inp.nrm,legId)));
-                let visibility = hemVisibility(u,hemBuf,bp,sGetF(vLight));
-                sWriteVary2(vKey,sVec2(visibility,boxDiffuse(u,bp,inp.nrm)));
+                sWriteVary2(vKey,vertexLight(u,sm,incident,lookup,hemBuf,bp,inp.nrm,legId,false));
                 sWriteVary3(vPos, bp);
-                sWriteVary3(vLocal, inp.pos);
                 sWriteVary3(vNrm, inp.nrm);
                 sWriteVary2(vUv, inp.uv);
                 sWriteVary3(vLiftStrain, sVec3(lift, strain, rimV));
@@ -421,7 +418,6 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let liftStrain = sReadVary3(vLiftStrain);
                 let legId      = sReadVary1(vLegId);
                 let worldTan   = sReadVary3(vTan);
-                let localPos   = sReadVary3(vLocal);
                 let isFront    = sFrontFacing();
 
                 // One continuous stitch lattice with slow UV drift.
@@ -433,7 +429,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let fabric = sField4(u, "fabric");
                 let fromWelt = y2(uv) - y4(fabric);
-                sIf(sGtF(y3(localPos),stockingTopY()),() -> sDiscard());
+                sIf(sGtF(y3(worldPos),stockingTopY()),() -> sDiscard());
 
                 let lift       = x3(liftStrain);
                 let areaStrain = sClampF(y3(liftStrain), -0.76, 3.5);
@@ -550,7 +546,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let yarnTexture = sClampF(1.0+0.55*yarn+0.34*slub+0.14*fiberDrift,0.46,1.60);
                 let albedo = sSelect3(isWhite,s3(0.82,0.79,0.77),s3(0.010,0.009,0.011));
                 let interior = sSelectF(isFront,1.0,0.72);
-                let ao = 0.94+0.06*sampleSkirtHemLight(hemBuf,localPos);
+                let ao = 0.94+0.06*sampleSkirtHemLight(hemBuf,worldPos);
                 let sky = diffuseSky(n)*ao;
                 let visibility = x2(sReadVary2(vKey));
                 let key = s3(1.0,0.956,0.91)*(visibility*y2(sReadVary2(vKey)));
@@ -867,42 +863,19 @@ pub def veilShader(frame: FrameUniforms): ShaderProgram =
         })
     })
 
-def srgb(x: SF): SF = sSelect(sLtF(x,0.0031308),12.92*x,
-    1.055*sPowF(sMax(sF(0.0),x),1.0/2.4)-0.055)
-
-// AgX minimal implementation (Troy Sobotka, polynomial approximation
-// by Benjamin Wrensch). Return display-linear values before the one OETF.
-def agx(input: S3): S3 = {
-    let curve = (v: SF) -> {
-        let x=sClampF((sLog2(sMax(v,sF(0.00001)))+12.47393)/16.5,0.0,1.0);
-        let y=((((((15.5*x-40.14)*x+31.96)*x-6.868)*x+0.4298)*x+0.1191)*x-0.00232);
-        sPowF(sClampF(y,0.0,1.0),2.2)
-    };
-    let c=sVec3(curve(sDot3(input,s3(0.84248,0.07843,0.07922))),
-        curve(sDot3(input,s3(0.04233,0.87847,0.07917))),
-        curve(sDot3(input,s3(0.04238,0.07843,0.87914))));
-    sClamp3(sVec3(sDot3(c,s3(1.19688,-0.09802,-0.09903)),
-        sDot3(c,s3(-0.05290,1.15190,-0.09896)),
-        sDot3(c,s3(-0.05297,-0.09804,1.15107))),s3All(0.0),s3All(1.0))
-}
-
 pub def displayShader(frame: FrameUniforms): ShaderProgram =
     compileShader("studio_display", () -> {
         let u = sUniform(0,"u",frame);
         let scene = sTex2D(1,"hdrScene");
         let sampler = sSampler2D(2,"linearClamp");
-        let uv = sVary2("uv");
-        (() -> {
-            let i = sStdVertIn();
-            sWriteVary2(uv,i.uv);
-            sVec4From3F(sVec3(x2(i.uv)*2.0-1.0,1.0-y2(i.uv)*2.0,sF(0.0)),1.0)
-        }, () -> {
+        let (vs,uv) = sFullscreenQuadVs();
+        (vs, () -> {
             let settings=sField4(u,"optics");
             let c=xyz4(sSampleLevel(scene,sampler,sReadVary2(uv),sF(0.0)))*z4(settings);
             let output=sVar3(sAcesToneMap(c));
-            sIf(sGtF(y4(settings),0.0),() -> sSet3(output,sMix3(sGet3(output),agx(c),y4(settings))));
+            sIf(sGtF(y4(settings),0.0),() -> sSet3(output,sMix3(sGet3(output),sAgxToneMap(c),y4(settings))));
             let out=sGet3(output);
-            sVec4From3F(sVec3(srgb(x3(out)),srgb(y3(out)),srgb(z3(out))),1.0)
+            sVec4From3F(sVec3(sSrgbEncode(x3(out)),sSrgbEncode(y3(out)),sSrgbEncode(z3(out))),1.0)
         })
     })
 

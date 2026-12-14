@@ -252,7 +252,6 @@ pub data ShaderProgram {
     vsUsesVid: Bool,
     vsUsesAttrs: Bool,
     fsStmts: Vec SStmt,
-    fsOutId: Int,
     fsOutIds: Vec Int,
     vsUsesInstance: Bool,
     fsUsesFrontFacing: Bool,
@@ -870,7 +869,7 @@ def traceShader(name: String, mrt: Bool, build: () -> (() -> S4, () -> List S4))
     if (@(vsCtx.usesCoord) || @(fsCtx.usesInstance)) panic("shader builtin used in wrong stage");
     if (mrt && (vecLen(colors) < 2 || vecLen(colors) > 4 || @(fsCtx.earlyReturn)))
         panic("MRT requires 2..4 outputs and cannot return a single color early");
-    let fsOutId = match vecGet(colors, 0) { Some(id) -> id, None -> panic("missing fragment output") };
+    if (vecLen(colors) == 0) panic("missing fragment output");
     let fsRoot = match vecGet(@(fsCtx.blocks), 0) {
         Some(b) -> b,
         None -> vecNew(),
@@ -888,7 +887,6 @@ def traceShader(name: String, mrt: Bool, build: () -> (() -> S4, () -> List S4))
         vsUsesVid: @(vsCtx.usesVid),
         vsUsesAttrs: @(vsCtx.usesAttrs),
         fsStmts: fsRoot,
-        fsOutId: fsOutId,
         fsOutIds: colors,
         vsUsesInstance: @(vsCtx.usesInstance),
         fsUsesFrontFacing: @(fsCtx.usesFrontFacing),
@@ -905,6 +903,26 @@ pub def sAcesToneMap(x: S3): S3 = {
     let den = x * (x * 2.43 + s3All(0.59)) + s3All(0.14);
     sClamp3(num / den, s3All(0.0), s3All(1.0))
 }
+
+pub def sSrgbEncode(x: SF): SF = sSelect(sLtF(x,0.0031308),12.92*x,
+    1.055*sPowF(sMax(sF(0.0),x),1.0/2.4)-0.055)
+
+// AgX minimal implementation (Troy Sobotka, polynomial approximation
+// by Benjamin Wrensch). Return display-linear values before the one OETF.
+pub def sAgxToneMap(input: S3): S3 = {
+    let curve = (v: SF) -> {
+        let x=sClampF((sLog2(sMax(v,sF(0.00001)))+12.47393)/16.5,0.0,1.0);
+        let y=((((((15.5*x-40.14)*x+31.96)*x-6.868)*x+0.4298)*x+0.1191)*x-0.00232);
+        sPowF(sClampF(y,0.0,1.0),2.2)
+    };
+    let c=sVec3(curve(sDot3(input,s3(0.84248,0.07843,0.07922))),
+        curve(sDot3(input,s3(0.04233,0.87847,0.07917))),
+        curve(sDot3(input,s3(0.04238,0.07843,0.87914))));
+    sClamp3(sVec3(sDot3(c,s3(1.19688,-0.09802,-0.09903)),
+        sDot3(c,s3(-0.05290,1.15190,-0.09896)),
+        sDot3(c,s3(-0.05297,-0.09804,1.15107))),s3All(0.0),s3All(1.0))
+}
+
 
 /// Hash-based 2D value noise in `[0, 1]`.
 pub def sHash21(p: S2): SF = {
@@ -963,4 +981,15 @@ pub def sSmithGgx(noV: SF, noL: SF, rough: SF): SF = {
     let a2 = r * r * r * r;
     let g = (c: SF) -> sSqrt(a2 + (1.0 - a2) * c * c);
     0.5 / sMax(sF(0.00001), noL * g(noV) + noV * g(noL))
+}
+
+/// Map the standard quad UVs to clip space, with the image origin at top left.
+pub def sFullscreenQuadVs(): (() -> S4, SVary2) = {
+    let uv = sVary2("uv");
+    let vs = () -> {
+        let i = sStdVertIn();
+        sWriteVary2(uv,i.uv);
+        sVec4From3F(sVec3(x2(i.uv)*2.0-1.0,1.0-y2(i.uv)*2.0,sF(0.0)),1.0)
+    };
+    (vs,uv)
 }

@@ -236,8 +236,10 @@ export class ThreeWebGpuHost {
           self.readbacks.delete(bid);
         }
         for (const meta of self.kernelMeta.values()) {
-          meta.bgCache.clear();
-          meta.lastBg = null;
+          for (const [key, group] of meta.bgCache) {
+            if (group.ids.includes(bid)) meta.bgCache.delete(key);
+          }
+          if (meta.lastBufIds.includes(bid)) meta.lastBg = null;
         }
       },
 
@@ -531,7 +533,7 @@ export class ThreeWebGpuHost {
             lastIds[i] = bid;
             bgKey += `${bid},`;
           }
-          bg = meta.bgCache.get(bgKey) || null;
+          bg = meta.bgCache.get(bgKey)?.bg || null;
           if (bg === null) {
             const entries = [
               { binding: 0, resource: { buffer: self.dimsSlab.gpu, offset: 0, size: 16 } },
@@ -544,7 +546,7 @@ export class ThreeWebGpuHost {
               if (gb) entries.push({ binding: b, resource: { buffer: gb } });
             }
             bg = self.device.createBindGroup({ layout: meta.bgl, entries });
-            meta.bgCache.set(bgKey, bg);
+            meta.bgCache.set(bgKey, { bg, ids: lastIds.slice() });
           }
           meta.lastBg = bg;
           meta.lastScBytes = scBytes;

@@ -1,0 +1,190 @@
+// Sparse updates of fixed-stride records in storage buffers.
+use std.vec.{Vec, vecLen, vecGetOr}
+use kernel.edsl.{i32, threadId, ifThen, (<~), (@), kWrite, forRangeStep}
+use kernel.webgpu.{WgBuf, useWgBufI}
+use three.gpu.{
+    GpuHost, BufferId, gpuCreateBuffer, gpuDestroyBuffer, gpuWriteBufferI32, gpuWriteBufferF32,
+    gpuBufferAsWgBuf, bufStorage, bufCopyDst
+}
+use three.compute.{Kernel, compileKernel, kParamI, setParamI, dispatchKernelCount, rebindKernelBuf}
+
+data ScatterArgs { count: Int, stride: Int, idxOff: Int, dataOff: Int }
+
+// Keep the staging buffers and their CPU scratch private. A destination must
+// never alias staging. Both scalar types copy 32-bit words without conversion.
+pub opaque data GpuScatter {
+    rows: Int, words: Int,
+    indices: BufferId, dataBuf: BufferId, initial: BufferId,
+    kernel: Kernel ScatterArgs, bound: Cell BufferId,
+    row: Cell Int, word: Cell Int,
+    sorted: Cell (MutArray Int), ids: Cell (MutArray Int32),
+    ints: Cell (MutArray Int32), floats: Cell (MutArray Float32),
+}
+
+def scatterKernel(cap: Int, dstBuf: WgBuf, idxBuf: WgBuf, dataBuf: WgBuf): Kernel ScatterArgs =
+    compileKernel("gpu_scatter_i32", cap, () -> {
+        let hDst  = useWgBufI(dstBuf);
+        let hIdx  = useWgBufI(idxBuf);
+        let hData = useWgBufI(dataBuf);
+        let (pCnt, count)     = kParamI(0);
+        let (pStr, stride)    = kParamI(1);
+        let (pIOff, idxOff)   = kParamI(0);
+        let (pDOff, dataOff)  = kParamI(0);
+        let tid = threadId();
+        ifThen(tid <~ count, () -> {
+            let dstBase = (hIdx @ (idxOff + tid)) * stride;
+            let srcBase = dataOff + tid * stride;
+            forRangeStep(i32(0), stride, i32(1), k -> {
+                kWrite(hDst, dstBase + k, hData @ (srcBase + k))
+            })
+        });
+        (k, a: ScatterArgs) -> {
+            setParamI(k, pCnt, a.count);
+            setParamI(k, pStr, a.stride);
+            setParamI(k, pIOff, a.idxOff);
+            setParamI(k, pDOff, a.dataOff)
+        }
+    })
+
+/// Capacities are per submission, in row indices and 32-bit data words.
+pub def createGpuScatter(host: GpuHost, rows: Int, words: Int): GpuScatter = {
+    assert(rows > 0 && words > 0);
+    let staging = (n: Int) -> gpuCreateBuffer(host,n*4,bufStorage() | bufCopyDst());
+    let ids = staging(rows);
+    let values = staging(words);
+    let initial = gpuCreateBuffer(host,4,bufStorage());
+    GpuScatter {
+        rows: rows, words: words, indices: ids, dataBuf: values, initial: initial,
+        kernel: scatterKernel(rows,gpuBufferAsWgBuf(initial,1),gpuBufferAsWgBuf(ids,rows),gpuBufferAsWgBuf(values,words)),
+        bound: cell initial, row: cell 0, word: cell 0,
+        sorted: cell arrayNew(0,0), ids: cell arrayNew(0,0i32),
+        ints: cell arrayNew(0,0i32), floats: cell arrayNew(0,0.0f32),
+    }
+}
+
+/// Only rewind after submitting the previous batch.
+pub def resetGpuScatter(sc: GpuScatter): Void = {
+    sc.row <- 0;
+    sc.word <- 0
+}
+
+pub def gpuScatterDestroy(host: GpuHost, sc: GpuScatter): Void = {
+    gpuDestroyBuffer(host,sc.indices);
+    gpuDestroyBuffer(host,sc.dataBuf);
+    gpuDestroyBuffer(host,sc.initial)
+}
+
+// The Wasm bridge marshals the entire array even for a prefix write. Grow
+// scratch on demand instead of sending the full staging capacity every time.
+def scratch(slot: Cell (MutArray a), n: Int, zero: a): MutArray a = {
+    if (arrayLen(@slot) < n) slot <- arrayNew(n,zero);
+    @slot
+}
+
+def copy(src: MutArray a, from: Int, dst: MutArray a, to: Int, count: Int): Void = {
+    let i = cell 0;
+    while (@i < count) {
+        arraySet(dst,to + @i,arrayGet(src,from + @i));
+        i <- @i + 1
+    }
+}
+
+def upload(host: GpuHost, buf: BufferId, src: MutArray a, off: Int, count: Int,
+           write: (GpuHost, BufferId, Int, MutArray a, Int) -> Void): Void = {
+    if (count > 0) {
+        let slice = if (off == 0 && count == arrayLen(src)) src else {
+            let tmp = arrayNew(count,arrayGet(src,off));
+            copy(src,off,tmp,0,count);
+            tmp
+        };
+        write(host,buf,off*4,slice,count)
+    }
+}
+
+pub def uploadI32Range(h: GpuHost, b: BufferId, src: MutArray Int32, off: Int, n: Int): Void =
+    upload(h,b,src,off,n,gpuWriteBufferI32)
+
+pub def uploadF32Range(h: GpuHost, b: BufferId, src: MutArray Float32, off: Int, n: Int): Void =
+    upload(h,b,src,off,n,gpuWriteBufferF32)
+
+def sortIntArrayInPlace(arr: MutArray Int, n: Int): Void = {
+    let i = cell 1;
+    while (@i < n) {
+        let key = arrayGet(arr, @i);
+        let j = cell (@i - 1);
+        while (@j >= 0 && arrayGet(arr, @j) > key) {
+            arraySet(arr, @j + 1, arrayGet(arr, @j));
+            j <- @j - 1
+        };
+        arraySet(arr, @j + 1, key);
+        i <- @i + 1
+    }
+}
+
+def ranges(sc: GpuScatter, dirty: Vec Int, stride: Int, maxGap: Int, emit: (Int, Int) -> Void): Void = {
+    let n = vecLen(dirty);
+    if (n > 0) {
+        let sorted = scratch(sc.sorted,n,0);
+        let i = cell 0;
+        while (@i < n) {
+            arraySet(sorted, @i, vecGetOr(dirty, @i, 0));
+            i <- @i + 1
+        };
+        sortIntArrayInPlace(sorted, n);
+        let runStart = cell arrayGet(sorted, 0);
+        let runEnd = cell (@runStart + 1);
+        i <- 1;
+        while (@i < n) {
+            let idx = arrayGet(sorted, @i);
+            if (idx <= @runEnd + maxGap) {
+                if (idx + 1 > @runEnd) runEnd <- idx + 1
+            } else {
+                emit(@runStart * stride, (@runEnd - @runStart) * stride);
+                runStart <- idx;
+                runEnd <- idx + 1
+            };
+            i <- @i + 1
+        };
+        emit(@runStart * stride, (@runEnd - @runStart) * stride)
+    }
+}
+
+// Dirty indices must be unique. Tiny sets and capacity overflow use
+// coalesced CPU writes. The source must cover the gaps between dirty rows.
+def scatter(host: GpuHost, sc: GpuScatter, dst: BufferId, src: MutArray a,
+            dirty: Vec Int, stride: Int, tmp: Cell (MutArray a), zero: a,
+            write: (GpuHost, BufferId, Int, MutArray a, Int) -> Void): Void = {
+    assert(stride > 0);
+    let n = vecLen(dirty);
+    let size = n * stride;
+    let row = @(sc.row);
+    let word = @(sc.word);
+    if (n <= 4 || row + n > sc.rows || word + size > sc.words) {
+        ranges(sc,dirty,stride,if (n <= 4) 4 else 8,(offset,count) ->
+            upload(host,dst,src,offset,count,write))
+    } else {
+        let ids = scratch(sc.ids,n,0i32);
+        let values = scratch(tmp,size,zero);
+        let i = cell 0;
+        for id in dirty {
+            arraySet(ids,@i,intToI32(id));
+            copy(src,id*stride,values,@i*stride,stride);
+            i <- @i + 1
+        };
+        gpuWriteBufferI32(host,sc.indices,row*4,ids,n);
+        write(host,sc.dataBuf,word*4,values,size);
+        rebindKernelBuf(sc.kernel,@(sc.bound),dst);
+        sc.bound <- dst;
+        dispatchKernelCount(host,sc.kernel,ScatterArgs {
+            count: n, stride: stride, idxOff: row, dataOff: word,
+        },n);
+        sc.row <- row + n;
+        sc.word <- word + size
+    }
+}
+
+pub def scatterDirtyI32(host: GpuHost, sc: GpuScatter, dst: BufferId, src: MutArray Int32, dirty: Vec Int, stride: Int): Void =
+    scatter(host,sc,dst,src,dirty,stride,sc.ints,0i32,gpuWriteBufferI32)
+
+pub def scatterDirtyF32(host: GpuHost, sc: GpuScatter, dst: BufferId, src: MutArray Float32, dirty: Vec Int, stride: Int): Void =
+    scatter(host,sc,dst,src,dirty,stride,sc.floats,0.0f32,gpuWriteBufferF32)

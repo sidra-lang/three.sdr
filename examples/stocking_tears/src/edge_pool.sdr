@@ -1,0 +1,79 @@
+// Undirected edges indexed by their lower endpoint. Callers choose when
+// to recycle a zero-count edge: immediately or after a whole edit batch.
+pub data EdgePool {
+    edgeCount: Cell Int, edgeA: MutArray Int, edgeB: MutArray Int, edgeCnt: MutArray Int,
+    outHead: MutArray Int, outNext: MutArray Int, outPrev: MutArray Int,
+    freeEdgeBuf: MutArray Int, freeEdgeTop: Cell Int,
+}
+
+pub def edgePool(vertices: Int, edges: Int): EdgePool = EdgePool {
+    edgeCount: cell 0, edgeA: arrayNewZeroed(edges), edgeB: arrayNewZeroed(edges),
+    edgeCnt: arrayNewZeroed(edges), outHead: arrayNew(vertices,-1),
+    outNext: arrayNew(edges,-1), outPrev: arrayNew(edges,-1),
+    freeEdgeBuf: arrayNewZeroed(edges), freeEdgeTop: cell 0,
+}
+
+pub def resetEdges(pool: EdgePool): Void = {
+    let i = cell 0;
+    while (@i < arrayLen(pool.outHead)) {
+        arraySet(pool.outHead,@i,-1);
+        i <- @i + 1
+    };
+    pool.edgeCount <- 0;
+    pool.freeEdgeTop <- 0
+}
+
+pub def acquireEdge(pool: EdgePool, u: Int, w: Int): Int = {
+    let lo = if (u < w) u else w;
+    let hi = if (u < w) w else u;
+    let cur = cell arrayGet(pool.outHead, lo);
+    let found = cell -1;
+    while (@cur >= 0) {
+        if (arrayGet(pool.edgeB, @cur) == hi) {
+            found <- @cur;
+            cur <- -1
+        } else {
+            cur <- arrayGet(pool.outNext, @cur)
+        }
+    };
+    let eid = if (@found >= 0) @found else {
+        let top = @(pool.freeEdgeTop);
+        let id = if (top > 0) {
+            pool.freeEdgeTop <- top - 1;
+            arrayGet(pool.freeEdgeBuf, top - 1)
+        } else {
+            let e = @(pool.edgeCount);
+            if (e < arrayLen(pool.edgeA)) { pool.edgeCount <- e + 1; e } else -1
+        };
+        if (id >= 0) {
+            arraySet(pool.edgeA, id, lo);
+            arraySet(pool.edgeB, id, hi);
+            arraySet(pool.edgeCnt,id,0);
+            let oldH = arrayGet(pool.outHead, lo);
+            arraySet(pool.outPrev, id, -1);
+            arraySet(pool.outNext, id, oldH);
+            if (oldH >= 0) arraySet(pool.outPrev, oldH, id);
+            arraySet(pool.outHead, lo, id)
+        };
+        id
+    };
+    if (eid >= 0) {
+        let cnt = arrayGet(pool.edgeCnt, eid);
+        arraySet(pool.edgeCnt, eid, cnt + 1)
+    };
+    eid
+}
+
+pub def freeEdge(pool: EdgePool, eid: Int): Void = {
+    let lo = arrayGet(pool.edgeA, eid);
+    let p = arrayGet(pool.outPrev, eid);
+    let nx = arrayGet(pool.outNext, eid);
+    if (p >= 0) arraySet(pool.outNext, p, nx) else arraySet(pool.outHead, lo, nx);
+    if (nx >= 0) arraySet(pool.outPrev, nx, p);
+    arraySet(pool.outPrev, eid, -1);
+    arraySet(pool.outNext, eid, -1);
+    arraySet(pool.edgeCnt, eid, 0);
+    let top = @(pool.freeEdgeTop);
+    arraySet(pool.freeEdgeBuf, top, eid);
+    pool.freeEdgeTop <- top + 1
+}

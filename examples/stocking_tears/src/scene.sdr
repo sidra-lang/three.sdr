@@ -46,7 +46,7 @@ use studio_model.{skirtColumns, skirtRows, buildRingGizmoMesh}
 use materials.{mapSize, texWoolFlannel, texNylonKnit, texSpunKnit, texSkinMicroGrain}
 use cloth.{
     SkirtClothSpec, ClothPinch, ClothWind, SkirtStepParams, SkirtClothSim,
-    clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtClothSubsteps, skirtClothFinalize, skirtClothReset
+    clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtClothSubsteps, skirtClothReset
 }
 use stocking_kernels.{StockingPullParams, StockingPoseArgs}
 use stocking.{
@@ -899,8 +899,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                     skirtClothSubsteps(host, st.skirtCloth, SkirtStepParams {
                         ..skirtParams, dt: stepSeconds(), poseAlpha: t.step.progress.z,
                         wind: ClothWind { ..skirtParams.wind, time: startTime+elapsed, dir: windAt(startTime+elapsed) },
-                    });
-                    if (@sub+1 == count) skirtClothFinalize(host,st.skirtCloth)
+                    },@sub+1 == count)
                 };
                 if (morphing && t.step.progress.z > 0.0) {
                     stockingStepPoseMorph(host, st.stockingSim, StockingPoseArgs {
@@ -982,7 +981,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                     gpuDrawRange(host,ps.veil,@(ps.veilBg),@(st.stockingMesh),stockRange))
             };
             let (surface,skinGroup) = prepareSkin(host,st.closeup,ps,film,st.skinMesh,close,st.skinPipe,st.skinBg);
-            gpuResolvePass(host,film.ms,film.z,film.hdr,vec4From3(bg,1.0),() -> {
+            gpuResolvePass(host,film.target.ms,film.target.z,film.target.hdr,vec4From3(bg,1.0),() -> {
                 gpuDrawRange(host, st.floorPipe, st.floorBg, st.studioMesh, st.floorRange);
                 gpuDrawRange(host, st.waistCapPipe, st.waistCapBg, st.studioMesh, st.waistCapRange);
                 gpuDrawRange(host, st.skirtPipe, st.skirtBg, st.studioMesh, st.skirtRange);
@@ -1189,6 +1188,17 @@ def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
     },
 }
 
+def resetGrip(st: DemoState): Void = {
+    st.lastGrip <- None;
+    st.grab <- GrabIdle;
+    st.pinchDirty <- false;
+    st.pinchNeedClear <- true;
+    st.pendingCutSeg <- None;
+    st.lastCutWorld <- None;
+    st.lastCutTip <- -1;
+    st.pendingTearSeed <- SeedNone
+}
+
 def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
     let style = @(st.stockingSim.style);
     st.dirty <- true;
@@ -1201,30 +1211,14 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
         ActStyle(next) -> {
             if (next != style) {
                 st.stockingSim.style <- next;
-                st.lastGrip <- None;
-                st.grab <- GrabIdle;
-                st.pinchDirty <- false;
-                st.pinchNeedClear <- true;
-                st.pendingCutSeg <- None;
-                st.lastCutWorld <- None;
-                st.lastCutTip <- -1;
-                st.pendingTearSeed <- SeedNone;
+                resetGrip(st);
                 if (!tearable(next)) st.dragMode <- ModePull
             }
         },
         ActToggleWind     -> st.windOn <- !@(st.windOn),
         ActDragMode(m)    -> st.dragMode <- if (tearable(style)) m else ModePull,
         ActSampleTears    -> if (tearable(style)) st.pendingTearSeed <- SeedRich,
-        ActRepairTears    -> {
-            st.lastGrip <- None;
-            st.grab <- GrabIdle;
-            st.pinchDirty <- false;
-            st.pinchNeedClear <- true;
-            st.pendingCutSeg <- None;
-            st.lastCutWorld <- None;
-            st.lastCutTip <- -1;
-            st.pendingTearSeed <- SeedNone
-        },
+        ActRepairTears    -> resetGrip(st),
         ActTogglePin      -> {
             st.grab <- match @(st.grab) {
                 GrabStocking { grip: _, leg: _, world: _, normal: _, target: _, pinned: true } -> {
