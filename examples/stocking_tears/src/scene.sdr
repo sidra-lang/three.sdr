@@ -31,7 +31,7 @@ use three.gpu.{
     BlendAlpha, BlendPremultiplied, HdrDepthMsaa, gpuOffscreen, gpuResolvePass, gpuReleaseGroup, CullNone, CullBack, CullFront,
     gpuUploadMesh, gpuCreateSamplerDesc, gpuCreateRenderPipeline,
     gpuCreateBufferF32, bufStorage, bufCopyDst,
-    gpuPixelSize, gpuFrame, gpuPresent, gpuDraw, gpuDrawRange, gpuDrawInstanced
+    gpuPixelSize, gpuFrame, gpuPresent, gpuDraw, gpuDrawRange
 }
 use three.texture.gpuUploadTexImage
 use xpbd.GridTopo
@@ -287,9 +287,6 @@ data DemoState {
     skinPipe: RenderPipelineId,
     skinBg: BindGroupId,
     clay: Cell Bool,
-    yarnMesh: GpuMesh,
-    yarnPipe: RenderPipelineId,
-    yarnBg: Cell BindGroupId,
     stockingBackPipe: RenderPipelineId,
     stockingBackBg: Cell BindGroupId,
     stockingPipe: RenderPipelineId,
@@ -338,11 +335,6 @@ def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
     st.rayProxyBvh <- bvhBuild(st.rayProxyMesh);
     st.legPickCache <- None
 }
-
-def bindYarn(host: GpuHost, pipe: RenderPipelineId, u: BufferId, sim: StockingSim): BindGroupId =
-    gpuBindGroup(host,pipe,0,[BindBuffer(0,u),BindBuffer(1,stockingDrawBuf(sim)),
-        BindBuffer(2,sim.strands.anchors),BindBuffer(3,stockingLiftBuf(sim)),
-        BindBuffer(4,(@(sim.gpu)).surface.rings)])
 
 def makeStockingBindGroups(
     host: GpuHost,
@@ -570,10 +562,6 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let coverBg = gpuBindGroup(host,coverPipe,0,[
         BindBuffer(0,uBuf),BindBuffer(2,skirtCloth.hemProfileBuf),BindSampler(4,texSampler),
         BindTexture(6,spunTex),BindTexture(7,passes.shadow)]);
-    let yarnPipe = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-        ..renderPipelineIr("yarn",shaders.yarnShader(initFrame)), target: HdrDepthMsaa,
-        blend: BlendPremultiplied, depthWrite: false, cull: CullNone,
-    });
     let stockBase = RenderPipelineDesc {
         ..renderPipelineIr("stocking_sheer", stockingShader(initFrame)),
         target: HdrDepthMsaa,
@@ -691,9 +679,6 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         skinBg: skinBg,
         stockingBackPipe: stockingBackPipe,
         clay: cell false,
-        yarnMesh: gpuUploadMesh(host,three.geometry.meshPlane(1.0,1.0,12,1),false),
-        yarnPipe: yarnPipe,
-        yarnBg: cell bindYarn(host,yarnPipe,uBuf,stockingSim),
         stockingBackBg: cell stockingBackBg,
         stockingPipe: stockingPipe,
         stockingBg: cell stockingBg,
@@ -966,8 +951,6 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 gpuReleaseGroup(host,@(st.gizmoBg));
                 st.gizmoBg <- gpuBindGroup(host,st.gizmoPipe,0,[
                     BindBuffer(0,uniformBufId(st.uniforms)),BindBuffer(1,stockingDrawBuf(st.stockingSim))]);
-                gpuReleaseGroup(host,@(st.yarnBg));
-                st.yarnBg <- bindYarn(host,st.yarnPipe,uniformBufId(st.uniforms),st.stockingSim);
                 st.stockingMesh <- mNew;
                 st.stockingBackBg <- backBgNew;
                 st.stockingBg <- frontBgNew;
@@ -1021,10 +1004,8 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 gpuDraw(host,surface,skinGroup,st.skinMesh);
                 if (sheer) {
                     let sMesh = @(st.stockingMesh);
-                    if (awake || morphing || @(st.stockingSim.strands.count) > 0) gpuDrawRange(host, st.stockingBackPipe, @(st.stockingBackBg), sMesh, stockRange);
-                    gpuDrawRange(host, st.stockingPipe, @(st.stockingBg), sMesh, stockRange);
-                    let countYarn = @(st.stockingSim.strands.count);
-                    if (countYarn > 0) gpuDrawInstanced(host,st.yarnPipe,@(st.yarnBg),st.yarnMesh,countYarn)
+                    if (awake || morphing || @((@(st.stockingSim.cpu)).tipCount) > 0) gpuDrawRange(host, st.stockingBackPipe, @(st.stockingBackBg), sMesh, stockRange);
+                    gpuDrawRange(host, st.stockingPipe, @(st.stockingBg), sMesh, stockRange)
                 };
                 if (gizmoActive) gpuDraw(host, st.gizmoPipe, @(st.gizmoBg), st.gizmoMesh)
             });

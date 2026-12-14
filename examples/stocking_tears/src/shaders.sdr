@@ -13,7 +13,7 @@ use three.shader_ir.{
     sUniform, sStorageF32, sTex2D, sSampler2D,
     sVary1, sVary2, sVary3, sWriteVary1, sWriteVary2, sWriteVary3,
     sReadVary1, sReadVary2, sReadVary3,
-    sFieldM4, sField4, sLoadF32, sSample2D, sStdVertIn, sVertexId, sFor, sStorageU32, sLoadU32, sInstanceId, sLen3, sFrontFacing,
+    sFieldM4, sField4, sLoadF32, sSample2D, sStdVertIn, sVertexId, sFrontFacing,
     sF, sI, s2, s3, s3v, sVec4, sVec2, sVec3, sVec4From3, sVec4From3F,
     x2, y2, x3, y3, z3, xz3, x4, y4, z4, w4, xy4, zw4, xyz4,
     sGtF, sLtF, sModI, sAnd, sOr, sNot, sI2F, sF2I,
@@ -475,7 +475,9 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                     sSetF(brokenV, tip * (0.32 + 0.27 * (1.0 - strand) + 0.13 * snag));
                     sSetF(microLipV, sSmoothstepF(0.38, 0.86, rimAttr) * (0.4 + 0.6 * strand)
                         * (0.56 + 0.44 * ends) * sSelectF(isFront, 1.0, 0.35));
-                    let lane = sSmoothstepF(0.18, 0.70, runVal);
+                    // Dropped loops belong to the surviving sheet. They
+                    // stop at the cut boundary and never span open air.
+                    let lane = sSmoothstepF(0.18, 0.70, runVal)*(1.0-sSmoothstepF(0.35,0.95,rimAttr));
                     sSetF(ladderMaskV, lane * (0.84 + 0.16 * snag));
                     sIf(sGtF(lane, 0.0), () -> {
                         let courseAA = 1.0 - sSmoothstepF(0.35, 1.0, courseWidth);
@@ -901,97 +903,6 @@ pub def displayShader(frame: FrameUniforms): ShaderProgram =
             sIf(sGtF(y4(settings),0.0),() -> sSet3(output,sMix3(sGet3(output),agx(c),y4(settings))));
             let out=sGet3(output);
             sVec4From3F(sVec3(srgb(x3(out)),srgb(y3(out)),srgb(z3(out))),1.0)
-        })
-    })
-
-// One short strip per surviving course. The endpoint normals give the
-// sagitta of the contact arc (a straight chord would disappear inside
-// the calf). Fade the correction as the thread lifts off the last.
-pub def yarnShader(frame: FrameUniforms): ShaderProgram =
-    compileShader("bridging_yarn",() -> {
-        let u = sUniform(0,"u",frame);
-        let mesh = sStorageF32(1,"worldKnit");
-        let pairs = sStorageF32(2,"pairs");
-        let rings = sStorageU32(4,"boundary");
-        let lift = sStorageF32(3,"clearance");
-        let edge = sVary3("edge");
-        (() -> {
-            let uv = sStdVertIn().uv;
-            let j = sInstanceId();
-            let idx = j * 2;
-            let a = sF2I(sLoadF32(pairs,idx));
-            let b = sF2I(sLoadF32(pairs,idx+1));
-            let read = (i: SI) -> sVec3(sLoadF32(mesh,i),sLoadF32(mesh,i+1),sLoadF32(mesh,i+2));
-            // When stress follows an oblique path the fan duplicates
-            // can shear along the wale. Walk each lip back to a common
-            // course. Interpolate on the solved boundary, never in air.
-            let pa = read(a*12); let pb = read(b*12);
-            let height = (y3(pa)+y3(pb))*0.5;
-            let anchor = (id: SI, initial: S3) -> {
-                let best = sVar3(initial);
-                let error = sVarF(sAbs(y3(initial)-height));
-                sIf(sGtF(sGetF(error),0.0008),() -> {
-                    for side in [2,3] {
-                        let previous = sVarF(sI2F(id));
-                        let next = sVarF(sI2F(sLoadU32(rings,id*32+side)));
-                        sFor(sI(0),sI(9),_ -> {
-                            let from = sF2I(sGetF(previous));
-                            let to = sF2I(sGetF(next));
-                            let p0 = read(from*12); let p1 = read(to*12);
-                            let dy = y3(p1)-y3(p0);
-                            let t = sClampF((height-y3(p0))*dy/(dy*dy+0.0000000001),0.0,1.0);
-                            let point = sMix3(p0,p1,t);
-                            let distance = sAbs(y3(point)-height)+0.08*sLen3(point-initial);
-                            let valid = sAnd(sGtF(sI2F(sLoadU32(rings,from*32+1)),1.5),sGtF(sGetF(error)-distance,0.0));
-                            sSet3(best,sSelect3(valid,point,sGet3(best)));
-                            sSetF(error,sSelect(valid,distance,sGetF(error)));
-                            let x = sI2F(sLoadU32(rings,to*32+2));
-                            let y = sI2F(sLoadU32(rings,to*32+3));
-                            let onward = sSelect(sLtF(sAbs(x-sGetF(previous)),0.5),y,x);
-                            let lip = sGtF(sI2F(sLoadU32(rings,to*32+1)),1.5);
-                            sSetF(previous,sI2F(to));
-                            sSetF(next,sSelect(lip,onward,sI2F(to)))
-                        })
-                    }
-                });
-                sGet3(best)
-            };
-            let p = anchor(a,pa); let q = anchor(b,pb);
-            let n0 = read(a*12+3); let n1 = read(b*12+3);
-            let t = x2(uv);
-            let d = q-p;
-            let length = sLen3(d);
-            let n = sNorm3(sMix3(n0,n1,t)+s3(0.0,0.0,0.00001));
-            let onSkin = 1.0-sSmoothstepF(0.002,0.012,sMax(sLoadF32(lift,a*4),sLoadF32(lift,b*4)));
-            // A heavily rolled lip can point into the hole. Bound its
-            // curvature from below by the cross-section of the fitted last.
-            let course = sLoadF32(mesh,a*12+7);
-            let radius = 0.070-0.022*sSmoothstepF(0.40,0.53,course);
-            let across = sq(x3(d))+sq(z3(d));
-            let sag = radius-sSqrt(sMax(sF(0.000001),sq(radius)-0.25*across));
-            let curvature = sClampF(sMax(4.0*sag,sDot3(n1-n0,d)*0.5),0.0,0.045);
-            let center = sMix3(p,q,t)+n*(t*(1.0-t)*onSkin*(curvature+0.0024));
-            let eye = sNorm3(xyz4(sField4(u,"camPos"))-center);
-            let widthDir = sNorm3(sCross3(eye,d)+s3(0.0000001,0.0,0.0));
-            let key = sNorm3(keyRay(u,center));
-            let vp = sFieldM4(u,"viewProj");
-            let mm = z4(sField4(u,"screen"))/sMax(sF(0.05),w4(vp*sVec4From3F(center,1.0)));
-            let variation = sFract(sI2F(j)*0.618034);
-            let width = sMax(sF(0.00038),0.0011/mm);
-            let x = y2(uv)*2.0-1.0;
-            let visible = (1.0-sSmoothstepF(0.48,0.92,sAbs(y3(d))/(length+0.0001)))*sSmoothstepF(0.001,0.005,length)*(1.0-sSmoothstepF(0.065,0.095,length));
-            let side = sDot3(widthDir,key);
-            sWriteVary3(edge,sVec3(x,visible*(0.68+0.32*variation),side*onSkin));
-            vp*sVec4From3F(center+widthDir*(x*width),1.0)
-        }, () -> {
-            let f = sReadVary3(edge);
-            let x = x3(f);
-            let core = 1.0-sSmoothstepF(0.12,0.67,sAbs(x));
-            let shade = 0.19*sExp(-sq((x+z3(f)*0.52)/0.32))*sAbs(z3(f));
-            let highlight = sExp(-sq((x-z3(f)*0.25)/0.18));
-            let color = sMix3(s3(0.016,0.012,0.014),s3(0.69,0.65,0.59),w4(sField4(u,"lightKey")));
-            let alpha = y3(f)*core*0.84;
-            sVec4From3((color+s3All(0.095)*highlight)*alpha,alpha+shade*y3(f)*(1.0-alpha))
         })
     })
 

@@ -24,7 +24,7 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/generated_model.sdr` | 4-pose anatomy and stocking rest mesh assembly |
 | `src/garment.sdr`, `src/hosiery.sdr` | Pleated and fitted patterns, textile properties, material coordinates and tear limits |
 | `src/motion.sdr` | Local GPU velocity and displacement reductions, asynchronous rest detection |
-| `src/yarn.sdr` | Split-pair anchors and finite dropped-course reserves |
+| `src/yarn.sdr` | Dropped-loop propagation and finite yarn reserves |
 | `src/cuff_mesh.sdr` | Pose-invariant subdivision at welt and skin compression courses |
 | `src/fabric.sdr` | Typed shader IR for thickness, ribbed cotton, velvet and welt relief |
 | `src/materials.sdr` | Periodic 512² skin and textile fields with linear coverage and slope moments |

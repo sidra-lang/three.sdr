@@ -2,7 +2,7 @@
 //
 // Owns all stocking-specific eDSL compute kernels (building on `three.compute` and `xpbd`):
 //   - Orthotropic knitted spandex+nylon J-curve CST XPBD FEM + exact Cauchy stress-peak reduction
-//   - Oriented ladder & cross-course snag stamping, split/midpoint GPU cloning, pose morph
+//   - Material-space dropped loops, split/midpoint GPU cloning, pose morph
 //   - Geodesic pinch + lumped area-mass prediction, dual-leg envelope collision & live normals
 
 use std.math.sqrt
@@ -117,12 +117,7 @@ pub data RunStampArgs {
     leg: Int,
     u: Float,
     v: Float,
-    dirU: Float,
-    dirV: Float,
-    runPos: Float,
-    runNeg: Float,
-    halfW: Float,
-    strength: Float,
+    direction: Float, length: Float,
     clearAll: Bool,
     startTime: Float,
 }
@@ -630,12 +625,8 @@ pub def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let (pLeg, tLeg)     = kParamF(1.0);
         let (pU, uC)         = kParamF(0.5);
         let (pV, vC)         = kParamF(0.5);
-        let (pDU, dirU)      = kParamF(0.0);
-        let (pDV, dirV)      = kParamF(1.0);
-        let (pPos, runPos)   = kParamF(0.12);
-        let (pNeg, runNeg)   = kParamF(0.14);
-        let (pHW, halfW)     = kParamF(0.0014);
-        let (pStr, strength) = kParamF(0.85);
+        let (pd, direction) = kParamF(1.0);
+        let (pl, length) = kParamF(0.0);
         let (pClr, clearAll) = kParamBool(false);
         let (pStart, startTime) = kParamF(0.0);
 
@@ -643,7 +634,7 @@ pub def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let perLeg = i32(tw * th);
         // A vertical run touches at most a dozen wrapped texel columns.
         // Reset still covers both full charts in one dispatch.
-        let width = selectI(kAbs(dirU) <~ f32(0.0001),i32(12),i32(tw));
+        let width = i32(12);
         let row = tid / width;
         let col = tid - row * width;
         let x0 = f2i(uC*f32(intToFloat(tw))) + i32(tw) - width/i32(2);
@@ -663,17 +654,11 @@ pub def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let du  = (selectF(du1 <~ f32(-0.5), du1 + f32(1.0), du1)) * f32(0.54);
         let dv  = v - vC;
 
-        let along = du * dirU + dv * dirV;
-        let perp  = kAbs(-du * dirV + dv * dirU);
-        let posT = kClampF(f32(1.0) - (along / kMaxF(runPos, f32(0.005))), f32(0.0), f32(1.0));
-        let negT = kClampF(f32(1.0) - (-along / kMaxF(runNeg, f32(0.005))), f32(0.0), f32(1.0));
-        let env = selectF(along >~ f32(0.0),
-            selectF(along <~ runPos, kSqrt(posT), f32(0.0)),
-            selectF(along >~ (runNeg * f32(-1.0)), kSqrt(negT), f32(0.0)));
-        let w0 = halfW * (f32(0.65) + f32(0.95) * env);
-        let rx = perp / kMaxF(w0, f32(0.0005));
-        let track = kExp(-(rx * rx) * (rx * rx)) * (f32(0.20) + f32(0.80) * env)
-            * selectF(env >~ f32(0.01), strength, f32(0.0)) * legOk * (f32(1.0) - clearAll);
+        let along = dv*direction;
+        let progress = kClampF(f32(1.0)-along/kMaxF(length,f32(0.00082)),f32(0.0),f32(1.0));
+        let env = kSqrt(progress)*kSmoothstep(f32(-0.002),f32(0.0),along);
+        let rx = du/(f32(0.0010)+f32(0.0014)*env);
+        let track = kExp(-(rx*rx)*(rx*rx))*env*legOk*(f32(1.0)-clearAll);
         // Store optical arrival time beside coverage so runs unravel from the split tip.
         let arrival = startTime + kAbs(along) / f32(0.55);
         let oldTime = hRun @ (slot + i32(1));
@@ -686,12 +671,8 @@ pub def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
             setParamF(k, pLeg, intToFloat(a.leg));
             setParamF(k, pU, a.u);
             setParamF(k, pV, a.v);
-            setParamF(k, pDU, a.dirU);
-            setParamF(k, pDV, a.dirV);
-            setParamF(k, pPos, a.runPos);
-            setParamF(k, pNeg, a.runNeg);
-            setParamF(k, pHW, a.halfW);
-            setParamF(k, pStr, a.strength);
+            setParamF(k,pd,a.direction);
+            setParamF(k,pl,a.length);
             setParamBool(k, pClr, a.clearAll);
             setParamF(k, pStart, a.startTime)
         }
