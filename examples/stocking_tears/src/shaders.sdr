@@ -721,6 +721,7 @@ pub def waistCapShader(uSample: FrameUniforms): ShaderProgram =
 
 pub def gizmoShader(uSample: FrameUniforms): ShaderProgram =
     compileShader("pull_gizmo_ring", () -> {
+        let knit = sStorageF32(1,"worldKnit");
         let u    = sUniform(0, "u", uSample);
         let vNrm = sVary3("worldNrm");
         let vPos = sVary3("worldPos");
@@ -728,8 +729,11 @@ pub def gizmoShader(uSample: FrameUniforms): ShaderProgram =
             () -> {
                 let inp = sStdVertIn();
                 let pullInfo = sField4(u, "pullInfo");
-                let scale = sSelectF(sGtF(w4(pullInfo), 0.5), 1.0, 0.0);
-                let wp = xyz4(pullInfo) + inp.pos * scale;
+                // Follow the same subdivided, posed point as the cloth,
+                // including contact corrections. No CPU readback or lag.
+                let base = sF2I(sMax(w4(pullInfo)-1.0,sF(0.0)))*12;
+                let point = sVec3(sLoadF32(knit,base),sLoadF32(knit,base+1),sLoadF32(knit,base+2));
+                let wp = sSelect3(sGtF(w4(pullInfo),0.5),point,xyz4(pullInfo))+inp.pos;
                 sWriteVary3(vNrm, inp.nrm);
                 sWriteVary3(vPos, wp);
                 sFieldM4(u, "viewProj") * sVec4From3F(wp, 1.0)

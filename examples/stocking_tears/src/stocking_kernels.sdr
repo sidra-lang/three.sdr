@@ -101,6 +101,7 @@ pub data StockingPullParams {
     style: Hosiery,
     active: Bool,
     delta: Vec3,
+    slide: Float, // signed by leg, zero for a local pinch
     dt: Float,
     poseFrom: Int,
     poseTo: Int,
@@ -881,6 +882,7 @@ pub def buildStockingPredictKernel(
         let hPinchArea = useWgBufF(pinchAreaBuf);
 
         let (pm,material) = kParamVec3(knitMaterial(SheerTights));
+        let (pSlide,slide) = kParamF(0.0);
         let (pDelta, delta) = kParamVec3(vec3(0.0, 0.0, 0.0));
         let (pAct, active)  = kParamBool(false);
         let (pDt, dt)       = kParamF(0.0028);
@@ -907,10 +909,11 @@ pub def buildStockingPredictKernel(
         let area = hPinchArea @ (paBase+i32(1));
         let connected = selectF(area >~ f32(0.0),hasNorm,f32(0.0));
         let baseW = (f32(1.0)-underSkirt)*(f32(1.0)-footAnchor)*(f32(1.0)-topAnchor)*connected;
-        let pinchW = active*baseW*(hPinchArea @ paBase);
+        let slideW = material.z*kMaxF(f32(0.0),slide*kVertTangentW(rest,tid));
+        let pinchW = active*baseW*(hPinchArea @ paBase)*(f32(1.0)-slideW);
         let band = binding(uvY,material.x);
         let mass = f32(1.0)+material.y*f32(0.85)+material.z*f32(0.65)+band;
-        let effInvMass = baseW*(area*(f32(1.0)-pinchW)+f32(0.15)*pinchW)/mass;
+        let effInvMass = baseW*(area*(f32(1.0)-pinchW)+f32(0.012)*pinchW)/mass;
         writeStep(snapshot,tid,cp,effInvMass);
 
         ifThen(baseW >~ f32(1.0e-4), () -> {
@@ -934,21 +937,20 @@ pub def buildStockingPredictKernel(
             let response = (tangent*h-shear*(a*a))*(f32(1.0)/(f32(1.0)+a*f32(1.4)+a*a));
             let pFree = cp+kClampStep(response+rn*(kDot3(nv,rn)*h),f32(0.014));
 
-            // A longitudinal stroke follows the local tangent of the
-            // last. Re-evaluate from live clearance on every tick so a
-            // taper cannot turn a slide into a detached outward grab.
-            let axial = kSmoothstep(f32(0.87),f32(0.99),kAbs(delta.y)/kMaxF(kNorm3(delta),f32(0.0001)));
-            let sleeve = selectF(material.x >~ f32(0.0),axial,f32(0.0));
-            let gap = kVertTangentW(live,tid);
-            let reach = delta-off;
-            let goal = rp+delta-rn*((kDot3(reach,rn)+gap)*sleeve);
+            // The hand constrains a local patch in 3D. Sliding instead
+            // loads the entire rib on this leg along the wale, leaving
+            // radial motion to tension and unilateral contact.
+            let goal = rp+delta;
+            let load = active*baseW*slideW*band;
+            let down = kVec3(f32(0.0),goal.y-pFree.y,f32(0.0));
             let gripAlpha = f32(1.0) - kExp(f32(-155.0) * h);
-            let gripStep = kClampStep((goal - pFree) * (pinchW * gripAlpha), f32(0.009));
+            let gripStep = kClampStep(((goal-pFree)*pinchW+down*load)*gripAlpha, f32(0.009));
             kSetVertPos(live, tid, pFree + gripStep)
         });
 
         (k, p: StockingPullParams) -> {
             setParamVec3(k,pm,knitMaterial(p.style));
+            setParamF(k,pSlide,p.slide);
             setParamVec3(k, pDelta, p.delta);
             setParamBool(k, pAct, p.active);
             setParamF(k, pDt, p.dt)
@@ -980,6 +982,7 @@ pub def buildStockingCollideKernel(
         let (pB, poseB)  = kParamI(0);
         let (pm,mat) = kParamVec3(knitMaterial(SheerTights));
         let (pAl, alpha) = kParamF(1.0);
+        let (pSlide,slide) = kParamF(0.0);
 
         let tid = threadId();
         let w = stepInvMass(snapshot,tid);
@@ -1048,7 +1051,14 @@ pub def buildStockingCollideKernel(
             // projections by material address, invariant under heel lift.
             // The last already includes the fitted distance to the skin.
             let (_,course) = kVertUv(rest,tid);
-            let foot = kSmoothstep(f32(0.764),f32(0.822),course);
+            // Spread registration over the tapered shin so hoop strain
+            // does not accumulate at a single course. A sliding cotton
+            // tube needs the full calf free to buckle above the heel.
+            let pocket = kSmoothstep(f32(0.764),f32(0.822),course);
+            let shin = kSmoothstep(f32(0.68),f32(0.815),course);
+            let foot = shin+(pocket-shin)*mat.z;
+            let band = binding(course,mat.x);
+            let closeHand = mat.z*band*kMaxF(f32(0.0),slide*kVertTangentW(rest,tid));
             let projectLeg = (pt: KVec3) -> {
                 let otherLeg = i32(1) - legIdx;
                 // A migrated course spans longer chords on a narrower
@@ -1064,7 +1074,6 @@ pub def buildStockingCollideKernel(
             };
 
             let (pCol,clearance) = projectLeg(pSkirt);
-            let band = binding(course,mat.x);
             let mu = f32(0.65)+mat.z*f32(0.24)+band*f32(0.28);
             let collision = kSurfaceFriction(pCol,pSkirt,pPrev,mu,mu*f32(0.54));
             // A fitted, pre-tensioned tube carries a normal load even
@@ -1080,7 +1089,10 @@ pub def buildStockingCollideKernel(
             let cone = mu*pressure*f32(1.0/(360.0*360.0))/mass;
             let slip = kNorm3(shear) >~ cone;
             let drag = kClampStep(shear,selectF(slip,cone*f32(0.54),cone))*loaded;
-            let (pSafe,air) = projectLeg(collision-drag);
+            // A hand encircling the rib applies bounded inward pressure
+            // while sliding. Open fingers for a pinch, even on the same rib.
+            let pressureStep = kMinF(clearance,closeHand*f32(0.0025));
+            let (pSafe,air) = projectLeg(collision-drag-rn*pressureStep);
             // The heel pocket resists tangential migration even on
             // unloading. Leave normal separation free for a lifted patch.
             let delta = pSafe-rp;
@@ -1098,6 +1110,7 @@ pub def buildStockingCollideKernel(
         });
         (k, args: StockingPullParams) -> {
             setParamVec3(k,pm,knitMaterial(args.style));
+            setParamF(k,pSlide,args.slide);
             setParamI(k, pA, args.poseFrom);
             setParamI(k, pB, args.poseTo);
             setParamF(k, pAl, args.poseAlpha)
