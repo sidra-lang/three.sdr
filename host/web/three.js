@@ -742,43 +742,16 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   canvas.addEventListener("pointercancel", onUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
 
-  api.three_step?.(0.016);
-  onProgress?.(1.0);
-
-  // Only a visible embed with no display callbacks gets a watchdog.
-  // Coalesce stalls and bound outstanding GPU work even if rAF keeps firing.
-  const embedded = window.self !== window.top;
-  let last = performance.now(), rafId = 0, timer = 0, pending = 0;
-  const advance = (now) => {
-    if (document.hidden || pending >= 2 || now - last < 1) return;
-    const elapsed = Math.min(50, now - last);
-    last = now;
-    api.three_step?.(elapsed / 1000);
-    pending++;
-    const done = () => { pending--; };
-    device.queue.onSubmittedWorkDone().then(done, done);
-  };
-  const fallback = () => {
-    if (document.hidden) return;
-    advance(performance.now());
-    timer = setTimeout(fallback, 100);
-  };
-  const watchdog = () => {
-    if (!embedded) return;
-    clearTimeout(timer);
-    if (!document.hidden) timer = setTimeout(fallback, 450);
-  };
-  const tick = (timestamp) => {
-    advance(timestamp);
-    watchdog();
+  let lastTs = performance.now();
+  let rafId = 0;
+  const tick = (ts) => {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+    lastTs = ts;
+    api.three_step?.(dt);
     rafId = requestAnimationFrame(tick);
   };
-  const visibility = () => {
-    last = performance.now();
-    watchdog();
-  };
-  watchdog();
-  document.addEventListener("visibilitychange", visibility);
+  api.three_step?.(0.016);
+  onProgress?.(1.0);
   rafId = requestAnimationFrame(tick);
 
   return {
@@ -787,8 +760,6 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
     action(name) { api.three_action?.(name); },
     destroy() {
       cancelAnimationFrame(rafId);
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("keydown", onKey);
       canvas.removeEventListener("contextmenu", prevent);

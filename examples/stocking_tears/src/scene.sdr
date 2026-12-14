@@ -3,69 +3,62 @@
 // Owns interaction policy (`GrabState`, `DemoAction`), framing presets, planted stance & footwork
 // animation, hyperelastic nylon / hinged-arc skirt drag curves, multi-pass rendering, and HUD sync.
 
-use nap.Stroke
-use contact.{Build,Sweep,Refresh,Reproject}
-use stitches.{View,gather}
-use yarn.{yarnShader,strandShadow}
-use three.compute.dispatchKernelCount
-use peel.{Peeler,peeler,prepare,present,drawDirect,releaseStack}
-use garment.{Filament,BrushedPile,RibKnit}
-use fascia.{frameTicks, stepSeconds}
+use fascia.{ticks, stepSeconds}
 use closeup.{Closeup, newCloseup, prepareSkin}
-use tissue.{setBones, uploadBones}
+use tissue.{Tick, sampleCourses, courseShift, setBones, uploadBones}
 use lighting.{keyPosition, lightMatrix}
-use passes.{StudioPasses, newStudio, veilPass, shadowPass, scenePass, ensureFilm}
+use passes.{StudioPasses, newStudio, shadowPass, scenePass, ensureFilm}
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
 use std.math.{sin, cos, tanh, sqrt}
 use three.math.{
     pi, Vec2, Vec3, Ray, vec2, vec3, vec4, vec4From3, mat4Identity, dot3, len3, normalize3,
-    clampF, smoothstep, lerp, rayPlaneIntersect, rayAt, rayTriangleIntersect
+    clampF, smoothstep, lerp, rayPlaneIntersect, rayAt
 }
 use three.camera.{
     OrbitLimits, OrbitState, orbitStateNew, orbitSetAspect, orbitSetFov,
     orbitSetLimits, orbitSetPreset, orbitSetTarget, orbitDrag, orbitZoom, orbitStep,
     cameraHalfExtentAt, cameraPosition, cameraForward, cameraViewProjMatrix, cameraScreenRay
 }
-use three.geometry.{MeshData, SubMeshRange, meshRecomputeNormalsAndTangents, meshVertPos, meshVertUv}
+use three.geometry.{MeshData, SubMeshRange, meshRecomputeNormalsAndTangents}
 use three.bvh.{MeshHit, MeshBvh, PickCandidate, bvhBuild, pickNearest}
 use three.gpu.{
     BufferId, TextureId, SamplerId, RenderPipelineId, BindGroupId, GpuHost, GpuMesh, Uniform,
     RenderPipelineDesc, renderPipelineIr, gpuUniform, gpuWriteUniform, uniformBufId,
     BindBuffer, BindTexture, BindSampler, gpuBindGroup,
     FilterLinear, WrapRepeat, SamplerDesc,
-    BlendAlpha, BlendPremultiplied, HdrDepth, HdrDepthMsaa, gpuOffscreen, gpuResolvePass, gpuReleaseGroup, CullNone,
-    gpuDrawIndexedIndirect, gpuDrawInstanced,
+    BlendAlpha, BlendPremultiplied, HdrDepthMsaa, gpuOffscreen, gpuResolvePass, gpuReleaseGroup, CullNone, CullBack, CullFront,
     gpuUploadMesh, gpuCreateSamplerDesc, gpuCreateRenderPipeline,
     gpuCreateBufferF32, bufStorage, bufCopyDst,
-    gpuReadbackF32, gpuPixelSize, gpuFrame, gpuPresent, gpuDraw, gpuDrawRange
+    gpuPixelSize, gpuFrame, gpuPresent, gpuDraw, gpuDrawRange
 }
 use three.texture.gpuUploadTexImage
 use xpbd.GridTopo
 use three.app.AppCallbacks
+use collider.{PosePolarCollider, posePolarColliderCreate, posePolarColliderBakeAll}
 use hosiery.{Hosiery, SheerTights, SheerHigh, VelvetTights, CottonHigh, CottonCrew,
-    styleName, tearable, releaseV, fabricParams, garmentFor}
-use scene_config.{FrameUniforms, sceneCenterZ, bgStudioColor}
-use generated_model.modelForViewport
+    styleName, tearable, releaseV, fabricParams}
+use scene_config.{FrameUniforms, sceneCenterZ, bodyPolarSpec, bgStudioColor}
+use generated_model.generateModel
 use surface_model.modelPoseCount
 use studio_model.{skirtColumns, skirtRows, buildRingGizmoMesh}
 use materials.{mapSize, texWoolFlannel, texNylonKnit, texSpunKnit, texSkinMicroGrain}
 use cloth.{
     SkirtClothSpec, ClothPinch, ClothWind, SkirtStepParams, SkirtClothSim,
-    clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtCommit, skirtClothSubsteps, skirtClothFinalize, skirtClothReset
+    clothPinchNone, skirtPinchPivot, skirtClothCreate, skirtClothSubsteps, skirtClothFinalize, skirtClothReset
 }
 use stocking_kernels.{StockingPullParams, StockingPoseArgs}
 use stocking.{
     StockingSim,
     stockingOpaqueCount, stockingIndexCount, stockingDrawVerts, stockingDrawBuf, stockingIndexBuf,
-    stockingLiftBuf, stockingRimBuf, stockingRods, stockingBufferGen, advanceLoops,
+    stockingLiftBuf, stockingRimBuf, stockingRunBuf, stockingBufferGen, stockingSetRunClock,
     stockingSimCreate, stockingFlushRetiredBuffers, stockingSeedTears,
     stockingSetPinch, stockingClearPinch, stockingPinchSeed,
     stockingApplyReadyStressFracture, stockingSampleStressPeaks,
     stockingCutSegment, stockingSyncPoseCpu, stockingStepPoseMorph, stockingStepCloth, stockingLayer, stockingFinish
 }
 use stance.{stepDuration, footwork, Stance, Leg, Skirt, standingPose, posedPoint, localPoint, posedProxy}
-use shaders.{skinShader, skinProgram, CompactSkin, coverShader, skirtShader, floorShader, waistCapShader, gizmoShader}
+use shaders.{skinShader, coverShader, stockingShader, skirtShader, floorShader, waistCapShader, gizmoShader}
 
 // ============================================================================
 // Domain ADTs
@@ -118,7 +111,6 @@ data DemoAction {
     ActAppearance(Appearance),
     ActStyle(Hosiery),
     ActToggleWind,
-    ActInspect,
     ActDragMode(DragMode),
     ActSampleTears,
     ActRepairTears,
@@ -144,7 +136,6 @@ def parseAction(s: String): Option DemoAction =
     else if (s == "crew") Some(ActStyle(CottonCrew))
     else if (s == "black") Some(ActAppearance(Black))
     else if (s == "white") Some(ActAppearance(White))
-    else if (s == "inspect") Some(ActInspect)
     else if (s == "wind")  Some(ActToggleWind)
     else if (s == "mode_pull") Some(ActDragMode(ModePull))
     else if (s == "mode_cut")  Some(ActDragMode(ModeCut))
@@ -178,7 +169,7 @@ pub def knitDelta(stroke: Vec3, normal: Vec3, slide: Float): Vec3 = {
     let pull = tangent+normal*lift;
     let reach = len3(pull)/0.090;
     let gain = if (reach < 0.000001) 1.0 else tanh(reach)/reach;
-    let travel = vec3(0.0,0.092*tanh(stroke.y/0.092),0.0);
+    let travel = vec3(0.0,0.045*tanh(stroke.y/0.045),0.0);
     (1.0-slide)*0.8*gain*pull+slide*travel
 }
 
@@ -231,7 +222,7 @@ data DemoState {
     viewW: Cell Float,
     viewH: Cell Float,
     time: Cell Float,
-    remainder: Cell Float, quiet: Cell Int, still: Cell Bool,
+    remainder: Cell Float,
     stanceTime: Cell Float,
     stance: Cell Stance,
     viewPreset: Cell ViewPreset,
@@ -244,13 +235,14 @@ data DemoState {
     poseProxyPos: MutArray Float32,
     appearance: Cell Appearance,
     dragMode: Cell DragMode,
-    inspect: Cell Bool, windOn: Cell Bool,
+    windOn: Cell Bool,
     grab: Cell GrabState,
     lastPointer: Cell Vec2,
     rightKnee: Cell Vec3,
 
     skirtInited: Cell Bool,
-    pickVerts: MutArray Float32, pickReady: Cell Bool, pickUntil: Cell Float,
+    skirtIdleTime: Cell Float,
+    stockingIdleTime: Cell Float,
     pendingTearSeed: Cell TearSeed,
     lastCutTip: Cell Int,
     lastCutWorld: Cell (Option (Vec3, Int)),
@@ -275,13 +267,14 @@ data DemoState {
     texSampler: SamplerId,
     boundBufferGen: Cell Int,
     skinMesh: GpuMesh,
-    coverPipe: RenderPipelineId, coverBg: Cell BindGroupId, spunTex: TextureId,
+    coverPipe: RenderPipelineId, coverBg: BindGroupId,
     stockingMesh: Cell GpuMesh,
     studioMesh: GpuMesh,
     gizmoMesh: GpuMesh,
     skirtRange: SubMeshRange,
     floorRange: SubMeshRange,
     waistCapRange: SubMeshRange,
+    bodyCollider: PosePolarCollider,
     skirtCloth: SkirtClothSim,
     stockingSim: StockingSim,
 
@@ -290,8 +283,10 @@ data DemoState {
     closeup: Closeup,
     skinPipe: RenderPipelineId,
     skinBg: BindGroupId,
-    threadShadow: RenderPipelineId, threadBg: Cell BindGroupId,
-    peeling: Peeler, fibers: RenderPipelineId, fiberBg: BindGroupId,
+    stockingBackPipe: RenderPipelineId,
+    stockingBackBg: Cell BindGroupId,
+    stockingPipe: RenderPipelineId,
+    stockingBg: Cell BindGroupId,
     skirtPipe: RenderPipelineId,
     skirtBg: BindGroupId,
     floorPipe: RenderPipelineId,
@@ -337,9 +332,38 @@ def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
     st.legPickCache <- None
 }
 
-def knitMesh(sim: StockingSim): GpuMesh = GpuMesh {
-    vertexBuf: stockingDrawBuf(sim), indexBuf: stockingIndexBuf(sim),
-    vertexCount: stockingDrawVerts(sim), indexCount: stockingIndexCount(sim),
+def makeStockingBindGroups(
+    host: GpuHost,
+    uBuf: BufferId,
+    sim: StockingSim,
+    hemBuf: BufferId,
+    knitTex: TextureId,
+    texSampler: SamplerId,
+    passes: StudioPasses,
+    stockingBackPipe: RenderPipelineId,
+    stockingPipe: RenderPipelineId
+): (GpuMesh, BindGroupId, BindGroupId) = {
+    let liftB = stockingLiftBuf(sim);
+    let rimB  = stockingRimBuf(sim);
+    let stockMesh = GpuMesh {
+        vertexBuf: stockingDrawBuf(sim),
+        indexBuf: stockingIndexBuf(sim),
+        vertexCount: stockingDrawVerts(sim),
+        indexCount: stockingIndexCount(sim),
+    };
+    let stockEntries = [
+        BindBuffer(0, uBuf),
+        BindBuffer(1, stockingRunBuf(sim)),
+        BindBuffer(2, liftB),
+        BindBuffer(3, hemBuf),
+        BindTexture(4, knitTex),
+        BindSampler(5, texSampler),
+        BindBuffer(6, rimB), BindTexture(7, passes.shadow),
+        BindTexture(8, passes.aperture), BindSampler(9, passes.clampSampler), BindTexture(10,passes.layer),
+    ];
+    let backBg  = gpuBindGroup(host, stockingBackPipe, 0, stockEntries);
+    let frontBg = gpuBindGroup(host, stockingPipe, 0, stockEntries);
+    (stockMesh, backBg, frontBg)
 }
 
 // ============================================================================
@@ -374,7 +398,7 @@ def framingLimits(cam: OrbitState, w: Float, h: Float, preset: ViewPreset): Orbi
     let isFront = match preset { ViewFront -> true, ViewFeet -> false };
     let baseD = if (isFront) frontViewDistance(cam, w, h) else feetViewDistance(w, h);
     OrbitLimits {
-        minDist: 0.19,
+        minDist: baseD * 0.72,
         maxDist: if (isFront) baseD * 1.02 else baseD * 1.08,
         minPitch: -0.10,
         // Allow a downward inspection of the open course after pinning.
@@ -390,7 +414,7 @@ def clampDemoCamera(st: DemoState): Void = {
     let preset = @(st.viewPreset);
     let c0 = @(st.cam);
     let c1 = orbitSetLimits(c0, framingLimits(c0, w, h, preset));
-    let ty = if (c1.goalDistance < 0.60) c1.goalTarget.y else match preset {
+    let ty = match preset {
         ViewFront -> frontTargetY(c1, c1.goalDistance, c1.goalPitch),
         ViewFeet  -> feetTargetY(w, h),
     };
@@ -420,6 +444,10 @@ def setPose(st: DemoState, targetPose: Int): Void = {
     let clamped = if (targetPose < 0) 0 else if (targetPose >= st.poseCount) st.poseCount - 1 else targetPose;
     st.requestedPose <- clamped;
     if (clamped != @(st.poseTo) && @(st.poseBlend) >= 1.0 && @(st.pendingPoseSync) < 0) {
+        st.grab <- GrabIdle;
+        st.lastGrip <- None;
+        st.pinchDirty <- false;
+        st.pinchNeedClear <- true;
         st.poseFrom <- @(st.poseTo);
         st.poseTo <- clamped;
         st.poseBlend <- 0.0;
@@ -443,8 +471,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         |> (c -> orbitSetFov(c, 32.0))
         |> (c -> orbitSetLimits(c, framingLimits(c, w, h, ViewFront)));
 
-    let compact = w < 620.0 || h < 510.0;
-    let model = modelForViewport(compact);
+    let model = generateModel();
     let studio = model.studio;
     let skinMesh = gpuUploadMesh(host, model.skin, true);
     let studioMesh = gpuUploadMesh(host, studio.atlas.mesh, true);
@@ -463,7 +490,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
     let initialPose = standingPose(0.0, 1.0, 0.0, 0.0);
     let initFrame = FrameUniforms {
         screen: vec4(0.0,0.0,0.0,0.0), viewProj: mat4Identity(), lightVP: mat4Identity(), optics: vec4(0.0,0.0,0.0,0.0),
-        textile: vec4(0.0,0.0,0.0,0.0), pelvis: initialPose.pelvis,
+        pelvis: initialPose.pelvis,
         hemMotion: vec4From3(initialPose.hem, 0.0),
         camPos: vec4(0.0, 0.5, 1.0, 0.0),
         lightKey: vec4(-0.34, 0.56, 0.75, 0.0),
@@ -484,6 +511,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         anisotropy: 8,
     });
 
+    let bodyCollider = posePolarColliderCreate(host, bodyPolarSpec(), poseCount, model.nylonInitCapVerts, poseStockBuf);
     let skirtCloth = skirtClothCreate(host, SkirtClothSpec {
         topo: GridTopo {
             cols: skirtColumns(),
@@ -496,19 +524,19 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         pinTopFrac: 0.11,
         gravity: -7.2,
         hemAzimuthOffset: 0.1426,
-    }, studioMesh.vertexBuf, studioRestBuf, studioMesh.vertexCount);
+    }, studioMesh.vertexBuf, studioRestBuf, studioMesh.vertexCount, bodyCollider);
 
     let stockingSim = stockingSimCreate(
         host, model.nylonInitCapVerts, poseCount,
-        model.skin.vertexCount, model.skin,
+        model.skin.vertexCount, model.colliderSkin, model.colliderPoses,
         model.nylonBase, model.fullIndices, model.nylonBaseSeamSources, model.nylonPoses,
         skinMesh.vertexBuf, gpuCreateBufferF32(host,model.skin.verts,bufStorage()), poseSkinBuf, poseStockBuf,
-        skirtCloth.shell, skirtCloth.previous, skirtCloth.shellCount
+        skirtCloth.hemProfileBuf, skirtCloth.skirtBoundBuf
     );
 
-    let passes = newStudio(host,initFrame,uBuf,stockingLiftBuf(stockingSim),compact);
+    let passes = newStudio(host,initFrame,uBuf,stockingLiftBuf(stockingSim),w < 620.0 || h < 510.0);
     let skinPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineIr("skin_surface", if (compact) skinProgram(initFrame,CompactSkin) else skinShader(initFrame)), target: HdrDepthMsaa,
+        ..renderPipelineIr("skin_surface", skinShader(initFrame)), target: HdrDepthMsaa,
     });
     let skinEntries = [
         BindBuffer(0, uBuf),
@@ -517,27 +545,27 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         BindSampler(4, texSampler),
         BindTexture(7, passes.shadow),
         BindTexture(8, passes.env), BindTexture(9, passes.dfg),
-        BindTexture(10, passes.lut), BindTexture(11, passes.layer), BindSampler(12, passes.clampSampler), BindTexture(14,passes.rear),
+        BindTexture(10, passes.lut), BindTexture(11, passes.layer), BindSampler(12, passes.clampSampler),
     ];
     let skinBg = gpuBindGroup(host,skinPipe,0,skinEntries);
     let coverPipe = gpuCreateRenderPipeline(host,RenderPipelineDesc {
         ..renderPipelineIr("knit_cover",coverShader(initFrame)), target: HdrDepthMsaa, cull: CullNone,
     });
     let coverBg = gpuBindGroup(host,coverPipe,0,[
-        BindBuffer(0,uBuf),BindBuffer(1,(@(stockingSim.gpu)).pile),BindBuffer(2,skirtCloth.hemProfileBuf),BindSampler(4,texSampler),
+        BindBuffer(0,uBuf),BindBuffer(2,skirtCloth.hemProfileBuf),BindSampler(4,texSampler),
         BindTexture(6,spunTex),BindTexture(7,passes.shadow)]);
-    let peeling = peeler(host,initFrame);
-    let fibers = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-        ..renderPipelineIr("stitch_curves",yarnShader(initFrame)),target: HdrDepthMsaa,
-        cull: CullNone,depthWrite: false,blend: BlendPremultiplied,
-    });
-    let fiberBg = gpuBindGroup(host,fibers,0,[BindBuffer(0,uBuf),BindBuffer(1,(@(stockingSim.gpu)).cells.records)]);
-    let threadShadow = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-        ..renderPipelineIr("bridge_incident",strandShadow(initFrame)),target: HdrDepth,cull: CullNone,
-    });
-    let threadBg = gpuBindGroup(host,threadShadow,0,[BindBuffer(0,uBuf),
-        BindBuffer(1,stockingDrawBuf(stockingSim)),BindBuffer(2,stockingRods(stockingSim))]);
-    let activeStockMesh = knitMesh(stockingSim);
+    let stockBase = RenderPipelineDesc {
+        ..renderPipelineIr("stocking_sheer", stockingShader(initFrame)),
+        target: HdrDepthMsaa,
+        blend: BlendPremultiplied,
+        depthWrite: false,
+    };
+    let stockingBackPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc { ..stockBase, label: "stocking_back", cull: CullFront });
+    let stockingPipe     = gpuCreateRenderPipeline(host, RenderPipelineDesc { ..stockBase, label: "stocking_front", cull: CullBack });
+    let (activeStockMesh, stockingBackBg, stockingBg) = makeStockingBindGroups(
+        host, uBuf, stockingSim, skirtCloth.hemProfileBuf, knitTex, texSampler, passes,
+        stockingBackPipe, stockingPipe
+    );
 
     let skirtPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
         ..renderPipelineIr("skirt_tartan", skirtShader(initFrame)),
@@ -586,7 +614,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         viewW: cell w,
         viewH: cell h,
         time: cell 0.0,
-        remainder: cell 0.0, quiet: cell 0, still: cell false,
+        remainder: cell 0.0,
         stanceTime: cell 0.0,
         stance: cell initialPose,
         viewPreset: cell ViewFront,
@@ -599,13 +627,13 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         poseProxyPos: model.nylonProxyPoses,
         appearance: cell Black,
         dragMode: cell ModePull,
-        inspect: cell false, windOn: cell false,
+        windOn: cell false,
         grab: cell GrabIdle,
         lastPointer: cell vec2(0.0, 0.0),
         rightKnee: cell rightKnee0,
         skirtInited: cell false,
-        pickVerts: arrayNewZeroed(model.nylonBase.vertexCount*12),
-        pickReady: cell false, pickUntil: cell 0.0,
+        skirtIdleTime: cell 3.0,
+        stockingIdleTime: cell 3.0,
         pendingTearSeed: cell SeedNone,
         lastCutTip: cell -1,
         lastCutWorld: cell None,
@@ -626,20 +654,23 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         texSampler: texSampler,
         boundBufferGen: cell stockingBufferGen(stockingSim),
         skinMesh: skinMesh,
-        coverPipe: coverPipe, coverBg: cell coverBg, spunTex: spunTex,
+        coverPipe: coverPipe, coverBg: coverBg,
         stockingMesh: cell activeStockMesh,
         studioMesh: studioMesh,
         gizmoMesh: gizmoMesh,
         skirtRange: skirtFullRange,
         floorRange: studio.floor,
         waistCapRange: studio.waistCap,
+        bodyCollider: bodyCollider,
         skirtCloth: skirtCloth,
         stockingSim: stockingSim,
         closeup: newCloseup(initFrame,uBuf,skinEntries),
         skinPipe: skinPipe,
         skinBg: skinBg,
-        threadShadow: threadShadow,threadBg: cell threadBg,
-        peeling: peeling, fibers: fibers, fiberBg: fiberBg,
+        stockingBackPipe: stockingBackPipe,
+        stockingBackBg: cell stockingBackBg,
+        stockingPipe: stockingPipe,
+        stockingBg: cell stockingBg,
         skirtPipe: skirtPipe,
         skirtBg: skirtBg,
         floorPipe: floorPipe,
@@ -660,29 +691,18 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
 def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
     None -> (),
     Some(st) -> {
-        let narrow = @(st.viewW) < 620.0 || @(st.viewH) < 510.0;
-        let forced = match @(st.grab) { GrabIdle -> false, GrabOrbit -> false, _ -> true };
-        let cutting = match @(st.pendingCutSeg) { None -> false, Some(_) -> true };
-        // Freeze the entire coupled system, including its stance clock, after
-        // two seconds of simulated relaxation. Orbit and zoom stay live.
-        if (forced || cutting || @(st.windOn) || @(st.poseBlend) < 1.0 ||
-            @(st.requestedPose) != @(st.poseTo) || @(st.pendingTearSeed) != NoReset ||
-            @(st.pendingPoseSync) >= 0 || @(st.pinchNeedClear)) st.quiet <- 0;
-        let asleep = @(st.quiet) >= 720;
-        let (count,remain) = if (asleep) (0,0.0) else frameTicks(dt,@(st.remainder),narrow);
+        let (count,remain) = ticks(dt,@(st.remainder));
         st.remainder <- remain;
-        st.quiet <- @(st.quiet)+count;
         let clampedDt = intToFloat(count)*stepSeconds();
+        let startBlend = @(st.poseBlend);
         let startTime = @(st.time);
         let startStance = @(st.stanceTime);
         st.frameSeq <- @(st.frameSeq) + 1;
         st.time <- @(st.time) + clampedDt;
-        let previousCam = @(st.cam);
-        let camNow = orbitStep(previousCam, clampF(dt,0.0,0.05));
+        let camNow = orbitStep(@(st.cam), clampF(dt,0.0,0.05));
         st.cam <- camNow;
 
         if (@(st.requestedPose) != @(st.poseTo)) { setPose(st, @(st.requestedPose)) };
-        let startBlend = @(st.poseBlend);
         let pFrom = @(st.poseFrom);
         let pTo   = @(st.poseTo);
         let morphing = @(st.poseBlend) < 1.0;
@@ -749,10 +769,18 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 
         let (pw,ph) = gpuPixelSize(host);
         let scale = intToFloat(ph)*0.0005/cameraHalfExtentAt(camNow,1.0).y;
-        let surfaceMode = garmentFor(style).surface;
         let close = st.passes.size > 1024 && @(st.viewW) >= 620.0 && @(st.viewH) >= 510.0
-            && scale*0.45 >= camNow.distance && surfaceMode != BrushedPile;
+            && scale*0.45 >= camNow.distance && style != VelvetTights;
         let windOn = @(st.windOn);
+        let skirtActive = skirtPinch.active || windOn || morphing;
+        let nextIdle = if (skirtActive) 0.0 else clampF(@(st.skirtIdleTime) + clampedDt, 0.0, 5.0);
+        st.skirtIdleTime <- nextIdle;
+        let skirtSleeping = !skirtActive && nextIdle >= 3.50;
+
+        let nextStockIdle = if (stockActive || morphing) 0.0 else clampF(@(st.stockingIdleTime) + clampedDt, 0.0, 5.0);
+        st.stockingIdleTime <- nextStockIdle;
+        let stockingSleeping = !stockActive && !morphing && nextStockIdle >= 2.50;
+
         let windAt = (t: Float) -> normalize3(vec3(
             0.86 + 0.14 * sin(t * 0.75),
             if (windOn) 0.14 + 0.06 * sin(t * 1.2) else 0.04,
@@ -787,8 +815,30 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
 
         if (!@(st.skirtInited)) {
             gpuFrame(host, () -> {
+                posePolarColliderBakeAll(host, st.bodyCollider);
                 skirtClothReset(host, st.skirtCloth)
             });
+            let settleParams = SkirtStepParams {
+                dt: 0.016,
+                pinch: clothPinchNone(),
+                wind: ClothWind { dir: vec3(1.0, 0.0, 0.0), strength: 0.0, turbulence: 0.0, time: 0.0 },
+                poseFrom: pFrom,
+                poseTo: pTo,
+                poseAlpha: easeT,
+            };
+            let si = cell 0;
+            while (@si < 90) {
+                gpuFrame(host, () -> {
+                    let k = cell 0;
+                    while (@k < 15 && @si + @k < 90) {
+                        skirtClothSubsteps(host, st.skirtCloth, settleParams);
+                        k <- @k + 1
+                    };
+                    if (@si + 15 >= 90) skirtClothFinalize(host, st.skirtCloth)
+                });
+                si <- @si + 15
+            };
+            st.skirtIdleTime <- 3.0;
             st.skirtInited <- true
         };
 
@@ -797,31 +847,20 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let seed = @(st.pendingTearSeed);
         if (seed != NoReset) {
             stockingSeedTears(host, st.stockingSim, seed == SeedRich, if (morphing) pFrom else pTo);
-            st.pickReady <- false; st.pickUntil <- 0.0;
-            st.pendingTearSeed <- NoReset
+            st.pendingTearSeed <- NoReset;
+            st.stockingIdleTime <- 2.50
         };
 
         let layer = stockingLayer(st.stockingSim);
         let slots = if (count > 0) count else 1;
         let slot = cell 0;
-        while (!asleep && @slot < slots) {
+        while (@slot < slots) {
             setBones(layer,@slot,if (@slot+1 == slots) pose else poseAt(@slot+1));
             slot <- @slot+1
         };
-        if (!asleep) uploadBones(host,layer,slots);
-
-        // The resolved film survives presentation. Reuse it only for a
-        // motionless direct view. Camera changes and HUD actions invalidate it.
-        let film0 = @(st.passes.film);
-        let stable = asleep && narrow && surfaceMode != BrushedPile &&
-            film0.width == pw && film0.height == ph &&
-            camNow.yaw == previousCam.yaw && camNow.pitch == previousCam.pitch &&
-            camNow.distance == previousCam.distance && len3(camNow.target-previousCam.target) == 0.0;
-        let reuse = stable && @(st.still);
-        st.still <- stable;
-        if (reuse) gpuFrame(host,() -> gpuPresent(host,() ->
-            gpuDraw(host,st.passes.tone,film0.display,st.passes.screen)))
-        else gpuFrame(host, () -> {
+        uploadBones(host,layer,slots);
+        stockingSetRunClock(st.stockingSim, tNow);
+        gpuFrame(host, () -> {
             if (@(st.pinchNeedClear)) {
                 stockingClearPinch(host, st.stockingSim);
                 st.pinchNeedClear <- false
@@ -831,116 +870,86 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 st.pinchDirty <- false
             };
 
-            if (!asleep && !morphing) {
+            if (!morphing) {
                 let ps = @(st.pendingPoseSync);
                 if (ps >= 0) {
                     stockingSyncPoseCpu(host, st.stockingSim, ps);
-                    st.pendingPoseSync <- -1
+                    st.pendingPoseSync <- -1;
+                    st.stockingIdleTime <- 0.0
                 };
                 match @(st.pendingCutSeg) {
                     None -> (),
                     Some((p0, p1, cLeg)) -> {
                         st.pendingCutSeg <- None;
-                        st.lastCutTip <- stockingCutSegment(host, st.stockingSim, @(st.lastCutTip), p0, p1, cLeg)
+                        st.lastCutTip <- stockingCutSegment(host, st.stockingSim, @(st.lastCutTip), p0, p1, cLeg);
+                        st.stockingIdleTime <- 0.0
                     },
                 };
-                let _ = stockingApplyReadyStressFracture(host, st.stockingSim, grabWorld, grabLeg, activePullMode, clampedDt);
-                let before = @(st.stockingSim.fixed.net.count);
-                advanceLoops(host,st.stockingSim,count);
-                if (@(st.stockingSim.fixed.net.count) != before) st.quiet <- 0
+                if (stockingApplyReadyStressFracture(host, st.stockingSim, grabWorld, grabLeg, activePullMode, clampedDt)) {
+                    st.stockingIdleTime <- 0.0
+                };
             };
-            // Rigid pose transport happens before the trial positions are
-            // packed. Rebuild at each articulated search. For a long frame
-            // or a fast grip, query one swept grid again halfway through.
-            let sweep = !morphing && count > 3 && (count > 6 || windOn || skirtPinch.active ||
-                (stockActive && len3(stockDelta-prevDelta) > 0.008));
+            let awake = (!stockingSleeping || @(st.stockingIdleTime) < 2.50);
+            let fabric = fabricParams(style);
+            let tickAt = (s: Int) -> {
+                let motion = footwork(pFrom,pTo,blendAt(s+1));
+                Tick {
+                    slot: s, a: pFrom, b: pTo, step: motion, top: fabric.x, cotton: fabric.w,
+                    knit: if (awake && (!morphing || motion.progress.z == 0.0)) 1.0 else 0.0,
+                }
+            };
             let sub = cell 0;
             while (@sub < count) {
-                let motion = footwork(pFrom,pTo,blendAt(@sub+1));
+                let t = tickAt(@sub);
                 let elapsed = intToFloat(@sub+1)*stepSeconds();
-                skirtClothSubsteps(host, st.skirtCloth, SkirtStepParams {
-                    ..skirtParams, dt: stepSeconds(), poseAlpha: motion.progress.z,
-                    wind: ClothWind { ..skirtParams.wind, time: startTime+elapsed, dir: windAt(startTime+elapsed) },
-                });
-
-                if (morphing && motion.progress.z > 0.0) {
+                if (!skirtSleeping) {
+                    skirtClothSubsteps(host, st.skirtCloth, SkirtStepParams {
+                        ..skirtParams, dt: stepSeconds(), poseAlpha: t.step.progress.z,
+                        wind: ClothWind { ..skirtParams.wind, time: startTime+elapsed, dir: windAt(startTime+elapsed) },
+                    });
+                    if (@sub+1 == count) skirtClothFinalize(host,st.skirtCloth)
+                };
+                if (morphing && t.step.progress.z > 0.0) {
                     stockingStepPoseMorph(host, st.stockingSim, StockingPoseArgs {
-                        poseFrom: pFrom, poseTo: pTo, step: motion, stockCapVerts: 0,
+                        poseFrom: pFrom, poseTo: pTo, step: t.step, stockCapVerts: 0,
                     })
                 };
                 let smooth = if (stockActive) smoothAt(@sub) else stockDelta;
-                let search = if (morphing && @sub%3 == 0) Build
-                    else if (@sub == 0) { if (sweep) Sweep else Build }
-                    else if (sweep && @sub == count/2) Refresh else Reproject;
-                stockingStepCloth(host,st.stockingSim,search,StockingPullParams {
-                    ..pullParams, dt: stepSeconds(), poseAlpha: motion.progress.z, delta: smooth,
-                });
-                skirtCommit(host,st.skirtCloth,skirtPinch.active || windOn);
+                stockingStepCloth(host,st.stockingSim,StockingPullParams {
+                    ..pullParams, dt: stepSeconds(), poseAlpha: t.step.progress.z, delta: smooth,
+                },t);
                 sub <- @sub+1
             };
-            if (!asleep) {
-                skirtClothFinalize(host,st.skirtCloth);
-                stockingFinish(host,st.stockingSim,slots-1)
-            };
-            if (surfaceMode == BrushedPile) {
-                let sim = st.stockingSim; let gpu = @(sim.gpu);
-                let v = stockingPinchSeed(sim);
-                let root = if (v >= 0 && activePullMode) {
-                    let uv = meshVertUv((@(sim.cpu)).fm.mesh,v);
-                    vec3(uv.x,uv.y,if (grabLeg == 1) 1.0 else -1.0)
-                } else vec3(0.0,0.0,0.0);
-                dispatchKernelCount(host,gpu.brush,Stroke { root: root,travel: stockDelta,
-                    dt: clampF(dt,0.0,0.05),clear: seed != NoReset },stockingDrawVerts(sim))
-            };
-            // Read back only while the intact material is being moved,
-            // plus its initial relaxation. Picking this mesh allows a
-            // second finger to lift a single fold after sliding the cuff.
-            if (fabricParams(style).w > 0.5) {
-                if (stockActive || morphing) st.pickUntil <- tNow+0.60;
-                if (@(st.frameSeq)%5 == 0 && tNow < @(st.pickUntil)) {
-                    let n = arrayLen(st.pickVerts);
-                    let gpu = @(st.stockingSim.gpu);
-                    if (gpuReadbackF32(host,gpu.liveBuf,0,st.pickVerts,n,true) == n) st.pickReady <- true
-                }
-            };
+            stockingFinish(host,st.stockingSim,tickAt(slots-1),awake || morphing);
+            sampleCourses(host,layer,tNow,stockActive && fabric.x > 0.0);
             if (!morphing) stockingSampleStressPeaks(host, st.stockingSim, grabLeg, activePullMode);
 
             let curGen = stockingBufferGen(st.stockingSim);
             if (curGen != @(st.boundBufferGen)) {
+                let (mNew, backBgNew, frontBgNew) = makeStockingBindGroups(
+                    host, uniformBufId(st.uniforms), st.stockingSim, st.skirtCloth.hemProfileBuf,
+                    st.knitTex, st.texSampler, st.passes,
+                    st.stockingBackPipe, st.stockingPipe
+                );
+                gpuReleaseGroup(host,@(st.stockingBackBg));
+                gpuReleaseGroup(host,@(st.stockingBg));
                 gpuReleaseGroup(host,@(st.passes.veilBg));
                 st.passes.veilBg <- gpuBindGroup(host,st.passes.veil,0,[
                     BindBuffer(0,uniformBufId(st.uniforms)), BindBuffer(1,stockingLiftBuf(st.stockingSim)),
                     BindTexture(2,st.passes.aperture),BindSampler(3,st.passes.clampSampler)]);
-                gpuReleaseGroup(host,@(st.passes.rearBg));
-                st.passes.rearBg <- gpuBindGroup(host,st.passes.rearPipe,0,[
-                    BindBuffer(0,uniformBufId(st.uniforms)),BindBuffer(1,stockingLiftBuf(st.stockingSim)),
-                    BindTexture(2,st.passes.aperture),BindSampler(3,st.passes.clampSampler),BindTexture(4,st.passes.layerZ)]);
-                gpuReleaseGroup(host,@(st.threadBg));
-                st.threadBg <- gpuBindGroup(host,st.threadShadow,0,[BindBuffer(0,uniformBufId(st.uniforms)),
-                    BindBuffer(1,stockingDrawBuf(st.stockingSim)),BindBuffer(2,stockingRods(st.stockingSim))]);
                 gpuReleaseGroup(host,@(st.gizmoBg));
                 st.gizmoBg <- gpuBindGroup(host,st.gizmoPipe,0,[
                     BindBuffer(0,uniformBufId(st.uniforms)),BindBuffer(1,stockingDrawBuf(st.stockingSim))]);
-                gpuReleaseGroup(host,@(st.coverBg));
-                st.coverBg <- gpuBindGroup(host,st.coverPipe,0,[
-                    BindBuffer(0,uniformBufId(st.uniforms)),BindBuffer(1,(@(st.stockingSim.gpu)).pile),
-                    BindBuffer(2,st.skirtCloth.hemProfileBuf),BindSampler(4,st.texSampler),
-                    BindTexture(6,st.spunTex),BindTexture(7,st.passes.shadow)]);
-                st.stockingMesh <- knitMesh(st.stockingSim);
+                st.stockingMesh <- mNew;
+                st.stockingBackBg <- backBgNew;
+                st.stockingBg <- frontBgNew;
                 st.boundBufferGen <- curGen
             };
 
-            let ps = st.passes;
-            let rear = !narrow && ps.size > 1024;
-            let cotton = surfaceMode == RibKnit;
-            let silk = surfaceMode == Filament && !@(st.inspect);
-            let detail = !@(st.inspect) && (cotton || silk) &&
-                (!narrow || scale > camNow.distance*1.8);
             gpuWriteUniform(host, st.uniforms, FrameUniforms {
-                textile: vec4(intToFloat(ps.size)/2.0,if (rear) 1.0 else 0.0,if (detail) 1.0 else 0.0,0.0),
-                screen: vec4(1.0/intToFloat(pw),1.0/intToFloat(ph),scale,if (@(st.inspect)) 1.0 else 0.0),
+                screen: vec4(1.0/intToFloat(pw),1.0/intToFloat(ph),scale,0.0),
                 lightVP: lightMatrix(@(st.passes.side)),
-                optics: vec4(intToFloat(st.passes.size),@(st.passes.agx),1.0,if (surfaceMode == Filament) 1.0 else if (surfaceMode == BrushedPile) -1.0 else 0.0),
+                optics: vec4(intToFloat(st.passes.size),@(st.passes.agx),1.0,if (tearable(style)) 1.0 else 0.0),
                 viewProj: cameraViewProjMatrix(camNow),
                 pelvis: pose.pelvis,
                 hemMotion: vec4From3(pose.hem, 0.0),
@@ -952,7 +961,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
             });
 
             let bg = bgStudioColor();
-            if (narrow || !silk) releaseStack(host,st.peeling);
+            let ps = st.passes;
             let film = ensureFilm(host,ps,uniformBufId(st.uniforms));
             let opaque = stockingOpaqueCount(st.stockingSim);
             let cover = SubMeshRange {
@@ -969,49 +978,25 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
                 vertOffset: 0, vertCount: stockingDrawVerts(st.stockingSim),
                 indexOffset: opaque, indexCount: stockingIndexCount(st.stockingSim)-opaque,
             };
-            if (surfaceMode == Filament) {
-                gpuOffscreen(host,veilPass(ps),() -> {
-                    gpuDrawRange(host,ps.veil,@(ps.veilBg),@(st.stockingMesh),stockRange);
-                    gpuDrawInstanced(host,st.threadShadow,@(st.threadBg),st.peeling.strip,@(st.stockingSim.fixed.net.count)*3)
-                });
-                if (rear) gpuOffscreen(host,scenePass(ps.rear,ps.rearZ,vec4(0.0,1.0,0.0,0.0)),() ->
-                    gpuDrawRange(host,ps.rearPipe,@(ps.rearBg),@(st.stockingMesh),stockRange))
+            if (tearable(style)) {
+                gpuOffscreen(host,scenePass(ps.layer,ps.layerZ,vec4(0.0,1.0,0.0,0.0)),() ->
+                    gpuDrawRange(host,ps.veil,@(ps.veilBg),@(st.stockingMesh),stockRange))
             };
-            let yarns = (@(st.stockingSim.gpu)).cells;
-            if (detail) {
-                gather(host,yarns,View {
-                    eye: cameraPosition(camNow),forward: cameraForward(camNow),scale: scale,cotton: cotton,compact: narrow,
-                    ribs: if (fabricParams(style).x > 0.5) 56.0 else 76.0,
-                    first: if (cotton) 0 else opaque, count: (if (cotton) opaque else stockRange.indexCount)/3,
-                })
-            };
-            let (surface,skinGroup) = prepareSkin(host,st.closeup,ps,film,st.skinMesh,close && !@(st.inspect),st.skinPipe,st.skinBg);
-            let p = st.peeling; let u = uniformBufId(st.uniforms); let sim = st.stockingSim;
-            let entries = [
-                BindBuffer(0,u),BindBuffer(2,stockingLiftBuf(sim)),BindBuffer(3,st.skirtCloth.hemProfileBuf),
-                BindTexture(4,st.knitTex),BindSampler(5,st.texSampler),BindBuffer(6,stockingRimBuf(sim)),
-                BindTexture(7,ps.shadow),BindTexture(8,ps.aperture),BindSampler(9,ps.clampSampler),BindTexture(10,ps.layer)];
+            let (surface,skinGroup) = prepareSkin(host,st.closeup,ps,film,st.skinMesh,close,st.skinPipe,st.skinBg);
             gpuResolvePass(host,film.ms,film.z,film.hdr,vec4From3(bg,1.0),() -> {
                 gpuDrawRange(host, st.floorPipe, st.floorBg, st.studioMesh, st.floorRange);
                 gpuDrawRange(host, st.waistCapPipe, st.waistCapBg, st.studioMesh, st.waistCapRange);
                 gpuDrawRange(host, st.skirtPipe, st.skirtBg, st.studioMesh, st.skirtRange);
-                if (!@(st.inspect) && opaque > 0) gpuDrawRange(host,st.coverPipe,@(st.coverBg),@(st.stockingMesh),cover);
+                if (opaque > 0) gpuDrawRange(host,st.coverPipe,st.coverBg,@(st.stockingMesh),cover);
                 gpuDraw(host,surface,skinGroup,st.skinMesh);
-                if (detail) gpuDrawIndexedIndirect(host,st.fibers,st.fiberBg,st.peeling.strip,yarns.args,0);
-                if (silk && narrow) drawDirect(host,p,@(st.stockingMesh),stockRange,@(sim.fixed.net.count),
-                    curGen,u,stockingDrawBuf(sim),stockingRods(sim),entries);
-                if (gizmoActive && !@(st.inspect)) gpuDraw(host, st.gizmoPipe, @(st.gizmoBg), st.gizmoMesh)
+                if (tearable(style)) {
+                    let sMesh = @(st.stockingMesh);
+                    gpuDrawRange(host, st.stockingBackPipe, @(st.stockingBackBg), sMesh, stockRange);
+                    gpuDrawRange(host, st.stockingPipe, @(st.stockingBg), sMesh, stockRange)
+                };
+                if (gizmoActive) gpuDraw(host, st.gizmoPipe, @(st.gizmoBg), st.gizmoMesh)
             });
-            if (silk && !narrow) {
-                let n = if (scale > 5.2*camNow.distance) 4 else 2;
-                let d = prepare(host,p,film,ps,n,curGen,u,stockingDrawBuf(sim),stockingRods(sim),entries);
-                present(host,p,ps,@(st.stockingMesh),stockRange,@(sim.fixed.net.count),() -> {
-                    gpuDrawRange(host,d.skirt,d.skirtBg,st.studioMesh,st.skirtRange);
-                    gpuDrawRange(host,d.skirt,d.skirtBg,st.studioMesh,st.waistCapRange);
-                    gpuDraw(host,d.body,d.bodyBg,st.skinMesh);
-                    if (opaque > 0) gpuDrawRange(host,d.body,d.bodyBg,@(st.stockingMesh),cover)
-                })
-            } else gpuPresent(host,() -> gpuDraw(host,ps.tone,film.display,ps.screen))
+            gpuPresent(host,() -> gpuDraw(host,ps.tone,film.display,ps.screen))
         })
     },
 }
@@ -1065,14 +1050,7 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                 let ray = cameraScreenRay(@(st.cam), px, py, @(st.viewW), @(st.viewH));
                 let pose = @(st.stance);
                 let cloth = posedProxy(pose, st.skirtProxyMesh, (_: Int) -> Skirt);
-                let live = @(st.pickReady) && fabricParams(@(st.stockingSim.style)).w > 0.5;
-                let fm = (@(st.stockingSim.cpu)).fm;
-                let side = (i: Int) -> if (arrayGet(fm.mesh.verts,i*12+11) < 0.0f32) 0 else 1;
-                let legPick = if (live) {
-                    let proxy = MeshData { verts: st.pickVerts,indices: fm.mesh.indices,
-                        vertexCount: fm.baseVertCount,indexCount: @(fm.activeTriCount)*3 };
-                    PickCandidate { tag: PickLeg,mesh: posedProxy(pose,proxy,i -> Leg(side(i))),bvh: None,depthBias: 0.0 }
-                } else currentLegPick(st);
+                let legPick = currentLegPick(st);
                 let hit = match pickNearest(ray, [
                     PickCandidate { tag: PickSkirt, mesh: cloth, bvh: None, depthBias: 0.015 },
                     legPick,
@@ -1081,7 +1059,9 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                     other -> other,
                 };
                 let fabric = fabricParams(@(st.stockingSim.style));
-                let course = (h: MeshHit) -> h.uv.y;
+                let slip = (h: MeshHit) -> courseShift(stockingLayer(st.stockingSim),
+                    hitLegId(st,h.triIndex),h.uv.x,fabric.x);
+                let course = (h: MeshHit) -> h.uv.y-slip(h);
                 st.grab <- match hit {
                     Some((PickSkirt, sh)) -> {
                         let p = localPoint(pose, sh.point, Skirt);
@@ -1091,24 +1071,20 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                     Some((PickLeg, lh)) if (@(st.dragMode) == ModeCut &&
                         lh.uv.y < releaseV(@(st.stockingSim.style))) -> GrabOrbit,
                     Some((PickLeg, lh)) -> {
-                        let index = (j: Int) -> i32ToInt(arrayGet(fm.mesh.indices,3*lh.triIndex+j));
-                        let legId = if (live) side(index(0)) else hitLegId(st,lh.triIndex);
-                        let p = localPoint(pose,lh.point,Leg(legId));
-                        let material = if (live) {
-                            let x = (j: Int) -> meshVertPos(legPick.mesh,index(j));
-                            let r = (j: Int) -> meshVertPos(fm.mesh,index(j));
-                            match rayTriangleIntersect(ray,x(0),x(1),x(2)) {
-                                Some(h) -> (1.0-h.u-h.v)*r(0)+h.u*r(1)+h.v*r(2),
-                                None -> p,
-                            }
-                        } else p;
+                        let legId = hitLegId(st, lh.triIndex);
+                        let p = localPoint(pose, lh.point, Leg(legId));
                         if (@(st.dragMode) == ModeCut) { st.lastCutWorld <- Some((p, legId)) }
                         else { st.pinchDirty <- true };
+                        // Recover the material point for a second grasp
+                        // after sliding. Pick and goal remain distinct.
+                        let travel = slip(lh)*(if (fabric.x > 0.5) 0.88 else 1.14);
+                        let follow = 1.0-smoothstep(tissue.slipStart(),tissue.slipEnd(),course(lh));
+                        let start = if (fabric.w > 0.5) p+vec3(0.0,travel*follow,0.0) else p;
                         GrabStocking {
                             grip: Grip { start: p, slide: 0.0,
                                 cuff: if (fabric.w > 0.5 && course(lh) <= fabric.y) Some(vec2(px,py)) else None },
                             leg: legId,
-                            world: material,
+                            world: start,
                             normal: normalize3(localPoint(pose,lh.point+0.001*lh.normal,Leg(legId))-p),
                             target: p,
                             pinned: false,
@@ -1203,8 +1179,6 @@ def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
         st.lastCutWorld <- None;
         match @(st.pendingCutSeg) { None -> st.lastCutTip <- -1, Some(_) -> () };
         match @(st.grab) {
-            GrabOrbit -> st.grab <- GrabIdle,
-            GrabIdle -> (),
             GrabStocking { grip: _, leg: _, world: _, normal: _, target: _, pinned: true } -> (),
             GrabSkirt { world: _, target: _, pinned: true }                       -> (),
             GrabStocking { grip, leg, world, normal, target, pinned: false } if (
@@ -1222,7 +1196,6 @@ def onPointerUp(_px: Float, _py: Float, _button: Int): Void = match @gState {
 }
 
 def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
-    st.still <- false;
     let style = @(st.stockingSim.style);
     match act {
         ActKey(side) -> st.passes.side <- side,
@@ -1244,7 +1217,6 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
                 if (!tearable(next)) st.dragMode <- ModePull
             }
         },
-        ActInspect -> st.inspect <- !@(st.inspect),
         ActToggleWind     -> st.windOn <- !@(st.windOn),
         ActDragMode(m)    -> st.dragMode <- if (tearable(style)) m else ModePull,
         ActSampleTears    -> if (tearable(style)) st.pendingTearSeed <- SeedRich,
@@ -1338,7 +1310,6 @@ def onKeyDown(host: GpuHost, key: String): Void = {
     else if (key == "7") handleAction(host, "velvet")
     else if (key == "8") handleAction(host, "cotton")
     else if (key == "9") handleAction(host, "crew")
-    else if (key == "i" || key == "I") handleAction(host,"inspect")
     else if (key == "b" || key == "B") handleAction(host, "black")
     else if (key == "w" || key == "W") handleAction(host, "white")
 }
@@ -1351,7 +1322,6 @@ pub def stockingAppCallbacks(host: GpuHost): AppCallbacks = AppCallbacks {
     onInit: (h0, width, height) -> initDemo(h0, width, height),
     onResize: (width, height) -> match @gState {
         Some(st) -> {
-            st.still <- false;
             st.viewW <- width;
             st.viewH <- height;
             st.cam <- orbitSetAspect(@(st.cam), width, height);
@@ -1363,24 +1333,7 @@ pub def stockingAppCallbacks(host: GpuHost): AppCallbacks = AppCallbacks {
     onPointerDown: (x, y, btn) -> onPointerDown(x, y, btn),
     onPointerMove: (x, y, btns) -> onPointerMove(x, y, btns),
     onPointerUp: (x, y, btn) -> onPointerUp(x, y, btn),
-    onWheel: (dy) -> match @gState {
-        Some(st) -> {
-            let c = @(st.cam);
-            let zoom = orbitZoom(c,dy);
-            // Pick a material focus once when entering the macro range.
-            // Subsequent wheel events keep the stitch at the centre.
-            st.cam <- if (zoom.goalDistance < 0.60 && c.goalDistance >= 0.60) {
-                let q = @(st.lastPointer);
-                let ray = cameraScreenRay(c,q.x,q.y,@(st.viewW),@(st.viewH));
-                match pickNearest(ray,[currentLegPick(st)]) {
-                    Some((_,hit)) -> orbitSetTarget(zoom,hit.point),
-                    None -> zoom,
-                }
-            } else if (zoom.goalDistance >= 0.60) orbitSetTarget(zoom,vec3(0.0,zoom.goalTarget.y,0.02)) else zoom;
-            clampDemoCamera(st)
-        },
-        None -> (),
-    },
+    onWheel: (dy) -> match @gState { Some(st) -> { st.cam <- orbitZoom(@(st.cam), dy); clampDemoCamera(st) }, None -> () },
     onKeyDown: (k) -> onKeyDown(host, k),
     onAction: (act) -> handleAction(host, act),
 }

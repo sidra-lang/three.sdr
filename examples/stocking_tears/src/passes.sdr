@@ -15,7 +15,7 @@ use three.texture.gpuUploadTexImage
 use scene_config.{FrameUniforms, veilSize}
 use aperture.apertureAtlas
 use photometry.{studioOct, studioDfg, skinDiffusion}
-use shaders.{depthShader, veilShader, veilProgram, displayShader}
+use shaders.{depthShader, veilShader, displayShader}
 
 pub data Film {
     width: Int, height: Int,
@@ -29,8 +29,7 @@ pub data StudioPasses {
     tone: RenderPipelineId,
     clampSampler: SamplerId,
     shadow: TextureId, size: Int,
-    layer: TextureId, layerZ: TextureId, rear: TextureId, rearZ: TextureId,
-    rearPipe: RenderPipelineId, rearBg: Cell BindGroupId,
+    layer: TextureId, layerZ: TextureId,
     body: RenderPipelineId, bodyBg: BindGroupId,
     skirt: RenderPipelineId, skirtBg: BindGroupId,
     veil: RenderPipelineId, veilBg: Cell BindGroupId,
@@ -75,25 +74,15 @@ pub def newStudio(host: GpuHost, frame: FrameUniforms, u: BufferId, lift: Buffer
     let veil = gpuCreateRenderPipeline(host,RenderPipelineDesc {
         ..renderPipelineIr("veil",veilShader(frame)), target: HdrDepth, cull: CullNone,
     });
-    let rear = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-        ..renderPipelineIr("rear",veilProgram(frame,true)),target: HdrDepth,cull: CullNone,
-    });
-    let side = if (narrow) veilSize()/2 else veilSize();
-    let back = if (narrow) 1 else side;
-    let firstZ = gpuTarget(host,2*side,side,TexDepth32Float);
     let tone = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-        ..renderPipelineIr("display",displayShader(frame,0)), target: CanvasOnly, depthTest: false, depthWrite: false, cull: CullNone,
+        ..renderPipelineIr("display",displayShader(frame)), target: CanvasOnly, depthTest: false, depthWrite: false, cull: CullNone,
     });
     StudioPasses {
         film: cell createFilm(host,w,h,tone,sampler,u), tone: tone,
         screen: gpuUploadMesh(host,meshPlane(2.0,2.0,1,1),false),
         clampSampler: sampler, size: size, shadow: gpuTarget(host,size,size,TexDepth32Float),
-        layer: gpuTarget(host,2*side,side,TexRgba16Float),
-        layerZ: firstZ, rearPipe: rear,
-        rear: gpuTarget(host,2*back,back,TexRgba16Float),
-        rearZ: gpuTarget(host,2*back,back,TexDepth32Float),
-        rearBg: cell gpuBindGroup(host,rear,0,[BindBuffer(0,u),BindBuffer(1,lift),BindTexture(2,atlas),
-            BindSampler(3,sampler),BindTexture(4,firstZ)]),
+        layer: gpuTarget(host,2*veilSize(),veilSize(),TexRgba16Float),
+        layerZ: gpuTarget(host,2*veilSize(),veilSize(),TexDepth32Float),
         body: body, bodyBg: gpuBindGroup(host,body,0,[BindBuffer(0,u)]),
         skirt: skirt, skirtBg: gpuBindGroup(host,skirt,0,[BindBuffer(0,u)]),
         veil: veil, veilBg: cell gpuBindGroup(host,veil,0,[BindBuffer(0,u),BindBuffer(1,lift),BindTexture(2,atlas),BindSampler(3,sampler)]),
@@ -113,10 +102,4 @@ pub def scenePass(color: TextureId, z: TextureId, bg: Vec4): PassDesc = PassDesc
     color: clearedTexture(color),
     depth: Some(Attachment { texture: z, load: false, store: false }),
     clearColor: bg, clearDepth: 1.0,
-}
-
-// The rear emitter pass reads the first depth, so it must be stored.
-pub def veilPass(ps: StudioPasses): PassDesc = PassDesc {
-    color: clearedTexture(ps.layer),depth: clearedTexture(ps.layerZ),
-    clearColor: vec4(0.0,1.0,0.0,0.0),clearDepth: 1.0,
 }

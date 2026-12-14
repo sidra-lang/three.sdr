@@ -6,8 +6,9 @@ use three.shader_ir.{
     x2, y2, x3, y3, z3, x4, y4, z4, w4, xy4, xyz4,
     sNorm3, sCross3, sDot3, sLen3, sSelect3, sSelectF, sSelect, sGtF, sLtF, sAnd, sDot2, sFloor2, sFloor, sMax2, sMin2,
     sMax, sMin, sAbs, sClampF, sClamp, sF2I, sSmoothstep, sSqrt, sPowF, sAtan2,
-    sFract, sVarF, sSetF, sGetF, sIf, sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3
+    sFract, sVarF, sSetF, sGetF, sIf, sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
 }
+use scene_config.veilSize
 use photometry.{shCoefficient, keyRadiance, gaussShort, gaussLong}
 
 def keyFov(): Float = 0.82
@@ -43,7 +44,7 @@ def shadowUv(q: S4): S2 = xy4(q)/sMax(sF(0.001),w4(q))*s2(0.5,-0.5)+s2(0.5,0.5)
 
 // Light projection spans 2*tan(fov/2)*w metres. Its depth is A - B/w,
 // so a depth difference directly measures inverse distance for PCSS.
-pub def span(): Float = 2.0*tanF(keyFov()*0.5)
+def span(): Float = 2.0*tanF(keyFov()*0.5)
 def depthScale(): Float = keyNear()*keyFar()/(keyFar()-keyNear())
 
 // Interleave adjacent screen pixels, including the skin diffusion prepass.
@@ -102,7 +103,7 @@ def lightBasis(u: SUniform): (S3,S3,S3) = {
     (right,sCross3(axis,right),axis)
 }
 
-def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, filter: Bool,compact: Bool, transmit: (S2,SF,SF) -> SF): SF = {
+def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF,SF) -> SF): SF = {
     let pixel = screenPixel(u,p);
     let size = x4(sField4(u,"optics"));
     let ray = keyRay(u,p);
@@ -134,9 +135,7 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, filter: Bool,compact:
         // blocker depth abruptly at the skirt hem. Interleave the
         // neighbouring lanes with complementary sub-cell offsets.
         let phase = latticeShift(pixel)-s2(0.5,0.5);
-        let searchCount = if (compact) 6 else 12;
-        let samples = if (compact) 8 else 16;
-        let rot = phase*(1.0/intToFloat(searchCount));
+        let rot = phase*(1.0/12.0);
         let box = s2(halfWidth(),halfHeight());
         let search = box*(size*0.14);
         let sum = cell sF(0.0); let count = cell sF(0.0);
@@ -157,8 +156,8 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, filter: Bool,compact:
         let i = cell 0;
         // Bias the search towards small separations without shrinking
         // its outer rectangle. A near hem can otherwise fall between taps.
-        while (@i < searchCount) {
-            let tap = onBox(rot,@i,searchCount);
+        while (@i < 12) {
+            let tap = onBox(rot,@i,12);
             let extent = sMax(sAbs(x2(tap)),sAbs(y2(tap)));
             probe(tap*(0.22+0.78*extent)*search);
             i <- @i+1
@@ -185,41 +184,39 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, filter: Bool,compact:
             // Reflect adjacent lattices to cancel directional error.
             let mirror = 1.0-4.0*sFract((x2(pixel)+y2(pixel))*0.5);
             let reach = radius*sVec2(sF(1.0),mirror);
-            let shift = sVec2(x2(phase),-y2(phase))*(1.0/intToFloat(samples));
+            let shift = sVec2(x2(phase),-y2(phase))*(1.0/16.0);
             let visibility = cell sF(0.0);
             i <- 0;
-            while (@i < samples) {
-                let tap = pt+onBox(shift,@i,samples)*reach;
+            while (@i < 16) {
+                let tap = pt+onBox(shift,@i,16)*reach;
                 let xy = sMin2(sMax2(sFloor2(tap+s2(0.5,0.5)),s2(0.0,0.0)),s2(1.0,1.0)*(size-1.0));
                 let open = compare(x2(xy),y2(xy));
                 visibility <- @visibility+transmit((xy+s2(0.5,0.5))/size,z,open);
                 i <- @i+1
             };
-            sSetF(result,sMix(contact,@visibility/intToFloat(samples),blend))
+            sSetF(result,sMix(contact,@visibility/16.0,blend))
         })
     });
     // Reconstruct the interleaved visibility across the neighbouring
     // fragment lanes on this primitive. Leave discontinuities and the
     // separate near-sheet transmission untouched.
     let v = sGetF(result);
-    if (!filter) v else {
-        let parity = s2(1.0,1.0)-(pixel-sFloor2(pixel*0.5)*2.0)*2.0;
-        let dx = sDpdx(v)*x2(parity);
-        let dy = sDpdy(v)*y2(parity);
-        let contribution = (d: SF) -> d*(1.0-sSmoothstepF(0.30,0.70,sAbs(d)));
-        let filtered = v+0.30*(contribution(dx)+contribution(dy));
-        sMix(sClampF(filtered,0.0,1.0),sF(1.0),sSmoothstepF(0.485,0.5,border))
-    }
+    let parity = s2(1.0,1.0)-(pixel-sFloor2(pixel*0.5)*2.0)*2.0;
+    let dx = sDpdx(v)*x2(parity);
+    let dy = sDpdy(v)*y2(parity);
+    let contribution = (d: SF) -> d*(1.0-sSmoothstepF(0.30,0.70,sAbs(d)));
+    let filtered = v+0.30*(contribution(dx)+contribution(dy));
+    sMix(sClampF(filtered,0.0,1.0),sF(1.0),sSmoothstepF(0.485,0.5,border))
 }
 
 pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF =
-    boxVisibility(u,sm,p,n,true,false,(_,_,open) -> open)
+    boxVisibility(u,sm,p,n,(_,_,open) -> open)
 
 // The other leg's nylon and opaque surface share each visibility test.
 // Integrating their product avoids double occlusion in the penumbra.
 pub def knitVisibility(u: SUniform, sm: SDepth2D, layer: STex2D, sampler: SSampler2D,
-                       p: S3, n: S3, leg: SF,filter: Bool,compact: Bool): SF =
-    boxVisibility(u,sm,p,n,filter,compact,(uv,z,open) -> {
+                       p: S3, n: S3, leg: SF): SF =
+    boxVisibility(u,sm,p,n,(uv,z,open) -> {
         // A covered ray has no useful transmission lookup. The opaque
         // pipelines also bypass the veil atlas when no sheer is drawn.
         let result = sVarF(open);
@@ -230,22 +227,9 @@ pub def knitVisibility(u: SUniform, sm: SDepth2D, layer: STex2D, sampler: SSampl
         sGetF(result)
     })
 
-// Rear sheet visibility is evaluated at its own depth, before filtering.
-// A far wall behind the receiver contributes no extinction.
-pub def transmittedBehind(u: SUniform,layer: STex2D,sampler: SSampler2D,p: S3,leg: SF): SF = {
-    let q = projectLight(u,p);
-    let size = x4(sField4(u,"textile"));
-    let center = s2(0.5,0.5);
-    let z = z4(q)/sMax(w4(q),sF(0.001));
-    1.0-bilinear(shadowUv(q)*size-center,size,(x,y) -> {
-        let t = sheet(layer,sampler,(sVec2(x,y)+center)/size,leg);
-        x4(t)*sSmoothstepF(0.0,0.0015,z-y4(t))
-    })
-}
-
 pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3, leg: SF): SF = {
     let q = projectLight(u,p);
-    let size = x4(sField4(u,"textile"));
+    let size = sF(intToFloat(veilSize()));
     let centre = s2(0.5,0.5);
     // Near the silhouette the projected gap can be smaller than a texel.
     // Centre the footprint just inside the sheet to avoid sampling empty
@@ -351,38 +335,23 @@ pub def boxDiffuse(u: SUniform, p: S3, n: S3): SF = {
 
 // Tensor Gauss-Legendre quadrature of both GGX lobes on the finite emitter.
 // We integrate the actual Smith term, without fitting or external LTC assets.
-pub def boxSpec(u: SUniform,p: S3,n: S3,v: S3,wide: SF,fine: SF,weight: SF,compact: Bool): SF = {
+pub def boxSpec(u: SUniform,p: S3,n: S3,v: S3,wide: SF,fine: SF,weight: SF): SF = {
     let (x,y,axis)=boxFrame(u);
     let d=keyRay(u,p);
     let nv=sClampF(sDot3(n,v),0.001,1.0);
-    // Both lobes share the same view term for all 24 emitter samples.
-    // Hoist it and the roughness powers outside the quadrature.
-    let smith = (r: SF) -> {
-        let a2 = r*r*r*r;
-        let g = (x: SF) -> sSqrt(a2+(1.0-a2)*x*x);
-        let gv = g(nv);
-        (nl: SF,nh2: SF) -> {
-            let d = (1.0-nh2)+nh2*a2;
-            let vis = 0.5/sMax(sF(0.00001),nl*gv+nv*g(nl));
-            vis*a2/(3.14159265*d*d)
-        }
-    };
-    let coarse = smith(wide); let gloss = smith(fine);
     let sum=cell sF(0.0);
-    let across = if (compact) [(-0.57735027,1.0),(0.57735027,1.0)] else gaussShort();
-    let along = if (compact) gaussShort() else gaussLong();
-    for (a,wa) in across {
-        for (b,wb) in along {
+    for (a,wa) in gaussShort() {
+        for (b,wb) in gaussLong() {
             let q=d+x*a+y*b;
             let rr=sMax(sDot3(q,q),sF(0.0001));
             let l=q/sSqrt(rr);
             let h=sNorm3(v+l);
             let nl=sClampF(sDot3(n,l),0.0,1.0);
             let nh=sClampF(sDot3(n,h),0.0,1.0);
-            let edge=1.0-sClampF(sDot3(h,v),0.0,1.0);
-            let f=0.028+0.972*edge*edge*edge*edge*edge;
+            let f=0.028+0.972*sPowF(1.0-sClampF(sDot3(h,v),0.0,1.0),5.0);
+            let brdf=(r: SF)->sGgxNdf(nh,r)*sSmithGgx(nv,nl,r);
             let omega=sMax(sDot3(axis,l),sF(0.0))*(wa*wb*halfWidth()*halfHeight()*keyRadiance())/rr;
-            sum <- @sum+omega*nl*f*sMix(coarse(nl,nh*nh),gloss(nl,nh*nh),weight)
+            sum <- @sum+omega*nl*f*sMix(brdf(wide),brdf(fine),weight)
         }
     };
     @sum
