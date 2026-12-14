@@ -1,12 +1,14 @@
 // Evaluate the error on the GPU before any 8-bit quantization.
 use std.option.{None, Some}
 use std.str.intToStr
-use three.math.vec4
-use three.texture.gpuUploadTexImage
+use three.math.{vec4, mat4Identity}
+use scene_config.{FrameUniforms, veilSize}
+use lighting.incoming
+use three.texture.{gpuUploadTexImage, texGenerate}
 use aperture.{apertureAtlas, transmission}
 use three.geometry.meshPlane
 use three.gpu.{
-    gpuFrame, gpuTarget, TexRgba16Float, HdrOnly, BlendPremultiplied,
+    gpuUniform, uniformBufId, BindBuffer, gpuFrame, gpuTarget, TexRgba16Float, HdrOnly, BlendPremultiplied,
     gpuOffscreen, PassDesc, Attachment, clearedTexture, gpuRenderPass, gpuDraw,
     gpuCreateRenderPipeline, RenderPipelineDesc, renderPipelineIr, CullNone,
     gpuBindGroup, BindTexture, BindSampler, gpuUploadMesh, gpuCreateSamplerDesc,
@@ -14,7 +16,7 @@ use three.gpu.{
 }
 use three.host_metal.{metalOffscreenHost, metalReadPixel}
 use three.shader_ir.{
-    compileShader, sVec4From3F, sStdVertIn, sVec3, sF, s2, s3, s4, x2, y2, x4, y4, z4,
+    compileShader, sUniform, sVec4From3F, sStdVertIn, sVec3, sF, s2, s3, s4, x2, y2, x4, y4, z4,
     sSampleLevel, sTex2D, sSampler2D, sNorm3, sAbs, sMax, sSmithGgx, sGgxNdf
 }
 
@@ -92,6 +94,43 @@ def main(): Void = match metalOffscreenHost(32,32) {
         };
         gpuReleaseGroup(h,bg);
         gpuDestroyTexture(h,atlas);
+        // A texel with 80% interception at z=0.4 borders a clear texel at
+        // z=1. The receiver at z=0.5 should see half the interception at
+        // their midpoint. Comparing the interpolated depth would give 100% light.
+        let size = veilSize();
+        let sheet = gpuUploadTexImage(h,texGenerate(size,2,(x,_) ->
+            if (x < 0.5) vec4(0.8,0.4,0.0,1.0) else vec4(0.0,1.0,0.0,0.0)),false);
+        let m = mat4Identity();
+        let z = vec4(0.0,0.0,0.0,0.0);
+        let frame = FrameUniforms {
+            viewProj: m, lightVP: m, screen: z, optics: vec4(1024.0,0.0,1.0,1.0),
+            pelvis: m, hemMotion: z, camPos: z, lightKey: vec4(0.0,0.0,2.0,0.0),
+            fabric: z, pullInfo: z, footPos: z,
+        };
+        let incident = compileShader("incident_edge", () -> {
+            let u = sUniform(0,"u",frame);
+            let layer = sTex2D(1,"sheet");
+            let sm = sSampler2D(2,"linearClamp");
+            (vert, () -> {
+                let at = (x: Float) -> incoming(u,layer,sm,s3(x/intToFloat(size),0.0,0.5),s3(0.0,0.0,1.0));
+                sVec4From3F(sVec3(at(-3.0),at(0.0),at(3.0)),1.0)
+            })
+        });
+        let edge = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+            ..renderPipelineIr("incident_edge",incident), depthTest: false, depthWrite: false, cull: CullNone,
+        });
+        let inputs = gpuBindGroup(h,edge,0,[BindBuffer(0,uniformBufId(gpuUniform(h,frame))),
+            BindTexture(1,sheet),BindSampler(2,sampler)]);
+        gpuFrame(h,()->gpuRenderPass(h,0.0,0.0,0.0,1.0,()->gpuDraw(h,edge,inputs,plane)));
+        match metalReadPixel(state,16,16) {
+            Some((r,g,b0,_)) -> {
+                printLn("Knit transmission across edge "+intToStr(r)+" "+intToStr(g)+" "+intToStr(b0));
+                assert(r >= 50 && r <= 52 && g >= 152 && g <= 154 && b0 == 255)
+            },
+            None -> assert(false),
+        };
+        gpuReleaseGroup(h,inputs);
+        gpuDestroyTexture(h,sheet);
         gpuReleaseGroup(h,ga);
         gpuReleaseGroup(h,gb);
         gpuDestroyTexture(h,color)

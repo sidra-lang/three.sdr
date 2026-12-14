@@ -1,19 +1,26 @@
 // Camera-independent studio geometry and incident illumination.
-use three.math.{Vec3, Mat4, vec3, mat4LookAt, mat4Perspective}
+use three.math.{Vec3, Mat4, vec3, mat4LookAt, mat4Perspective, tanF}
 use three.shader_ir.{
     SUniform, SDepth2D, STex2D, SSampler2D, SF, S2, S3, S4,
-    sF, sI, s2, s3, s3v, sVec2, sVec3, sVec4From3F, sField4, sFieldM4,
+    sF, s2, s3, s3v, sVec2, sVec3, sVec4From3F, sField4, sFieldM4,
     x2, y2, x3, y3, z3, x4, y4, z4, w4, xy4, xyz4,
-    sNorm3, sCross3, sDot3, sLen3, sSelect3, sSelectF, sSelect, sGtF, sLtF, sGe,
-    sMax, sMin, sAbs, sClampF, sClampI, sF2I, sI2F, sSqrt, sPowF, sAtan2,
-    sCos, sSin, sFract, sVarF, sSetF, sGetF, sIf, sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
+    sNorm3, sCross3, sDot3, sLen3, sSelect3, sSelectF, sSelect, sGtF, sLtF, sAnd, sDot2, sFloor2, sFloor, sMax2, sMin2,
+    sMax, sMin, sAbs, sClampF, sClamp, sF2I, sSmoothstep, sSqrt, sPowF, sAtan2,
+    sCos, sSin, sFract, sVarF, sSetF, sGetF, sIf, sIfElse, sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
 }
+use scene_config.veilSize
 use photometry.{shCoefficient, keyRadiance, gaussShort, gaussLong}
 use std.math.{sin, cos, sqrt}
 
+def keyFov(): Float = 0.82
+def keyNear(): Float = 0.8
+def keyFar(): Float = 2.7
+def halfWidth(): Float = 0.30
+def halfHeight(): Float = 0.47
+
 pub def keyPosition(side: Float): Vec3 = vec3(0.84*side,1.19,1.12)
 pub def lightMatrix(side: Float): Mat4 =
-    mat4Perspective(0.82,1.0,0.8,2.7) * mat4LookAt(keyPosition(side),vec3(0.0,0.425,0.0),vec3(0.0,1.0,0.0))
+    mat4Perspective(keyFov(),1.0,keyNear(),keyFar()) * mat4LookAt(keyPosition(side),vec3(0.0,0.425,0.0),vec3(0.0,1.0,0.0))
 
 pub def keyRay(u: SUniform, p: S3): S3 = xyz4(sField4(u,"lightKey")) - p
 
@@ -36,77 +43,131 @@ pub def projectLight(u: SUniform, p: S3): S4 =
 
 def shadowUv(q: S4): S2 = xy4(q)/sMax(sF(0.001),w4(q))*s2(0.5,-0.5)+s2(0.5,0.5)
 
-// Receiver-plane PCF. The 2x2 inverse Jacobian gives the depth of the
-// receiver at each tap. Cap the correction at grazing incidence. A fixed
-// spiral avoids temporal noise. The footprint is expressed in light UV.
-pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF = {
-    let size = x4(sField4(u,"optics"));
-    let q = projectLight(u,p+n*(0.85/size));
-    let uv = shadowUv(q);
-    let z = z4(q)/sMax(sF(0.001),w4(q))-0.00014;
-    let pt = uv*size-s2(0.5,0.5);
-    let ux = sDpdx(x2(pt)); let uy = sDpdy(x2(pt));
-    let vx = sDpdx(y2(pt)); let vy = sDpdy(y2(pt));
-    let det = ux*vy-vx*uy;
-    let inv = sSelectF(sLtF(det,0.0),-1.0,1.0)/sMax(sAbs(det),sF(0.00001));
-    let dzdu = (vy*sDpdx(z)-vx*sDpdy(z))*inv;
-    let dzdv = (ux*sDpdy(z)-uy*sDpdx(z))*inv;
-    let hi = sF2I(size)-1;
-    // PCSS. Search in light projection with receiver-plane compensation,
-    // then estimate the emitter's angular footprint from metric depth.
-    let radius = sVarF(sF(0.0065));
-    sIf(sGtF(size,1500.0),() -> {
-        let linear = (depth: SF) -> 2.16/(2.7-1.9*depth);
-        let count = cell sF(0.0); let sumZ = cell sF(0.0);
-        let k = cell 0;
-        while (@k < 12) {
-            let angle = intToFloat(@k)*2.39996323;
-            let r = 0.022*sqrt(intToFloat(@k)/12.0);
-            let i = sF2I(x2(pt)+0.5+size*(r*cos(angle)));
-            let j = sF2I(y2(pt)+0.5+size*(r*sin(angle)));
-            let t = sDepthLoad(sm,sClampI(i,sI(0),hi),sClampI(j,sI(0),hi));
-            let bias = (sI2F(i)-x2(pt))*dzdu+(sI2F(j)-y2(pt))*dzdv;
-            let hit = sSelectF(sLtF(t-z-sClampF(bias,-0.018,0.018),-0.00025),1.0,0.0);
-            count <- @count+hit;
-            sumZ <- @sumZ+linear(t)*hit;
-            k <- @k+1
-        };
-        let receiver = linear(z);
-        let blocker = (@sumZ+receiver*0.45)/(@count+0.45);
-        sSetF(radius,sClampF(0.345*(receiver-blocker)/(receiver*blocker),0.0014,0.019))
-    });
-    let width = sGetF(radius);
-    // Stationary dither in light space breaks up coherent PCSS spokes.
-    let phase = sFract(52.982*sFract(x2(pt)*0.06711+y2(pt)*0.005837))*sSelectF(sGtF(size,1500.0),6.2831853,0.0);
-    let cx = sCos(phase); let cy = sSin(phase);
-    let sum = cell sF(0.0);
-    let weights = cell 0.0;
-    let tap = cell 0;
-    while (@tap < 24) {
-        let a = intToFloat(@tap)*2.39996323;
-        let r = sqrt(intToFloat(@tap)/24.0);
-        let w = 1.0-0.65*r*r;
-        let tx = sF2I(x2(pt)+0.5+size*width*(cx*(r*cos(a))-cy*(r*sin(a))));
-        let ty = sF2I(y2(pt)+0.5+size*width*(cx*(r*sin(a))+cy*(r*cos(a))));
-        let slope = (sI2F(tx)-x2(pt))*dzdu + (sI2F(ty)-y2(pt))*dzdv;
-        let blocker = sDepthLoad(sm,sClampI(tx,sI(0),hi),sClampI(ty,sI(0),hi));
-        sum <- @sum + sSelectF(sGe(blocker,z+sClampF(slope,-0.012,0.012)),w,0.0);
-        weights <- @weights+w;
-        tap <- @tap+1
-    };
-    let border = sMax(sAbs(x2(uv)-0.5),sAbs(y2(uv)-0.5));
-    sMix(@sum / @weights,sF(1.0),sSmoothstepF(0.485,0.5,border))
+// Light projection spans 2*tan(fov/2)*w metres. Its depth is A - B/w,
+// so a depth difference directly measures inverse distance for PCSS.
+def span(): Float = 2.0*tanF(keyFov()*0.5)
+def depthScale(): Float = keyNear()*keyFar()/(keyFar()-keyNear())
+
+// Interleave adjacent screen pixels, including the skin diffusion prepass.
+// Project the actual receiver, never the biased light-space sample.
+def rotation(u: SUniform, p: S3): S2 = {
+    let clip = sFieldM4(u,"viewProj")*sVec4From3F(p,1.0);
+    let pixel = sFloor2(shadowUv(clip)/xy4(sField4(u,"screen")));
+    // Interleaved Gradient Noise (Jimenez, 2014).
+    let phase = 6.2831853*sFract(52.9829189*sFract(sDot2(pixel,s2(0.06711056,0.00583715))));
+    sVec2(sCos(phase),sSin(phase))
 }
 
-pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3): SF = {
+def spiral(rot: S2, i: Int, r: Float): S2 = {
+    let a = intToFloat(i)*2.39996323;
+    rot*(r*cos(a))+sVec2(-y2(rot),x2(rot))*(r*sin(a))
+}
+
+// Interpolate visibility, not depth. Keep each comparison on the receiver
+// plane, including the four sub-texel neighbours of a single filter tap.
+def bilinear(pt: S2, size: SF, sample: (SF,SF) -> SF): SF = {
+    let base = sMin2(sMax2(sFloor2(pt),s2(0.0,0.0)),s2(1.0,1.0)*(size-2.0));
+    let f = sMin2(sMax2(pt-base,s2(0.0,0.0)),s2(1.0,1.0));
+    let x = x2(base); let y = y2(base);
+    sMix(sMix(sample(x,y),sample(x+1.0,y),x2(f)),
+         sMix(sample(x,y+1.0),sample(x+1.0,y+1.0),x2(f)),y2(f))
+}
+
+def lightBasis(u: SUniform): (S3,S3,S3) = {
+    let axis = sNorm3(xyz4(sField4(u,"lightKey"))-s3(0.0,0.425,0.0));
+    let right = sNorm3(sCross3(s3(0.0,1.0,0.0),axis));
+    (right,sCross3(axis,right),axis)
+}
+
+pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF = {
+    let size = x4(sField4(u,"optics"));
+    let ray = keyRay(u,p);
+    let cosine = sClampF(sDot3(n,sNorm3(ray)),-1.0,1.0);
+    let (right,up,axis) = lightBasis(u);
+    let texel = span()*sDot3(axis,ray)/size;
+    let biased = p+n*(texel*0.85*sSqrt(1.0-cosine*cosine));
+    let q = projectLight(u,biased);
+    let uv = shadowUv(q);
+    let z = z4(q)/sMax(sF(0.001),w4(q))-0.00009;
+    let pt = uv*size-s2(0.5,0.5);
+    let border = sMax(sAbs(x2(uv)-0.5),sAbs(y2(uv)-0.5));
+    let result = sVarF(sF(1.0));
+    let inRange = sAnd(sGtF(w4(q),keyNear()),sLtF(w4(q),keyFar()));
+    sIf(sAnd(inRange,sLtF(border,0.5)),() -> {
+        // Perspective depth is affine on a tangent plane. Project its
+        // normal into the light basis instead of inverting screen derivatives.
+        let grad = sVec2(sDot3(n,right),-sDot3(n,up))
+            *((depthScale()*span())/(size*sMax(sDot3(n,ray),w4(q)*0.12)));
+        let delta = (x: SF,y: SF) -> {
+            let d = sDepthLoad(sm,sF2I(x),sF2I(y));
+            let plane = sDot2(sVec2(x,y)-pt,grad);
+            // Limit extrapolation away from the light on curved surfaces.
+            z+sMin(plane,sF(0.01))-d
+        };
+        let rot = rotation(u,p);
+        let sum = cell sF(0.0); let count = cell sF(0.0);
+        let i = cell 0;
+        while (@i < 8) {
+            let probe = pt+spiral(rot,@i,0.004*intToFloat(@i))*size;
+            let x = sClamp(sFloor(x2(probe)+0.5),sF(0.0),size-1.0);
+            let y = sClamp(sFloor(y2(probe)+0.5),sF(0.0),size-1.0);
+            let gap = delta(x,y);
+            let hit = sSmoothstepF(0.00025,0.002,gap);
+            sum <- @sum+gap*hit;
+            count <- @count+hit;
+            i <- @i+1
+        };
+        let compare = (x: SF,y: SF) -> sSelectF(sGtF(delta(x,y),0.0),0.0,1.0);
+        // Empty search regions only need the contact footprint. Still test
+        // the four neighbours to retain contact with thin blockers.
+        sIfElse(sGtF(@count,0.0),() -> {
+            // Project the emitter's half extents through the mean blocker.
+            let separation = @sum/((@count+0.25)*(depthScale()*span()));
+            let radius = sMax2(s2(1.35,1.35),s2(halfWidth(),halfHeight())*(size*sMin(separation,sF(0.14))));
+            let visibility = cell sF(0.0);
+            i <- 0;
+            while (@i < 16) {
+                let tap = pt+spiral(rot,@i,sqrt((intToFloat(@i)+0.5)/16.0))*radius;
+                visibility <- @visibility+bilinear(tap,size,compare);
+                i <- @i+1
+            };
+            sSetF(result,@visibility/16.0)
+        },() -> sSetF(result,bilinear(pt,size,compare)))
+    });
+    sMix(sGetF(result),sF(1.0),sSmoothstepF(0.485,0.5,border))
+}
+
+pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3): SF = {
     let q = projectLight(u,p);
-    let t = sSampleLevel(layer,sampler,shadowUv(q),sF(0.0));
-    // The near field tolerates sub-mm depth error. As the knit lifts,
-    // use the perspective light depth test and attenuate only behind it.
-    let dz = z4(q)/sMax(w4(q),sF(0.001))-y4(t);
-    let attached = sSmoothstepF(-0.0015,0.0,dz);
-    let detached = sSmoothstepF(0.0,0.0015,dz);
-    1.0-x4(t)*sMix(attached,detached,sSmoothstepF(0.001,0.007,z4(t)))
+    let size = sF(intToFloat(veilSize()));
+    let centre = s2(0.5,0.5);
+    // Near the silhouette the projected gap can be smaller than a texel.
+    // Centre the footprint just inside the sheet to avoid sampling empty
+    // background on alternating rows. Keep the real receiver depth.
+    let grazing = 1.0-sSmoothstepF(0.06,0.36,sDot3(n,sNorm3(keyRay(u,p))));
+    let inside = p-n*(grazing*(span()*0.85)*w4(q)/size);
+    let pt = shadowUv(projectLight(u,inside))*size-centre;
+    let z = z4(q)/sMax(w4(q),sF(0.001));
+    // Clear texels intercept no light. Mixing their far-plane depth
+    // into the sheet before the test opens false holes along its silhouette.
+    let blocked = (x: SF,y: SF) -> {
+        let t = sSampleLevel(layer,sampler,(sVec2(x,y)+centre)/size,sF(0.0));
+        let dz = z-y4(t);
+        let lift = sSmoothstepF(0.001,0.007,z4(t));
+        x4(t)*sSmoothstep(-0.0015+0.0015*lift,0.0015*lift,dz)
+    };
+    // A grazing ray magnifies even a one-texel step at an open tear.
+    // Reconstruct the sheet with a separable tent of radius two texels.
+    let lo = sFloor2(pt);
+    let f = pt-lo;
+    let tent = (a: SF,b: SF,c: SF,d: SF,t: SF) ->
+        (sMix(a,d,t)+sMix(b,c,t)+b+c)*0.25;
+    let row = (y: SF) -> {
+        let x = x2(lo);
+        tent(blocked(x-1.0,y),blocked(x,y),blocked(x+1.0,y),blocked(x+2.0,y),x2(f))
+    };
+    let y = y2(lo);
+    1.0-tent(row(y-1.0),row(y),row(y+1.0),row(y+2.0),y2(f))
 }
 
 pub def diffuseSky(n: S3): S3 = {
@@ -130,9 +191,8 @@ pub def reflection(env: STex2D, dfg: STex2D, sampler: SSampler2D, n: S3, v: S3, 
 }
 
 def boxFrame(u: SUniform): (S3,S3,S3) = {
-    let axis=sNorm3(xyz4(sField4(u,"lightKey"))-s3(0.0,0.425,0.0));
-    let x=sNorm3(sCross3(s3(0.0,1.0,0.0),axis));
-    (x*0.30,sCross3(axis,x)*0.47,axis)
+    let (x,y,axis) = lightBasis(u);
+    (x*halfWidth(),y*halfHeight(),axis)
 }
 
 // Vector irradiance of a polygon clipped against the tangent horizon.
@@ -181,7 +241,7 @@ pub def boxSpec(u: SUniform,p: S3,n: S3,v: S3,wide: SF,fine: SF,weight: SF): SF 
             let nh=sClampF(sDot3(n,h),0.0,1.0);
             let f=0.028+0.972*sPowF(1.0-sClampF(sDot3(h,v),0.0,1.0),5.0);
             let brdf=(r: SF)->sGgxNdf(nh,r)*sSmithGgx(nv,nl,r);
-            let omega=sMax(sDot3(axis,l),sF(0.0))*(wa*wb*0.30*0.47*keyRadiance())/rr;
+            let omega=sMax(sDot3(axis,l),sF(0.0))*(wa*wb*halfWidth()*halfHeight()*keyRadiance())/rr;
             sum <- @sum+omega*nl*f*sMix(brdf(wide),brdf(fine),weight)
         }
     };
