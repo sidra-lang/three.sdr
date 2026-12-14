@@ -45,7 +45,7 @@ use hinge_coloring.{
 use hosiery.{Hosiery, SheerTights, SheerHigh, tearable, canTearAt, fabricParams}
 use scene_config.{tearW, tearH, hemProfileBins, skirtBoundSpec}
 use stocking_kernels.{
-    KnitStep, stressPeakChunks, knitHz, knitElastaneConfig,
+    KnitStep, stressPeakChunks, peakWords, peakStride, peakHeader, knitHz, knitElastaneConfig,
     StockingPoseArgs, StockingPullParams, StressPeakArgs, RunStampArgs,
     buildKnitElastaneKernel, buildKnitBendKernel, buildKnitStressPeaksKernel, buildRunStampKernel,
     buildInterpMidKernel, buildResetLiveKernel,
@@ -134,6 +134,7 @@ pub data StockingSim {
     retiredBufs: Cell (Vec BufferId),
     pinchTouched: Cell (Vec Int),
     tearableGrip: Cell Bool,
+    gripEpoch: Cell Int,
     fractureCooldownSec: Cell Float,
     stressPeaksCpu: MutArray Float32,
 }
@@ -212,7 +213,7 @@ def buildStockingGpu(
     let wgBound     = gpuBufferAsWgBuf(fixed.skirtBoundBuf, bSpec.yBins * bSpec.azBins);
     let wgLegAxis   = gpuBufferAsWgBuf(fixed.legAxisBuf, fixed.poseCount * 2 * legColYBins() * 2);
     let wgLegRad    = gpuBufferAsWgBuf(fixed.legRadBuf,  fixed.poseCount * 2 * legColYBins() * legColAzBins());
-    let wgPeaks     = gpuBufferAsWgBuf(fixed.stressPeaksBuf, stressPeakChunks() * 8);
+    let wgPeaks     = gpuBufferAsWgBuf(fixed.stressPeaksBuf, peakWords());
 
     let wgMids      = gpuBufferAsWgBuf(interpMidBuf, capVerts * 3);
     let wgPoseStock = gpuBufferAsWgBuf(poseStockBuf, fixed.poseCount * capVerts * 6);
@@ -877,7 +878,7 @@ pub def stockingSimCreate(
 
     let runElems       = 2 * tearW() * tearH() * 2;
     let runBuf         = gpuCreateBuffer(host, runElems * 4, bufStorage() | bufCopyDst());
-    let stressPeaksBuf = gpuCreateBufferF32(host, arrayNewZeroed(stressPeakChunks() * 8), bufStorage() | bufCopySrc());
+    let stressPeaksBuf = gpuCreateBufferF32(host, arrayNewZeroed(peakWords()), bufStorage() | bufCopySrc());
 
     let fixed = StockingFixed {
         layer: createLayer(host,atlas(skinMeshData,skinPoses,nylonBase),skinBuf,worldSkin,skinVertCount),
@@ -945,8 +946,9 @@ pub def stockingSimCreate(
         retiredBufs: cell vecNew(),
         pinchTouched: cell vecNew(),
         tearableGrip: cell false,
+        gripEpoch: cell 0,
         fractureCooldownSec: cell 0.0,
-        stressPeaksCpu: arrayNewZeroed(stressPeakChunks() * 8),
+        stressPeaksCpu: arrayNewZeroed(peakWords()),
     }
 }
 
@@ -1007,9 +1009,12 @@ pub def stockingClearPinch(host: GpuHost, sim: StockingSim): Void = {
 // list is replaced on fracture and cleared on release.
 pub def stockingPinchSeed(sim: StockingSim): Int = vecGetOr(@(sim.pinchTouched),0,-1)
 
+def gripRadius(): Float = 0.020
+
 pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: Int): Void = {
     let dirty: Vec Int = vecNew();
     let hadPrev = clearPinchCpu(sim, dirty);
+    sim.gripEpoch <- (@(sim.gripEpoch)+1)%16777216;
     let cpu = @(sim.cpu);
     let gpu = @(sim.gpu);
     // Freeze the current shape once per new grasp. Reweighting on a
@@ -1023,7 +1028,7 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
         // moving handle or the global stress maximum, for this decision.
         sim.tearableGrip <- vertInTearableZone(sim,cpu.fm,seedV,leg);
         let pwTmp: MutArray Float32 = arrayNewZeroed(gpu.capVerts);
-        let touched = fractureGeodesicWeights(cpu.fm,seedV,0.020,0.011,pwTmp);
+        let touched = fractureGeodesicWeights(cpu.fm,seedV,gripRadius(),0.011,pwTmp);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
@@ -1136,6 +1141,22 @@ pub def resetStocking(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: Int)
 pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: Int): Void =
     gpuFrame(host, () -> resetStocking(host,sim,rich,poseIdx))
 
+// Empirical draw factors for the 91 mm grip. At the knee a 65 mm
+// pull can exceed the peak of a 90 mm lateral pull. The intact fit
+// crosses unity around 80–90 mm in both directions. At a tip only
+// take up the grip footprint before using the lower propagation stress.
+// Return reciprocal thresholds so the scan can reject weak peaks early.
+pub def fractureSensitivity(travel: Float): (Float,Float) = {
+    let sigmaIntact = 1800000.0;
+    let sigmaTip = 1100000.0;
+    let stretch = three.math.clampF(travel/0.079,0.0,0.091/0.079);
+    let square = stretch*stretch;
+    let fourth = square*square;
+    let initiation = fourth*fourth;
+    let grip = three.math.clampF(travel/gripRadius(),0.0,1.0);
+    (initiation/sigmaIntact,three.math.maxF(grip*grip,initiation)/sigmaTip)
+}
+
 /// Phase A (run BEFORE `stockingStepCloth`): consume completed GPU Cauchy stress snapshot and
 /// apply Mode-I crack extension or nucleation.
 pub def stockingApplyReadyStressFracture(
@@ -1146,16 +1167,17 @@ pub def stockingApplyReadyStressFracture(
     sim.fractureCooldownSec <- cd1;
 
     let nChunks = stressPeakChunks();
-    let got = gpuReadbackF32(host, sim.fixed.stressPeaksBuf, 0, sim.stressPeaksCpu, nChunks * 8, false);
-    if (!tearable(@(sim.style)) || !activePull || !@(sim.tearableGrip) || got < nChunks * 8 || cd1 > 0.0) false
+    let got = gpuReadbackF32(host, sim.fixed.stressPeaksBuf, 0, sim.stressPeaksCpu, peakWords(), false);
+    if (!tearable(@(sim.style)) || !activePull || !@(sim.tearableGrip) || got < peakWords() || cd1 > 0.0
+        || f32ToInt(arrayGet(sim.stressPeaksCpu,0)) != @(sim.gripEpoch)) false
     else {
         let cpu0 = @(sim.cpu);
         let fm0 = cpu0.fm;
         let actT = @(fm0.activeTriCount);
-        let sigmaTip = 740000.0;
-        let sigmaIntact = 860000.0;
+        let (intact,tip) = fractureSensitivity(f32ToFloat(arrayGet(sim.stressPeaksCpu,1)));
         let tipBuf = cpu0.tipBuf;
         let nTips = @(cpu0.tipCount);
+        let maxSensitivity = if (nTips > 0) tip else intact;
 
         let bestRatio = cell 0.0;
         let bestTri = cell -1;
@@ -1164,10 +1186,10 @@ pub def stockingApplyReadyStressFracture(
 
         let ci = cell 0;
         while (@ci < nChunks) {
-            let base = @ci * 8;
+            let base = peakHeader()+ @ci*peakStride();
             let s1 = f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 0));
             let tIdx = floatToInt(f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 1)) + 0.5);
-            if (s1 > sigmaTip * 0.9 && tIdx >= 0 && tIdx < actT) {
+            if (s1*maxSensitivity >= 1.0 && tIdx >= 0 && tIdx < actT) {
                 let ib = tIdx * 3;
                 let i0 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
                 let i1 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 1));
@@ -1194,8 +1216,7 @@ pub def stockingApplyReadyStressFracture(
                         };
                         ti <- @ti + 1
                     };
-                    let thresh = if (@nearTip >= 0) sigmaTip else sigmaIntact;
-                    let ratio = s1 / thresh;
+                    let ratio = s1*(if (@nearTip >= 0) tip else intact);
                     if (ratio > @bestRatio) {
                         bestRatio <- ratio;
                         bestTri <- tIdx;
@@ -1294,8 +1315,10 @@ pub def stockingSampleStressPeaks(host: GpuHost, sim: StockingSim, grabLeg: Int,
         let actT = @((@(sim.cpu)).fm.activeTriCount);
         if (actT > 0) {
             let lSign = if (grabLeg == 1) 1.0 else -1.0;
-            dispatchKernel(host, (@(sim.gpu)).stressPeaksKernel, StressPeakArgs { triCount: actT, legSign: lSign });
-            let _ = gpuReadbackF32(host, sim.fixed.stressPeaksBuf, 0, sim.stressPeaksCpu, stressPeakChunks() * 8, true);
+            dispatchKernel(host, (@(sim.gpu)).stressPeaksKernel, StressPeakArgs {
+                triCount: actT, legSign: lSign, seed: stockingPinchSeed(sim), epoch: @(sim.gripEpoch),
+            });
+            let _ = gpuReadbackF32(host, sim.fixed.stressPeaksBuf, 0, sim.stressPeaksCpu, peakWords(), true);
             ()
         }
     }

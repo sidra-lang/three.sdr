@@ -28,6 +28,12 @@ The local solver integrates perturbations about the worn reference for all gauge
 
 A separate render contact pass projects both the smoothed control points and interpolated edge points against the same leg envelope. A local chord-length term reserves clearance for the interiors of the smaller triangles on curved skin. Projection only corrects inward penetration. This pass never writes back to the membrane. Its sampled polar envelope and the cap on the curvature allowance are approximations.
 
+## Tensile fracture calibration
+
+A local stress maximum alone does not separate ordinary and extreme pulls across the chart. For example, on the neutral-pose Metal replay a 65 mm knee pull reached 1.47 million solver units, while an 89 mm side pull reached 0.77 million. The grip displacement and principal stress come from one GPU sample, tagged by grasp generation to reject stale results.
+
+The empirical initiation score is `s1 / 1,800,000 × (d / 79 mm)^8` with measured draw `d` capped at the 91 mm handle reach. The eighth power puts the knee and lateral thresholds near the end of the stroke. Existing tips use `s1 / 1,100,000` with a quadratic ramp over the first 20 mm of grip travel, retaining the larger draw multiplier at extreme reach. A score of one triggers the existing topology operation. These are interaction parameters in solver units. The 360 Hz mechanics and geometric blade cuts are unchanged.
+
 ## Released loops
 
 Both blade cuts and tensile tears use the same local topology cleanup. It retires unsupported ears, narrow slivers and disconnected islands. A cross-section walk through adjacent faces detects opposing torn banks within 8.2 mm of material, including strips several refined cells wide. The walk respects the protected courses. Very close parallel cuts can therefore join into a single opening. Only surviving material samples dropped loops along the wale. A run spends a finite reserve in whole courses as a nearby grip exceeds its unlooping threshold. Driving extension comes from the handle in the material neighbourhood. This reduced model does not track individual yarn contacts.

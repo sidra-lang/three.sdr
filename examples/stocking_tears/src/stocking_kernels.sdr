@@ -106,7 +106,14 @@ pub data StockingPullParams {
     poseAlpha: Float,
 }
 
+// One grip header followed by (peak, triangle, principal direction).
+pub def peakStride(): Int = 5
+pub def peakHeader(): Int = 2
+pub def peakWords(): Int = peakHeader()+stressPeakChunks()*peakStride()
+
 pub data StressPeakArgs {
+    seed: Int,
+    epoch: Int,
     triCount: Int,
     legSign: Float,
 }
@@ -508,6 +515,8 @@ pub def buildKnitStressPeaksKernel(
 
         let (pCnt, triCount) = kParamI(0);
         let (pLeg, legSign)  = kParamF(0.0);
+        let (pSeed,seed) = kParamI(0);
+        let (pEpoch,epoch) = kParamI(0);
 
         let tid = threadId();
         let bestS1  = kVar(0.0);
@@ -515,9 +524,12 @@ pub def buildKnitStressPeaksKernel(
         let bestEx  = kVar(1.0);
         let bestEy  = kVar(0.0);
         let bestEz  = kVar(0.0);
-        let bestCx  = kVar(0.0);
-        let bestCy  = kVar(0.0);
-        let bestCz  = kVar(0.0);
+        // The live normal slot holds the configuration at grasp.
+        // Sample it with stress so a delayed map cannot use a newer drag.
+        ifThen(tid ==~ i32(0),() -> {
+            kWrite(hPeaks,i32(0),i2f(epoch));
+            kWrite(hPeaks,i32(1),kNorm3(kVertPos(live,seed)-kVertNormal(live,seed)))
+        });
 
         forRangeStep(tid, triCount, i32(numChunks), (t) -> {
             let tBase = t * i32(3);
@@ -576,15 +588,11 @@ pub def buildKnitStressPeaksKernel(
                             let v1e = hDom * (halfDiff + rad) + (f32(1.0) - hDom) * tauS;
                             let v2e = hDom * tauS + (f32(1.0) - hDom) * (rad - halfDiff);
                             let e1 = kNormVec3(dir1 * v1e + dir2 * v2e);
-                            let cP = (p0 + p1 + p2) * f32(0.33333334);
                             bestS1  := sigma1;
                             bestTri := i2f(t);
                             bestEx  := e1.x;
                             bestEy  := e1.y;
-                            bestEz  := e1.z;
-                            bestCx  := cP.x;
-                            bestCy  := cP.y;
-                            bestCz  := cP.z
+                            bestEz  := e1.z
                         })
                     })
                     })
@@ -592,17 +600,16 @@ pub def buildKnitStressPeaksKernel(
                 })
         });
 
-        let outBase = tid * i32(8);
+        let outBase = i32(peakHeader())+tid*i32(peakStride());
         kWrite(hPeaks, outBase + i32(0), val(bestS1));
         kWrite(hPeaks, outBase + i32(1), val(bestTri));
         kWrite(hPeaks, outBase + i32(2), val(bestEx));
         kWrite(hPeaks, outBase + i32(3), val(bestEy));
         kWrite(hPeaks, outBase + i32(4), val(bestEz));
-        kWrite(hPeaks, outBase + i32(5), val(bestCx));
-        kWrite(hPeaks, outBase + i32(6), val(bestCy));
-        kWrite(hPeaks, outBase + i32(7), val(bestCz));
 
         (k, args: StressPeakArgs) -> {
+            setParamI(k,pSeed,args.seed);
+            setParamI(k,pEpoch,args.epoch);
             setParamI(k, pCnt, args.triCount);
             setParamF(k, pLeg, args.legSign)
         }
