@@ -92,6 +92,11 @@ def knitMaterial(style: Hosiery): Vec3 = {
     vec3(f.y,if (tearable(style)) 0.0 else 1.0,f.w)
 }
 
+// The binding yarns terminate over a few courses. Use the same
+// material fraction for elasticity, bending, inertia and friction.
+def binding(v: ExprF, end: ExprF): ExprF =
+    f32(1.0)-kSmoothstep(end-f32(0.006),end+f32(0.005),v)
+
 pub data StockingPullParams {
     style: Hosiery,
     active: Bool,
@@ -203,7 +208,7 @@ pub def buildKnitElastaneKernel(
                     let (_,v0) = kVertUv(rest,i0);
                     let (_,v1) = kVertUv(rest,i1);
                     let (_,v2) = kVertUv(rest,i2);
-                    let band = selectF(v0+v1+v2 <~ material.x*f32(3.0),f32(1.0),f32(0.0));
+                    let band = binding((v0+v1+v2)/f32(3.0),material.x);
                     let dense = kMaxF(material.y,band);
                     // The free edge has course preload but virtually no
                     // wale preload. Cotton has a shorter locking range.
@@ -418,11 +423,14 @@ pub def buildKnitBendKernel(
                         let areaJ = (n1Len + n2Len) / sumTwoAR;
                         let (_,v0) = kVertUv(rest,i0);
                         let (_,v1) = kVertUv(rest,i1);
-                        let band = selectF(v0+v1 <~ material.x*f32(2.0),f32(1.0),f32(0.0));
+                        let band = binding((v0+v1)*f32(0.5),material.x);
                         let dense = kMaxF(material.y,band);
                         let relaxCurl = (f32(1.0)-dense)*(f32(1.0)-kSmoothstep(f32(0.36),f32(0.58),areaJ));
-                        let kEff = f32(kBendVal) * (f32(0.01)+relaxCurl+dense*f32(0.17)+material.z*f32(0.22)+band*f32(0.65)) * geomFac;
-                        let theta0 = thetaRest * (f32(1.0) - relaxCurl)
+                        // The welt is a tensioned flat strip. Its hoop
+                        // modulus does not give it a moulded rest radius.
+                        let body = f32(1.0)-band;
+                        let kEff = f32(kBendVal) * (f32(0.01)+band*f32(0.04)+relaxCurl+body*(material.y*f32(0.17)+material.z*f32(0.22))) * geomFac;
+                        let theta0 = thetaRest * body * (f32(1.0) - relaxCurl)
                             - kMinF(f32(curlVal) * hDualU * relaxCurl, f32(maxAngVal));
 
                         let invE = f32(1.0) / eLen;
@@ -889,16 +897,18 @@ pub def buildStockingPredictKernel(
         let cz = sceneCenterZ();
         let hemY = kSampleRingPair0(hHem, hemProfileBins(), kAzimuthU(rp.x, rp.z, cz));
         let underSkirt = kSmoothstep(hemY - f32(0.008), hemY + f32(0.016), rp.y);
-        let toeAnchor  = kSmoothstep(f32(0.86), f32(0.93), uvY);
+        // Fade both mobility and body force into the shaped heel pocket.
+        // Fading only inverse mass leaves gravity pulling against vanishing tension.
+        let footAnchor = kSmoothstep(f32(0.820), f32(0.865), uvY);
         let topAnchor  = kSmoothstep(f32(0.64), f32(0.68), rp.y);
         // Pattern clipping removes triangles above the cuff. No wale
         // is pinned at the open end. Disconnected chart points have zero mass.
         let paBase = tid * i32(2);
         let area = hPinchArea @ (paBase+i32(1));
         let connected = selectF(area >~ f32(0.0),hasNorm,f32(0.0));
-        let baseW = (f32(1.0)-underSkirt)*(f32(1.0)-toeAnchor)*(f32(1.0)-topAnchor)*connected;
+        let baseW = (f32(1.0)-underSkirt)*(f32(1.0)-footAnchor)*(f32(1.0)-topAnchor)*connected;
         let pinchW = active*baseW*(hPinchArea @ paBase);
-        let band = selectF(uvY <~ material.x,f32(1.0),f32(0.0));
+        let band = binding(uvY,material.x);
         let mass = f32(1.0)+material.y*f32(0.85)+material.z*f32(0.65)+band;
         let effInvMass = baseW*(area*(f32(1.0)-pinchW)+f32(0.15)*pinchW)/mass;
         writeStep(snapshot,tid,cp,effInvMass);
@@ -910,14 +920,14 @@ pub def buildStockingPredictKernel(
             let inSkinContact = f32(1.0) - kSmoothstep(f32(0.0005), f32(0.0025), curLift);
 
             let cIso = f32(10.0) + active * f32(28.0) + pinchW * f32(70.0) + inSkinContact * f32(10.0);
-            let gravity = kVec3(f32(0.0),f32(-9.81)*material.y,f32(0.0));
+            let gravity = kVec3(f32(0.0),f32(-9.81)*material.y*(f32(1.0)-footAnchor),f32(0.0));
             // Condense long-range wale tension to the last sticking
             // course. The term is tangential, so it cannot press a lifted
             // patch against the body. Backward Euler on its shear mode.
             let dense = kMaxF(material.y,band);
             let stretch = off-kVertTangent(live,tid);
             let shear = stretch-rn*kDot3(stretch,rn);
-            let omega = (f32(66.0)+band*f32(54.0))*dense;
+            let omega = dense*(f32(66.0)-band*(f32(1.0)-inSkinContact)*f32(55.0));
             let a = omega*h;
             let nv = (v+gravity*h)*kExp(-cIso*h);
             let tangent = nv-rn*kDot3(nv,rn);
@@ -1030,11 +1040,15 @@ pub def buildStockingCollideKernel(
                 let rA = kSampleGridBilinear(hLegRad, baseA, yB, aB, yMin, yMax, pt.y, azU);
                 let rB = kSampleGridBilinear(hLegRad, baseB, yB, aB, yMin, yMax, pt.y, azU);
                 let minR = rA + (rB - rA) * alpha + clr;
-                let inLegY = selectF(pt.y >~ f32(0.072), f32(1.0), f32(0.0));
-                let hit = selectF(curR <~ minR, inLegY, f32(0.0));
+                let hit = selectF(curR <~ minR, f32(1.0), f32(0.0));
                 let sc = f32(1.0) + hit * ((minR / kMaxF(curR, f32(0.003))) - f32(1.0));
                 (kVec3(cx + rx * sc, pt.y, czL + rz * sc),kMaxF(f32(0.0),curR-minR))
             };
+            // The heel turns away from the tibial axis. Blend the two
+            // projections by material address, invariant under heel lift.
+            // The last already includes the fitted distance to the skin.
+            let (_,course) = kVertUv(rest,tid);
+            let foot = kSmoothstep(f32(0.764),f32(0.822),course);
             let projectLeg = (pt: KVec3) -> {
                 let otherLeg = i32(1) - legIdx;
                 // A migrated course spans longer chords on a narrower
@@ -1043,15 +1057,14 @@ pub def buildStockingCollideKernel(
                 let margin = mat.z*kSmoothstep(f32(0.003),f32(0.024),travel)*f32(0.0018);
                 let (pOther,_) = projectOneLeg(pt,otherLeg,f32(0.0006)+margin);
                 let (pOwn,air) = projectOneLeg(pOther,legIdx,f32(0.0013)+margin);
-                let inLegY = selectF(pt.y >~ f32(0.072), f32(1.0), f32(0.0));
-                let footDepth = kDot3(pt - rp, rn);
-                let footFix = kMaxF(f32(0.0), f32(0.0006) - footDepth) * (f32(1.0) - inLegY);
-                (pOwn + rn * footFix,air)
+                let height = kDot3(pt-rp,rn);
+                let normalGap = kMaxF(f32(0.0),height);
+                let last = pt+rn*(normalGap-height);
+                (pOwn+(last-pOwn)*foot,air+(normalGap-air)*foot)
             };
 
             let (pCol,clearance) = projectLeg(pSkirt);
-            let (_,course) = kVertUv(rest,tid);
-            let band = selectF(course <~ mat.x,f32(1.0),f32(0.0));
+            let band = binding(course,mat.x);
             let mu = f32(0.65)+mat.z*f32(0.24)+band*f32(0.28);
             let collision = kSurfaceFriction(pCol,pSkirt,pPrev,mu,mu*f32(0.54));
             // A fitted, pre-tensioned tube carries a normal load even
@@ -1068,7 +1081,11 @@ pub def buildStockingCollideKernel(
             let slip = kNorm3(shear) >~ cone;
             let drag = kClampStep(shear,selectF(slip,cone*f32(0.54),cone))*loaded;
             let (pSafe,air) = projectLeg(collision-drag);
-            let drift = pSafe-rp;
+            // The heel pocket resists tangential migration even on
+            // unloading. Leave normal separation free for a lifted patch.
+            let delta = pSafe-rp;
+            let fitted = pSafe-(delta-rn*kDot3(delta,rn))*foot;
+            let drift = fitted-rp;
             let tangent = drift-rn*kDot3(drift,rn);
             // Allow creep along the wale under sustained contact shear.
             // A detached handle cannot write a new friction reference.
@@ -1077,7 +1094,7 @@ pub def buildStockingCollideKernel(
             // Live tangent.xyz stores the friction reference, w stores
             // clearance. Render tangents and side come from the rest chart.
             kSetVertTangent(live,tid,anchor+(tangent-anchor)*renew,air);
-            kSetVertPos(live, tid, pSafe)
+            kSetVertPos(live, tid, fitted)
         });
         (k, args: StockingPullParams) -> {
             setParamVec3(k,pm,knitMaterial(args.style));

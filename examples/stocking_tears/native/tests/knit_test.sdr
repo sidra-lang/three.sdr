@@ -59,6 +59,19 @@ def main(): Void = match metalOffscreenHost(32,32) {
             };
             let origin = vec3(0.0,0.0,0.0);
             advance(108,false,origin);
+            // Heel and outer sole used to drift by centimetres even
+            // when the registered toes were stationary. Measure the
+            // full displacement, not just the contact kernel's gap.
+            let settled = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
+            let foot = cell 0;
+            while (@foot < fm.baseVertCount) {
+                if (meshVertUv(fm.mesh,@foot).y >= 0.82 && arrayGet(fm.vTriHead,@foot) >= 0) {
+                    let pos = (k: Int) -> f32ToFloat(arrayGet(settled,@foot*12+k));
+                    let drift = vec3(pos(0),pos(1),pos(2))-meshVertPos(fm.mesh,@foot);
+                    assert(len3(drift) < 0.003)
+                };
+                foot <- @foot+1
+            };
             let field = () -> read(layer.ring,10*columns());
             let lane = (columns()+columns()/2)*5;
             // Hold the same patch on the shin under identical world-space
@@ -124,7 +137,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                     printLn(styleName(style)+" "+name+" xyz, air, dent (mm)"+mm(offset.x)+mm(offset.y)+mm(offset.z)+mm(v(11))+mm(@dent)+" Pa "+floatToStr(pressure)+" ankle max mm"+mm(@ankle));
                     (offset,v(11),@dent,pressure,@ankle)
                 };
-                let (_,_,rest,_,baseGap) = measure("rest");
+                let (_,_,rest,restPressure,baseGap) = measure("rest");
                 gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
                 advance(96,true,vec3(0.032,-0.012,0.055));
                 let (pull,air,flat,load,_) = measure("pull");
@@ -134,7 +147,10 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 assert(stockingIndexCount(sim) == indices);
                 assert(pull.x > 0.018 && pull.y < -0.004 && pull.z > 0.035);
                 assert(air > 0.030 && gap < 0.002);
-                assert(rest >= 0.00086 && rest <= 0.00148);
+                if (style == CottonCrew) {
+                    assert(restPressure > 30.0 && restPressure < 95.0);
+                    assert(rest > 0.0 && rest < 0.00015 && back < 0.00015)
+                } else assert(rest >= 0.00086 && rest <= 0.00148);
                 assert(load == 0.0 && flat < rest*0.4);
                 assert(reload > 0.0 && abs(back-rest) < 0.0003);
                 if (f.w > 0.5) {

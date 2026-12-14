@@ -128,6 +128,7 @@ pub data StockingSim {
     bufferGen: Cell Int,
     retiredBufs: Cell (Vec BufferId),
     pinchTouched: Cell (Vec Int),
+    tearableGrip: Cell Bool,
     fractureCooldownSec: Cell Float,
     stressPeaksCpu: MutArray Float32,
 }
@@ -906,6 +907,7 @@ pub def stockingSimCreate(
         bufferGen: cell 1,
         retiredBufs: cell vecNew(),
         pinchTouched: cell vecNew(),
+        tearableGrip: cell false,
         fractureCooldownSec: cell 0.0,
         stressPeaksCpu: arrayNewZeroed(stressPeakChunks() * 8),
     }
@@ -950,6 +952,7 @@ def clearPinchCpu(sim: StockingSim, outCleared: Vec Int): Bool = {
             i <- @i + 1
         };
         sim.pinchTouched <- vecNew();
+        sim.tearableGrip <- false;
         true
     } else false
 }
@@ -971,6 +974,10 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
     let seedV = fractureNearestVert(cpu.fm,worldPt,v ->
         vertLeg(cpu.fm,v) == leg && arrayGet(cpu.fm.vTriHead,v) >= 0);
     if (seedV >= 0) {
+        // A grip on the doubled welt loads the binding, not a single
+        // strand of the sheer below it. Use the geodesic seed, not the
+        // moving handle or the global stress maximum, for this decision.
+        sim.tearableGrip <- vertInTearableZone(sim,cpu.fm,seedV,leg);
         let pwTmp: MutArray Float32 = arrayNewZeroed(gpu.capVerts);
         let touched = fractureGeodesicWeights(cpu.fm, seedV, 0.020, 0.011, pwTmp);
         let i = cell 0;
@@ -1071,8 +1078,8 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
             if (snagH > 0.005) stampCrossSnag(host, sim, vc, 1.0, 0.04, snagH, snagH * 0.72)
         };
 
-        if (tearable(@(sim.style))) cutAndRun(1, 0.562, if (@(sim.style) == SheerHigh) 0.555 else 0.375, 8.0, 0.011, 0.06, 0.14, 0.07);
         if (rich && tearable(@(sim.style))) {
+            cutAndRun(1, 0.562, if (@(sim.style) == SheerHigh) 0.555 else 0.375, 8.0, 0.011, 0.06, 0.14, 0.07);
             cutAndRun(1, 0.592, 0.495, 34.0, 0.010, 0.05, 0.10, 0.09);
             cutAndRun(1, 0.555, 0.635, 82.0, 0.010, 0.03, 0.07, 0.12);
             cutAndRun(0, 0.440, if (@(sim.style) == SheerHigh) 0.475 else 0.425, -14.0, 0.010, 0.05, 0.10, 0.07);
@@ -1088,7 +1095,7 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
     };
     let s = cell 0;
     // Intact cloth starts fitted and has no crack-tip relaxation.
-    let batches = if (tearable(@(sim.style))) 64 else 16;
+    let batches = if (rich && tearable(@(sim.style))) 64 else 16;
     while (@s < batches) {
         gpuFrame(host, () -> {
             let k = cell 0;
@@ -1118,7 +1125,7 @@ pub def stockingApplyReadyStressFracture(
 
     let nChunks = stressPeakChunks();
     let got = gpuReadbackF32(host, sim.fixed.stressPeaksBuf, 0, sim.stressPeaksCpu, nChunks * 8, false);
-    if (!tearable(@(sim.style)) || !activePull || got < nChunks * 8 || cd1 > 0.0) false
+    if (!tearable(@(sim.style)) || !activePull || !@(sim.tearableGrip) || got < nChunks * 8 || cd1 > 0.0) false
     else {
         let cpu0 = @(sim.cpu);
         let fm0 = cpu0.fm;
@@ -1263,7 +1270,7 @@ pub def stockingApplyReadyStressFracture(
 
 /// Phase B (run AFTER `stockingStepCloth`): evaluate GPU Cauchy principal stress peaks and queue readback.
 pub def stockingSampleStressPeaks(host: GpuHost, sim: StockingSim, grabLeg: Int, activePull: Bool): Void = {
-    if (tearable(@(sim.style)) && activePull && @(sim.fractureCooldownSec) <= 0.0) {
+    if (tearable(@(sim.style)) && activePull && @(sim.tearableGrip) && @(sim.fractureCooldownSec) <= 0.0) {
         let actT = @((@(sim.cpu)).fm.activeTriCount);
         if (actT > 0) {
             let lSign = if (grabLeg == 1) 1.0 else -1.0;
