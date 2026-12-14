@@ -1,0 +1,231 @@
+// Same workload and CPU reference for Metal and WasmGC. All checks stay live in release builds.
+use std.vec.{Vec, vecNew, vecPush}
+use std.str.intToStr
+use kernel.edsl.{globalId, i32}
+use kernel.webgpu.{useWgBufI, wgWriteI, wgAtomicCasI}
+use three.gpu.*
+use three.shader_ir.*
+use three.spatial.*
+use three.compute.{compileKernelUnit, dispatchKernel, dispatchKernelIndirect}
+use three.math.vec4
+use three.geometry.{meshPlane, SubMeshRange}
+
+def require(ok: Bool, message: String): Void = if (!ok) panic(message)
+
+def stage(h: GpuHost, b: BufferId, n: Int): () -> MutArray Int32 = {
+    let values = arrayNewZeroed(n);
+    let _ = gpuReadbackI32(h, b, 0, values, n, true);
+    () -> {
+        require(gpuReadbackI32(h, b, 0, values, n, false) == n, "incomplete readback");
+        values
+    }
+}
+
+def scanTest(h: GpuHost, n: Int): () -> Void = {
+    let valuesRead = arrayNewZeroed(n);
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(valuesRead, @i, intToI32((@i * 37 + 5) % 23 - 7));
+        i <- @i + 1
+    };
+    let plan = gpuPrefixScan(h, gpuCreateBufferI32(h, valuesRead, bufStorage()), n);
+    dispatchPrefixScan(h, plan);
+    let read = stage(h, plan.output, n);
+    () -> {
+        let actual = read();
+        let sum = cell 0i32;
+        let j = cell 0;
+        while (@j < n) {
+            require(arrayGet(actual, @j) == @sum, "scan mismatch at " + intToStr(@j));
+            sum <- @sum + arrayGet(valuesRead, @j);
+            j <- @j + 1
+        };
+        printLn("scan exact " + intToStr(n))
+    }
+}
+
+def gridTest(h: GpuHost): () -> Void = {
+    let n = 160;
+    let seed = cell 37;
+    let rnd = () -> { seed <- (@seed * 48271) % 2147483647; intToFloat(@seed % 1024) / 1024.0 };
+    let boxes = arrayNewZeroed(n * 6);
+    let i = cell 0;
+    while (@i < n) {
+        for j in [0, 1, 2] {
+            let lo = rnd() * 9.0 - 4.5;
+            let hi = lo + (if (@i == 0) 10.0 else 0.2 + rnd() * 1.1);
+            arraySet(boxes, @i * 6 + j, floatToF32(lo));
+            arraySet(boxes, @i * 6 + j + 3, floatToF32(hi))
+        };
+        i <- @i + 1
+    };
+    let grid = gpuSpatialGrid(h, gpuCreateBufferF32(h, boxes, bufStorage()), n, 1.0, 8, 8192);
+    dispatchSpatialGrid(h, grid);
+    dispatchSpatialGrid(h, grid);
+    let counts = stage(h, grid.counts, 512);
+    let offsets = stage(h, grid.offsets, 512);
+    let ids = stage(h, grid.entries, grid.capacity);
+    let required = stage(h, grid.required, 1);
+    () -> {
+        let lengths = counts();
+        let starts = offsets();
+        let entries = ids();
+        let total = i32ToInt(arrayGet(required(), 0));
+        require(total <= grid.capacity, "grid overflow");
+        let seen = arrayNew(n*n, false);
+        let key = cell 0;
+        let end = cell 0;
+        while (@key < 512) {
+            let start = i32ToInt(arrayGet(starts, @key));
+            require(start == @end, "noncontiguous segment");
+            end <- start + i32ToInt(arrayGet(lengths, @key));
+            require(@end >= start && @end <= total, "invalid segment length");
+            let a = cell start;
+            while (@a < @end) {
+                let x = i32ToInt(arrayGet(entries, @a));
+                require(x >= 0 && x < n, "invalid entry");
+                let b = cell start;
+                while (@b < @a) {
+                    let y = i32ToInt(arrayGet(entries, @b));
+                    require(x != y, "duplicate within bucket");
+                    arraySet(seen, x*n+y, true);
+                    arraySet(seen, y*n+x, true);
+                    b <- @b + 1
+                };
+                a <- @a + 1
+            };
+            key <- @key + 1
+        };
+        require(@end == total, "bad required capacity");
+        let pairs = cell 0;
+        let x = cell 0;
+        while (@x < n) {
+            let y = cell 0;
+            while (@y < @x) {
+                let hit = cell true;
+                for j in [0, 1, 2] {
+                    let u = @x*6+j;
+                    let v = @y*6+j;
+                    if (arrayGet(boxes,u+3) < arrayGet(boxes,v) || arrayGet(boxes,v+3) < arrayGet(boxes,u)) hit <- false
+                };
+                if (@hit) {
+                    require(arrayGet(seen,@x*n+ @y), "missing pair");
+                    pairs <- @pairs + 1
+                };
+                y <- @y + 1
+            };
+            x <- @x + 1
+        };
+        require(@pairs > 0, "empty reference");
+        printLn("grid entries " + intToStr(total) + " overlapping pairs " + intToStr(@pairs) + " missed 0")
+    }
+}
+
+def renderTest(h: GpuHost): () -> Void = {
+    let mesh = gpuUploadMesh(h, meshPlane(2.0,2.0,1,1), false);
+    let args = gpuCreateBuffer(h, 48, bufStorage() | bufIndirect());
+    let init = compileKernelUnit("arguments", 1, () -> {
+        let dst = useWgBufI(gpuBufferAsWgBuf(args,12));
+        // Three dispatch words starting at byte 4, five draw words starting at byte 16.
+        for j in [1,2,3] { wgWriteI(dst,i32(j),i32(1)) };
+        wgWriteI(dst,i32(4),i32(mesh.indexCount));
+        wgWriteI(dst,i32(5),i32(2));
+        for j in [6,7,8] { wgWriteI(dst,i32(j),i32(0)) }
+    });
+    let values = gpuCreateBufferI32(h, arrayNew(128,0i32),bufStorage() | bufCopySrc());
+    let run = compileKernelUnit("indirect", 128, () -> {
+        let dst = useWgBufI(gpuBufferAsWgBuf(values,128));
+        let _ = wgAtomicCasI(dst,globalId(),i32(0),i32(-1));
+        ()
+    });
+    dispatchKernel(h, init, ());
+    dispatchKernelIndirect(h, run, (), args, 4);
+    let read = stage(h, values, 128);
+    let vertex = () -> {
+        let uv = sStdVertIn().uv;
+        sVec4(x2(uv)*2.0-1.0, y2(uv)*2.0-1.0, sF(0.25), sF(1.0))
+    };
+    // Exercise the two larger layouts, including range instancing, before
+    // the mixed-format pixel probe. Pipeline and pass counts must agree.
+    for n in [3,4] {
+        let program = compileShaderMrt("wide", () -> (vertex, () -> {
+            let c = sFragCoord();
+            if (n == 3) [c,c,c] else [c,c,c,c]
+        }));
+        let fmt = ColorTarget { format: TexRgba8Unorm, blend: BlendOpaque };
+        let pipe = gpuCreateRenderPipelineMrt(h,RenderPipelineDesc { ..renderPipelineIr("wide",program), cull: CullNone },
+            if (n == 3) [fmt,fmt,fmt] else [fmt,fmt,fmt,fmt]);
+        let bg = gpuBindGroup(h,pipe,0,[]);
+        let target = () -> ColorAttachment {
+            texture: gpuTarget(h,16,16,TexRgba8Unorm), clear: vec4(0.0,0.0,0.0,0.0),
+        };
+        let colors = if (n == 3) [target(),target(),target()] else [target(),target(),target(),target()];
+        let depth = gpuTarget(h,16,16,TexDepth32Float);
+        let range = SubMeshRange { vertOffset: 0, vertCount: 4, indexOffset: 3, indexCount: 3 };
+        gpuOffscreenMrt(h,colors,depth,1.0,() -> gpuDrawRangeInstanced(h,pipe,bg,mesh,range,2))
+    };
+    let shader = compileShaderMrt("mrt", () -> {
+        let varying = sVary1("instance");
+        (() -> {
+            sWriteVary1(varying,sI2F(sInstanceId()));
+            vertex()
+        }, () -> {
+            let sum = sVarF(sF(0.0));
+            sFor(sI(0),sI(2),j -> sSetF(sum,sGetF(sum)+sI2F(j)));
+            let v = sBitsToF32(sF32ToBits(sGetF(sum)));
+            let x = sShr(sShl(sF2I(x4(sFragCoord())),sI(33)),sI(1));
+            [sVec4(sI2F(x)/255.0,sReadVary1(varying),sF(0.0),v),sVec4(v*0.125,sF(0.0),sF(0.0),v)]
+        })
+    });
+    let a = gpuTarget(h,16,16,TexRgba8Unorm);
+    let b = gpuTarget(h,16,16,TexRgba16Float);
+    let z = gpuTarget(h,16,16,TexDepth32Float);
+    let p = gpuCreateRenderPipelineMrt(h,RenderPipelineDesc { ..renderPipelineIr("mrt",shader), cull: CullNone },[
+        ColorTarget { format: TexRgba8Unorm, blend: BlendOpaque },
+        ColorTarget { format: TexRgba16Float, blend: BlendAdditive }
+    ]);
+    let bg = gpuBindGroup(h,p,0,[]);
+    let clear = vec4(0.0,0.0,0.0,0.0);
+    gpuOffscreenMrt(h,[ColorAttachment { texture: a, clear: clear },ColorAttachment { texture: b, clear: clear }],z,1.0,() -> {
+        gpuDrawInstanced(h,p,bg,mesh,2);
+        gpuDrawIndexedIndirect(h,p,bg,mesh,args,16)
+    });
+    // Sample both targets and depth in a second pass. Pixel (8,8) must be RGBA (8,255,191,255).
+    let resolve = compileShader("sample_mrt", () -> {
+        let ta = sTex2D(0,"firstColor");
+        let tb = sTex2D(1,"secondColor");
+        let tz = sDepth2D(2,"depthMap");
+        let sm = sSampler2D(3,"pointSampler");
+        (vertex, () -> {
+            let uv = s2(0.53125,0.53125);
+            let c = sSampleLevel(ta,sm,uv,sF(0.0));
+            let d = sSampleLevel(tb,sm,uv,sF(0.0));
+            sVec4(x4(c),y4(c),x4(d)+sDepthLoad(tz,sI(8),sI(8)),sF(1.0))
+        })
+    });
+    let display = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+        ..renderPipelineIr("sample_mrt",resolve), target: CanvasOnly, depthTest: false, depthWrite: false, cull: CullNone,
+    });
+    let sm = gpuCreateSamplerDesc(h,SamplerDesc { filter: FilterNearest, wrap: WrapClamp, anisotropy: 1 });
+    let group = gpuBindGroup(h,display,0,[BindTexture(0,a),BindTexture(1,b),BindTexture(2,z),BindSampler(3,sm)]);
+    gpuPresent(h,() -> gpuDraw(h,display,group,mesh));
+    () -> {
+        let valuesRead = read();
+        let i = cell 0;
+        while (@i < 128) {
+            require(arrayGet(valuesRead,@i) == (if (@i < 64) -1i32 else 0i32), "indirect dispatch or raw i32 mismatch");
+            i <- @i + 1
+        };
+        printLn("indirect dispatch + CAS exact 64/128")
+    }
+}
+
+pub def submit(h: GpuHost): () -> Void = {
+    let checks: Vec (() -> Void) = vecNew();
+    gpuFrame(h, () -> {
+        for n in [1,64,65,1000,4096] { vecPush(checks, scanTest(h,n)) };
+        vecPush(checks, gridTest(h));
+        vecPush(checks, renderTest(h))
+    });
+    () -> { for check in checks { check() } }
+}

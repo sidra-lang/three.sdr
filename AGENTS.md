@@ -22,6 +22,7 @@ For API usage patterns and examples, see [`docs/usage-guide.md`](docs/usage-guid
 | `src/codegen_spirv.sdr` | L1 | Zero-dependency binary SPIR-V 1.3 emitter for `ShaderProgram` (Vertex/Fragment) and `KernelIR` (Compute) |
 | `src/texture.sdr` | L1 | Seamless periodic procedural textures (`texGenerate`, `tileValueNoise`, `tileFbm`) and pure-Sidra 2×2 mipmap generation (`texDownsample2x`) |
 | `src/compute.sdr` | L1 | Multi-backend typed `Kernel a` (`KernelIR` -> WGSL / MSL / SPIR-V), opaque shift-proof `Param*` handles, Z3-verified `workgroupCount`, `MeshVertView`/`meshVertSlice`/`Vec3BufView` |
+| `src/spatial.sdr` | L1 | GPU exclusive prefix scans and periodic uniform-grid broad phase over packed 3D AABBs |
 | `src/app.sdr` | L1 | `AppCallbacks`, `mountApp`, pure-Sidra multi-touch pinch/orbit pointer router |
 | `src/host.sdr` | Bridge | Thin private `extern "three_host_*"` WasmGC WebGPU host FFI (`webGpuHost()`, opt-in) |
 | `src/host_metal.sdr` | Bridge | Zero-C ARM64 `objc_msgSend` Apple Metal GPU host shared by macOS & iOS (`metalOffscreenHost`, `metalLayerHost`, `metalSavePpm`, opt-in) |
@@ -43,7 +44,7 @@ Do **not** add engine bloat or app-specific orchestration into `src/`:
 ## 2. Core Architectural Invariants
 
 1. **Zero Host FFI in Core Modules (`src/three.sdr` Umbrella)**:
-   - Every core module (`math`, `camera`, `geometry`, `bvh`, `gpu`, `shader_ir`, `codegen_text`, `codegen_wgsl`, `codegen_msl`, `codegen_spirv`, `texture`, `compute`, `app`) must stay 100% pure Sidra with zero FFI.
+   - Every core module (`math`, `camera`, `geometry`, `bvh`, `gpu`, `shader_ir`, `codegen_text`, `codegen_wgsl`, `codegen_msl`, `codegen_spirv`, `texture`, `compute`, `spatial`, `app`) must stay 100% pure Sidra with zero FFI.
    - All platform hosts (`host`, `host_metal`, `host_macos`, `host_ios`) are **opt-in modules never imported by `src/three.sdr`**, so `wasm-gc` never sees `objc_msgSend`, Linux never links Metal, and `sidra check`/`verify`/`test` run headlessly on every OS.
    - Multi-platform apps keep shared logic in `src/` (importing zero `three.host*`) and place thin platform entrypoints in `web/main.sdr` and `native/main_macos.sdr`.
 2. **Opaque GPU Resource Handles**:
@@ -69,7 +70,7 @@ Do **not** add engine bloat or app-specific orchestration into `src/`:
 - **Forbidden in JS**: 3D math, camera smoothing/framing, raycasting, mipmap generation (lives in `src/texture.sdr`), multi-touch pinch/orbit routing (lives in `src/app.sdr`), procedural mesh generation, binary asset pack decoding, or physics.
 - **WasmGC String Marshaling**: Always invoke companion `.mjs` wrapper functions (`glue.three_action`, `glue.three_key_down`, etc.) rather than raw `inst.exports` so JS strings marshal cleanly into WasmGC.
 - **Compute Uniform Isolation**: Keep per-frame `kernel.sdr` compute uniform slots isolated (`kernelSlots` ring reset in `beginFrame`) so multiple `kernel.webgpu` dispatches within the same `GPUCommandEncoder` never overwrite each other's uniform/scalar buffers.
-- **Unified Indexed Draw**: Draw calls go through `three_host_draw_indexed(indexCount, firstIndex, instanceCount)` (both full-mesh `gpuDraw` and sub-range `gpuDrawRange`).
+- **Unified Indexed Draw**: Direct draws go through `three_host_draw_indexed(indexCount, firstIndex, instanceCount)` (full meshes, ranges and instancing). Indirect draws use `three_host_draw_indexed_indirect`.
 - **3-Way ABI Lockstep**: Any change to host imports or Wasm exports must update all of:
   1. `src/host.sdr` (or `src/app.sdr`)
   2. `host/web/three.js`
@@ -96,7 +97,7 @@ Run before pushing any change (on macOS, `MACOSX_DEPLOYMENT_TARGET=14.0` is requ
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
-MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
+MACOSX_DEPLOYMENT_TARGET=14.0 make verify
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 make site
 ```

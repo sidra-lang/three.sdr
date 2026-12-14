@@ -10,7 +10,10 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.bytes.{Bytes, bytesNew, bytesPushByte}
 use kernel.ir.{
-    KernelIR, LaunchElements, LaunchBlocks,
+    KernelIR, LaunchElements, LaunchBlocks, irAtomicBufSlots, slotFlag,
+    OpF32ToBits, OpBitsToF32, AtomicOp, AtomAdd, AtomMin, AtomMax, AtomOr,
+    RvAtomicLoad, RvAtomicFetchI, RvAtomicCasI, RvLoadShared,
+    SAtomic, SAtomicStore, SBarrier, SStorageBarrier, SStoreShared,
     ScalarTy, TyF32, TyI32, TyBool,
     OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
     OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
@@ -24,13 +27,13 @@ use three.shader_ir.{
     ShaderProgram, SValTy, StF32, StI32, StBool, StVec2, StVec3, StVec4, StMat4,
     SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
     SBindingDecl, SbUniform, SbStorageF32, SbStorageU32, SbDepth2D, SbTexture2D, SbSampler2D,
-    SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuLog2, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I,
-    SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr,
+    SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuLog2, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I, SuF32ToBits, SuBitsToF32,
+    SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr, SbBitAnd, SbBitOr, SbBitXor, SbShl, SbShr,
     StClamp, StMix, StSmoothstep, StSelect,
-    SRVal, SrLitF, SrLitI, SrLitB, SrVertAttr, SrVertId, SrFrontFacing, SrReadVary,
+    SRVal, SrLitF, SrLitI, SrLitB, SrVertAttr, SrVertId, SrInstanceId, SrFragCoord, SrFrontFacing, SrReadVary,
     SrUniformField, SrStorageLoadF, SrStorageLoadU, SrDepthLoad, SrTexLevel, SrTexSample,
     SrMakeVec2, SrMakeVec3, SrMakeVec4, SrSwizzle, SrUnary, SrBinary, SrTernary, SrLoadVar,
-    SStmt, SsLet, SsVar, SsStore, SsWriteVary, SsIf, SsDiscard, SsReturn
+    SStmt, SsLet, SsVar, SsStore, SsWriteVary, SsIf, SsFor, SsDiscard, SsReturn
 }
 
 // Named SPIR-V 1.3 Opcodes & Constants
@@ -418,18 +421,20 @@ data RenderSpvEnv {
     attrVars: Map Int Int,
     varyVars: Map Int Int,
     vidVar: Int,
+    instanceVar: Int,
+    coordVar: Int,
     frontVar: Int,
     outVar: Int,
 }
 
 def envVal(e: RenderSpvEnv, id: Int): Int = match mapGet(e.valIds, id) {
     Some(x) -> x,
-    None -> e.b.cZeroI,
+    None -> panic("SPIR-V: missing shader operand"),
 }
 
 def envTy(e: RenderSpvEnv, id: Int): SValTy = match mapGet(e.valTys, id) {
     Some(t) -> t,
-    None -> StF32,
+    None -> panic("SPIR-V: missing shader type"),
 }
 
 def swizzleIdx(ch: Int): Int =
@@ -437,6 +442,12 @@ def swizzleIdx(ch: Int): Int =
     else if (ch == 121 || ch == 103) 1  // 'y' | 'g'
     else if (ch == 122 || ch == 98) 2   // 'z' | 'b'
     else 3                              // 'w' | 'a'
+
+def spvShift(b: SpvBuilder, opcode: Int, r: Int, x: Int, distance: Int): Void = {
+    let count = spvAlloc(b);
+    pushOp(b.body, 199, [b.tI32, count, distance, spvConstI(b, 31)]);
+    pushOp(b.body, opcode, [b.tI32, r, x, count])
+}
 
 def emitSpvGlsl1(b: SpvBuilder, resTy: Int, resId: Int, extOp: Int, a: Int): Void =
     pushOp(b.body, spvOpExtInst(), [resTy, resId, b.glslId, extOp, a])
@@ -487,9 +498,19 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
         SrLitB(v) -> if (v) b.cTrue else b.cFalse,
         SrVertAttr(idx) -> {
             let res = spvAlloc(b);
-            let p = match mapGet(e.attrVars, idx) { Some(v) -> v, None -> b.cZeroI };
+            let p = match mapGet(e.attrVars, idx) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             pushOp(b.body, 61, [rt, res, p]);
             res
+        },
+        SrInstanceId -> {
+            let r = spvAlloc(b);
+            pushOp(b.body, 61, [rt, r, e.instanceVar]);
+            r
+        },
+        SrFragCoord -> {
+            let r = spvAlloc(b);
+            pushOp(b.body, 61, [rt, r, e.coordVar]);
+            r
         },
         SrVertId -> {
             let res = spvAlloc(b);
@@ -503,12 +524,12 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
         },
         SrReadVary(loc) -> {
             let res = spvAlloc(b);
-            let p = match mapGet(e.varyVars, loc) { Some(v) -> v, None -> b.cZeroI };
+            let p = match mapGet(e.varyVars, loc) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             pushOp(b.body, 61, [rt, res, p]);
             res
         },
         SrUniformField(slot, mIdx, _, fty) -> {
-            let uVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> b.cZeroI };
+            let uVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             let ptrId = spvAlloc(b);
             let idxC = spvConstI(b, mIdx);
             pushOp(b.body, 65, [spvUniPtrOf(b, fty), ptrId, uVar, idxC]);
@@ -517,7 +538,7 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
             res
         },
         SrStorageLoadF(slot, idxId) -> {
-            let sVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> b.cZeroI };
+            let sVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             let ptrId = spvAlloc(b);
             pushOp(b.body, 65, [b.tPtrStoF32, ptrId, sVar, b.cZeroI, envVal(e, idxId)]);
             let res = spvAlloc(b);
@@ -525,7 +546,7 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
             res
         },
         SrStorageLoadU(slot, idxId) -> {
-            let sVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> b.cZeroI };
+            let sVar = match mapGet(e.bindVars, slot) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             let ptrId = spvAlloc(b);
             pushOp(b.body, 65, [b.tPtrStoU32, ptrId, sVar, b.cZeroI, envVal(e, idxId)]);
             let uVal = spvAlloc(b);
@@ -536,7 +557,7 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
         },
         // Non-comparison Vulkan depth fetches use a sampled float image.
         SrDepthLoad(tb, x, y) -> {
-            let tv = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> b.cZeroI };
+            let tv = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             let img = spvAlloc(b); pushOp(b.body, 61, [b.tImage2D, img, tv]);
             let xy = spvAlloc(b); pushOp(b.body, 80, [b.tIVec2, xy, envVal(e, x), envVal(e, y)]);
             let rgba = spvAlloc(b); pushOp(b.body, 95, [b.tVec4, rgba, img, xy, 2, b.cZeroI]);
@@ -544,8 +565,8 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
             res
         },
         SrTexLevel(tb, smpB, uvId, lod) -> {
-            let tVar = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> b.cZeroI };
-            let sVar = match mapGet(e.bindVars, smpB) { Some(v) -> v, None -> b.cZeroI };
+            let tVar = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
+            let sVar = match mapGet(e.bindVars, smpB) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             let img = spvAlloc(b); pushOp(b.body, 61, [b.tImage2D, img, tVar]);
             let smp = spvAlloc(b); pushOp(b.body, 61, [b.tSampler, smp, sVar]);
             let comb = spvAlloc(b); pushOp(b.body, 86, [b.tSampledImg, comb, img, smp]);
@@ -554,8 +575,8 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
         },
 
         SrTexSample(tb, smpB, uvId) -> {
-            let tVar = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> b.cZeroI };
-            let sVar = match mapGet(e.bindVars, smpB) { Some(v) -> v, None -> b.cZeroI };
+            let tVar = match mapGet(e.bindVars, tb) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
+            let sVar = match mapGet(e.bindVars, smpB) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             let img = spvAlloc(b); pushOp(b.body, 61, [b.tImage2D, img, tVar]);
             let smp = spvAlloc(b); pushOp(b.body, 61, [b.tSampler, smp, sVar]);
             let comb = spvAlloc(b); pushOp(b.body, 86, [b.tSampledImg, comb, img, smp]);
@@ -591,7 +612,7 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
             res
         },
         SrLoadVar(vid) -> {
-            let p = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+            let p = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
             let res = spvAlloc(b);
             pushOp(b.body, 61, [rt, res, p]);
             res
@@ -616,6 +637,8 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
                 SuDpdx -> pushOp(b.body, 207, [rt, res, va]),
                 SuDpdy -> pushOp(b.body, 208, [rt, res, va]),
                 SuI2F -> pushOp(b.body, 111, [b.tF32, res, va]),
+                SuF32ToBits -> pushOp(b.body, 124, [rt, res, va]),
+                SuBitsToF32 -> pushOp(b.body, 124, [rt, res, va]),
                 SuF2I -> pushOp(b.body, 110, [b.tI32, res, va]),
             };
             res
@@ -656,6 +679,11 @@ def emitRenderRVal(e: RenderSpvEnv, dstTy: SValTy, rv: SRVal): Int = {
                 SbEq    -> pushOp(b.body, if (ta == StI32) 170 else 180, [b.tBool, res, va, vc]),
                 SbNe    -> pushOp(b.body, if (ta == StI32) 171 else 182, [b.tBool, res, va, vc]),
                 SbAnd   -> pushOp(b.body, 167, [b.tBool, res, va, vc]),
+                SbBitAnd -> pushOp(b.body, 199, [rt, res, va, vc]),
+                SbBitOr -> pushOp(b.body, 197, [rt, res, va, vc]),
+                SbBitXor -> pushOp(b.body, 198, [rt, res, va, vc]),
+                SbShl -> spvShift(b, 196, res, va, vc),
+                SbShr -> spvShift(b, 195, res, va, vc),
                 SbOr    -> pushOp(b.body, 166, [b.tBool, res, va, vc]),
             };
             res
@@ -710,12 +738,41 @@ def emitRenderStmts(e: RenderSpvEnv, stmts: Vec SStmt): Void = {
                     pushOp(b.body, spvOpStore(), [varPtr, envVal(e, initId)])
                 },
                 SsStore(vid, valId) -> {
-                    let varPtr = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+                    let varPtr = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
                     pushOp(b.body, 62, [varPtr, envVal(e, valId)])
                 },
                 SsWriteVary(loc, valId) -> {
-                    let vp = match mapGet(e.varyVars, loc) { Some(v) -> v, None -> b.cZeroI };
+                    let vp = match mapGet(e.varyVars, loc) { Some(v) -> v, None -> panic("SPIR-V: missing shader resource") };
                     pushOp(b.body, 62, [vp, envVal(e, valId)])
+                },
+                SsFor(id, start, end, body) -> {
+                    let ptr = spvAlloc(b);
+                    pushOp(b.funcVars, 59, [b.tPtrFnI32, ptr, 7]);
+                    pushOp(b.body, 62, [ptr, envVal(e, start)]);
+                    let hdr = spvAlloc(b);
+                    let loopBody = spvAlloc(b);
+                    let cont = spvAlloc(b);
+                    let done = spvAlloc(b);
+                    pushOp(b.body, 249, [hdr]);
+                    pushOp(b.body, 248, [hdr]);
+                    let cur = spvAlloc(b);
+                    pushOp(b.body, 61, [b.tI32, cur, ptr]);
+                    mapInsert(e.valIds, id, cur);
+                    mapInsert(e.valTys, id, StI32);
+                    let cond = spvAlloc(b);
+                    pushOp(b.body, 177, [b.tBool, cond, cur, envVal(e, end)]);
+                    pushOp(b.body, 246, [done, cont, 0]);
+                    pushOp(b.body, 250, [cond, loopBody, done]);
+                    pushOp(b.body, 248, [loopBody]);
+                    emitRenderStmts(e, body);
+                    if (!@(b.terminated)) pushOp(b.body, 249, [cont]);
+                    b.terminated <- false;
+                    pushOp(b.body, 248, [cont]);
+                    let next = spvAlloc(b);
+                    pushOp(b.body, 128, [b.tI32, next, cur, spvConstI(b, 1)]);
+                    pushOp(b.body, 62, [ptr, next]);
+                    pushOp(b.body, 249, [hdr]);
+                    pushOp(b.body, 248, [done])
                 },
                 SsIf(condId, tb, eb) -> {
                     let condSpv = envVal(e, condId);
@@ -831,6 +888,13 @@ pub def emitSpirvVertex(prog: ShaderProgram): MutArray Int32 = {
         v
     } else b.cZeroI;
 
+    let instanceVar = if (prog.vsUsesInstance) {
+        let v = spvAlloc(b);
+        pushOp(b.types, 59, [b.tPtrInI32, v, 1]);
+        pushOp(b.decos, 71, [v, 11, 43]); // InstanceIndex
+        vecPush(iface, v);
+        v
+    } else b.cZeroI;
     let posOut = spvAlloc(b);
     pushOp(b.types, spvOpVariable(), [b.tPtrOutVec4, posOut, 3]);
     pushOp(b.decos, spvOpDecorate(), [posOut, 11, 0]); // BuiltIn Position
@@ -843,6 +907,7 @@ pub def emitSpirvVertex(prog: ShaderProgram): MutArray Int32 = {
     let env = RenderSpvEnv {
         b: b, valIds: mapNew(), valTys: mapNew(), varPtrs: mapNew(),
         bindVars: bindVars, attrVars: attrVars, varyVars: varyVars,
+        instanceVar: instanceVar, coordVar: b.cZeroI,
         vidVar: vidVar, frontVar: b.cZeroI, outVar: posOut,
     };
     emitRenderStmts(env, prog.vsStmts);
@@ -869,21 +934,36 @@ pub def emitSpirvFragment(prog: ShaderProgram): MutArray Int32 = {
         v
     } else b.cZeroI;
 
-    let colOut = spvAlloc(b);
-    pushOp(b.types, spvOpVariable(), [b.tPtrOutVec4, colOut, 3]);
-    pushOp(b.decos, spvOpDecorate(), [colOut, 30, 0]);
-    vecPush(iface, colOut);
+    let coord = spvAlloc(b);
+    pushOp(b.types, 59, [b.tPtrInVec4, coord, 1]);
+    pushOp(b.decos, 71, [coord, 11, 15]); // FragCoord
+    vecPush(iface, coord);
+    let colors = vecNew();
+    for _ in prog.fsOutIds {
+        let v = spvAlloc(b);
+        pushOp(b.types, 59, [b.tPtrOutVec4, v, 3]);
+        pushOp(b.decos, 71, [v, 30, vecLen(colors)]);
+        vecPush(iface, v);
+        vecPush(colors, v)
+    };
+    let colOut = match vecGet(colors, 0) { Some(v) -> v, None -> panic("empty output") };
 
     let fnId = spvAlloc(b);
     let entryL = spvAlloc(b);
     let env = RenderSpvEnv {
         b: b, valIds: mapNew(), valTys: mapNew(), varPtrs: mapNew(),
         bindVars: bindVars, attrVars: mapNew(), varyVars: varyVars,
+        instanceVar: b.cZeroI, coordVar: coord,
         vidVar: b.cZeroI, frontVar: frontVar, outVar: colOut,
     };
     emitRenderStmts(env, prog.fsStmts);
     if (!@(b.terminated)) {
-        pushOp(b.body, spvOpStore(), [colOut, envVal(env, prog.fsOutId)])
+        let i = cell 0;
+        for id in prog.fsOutIds {
+            let v = match vecGet(colors, @i) { Some(x) -> x, None -> panic("missing output") };
+            pushOp(b.body, spvOpStore(), [v, envVal(env, id)]);
+            i <- @i + 1
+        }
     };
     finishSpvModule(b, 4, "fs_main", fnId, entryL, iface, [7]) // OriginUpperLeft
 }
@@ -898,6 +978,9 @@ data CompSpvEnv {
     valTys: Map Int ScalarTy,
     varPtrs: Map Int Int,
     bufVars: Vec Int,
+    atomic: Vec Bool,
+    shared: Map Int (Int, Int),
+    blocks: Bool,
     scVar: Int,
     dimsVar: Int,
     gidId: Int,
@@ -909,17 +992,18 @@ data CompSpvEnv {
 def cTypeOf(b: SpvBuilder, ty: ScalarTy): Int = match ty {
     TyI32  -> b.tI32,
     TyBool -> b.tBool,
-    _      -> b.tF32,
+    TyF32 -> b.tF32,
+    _ -> panic("SPIR-V: unsupported scalar type"),
 }
 
 def cVal(e: CompSpvEnv, id: Int): Int = match mapGet(e.valIds, id) {
     Some(x) -> x,
-    None -> e.b.cZeroI,
+    None -> panic("SPIR-V: missing compute operand"),
 }
 
 def cTy(e: CompSpvEnv, id: Int): ScalarTy = match mapGet(e.valTys, id) {
     Some(t) -> t,
-    None -> TyF32,
+    None -> panic("SPIR-V: missing compute type"),
 }
 
 def cLoadDims(e: CompSpvEnv, idx: Int): Int = {
@@ -929,6 +1013,105 @@ def cLoadDims(e: CompSpvEnv, idx: Int): Int = {
     let r = spvAlloc(b);
     pushOp(b.body, 61, [b.tI32, r, p]);
     r
+}
+
+def cSharedPtr(e: CompSpvEnv, slot: Int, idx: Int): Int = {
+    let (v, ty) = match mapGet(e.shared, slot) {
+        Some(pair) -> pair, None -> panic("SPIR-V: unknown shared slot"),
+    };
+    let p = spvAlloc(e.b);
+    pushOp(e.b.body, 65, [ty, p, v, cVal(e, idx)]);
+    p
+}
+
+// Store atomic floats as i32 bit patterns. Every access to that slot, including
+// ordinary loads/stores, must use the same integer pointer and atomic semantics.
+def cPtr(e: CompSpvEnv, slot: Int, ty: ScalarTy, idx: Int): Int = {
+    let b = e.b;
+    let v = match vecGet(e.bufVars, slot) { Some(x) -> x, None -> panic("SPIR-V: unknown storage slot") };
+    let p = spvAlloc(b);
+    let pt = if (ty == TyI32 || slotFlag(e.atomic, slot)) b.tPtrStoI32 else b.tPtrStoF32;
+    pushOp(b.body, 65, [pt, p, v, b.cZeroI, cVal(e, idx)]);
+    p
+}
+
+def cRead(e: CompSpvEnv, slot: Int, ty: ScalarTy, idx: Int): Int = {
+    let b = e.b;
+    let p = cPtr(e, slot, ty, idx);
+    let r = spvAlloc(b);
+    if (slotFlag(e.atomic, slot)) {
+        pushOp(b.body, 227, [b.tI32, r, p, spvConstI(b, 1), b.cZeroI]);
+        if (ty == TyF32) {
+            let f = spvAlloc(b);
+            pushOp(b.body, 124, [b.tF32, f, r]);
+            f
+        } else r
+    } else {
+        pushOp(b.body, 61, [cTypeOf(b, ty), r, p]);
+        r
+    }
+}
+
+def cWrite(e: CompSpvEnv, slot: Int, ty: ScalarTy, idx: Int, value: Int): Void = {
+    let b = e.b;
+    let p = cPtr(e, slot, ty, idx);
+    let v = cVal(e, value);
+    if (slotFlag(e.atomic, slot)) {
+        let bits = if (ty == TyF32) {
+            let r = spvAlloc(b);
+            pushOp(b.body, 124, [b.tI32, r, v]);
+            r
+        } else v;
+        pushOp(b.body, 228, [p, spvConstI(b, 1), b.cZeroI, bits])
+    } else pushOp(b.body, 62, [p, v])
+}
+
+def cFetch(e: CompSpvEnv, op: AtomicOp, slot: Int, idx: Int, value: Int): Int = {
+    let b = e.b;
+    let p = cPtr(e, slot, TyI32, idx);
+    let r = spvAlloc(b);
+    let code = match op { AtomAdd -> 234, AtomMin -> 236, AtomMax -> 238, AtomOr -> 241 };
+    pushOp(b.body, code, [b.tI32, r, p, spvConstI(b, 1), b.cZeroI, cVal(e, value)]);
+    r
+}
+
+def cCas(b: SpvBuilder, p: Int, expected: Int, desired: Int): Int = {
+    let r = spvAlloc(b);
+    pushOp(b.body, 230, [b.tI32, r, p, spvConstI(b, 1), b.cZeroI, b.cZeroI, desired, expected]);
+    r
+}
+
+// Core Vulkan 1.1 has no float atomic add. Compare integer bits (also for NaN).
+def cFloatAdd(e: CompSpvEnv, slot: Int, idx: Int, value: Int): Void = {
+    let b = e.b;
+    let p = cPtr(e, slot, TyF32, idx);
+    let hdr = spvAlloc(b);
+    let cont = spvAlloc(b);
+    let done = spvAlloc(b);
+    pushOp(b.body, 249, [hdr]);
+    pushOp(b.body, 248, [hdr]);
+    let old = spvAlloc(b);
+    pushOp(b.body, 227, [b.tI32, old, p, spvConstI(b, 1), b.cZeroI]);
+    let f = spvAlloc(b);
+    pushOp(b.body, 124, [b.tF32, f, old]);
+    let sum = spvAlloc(b);
+    pushOp(b.body, 129, [b.tF32, sum, f, cVal(e, value)]);
+    let bits = spvAlloc(b);
+    pushOp(b.body, 124, [b.tI32, bits, sum]);
+    let seen = cCas(b, p, old, bits);
+    let ok = spvAlloc(b);
+    pushOp(b.body, 170, [b.tBool, ok, seen, old]);
+    pushOp(b.body, 246, [done, cont, 0]);
+    pushOp(b.body, 250, [ok, done, cont]);
+    pushOp(b.body, 248, [cont]);
+    pushOp(b.body, 249, [hdr]);
+    pushOp(b.body, 248, [done])
+}
+
+def cBarrier(e: CompSpvEnv, semantics: Int): Void = {
+    if (!e.blocks) panic("SPIR-V: barrier requires block launch");
+    let group = spvConstI(e.b, 2);
+    pushOp(e.b.body, 224, [group, group, spvConstI(e.b, semantics)])
 }
 
 def emitCompRVal(e: CompSpvEnv, dstTy: ScalarTy, rv: RVal): Int = {
@@ -959,18 +1142,19 @@ def emitCompRVal(e: CompSpvEnv, dstTy: ScalarTy, rv: RVal): Int = {
         RvBlockDim   -> cLoadDims(e, 1),
         RvGridDimY   -> cLoadDims(e, 2),
         RvLoadLocal(vid) -> {
-            let p = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+            let p = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> panic("SPIR-V: missing local") };
             let r = spvAlloc(b);
             pushOp(b.body, 61, [rt, r, p]);
             r
         },
-        RvLoadBuf(slot, bTy, idxId) -> {
-            let bVar = match vecGet(e.bufVars, slot) { Some(v) -> v, None -> b.cZeroI };
-            let ptrTy = if (bTy == TyI32) b.tPtrStoI32 else b.tPtrStoF32;
-            let p = spvAlloc(b);
-            pushOp(b.body, 65, [ptrTy, p, bVar, b.cZeroI, cVal(e, idxId)]);
+        RvLoadBuf(slot, ty, idx) -> cRead(e, slot, ty, idx),
+        RvAtomicLoad(slot, ty, idx) -> cRead(e, slot, ty, idx),
+        RvAtomicFetchI(op, slot, idx, v) -> cFetch(e, op, slot, idx, v),
+        RvAtomicCasI(slot, idx, expected, desired) ->
+            cCas(b, cPtr(e, slot, TyI32, idx), cVal(e, expected), cVal(e, desired)),
+        RvLoadShared(slot, ty, idx) -> {
             let r = spvAlloc(b);
-            pushOp(b.body, 61, [cTypeOf(b, bTy), r, p]);
+            pushOp(b.body, 61, [cTypeOf(b, ty), r, cSharedPtr(e, slot, idx)]);
             r
         },
         RvSelect(condId, tId, fId) -> {
@@ -995,6 +1179,8 @@ def emitCompRVal(e: CompSpvEnv, dstTy: ScalarTy, rv: RVal): Int = {
                 OpCeil  -> emitSpvGlsl1(b, b.tF32, r, 9, va),
                 OpI2F   -> pushOp(b.body, 111, [b.tF32, r, va]),
                 OpF2I   -> pushOp(b.body, 110, [b.tI32, r, va]),
+                OpF32ToBits -> pushOp(b.body, 124, [rt, r, va]),
+                OpBitsToF32 -> pushOp(b.body, 124, [rt, r, va]),
                 OpNot   -> pushOp(b.body, 168, [b.tBool, r, va]),
             };
             r
@@ -1024,12 +1210,12 @@ def emitCompRVal(e: CompSpvEnv, dstTy: ScalarTy, rv: RVal): Int = {
                 OpBitAnd -> pushOp(b.body, 199, [b.tI32, r, va, vc]),
                 OpBitOr  -> pushOp(b.body, 197, [b.tI32, r, va, vc]),
                 OpBitXor -> pushOp(b.body, 198, [b.tI32, r, va, vc]),
-                OpShl    -> pushOp(b.body, 196, [b.tI32, r, va, vc]),
-                OpShr    -> pushOp(b.body, 195, [b.tI32, r, va, vc]),
+                OpShl    -> spvShift(b, 196, r, va, vc),
+                OpShr    -> spvShift(b, 195, r, va, vc),
             };
             r
         },
-        _ -> b.cZeroI,
+        _ -> panic("SPIR-V: unsupported compute expression"),
     }
 }
 
@@ -1046,22 +1232,28 @@ def emitCompStmts(e: CompSpvEnv, stmts: Vec Stmt): Void = {
                 },
                 SAlloca(vid, ty, initId) -> {
                     let vp = spvAlloc(b);
-                    let ptrTy = if (ty == TyI32) b.tPtrFnI32 else b.tPtrFnF32;
+                    let ptrTy = match ty {
+                        TyI32 -> b.tPtrFnI32, TyF32 -> b.tPtrFnF32,
+                        _ -> panic("SPIR-V: unsupported compute local"),
+                    };
                     pushOp(b.funcVars, spvOpVariable(), [ptrTy, vp, 7]);
                     mapInsert(e.varPtrs, vid, vp);
                     pushOp(b.body, spvOpStore(), [vp, cVal(e, initId)])
                 },
                 SStoreLocal(vid, valId) -> {
-                    let vp = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> b.cZeroI };
+                    let vp = match mapGet(e.varPtrs, vid) { Some(v) -> v, None -> panic("SPIR-V: missing local") };
                     pushOp(b.body, 62, [vp, cVal(e, valId)])
                 },
-                SStoreBuf(slot, bTy, idxId, valId) -> {
-                    let bVar = match vecGet(e.bufVars, slot) { Some(v) -> v, None -> b.cZeroI };
-                    let ptrTy = if (bTy == TyI32) b.tPtrStoI32 else b.tPtrStoF32;
-                    let p = spvAlloc(b);
-                    pushOp(b.body, 65, [ptrTy, p, bVar, b.cZeroI, cVal(e, idxId)]);
-                    pushOp(b.body, 62, [p, cVal(e, valId)])
-                },
+                SStoreBuf(slot, ty, idx, v) -> cWrite(e, slot, ty, idx, v),
+                SAtomicStore(slot, ty, idx, v) -> cWrite(e, slot, ty, idx, v),
+                SAtomic(op, slot, ty, idx, v) -> if (ty == TyI32) {
+                    let _ = cFetch(e, op, slot, idx, v);
+                    ()
+                } else cFloatAdd(e, slot, idx, v),
+                SStoreShared(slot, _, idx, v) ->
+                    pushOp(b.body, 62, [cSharedPtr(e, slot, idx), cVal(e, v)]),
+                SBarrier -> cBarrier(e, 264), // AcquireRelease | WorkgroupMemory
+                SStorageBarrier -> cBarrier(e, 72), // AcquireRelease | UniformMemory
                 SIf(condId, tb, eb) -> {
                     let thenL = spvAlloc(b);
                     let mergeL = spvAlloc(b);
@@ -1121,16 +1313,16 @@ def emitCompStmts(e: CompSpvEnv, stmts: Vec Stmt): Void = {
                     pushOp(b.body, 249, [hdrL]);
                     pushOp(b.body, 248, [mergeL])
                 },
-                _ -> (),
+                _ -> panic("SPIR-V: unsupported compute statement"),
             },
-            None -> (),
+            None -> panic("SPIR-V: missing statement"),
         };
         i <- @i + 1
     }
 }
 
-/// Emit a complete SPIR-V 1.3 GLCompute binary (`k_main`, LocalSize 64×1×1) from `kernel.ir.KernelIR`.
-/// Descriptor bindings match `kernel.codegen_wgsl` / `kernel.codegen_msl`:
+/// Emit a complete SPIR-V 1.3 GLCompute binary (`k_main`, LocalSize from launch mode) from `kernel.ir.KernelIR`.
+/// Descriptor bindings follow `kernel.codegen_msl`:
 ///   - `b0..b{nb-1}` at Set 0, Binding `0..nb-1`
 ///   - `sc` (`uint[]`) at Set 0, Binding `nb`
 ///   - `dims` (`int[]`) at Set 0, Binding `nb + 1`
@@ -1138,12 +1330,30 @@ pub def emitSpirvCompute(ir: KernelIR): MutArray Int32 = {
     let b = spvNew();
     let iface: Vec Int = vecNew();
 
+    if (ir.hasTiles || vecLen(ir.tileDecls) > 0) panic("SPIR-V: unsupported tile IR");
+    let atomic = irAtomicBufSlots(ir);
+    let shared = mapNew();
+    for d in ir.sharedDecls {
+        let ty = cTypeOf(b, d.ty);
+        let arr = spvAlloc(b);
+        pushOp(b.types, 28, [arr, ty, spvConstI(b, d.len)]);
+        let ptr = spvAlloc(b);
+        pushOp(b.types, 32, [ptr, 4, arr]);
+        let elem = spvAlloc(b);
+        pushOp(b.types, 32, [elem, 4, ty]);
+        let v = spvAlloc(b);
+        pushOp(b.types, 59, [ptr, v, 4]);
+        mapInsert(shared, d.sharedId, (v, elem))
+    };
     let nb = vecLen(ir.bufTys);
     let bufVars: Vec Int = vecNew();
     let i = cell 0;
     while (@i < nb) {
-        let bTy = match vecGet(ir.bufTys, @i) { Some(t) -> t, None -> TyF32 };
-        let arrTy = if (bTy == TyI32) b.tArrI32 else b.tArrF32;
+        let bTy = match vecGet(ir.bufTys, @i) { Some(t) -> t, None -> panic("SPIR-V: missing compute type") };
+        let arrTy = match bTy {
+            TyI32 -> b.tArrI32, TyF32 -> if (slotFlag(atomic, @i)) b.tArrI32 else b.tArrF32,
+            _ -> panic("SPIR-V: unsupported buffer type"),
+        };
         vecPush(bufVars, declareSpvSsbo(b, arrTy, @i, false));
         i <- @i + 1
     };
@@ -1177,22 +1387,25 @@ pub def emitSpirvCompute(ir: KernelIR): MutArray Int32 = {
 
     let env = CompSpvEnv {
         b: b, valIds: mapNew(), valTys: mapNew(), varPtrs: mapNew(),
+        atomic: atomic, shared: shared, blocks: ir.launchMode != LaunchElements,
         bufVars: bufVars, scVar: scVar, dimsVar: dimsVar,
         gidId: gidId, bidId: bidId, bidYId: bidYId, lidId: lidId,
     };
 
-    // Bounds guard: if (gid >= dims[0]) return;
-    let dim0 = cLoadDims(env, 0);
-    let inBounds = spvAlloc(b);
-    pushOp(b.body, 177, [b.tBool, inBounds, gidId, dim0]);
-    let runL = spvAlloc(b);
-    let doneL = spvAlloc(b);
-    pushOp(b.body, 247, [doneL, 0]);
-    pushOp(b.body, 250, [inBounds, runL, doneL]);
-    pushOp(b.body, 248, [runL]);
-    emitCompStmts(env, ir.body);
-    pushOp(b.body, 249, [doneL]);
-    pushOp(b.body, 248, [doneL]);
+    if (env.blocks) emitCompStmts(env, ir.body) else {
+        // Bounds guard: if (gid >= dims[0]) return;
+        let dim0 = cLoadDims(env, 0);
+        let inBounds = spvAlloc(b);
+        pushOp(b.body, 177, [b.tBool, inBounds, gidId, dim0]);
+        let runL = spvAlloc(b);
+        let doneL = spvAlloc(b);
+        pushOp(b.body, 247, [doneL, 0]);
+        pushOp(b.body, 250, [inBounds, runL, doneL]);
+        pushOp(b.body, 248, [runL]);
+        emitCompStmts(env, ir.body);
+        pushOp(b.body, 249, [doneL]);
+        pushOp(b.body, 248, [doneL])
+    };
 
     let localSize = match ir.launchMode {
         LaunchBlocks(bs) -> bs,

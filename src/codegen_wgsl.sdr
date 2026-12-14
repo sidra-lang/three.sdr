@@ -6,7 +6,7 @@ use three.shader_ir.{
     ShaderProgram, SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
     SStructMeta, SbUniform, SbStorageF32, SbStorageU32, SbDepth2D, SbTexture2D, SbSampler2D
 }
-use three.codegen_text.{TextShaderTarget, textValTy, emitTextStmts}
+use three.codegen_text.{TextShaderTarget, textValTy, emitTextStmts, emitColorStruct, emitColorReturn}
 
 def wgslTarget(): TextShaderTarget = TextShaderTarget {
     tyF32: "f32",
@@ -102,6 +102,7 @@ pub def emitWgslShader(prog: ShaderProgram): String = {
 
     // 3. VsIn struct
     bytesPushStr(sb, "struct VsIn {\n");
+    if (prog.vsUsesInstance) bytesPushStr(sb, "  @builtin(instance_index) iid: u32,\n");
     if (prog.vsUsesVid || !prog.vsUsesAttrs) {
         bytesPushStr(sb, "  @builtin(vertex_index) vid: u32,\n")
     };
@@ -134,15 +135,11 @@ pub def emitWgslShader(prog: ShaderProgram): String = {
     bytesPushStr(sb, ";\n  return out;\n}\n\n");
 
     // 6. Fragment entry point
-    if (prog.fsUsesFrontFacing) {
-        bytesPushStr(sb, "@fragment fn fs_main(inp: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {\n")
-    } else {
-        bytesPushStr(sb, "@fragment fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {\n")
-    };
+    let mrt = emitColorStruct(sb, t, prog.fsOutIds);
+    bytesPushStr(sb, "@fragment fn fs_main(inp: VsOut");
+    if (prog.fsUsesFrontFacing) bytesPushStr(sb, ", @builtin(front_facing) isFront: bool");
+    bytesPushStr(sb, if (mrt) ") -> FragOut {\n" else ") -> @location(0) vec4<f32> {\n");
     emitTextStmts(sb, t, prog.bindings, prog.fsStmts, 1);
-    bytesPushStr(sb, "  return v");
-    bytesPushInt(sb, prog.fsOutId);
-    bytesPushStr(sb, ";\n}\n");
-
+    emitColorReturn(sb, t, prog.fsOutIds, mrt);
     bytesToString(sb)
 }

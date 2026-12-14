@@ -9,13 +9,13 @@ use std.str.floatToStr
 use three.shader_ir.{
     SValTy, StF32, StI32, StBool, StVec2, StVec3, StVec4, StMat4,
     SFieldTy, SftVec3, SBindingDecl,
-    SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuLog2, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I,
-    SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr,
+    SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuLog2, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I, SuF32ToBits, SuBitsToF32,
+    SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr, SbBitAnd, SbBitOr, SbBitXor, SbShl, SbShr,
     StClamp, StMix, StSmoothstep, StSelect,
-    SRVal, SrLitF, SrLitI, SrLitB, SrVertAttr, SrVertId, SrFrontFacing, SrReadVary,
+    SRVal, SrLitF, SrLitI, SrLitB, SrVertAttr, SrVertId, SrInstanceId, SrFragCoord, SrFrontFacing, SrReadVary,
     SrUniformField, SrStorageLoadF, SrStorageLoadU, SrDepthLoad, SrTexLevel, SrTexSample,
     SrMakeVec2, SrMakeVec3, SrMakeVec4, SrSwizzle, SrUnary, SrBinary, SrTernary, SrLoadVar,
-    SStmt, SsLet, SsVar, SsStore, SsWriteVary, SsIf, SsDiscard, SsReturn
+    SStmt, SsLet, SsVar, SsStore, SsWriteVary, SsIf, SsFor, SsDiscard, SsReturn
 }
 
 pub data TextShaderTarget {
@@ -51,6 +51,12 @@ def pushIndent(sb: Bytes, depth: Int): Void = {
         bytesPushStr(sb, "  ");
         i <- @i + 1
     }
+}
+
+def pushDistance(sb: Bytes, t: TextShaderTarget, id: Int): Void = {
+    bytesPushStr(sb, t.tyU32 + "(");
+    pushVar(sb, id);
+    bytesPushStr(sb, " & 31)")
 }
 
 def pushVar(sb: Bytes, id: Int): Void = {
@@ -116,6 +122,8 @@ def emitTextRVal(sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, rv:
         else if (idx == 1) bytesPushStr(sb, "inp.nrm")
         else if (idx == 2) bytesPushStr(sb, "inp.uv")
         else bytesPushStr(sb, "inp.tan"),
+    SrInstanceId -> bytesPushStr(sb, if (t.isMsl) "int(sdr_iid)" else "i32(inp.iid)"),
+    SrFragCoord -> bytesPushStr(sb, "inp.clipPos"),
     SrVertId -> bytesPushStr(sb, t.vertIdExpr),
     SrFrontFacing -> bytesPushStr(sb, "isFront"),
     SrReadVary(loc) -> { bytesPushStr(sb, "inp.v"); bytesPushInt(sb, loc) },
@@ -215,6 +223,8 @@ def emitTextRVal(sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, rv:
         SuDpdx      -> pushCall1(sb, t.dpdxName, a),
         SuDpdy      -> pushCall1(sb, t.dpdyName, a),
         SuI2F       -> pushCall1(sb, t.tyF32, a),
+        SuF32ToBits -> pushCall1(sb, if (t.isMsl) "as_type<int>" else "bitcast<i32>", a),
+        SuBitsToF32 -> pushCall1(sb, if (t.isMsl) "as_type<float>" else "bitcast<f32>", a),
         SuF2I       -> pushCall1(sb, t.tyI32, a),
     },
     SrBinary(op, a, b) -> match op {
@@ -239,12 +249,21 @@ def emitTextRVal(sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, rv:
                 SbNe  -> " != ",
                 SbAnd -> " && ",
                 SbOr  -> " || ",
-                _     -> " + ",
+                SbBitAnd -> " & ",
+                SbBitOr -> " | ",
+                SbBitXor -> " ^ ",
+                SbShl -> " << ",
+                SbShr -> " >> ",
+                _ -> panic("unexpected shader binary op"),
             };
             bytesPushStr(sb, "(");
             pushVar(sb, a);
             bytesPushStr(sb, sym);
-            pushVar(sb, b);
+            match op {
+                SbShl -> pushDistance(sb, t, b),
+                SbShr -> pushDistance(sb, t, b),
+                _ -> pushVar(sb, b),
+            };
             bytesPushStr(sb, ")")
         },
     },
@@ -319,6 +338,23 @@ pub def emitTextStmts(
                 pushVar(sb, valId);
                 bytesPushStr(sb, ";\n")
             },
+            SsFor(id, start, end, body) -> {
+                pushIndent(sb, depth);
+                bytesPushStr(sb, if (t.isMsl) "for (int " else "for (var ");
+                pushVar(sb, id);
+                bytesPushStr(sb, " = ");
+                pushVar(sb, start);
+                bytesPushStr(sb, "; ");
+                pushVar(sb, id);
+                bytesPushStr(sb, " < ");
+                pushVar(sb, end);
+                bytesPushStr(sb, "; ");
+                pushVar(sb, id);
+                bytesPushStr(sb, "++) {\n");
+                emitTextStmts(sb, t, bindings, body, depth + 1);
+                pushIndent(sb, depth);
+                bytesPushStr(sb, "}\n")
+            },
             SsIf(condId, tb, eb) -> {
                 pushIndent(sb, depth);
                 bytesPushStr(sb, "if (");
@@ -345,3 +381,42 @@ pub def emitTextStmts(
             },
         }
     }
+
+pub def emitColorStruct(sb: Bytes, t: TextShaderTarget, colors: Vec Int): Bool = {
+    let mrt = std.vec.vecLen(colors) > 1;
+    if (mrt) {
+        bytesPushStr(sb, "struct FragOut {\n");
+        let i = cell 0;
+        for _ in colors {
+            if (t.isMsl) {
+                bytesPushStr(sb, "  float4 c");
+                bytesPushInt(sb, @i);
+                bytesPushStr(sb, " [[color(");
+                bytesPushInt(sb, @i);
+                bytesPushStr(sb, ")]];\n")
+            } else {
+                bytesPushStr(sb, "  @location(");
+                bytesPushInt(sb, @i);
+                bytesPushStr(sb, ") c");
+                bytesPushInt(sb, @i);
+                bytesPushStr(sb, ": vec4<f32>,\n")
+            };
+            i <- @i + 1
+        };
+        bytesPushStr(sb, "};\n")
+    };
+    mrt
+}
+
+pub def emitColorReturn(sb: Bytes, t: TextShaderTarget, colors: Vec Int, mrt: Bool): Void = {
+    bytesPushStr(sb, "  return ");
+    if (mrt) bytesPushStr(sb, if (t.isMsl) "FragOut{" else "FragOut(");
+    let first = cell true;
+    for id in colors {
+        if (!@first) bytesPushStr(sb, ", ");
+        first <- false;
+        pushVar(sb, id)
+    };
+    if (mrt) bytesPushStr(sb, if (t.isMsl) "}" else ")");
+    bytesPushStr(sb, ";\n}\n")
+}

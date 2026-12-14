@@ -21,7 +21,7 @@ src_dir = "src"
 [deps]
 three = { git = "github.com/sidra-lang/three.sdr", version = "0.1.0" }
 # Optional: only needed when writing custom GPU compute kernels
-kernel = { git = "github.com/sidra-lang/kernel.sdr", version = "0.2.0" }
+kernel = { git = "github.com/sidra-lang/kernel.sdr", version = "0.3.0" }
 
 [target.wasm-gc]
 owns_main = true
@@ -295,6 +295,48 @@ a pre-display HDR error probe. With SPIRV-Tools on PATH,
 `make test-spirv` validates the showcase stages and compute trial against
 Vulkan 1.1 in a temporary directory.
 
+### Instancing, fragment coordinates and multiple render targets
+
+Use `sInstanceId(): SI` in the vertex closure and `sFragCoord(): S4` in
+the fragment closure. Pixel centres have half-integer x and y. A loop
+`sFor(sI(0), end, i -> ...)` takes two `SI` bounds, runs with unit stride
+and excludes `end`. Store accumulators outside its body with `sVarF` or a
+vector variable. Keep the iteration limit small and uniform for derivatives.
+`sBitAnd`, `sBitOr`, `sBitXor`, `sShl`, `sShr` take two `SI` operands.
+Shift counts use the low five bits and right shift extends the sign.
+`sF32ToBits` and `sBitsToF32` reinterpret a single 32-bit word.
+
+`compileShaderMrt` takes a fragment closure returning a list of 2–4
+`S4` values in location order. Each pipeline entry selects its own format
+and blend. The attachment list replaces the single `target` and `blend`
+settings. All other state comes from the usual `RenderPipelineDesc`.
+Single-color programs keep using `compileShader` and `gpuCreateRenderPipeline`.
+
+```sidra
+let program = compileShaderMrt("fields", () -> (
+    () -> sVec4From3F(sStdVertIn().pos, 1.0),
+    () -> [sFragCoord(), s4(0.25, 0.0, 0.0, 1.0)]
+));
+let pipe = gpuCreateRenderPipelineMrt(host, renderPipelineIr("fields", program), [
+    ColorTarget { format: TexRgba16Float, blend: BlendOpaque },
+    ColorTarget { format: TexRgba8Unorm, blend: BlendAdditive }
+]);
+let a = gpuTarget(host, w, h, TexRgba16Float);
+let b = gpuTarget(host, w, h, TexRgba8Unorm);
+let z = gpuTarget(host, w, h, TexDepth32Float);
+let zero = vec4(0.0, 0.0, 0.0, 0.0);
+gpuOffscreenMrt(host, [
+    ColorAttachment { texture: a, clear: zero },
+    ColorAttachment { texture: b, clear: zero }
+], z, 1.0, draw)
+```
+
+Encode the pass inside `gpuFrame`. It clears and stores each single-sample
+target and depth. Match sizes, formats and output counts across all three
+lists. Use distinct textures, bind them for sampling only in later passes
+and read depth with `sDepthLoad`. `sDiscard` applies to the entire fragment.
+`sReturn4` is a single-color early return and cannot be used for MRT.
+
 ## 4. Procedural Textures & Mipmaps (`three.texture`)
 
 Generate seamless periodic RGBA8 textures and full 2×2 mipmap chains in pure Sidra:
@@ -433,6 +475,76 @@ let rim    = meshVertSlice(base, rimOffset);
 
 Calling `useMeshVerts(liveBuf, ...)` more than once in the same kernel binds the same `read_write` buffer to multiple binding slots, which WebGPU rejects with `Writable storage buffer binding aliasing`.
 
+### Block dispatch and GPU-generated commands
+
+`compileBlockKernel(name, nBlocks, blockSize, buildFn)` returns the same typed
+`Kernel a` as `compileKernel`. Use `compileBlockKernelUnit` for a body
+returning `Void`. Pass a group width of 1–256 and dispatch with
+`dispatchBlockKernel(host, k, args)` or
+`dispatchBlockKernelCount(host, k, args, nBlocks)`. The count is in groups.
+All lanes execute. Predicate only accesses to partial tails, keeping every
+barrier and collective in uniform control flow. Use separate dispatches for
+cross-group synchronization. Unsupported SPIR-V compute instructions (for
+example tile operations) stop code generation with a diagnostic.
+
+* Allocate GPU-written argument records with `bufStorage() | bufIndirect()`.
+  Use a separate producer kernel and a four-byte-aligned byte offset.
+  `dispatchKernelIndirect(host, k, args, buf, offsetBytes)` consumes three
+  u32 workgroup counts. For 1D kernels write `[groups, 1, 1]`.
+  The logical grid dimension remains the compiled capacity. Supply a dynamic
+  active length as a typed parameter if a partial final group needs masking.
+* `gpuDrawInstanced(host, pipe, bg, mesh, instances)` and
+  `gpuDrawRangeInstanced(host, pipe, bg, mesh, range, instances)` accept
+  an explicit instance count. `gpuDrawIndexedIndirect(host, pipe, bg, mesh,
+  buf, offsetBytes)` consumes index count, instance count, first index,
+  signed base vertex and first instance in five 32-bit words. Set first
+  instance to zero on default WebGPU devices.
+* `gpuStorageBufferLimit(host)` reports the stage binding budget. Default
+  WebGPU reserves one of eight storage bindings for scalars, leaving seven
+  captured buffers. Capture a buffer once with `useWgBufI` or `useWgBufF`
+  and derive readers via `readSliceI32(handle, offset)` or
+  `readSliceF32(handle, offset)`. The offset is an `ExprI` in words.
+  Call the resulting function with an `ExprI` index. Read-only access is
+  inferred from operations. Atomic access needs a writable binding.
+* For diagnostics, add `bufCopySrc()`, then request
+  `gpuReadbackI32(host, buf, byteOffset, dst, n, true)` inside a frame.
+  Poll with `false` after submission until the returned count is positive.
+  Use the same range throughout a request. Integer and float reads share
+  one staging slot per buffer. The algorithms below require no CPU readback.
+
+### Prefix sums and uniform spatial hashing (`three.spatial`)
+
+```sidra
+let scan = gpuPrefixScan(host, input, n);
+let grid = gpuSpatialGrid(host, boxes, primitiveCount, cellSize, 16, capacity);
+gpuFrame(host, () -> {
+    dispatchPrefixScan(host, scan);
+    dispatchSpatialGrid(host, grid)
+})
+```
+
+The scan accepts 1–4096 i32 values and writes the exclusive sum to
+`scan.output`. It scans blocks of 64, scans their totals in one block,
+then adds each block offset. Keep sums within signed 32-bit range.
+
+Pack six finite f32 words per closed AABB, minimum xyz then maximum xyz.
+Use a positive cell size and a power-of-two axis length from 1 to 16. Cell
+coordinates are `floor(position / cellSize)` and must fit i32 including
+one grid period of headroom. `spatialHash(x,y,z,axis)` wraps each axis
+independently. Each primitive appears once per covered bucket. Different
+cells can hash together and a pair can share several buckets. Deduplicate
+pairs and test actual intersections in the consumer.
+
+Read `grid.counts[key]` entries starting at `grid.offsets[key]` in
+`grid.entries`. Each entry is an i32 primitive index. Scatter order varies.
+Capacity counts entries. For a guaranteed fit use the primitive count
+times a proven upper bound on buckets per primitive (at most axis cubed).
+Otherwise check `grid.required[0] <= grid.capacity` on the GPU before
+reading any segment. Excess writes are suppressed and the grid must be
+rebuilt with more space after overflow. Reuse plans with new data in the
+same input buffers. Call `destroyPrefixScan` and `destroySpatialGrid`
+with the host and plan after their last use. The caller owns the inputs.
+
 ---
 
 ## 7. Headless Testing & Cross-Platform Targets
@@ -441,10 +553,16 @@ Use `headlessGpuHost()` in `sidra test` suites to verify math, camera framing, g
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
-MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
+make verify
 MACOSX_DEPLOYMENT_TARGET=14.0 make test
 make site
 ```
+
+Run `make test-spirv` with SPIRV-Tools, `make test-metal` on Apple hardware
+and `make probe-web` for the WasmGC device test. Serve the repository root
+on localhost and open [the test page](../tests/device/web.html) in hardware
+WebGPU Chrome. Both device tests run the [same workload](../tests/device/probe.sdr)
+and compare scans, candidate pairs, indirect execution and an MRT pixel.
 
 To run the same `src/` natively on **macOS / iOS (Zero-C Apple Metal)** alongside **Web (WebGPU)**:
 - `web/main.sdr`: calls `three.host.webGpuHost()` (`sidra build --target wasm-gc`)

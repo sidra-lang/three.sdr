@@ -6,7 +6,27 @@ use std.control.{(|>)}
 use std.math.abs
 use std.str.{intToStr, strContains}
 use std.bytes.bytesLen
-use kernel.edsl.{threadId, f32}
+use sys.env.getEnv
+use sys.fs.writeFileBytes
+use std.result.{Ok, Err}
+use kernel.edsl.{
+    threadId, f32, i32, localId, storageBarrier, workgroupBarrier, sharedMemF, sharedReadF, sharedWriteF,
+    bitAnd, bitOr, bitXor, shl, shr, f32ToBits, bitsToF32
+}
+use kernel.webgpu.{
+    useWgBufI, useWgBufF, wgAtomicLoadI, wgAtomicStoreI, wgAtomicCasI, wgAtomicFetchAddI, wgAtomicFetchMinI,
+    wgAtomicFetchMaxI, wgAtomicFetchOrI, wgAtomicAddI, wgAtomicLoadF, wgAtomicStoreF, wgAtomicAddF, wgWriteI
+}
+use three.spatial.{gpuSpatialGrid, dispatchSpatialGrid, destroySpatialGrid}
+use three.compute.{readSliceI32, compileBlockKernel, dispatchBlockKernel, dispatchBlockKernelCount, dispatchKernelIndirect}
+use three.gpu.{
+    ColorTarget, ColorAttachment, TexRgba8Unorm, BlendOpaque, BlendAdditive, bufStorage, bufIndirect,
+    gpuCreateBuffer, gpuOffscreenMrt, gpuCreateRenderPipelineMrt, gpuDrawIndexedIndirect, gpuDrawInstanced
+}
+use three.shader_ir.{
+    compileShaderMrt, sInstanceId, sFragCoord, sFor, sBitAnd, sBitOr, sBitXor, sShl, sShr, sF32ToBits,
+    sBitsToF32, sI2F, sF2I, sVec4, s4
+}
 use three.math.{
     Vec3, Vec4, Mat4, Ray, vec3, vec4, cross3,
     alignUp, clampInt, mat4Identity, mat4Perspective, mat4LookAt, mat4Mul, mat4MulVec4,
@@ -17,7 +37,7 @@ use three.camera.{
     orbitSetFov, cameraHalfExtentAt, orbitFitBox, cameraPosition, cameraScreenRay
 }
 use three.geometry.{
-    meshSphere, meshGrid, meshMergeAtlas,
+    meshPlane, meshSphere, meshGrid, meshMergeAtlas,
     meshRangeAt, meshParseObj, meshSpatialNearest, meshColorTriangles
 }
 use three.bvh.{PickCandidate, meshRaycast, bvhBuild, bvhRaycast, pickNearest}
@@ -134,7 +154,113 @@ def checkTargets(): Void = {
     check("Single-sample and resolve submissions release all targets", @(stats.framesSubmitted) == 2 && @(stats.textures) == 0)
 }
 
+def saveModule(name: String, words: MutArray Int32): Void = match getEnv("THREE_SPIRV_TEST_DIR") {
+    Some(dir) -> match writeFileBytes(dir + "/" + name, spirvWordsToBytes(words)) {
+        Ok(_) -> (), Err(_) -> panic("cannot export SPIR-V"),
+    },
+    None -> (),
+}
+
+def checkFramework(): Void = {
+    let (h, stats) = headlessGpuHost();
+    let ints = gpuCreateBuffer(h,256,bufStorage());
+    let floats = gpuCreateBuffer(h,256,bufStorage());
+    let indirect = gpuCreateBuffer(h,64,bufIndirect() | bufStorage());
+    let k = compileBlockKernel("atomics",2,32,() -> {
+        let a = useWgBufI(gpuBufferAsWgBuf(ints,64));
+        let b = useWgBufF(gpuBufferAsWgBuf(floats,64));
+        let scratch = sharedMemF(32);
+        let i = threadId();
+        let j = localId();
+        wgAtomicStoreI(a,i,i);
+        let old = wgAtomicLoadI(a,i);
+        let x = wgAtomicFetchAddI(a,i,old);
+        let y = wgAtomicFetchMinI(a,i,x);
+        let z = wgAtomicFetchMaxI(a,i,y);
+        let v = wgAtomicFetchOrI(a,i,z);
+        let r = wgAtomicCasI(a,i,v,i);
+        wgAtomicAddI(a,i,r);
+        storageBarrier();
+        sharedWriteF(scratch,j,f32(1.0));
+        workgroupBarrier();
+        wgAtomicStoreF(b,i,sharedReadF(scratch,j));
+        wgAtomicAddF(b,i,wgAtomicLoadF(b,i));
+        let bits = bitXor(bitOr(bitAnd(i,r),v),shr(shl(i,i32(33)),i32(1)));
+        wgWriteI(a,i,f32ToBits(bitsToF32(bits)));
+        (_, _value: Int) -> ()
+    });
+    let words = kernelSpirv(k);
+    saveModule("atomic.comp",words);
+    for op in [124,195,196,197,198,199,224,227,228,230,234,236,238,241] { assert(hasOp(words,op)) };
+    check("Block kernels keep all lanes active",
+        !strContains(kernelWgsl(k),"sdr_tid >= dims") && !strContains(kernelMsl(k),"sdr_tid) >= dims"));
+    let slices = compileBlockKernel("slices",1,32,() -> {
+        let src = useWgBufI(gpuBufferAsWgBuf(ints,64));
+        let first = readSliceI32(src,i32(0));
+        let second = readSliceI32(src,i32(32));
+        let dst = useWgBufI(gpuBufferAsWgBuf(indirect,16));
+        let i = localId();
+        wgAtomicAddI(dst,i32(0),first(i)+second(i));
+        (_, _value: Int) -> ()
+    });
+    check("Two slices share one read-only storage binding",
+        strContains(kernelWgsl(slices),"var<storage, read> b0") &&
+        !strContains(kernelWgsl(slices),"@binding(4)"));
+    saveModule("slices.comp",kernelSpirv(slices));
+    let grid = gpuSpatialGrid(h,gpuCreateBuffer(h,240,bufStorage()),10,0.25,16,512);
+    saveModule("scan.comp",kernelSpirv(grid.scan.localScan));
+    saveModule("totals.comp",kernelSpirv(grid.scan.totalScan));
+    saveModule("add.comp",kernelSpirv(grid.scan.addOffsets));
+    saveModule("clear.comp",kernelSpirv(grid.clear));
+    saveModule("count.comp",kernelSpirv(grid.count));
+    saveModule("scatter.comp",kernelSpirv(grid.scatter));
+    let prog = compileShaderMrt("layers", () -> (
+        () -> sVec4(sI2F(sInstanceId()),sF(0.0),sF(0.0),sF(1.0)),
+        () -> {
+            let p = sFragCoord();
+            let sum = sVarF(sF(0.0));
+            sFor(sI(0),sF2I(x4(p)),i -> {
+                let bits = sBitXor(sBitOr(sBitAnd(i,sI(3)),sShl(i,sI(33))),sShr(i,sI(1)));
+                sSetF(sum,sGetF(sum)+sBitsToF32(sF32ToBits(sI2F(bits))))
+            });
+            [p,sVec4(sGetF(sum),sF(0.0),sF(0.0),sF(1.0)),p,s4(1.0,1.0,1.0,1.0)]
+        }
+    ));
+    let vs = emitSpirvVertex(prog);
+    let fs = emitSpirvFragment(prog);
+    saveModule("layers.vert",vs);
+    saveModule("layers.frag",fs);
+    check("MRT, builtins and structured loops lower to all targets",
+        strContains(emitWgslShader(prog),"@builtin(instance_index)") && strContains(emitWgslShader(prog),"@location(3) c3")
+        && strContains(emitMslShader(prog),"[[instance_id]]") && strContains(emitMslShader(prog),"[[color(3)]]")
+        && hasOp(fs,246) && hasOp(fs,199));
+    let a = ColorTarget { format: TexRgba8Unorm, blend: BlendOpaque };
+    let b = ColorTarget { format: TexRgba16Float, blend: BlendAdditive };
+    let pipe = gpuCreateRenderPipelineMrt(h,renderPipelineIr("layers",prog),[a,b,a,b]);
+    let bg = gpuBindGroup(h,pipe,0,[]);
+    let mesh = gpuUploadMesh(h,meshPlane(2.0,2.0,1,1),false);
+    let color = (target: ColorTarget) -> ColorAttachment {
+        texture: gpuTarget(h,8,8,target.format), clear: vec4(0.0,0.0,0.0,0.0),
+    };
+    let depth = gpuTarget(h,8,8,TexDepth32Float);
+    gpuFrame(h,() -> {
+        dispatchBlockKernel(h,k,1);
+        dispatchBlockKernelCount(h,k,1,0);
+        dispatchBlockKernelCount(h,k,1,1);
+        dispatchKernelIndirect(h,k,1,indirect,4);
+        dispatchSpatialGrid(h,grid);
+        gpuOffscreenMrt(h,[color(a),color(b),color(a),color(b)],depth,1.0,() -> {
+            gpuDrawInstanced(h,pipe,bg,mesh,2);
+            gpuDrawIndexedIndirect(h,pipe,bg,mesh,indirect,16)
+        })
+    });
+    destroySpatialGrid(h,grid);
+    check("Block, indirect and MRT submission", @(stats.kernelDispatches) == 9 &&
+        @(stats.drawCalls) == 2 && @(stats.offscreenPasses) == 1)
+}
+
 def main(): Void = {
+    checkFramework();
     checkTargets();
     printLn("=== three.sdr Pure-Sidra Test Suite ===");
 

@@ -16,7 +16,7 @@ use three.shader_ir.{
     ShaderProgram, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
     SStructMeta, SBindingDecl, SbUniform, SbStorageF32, SbStorageU32, SbDepth2D, SbTexture2D, SbSampler2D
 }
-use three.codegen_text.{TextShaderTarget, textValTy, emitTextStmts}
+use three.codegen_text.{TextShaderTarget, textValTy, emitTextStmts, emitColorStruct, emitColorReturn}
 
 def mslTarget(): TextShaderTarget = TextShaderTarget {
     tyF32: "float",
@@ -168,6 +168,7 @@ pub def emitMslShader(prog: ShaderProgram): String = {
     } else {
         bytesPushStr(sb, "  uint sdr_vid [[vertex_id]]")
     };
+    if (prog.vsUsesInstance) bytesPushStr(sb, ", uint sdr_iid [[instance_id]]");
     emitMslBindingParams(sb, prog.bindings);
     bytesPushStr(sb, "\n) {\n  VsOut out;\n");
     emitTextStmts(sb, t, prog.bindings, prog.vsStmts, 1);
@@ -176,16 +177,15 @@ pub def emitMslShader(prog: ShaderProgram): String = {
     bytesPushStr(sb, ";\n  return out;\n}\n\n");
 
     // 5. Fragment entry point
-    bytesPushStr(sb, "fragment float4 fs_main(\n  VsOut inp [[stage_in]]");
+    let mrt = emitColorStruct(sb, t, prog.fsOutIds);
+    bytesPushStr(sb, if (mrt) "fragment FragOut" else "fragment float4");
+    bytesPushStr(sb, " fs_main(\n  VsOut inp [[stage_in]]");
     if (prog.fsUsesFrontFacing) {
         bytesPushStr(sb, ",\n  bool isFront [[front_facing]]")
     };
     emitMslBindingParams(sb, prog.bindings);
     bytesPushStr(sb, "\n) {\n");
     emitTextStmts(sb, t, prog.bindings, prog.fsStmts, 1);
-    bytesPushStr(sb, "  return v");
-    bytesPushInt(sb, prog.fsOutId);
-    bytesPushStr(sb, ";\n}\n");
-
+    emitColorReturn(sb, t, prog.fsOutIds, mrt);
     bytesToString(sb)
 }
