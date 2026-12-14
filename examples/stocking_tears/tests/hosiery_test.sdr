@@ -22,9 +22,10 @@ use three.compute.{kernelWgsl, kernelMsl, kernelSpirv}
 use surface_model.modelPoseCount
 use scene_config.FrameUniforms
 use diffusion.{guideShader, diffuseShader}
-use shaders.{coverShader, skinShader, skinProgram, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilShader, depthShader,
+use yarn.{rungShader,yarnShader,strandShadow}
+use shaders.{coverShader, skinShader, skinProgram, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilProgram, veilShader, depthShader,depthProgram,
     floorShader, waistCapShader, skirtShader, gizmoShader}
-use stocking.{stockingFlushRetiredBuffers, stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
+use stocking.{advanceLoops,stockingFlushRetiredBuffers, stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
     stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingOpaqueCount, stockingSetPinch, stockingClearPinch, stockingPinchSeed}
 use hosiery.{SheerTights, SheerHigh, VelvetTights, CottonHigh, CottonCrew, fabricParams,
     canTearAt, tearable, thighV, calfV, weltEnd, releaseV}
@@ -92,9 +93,9 @@ def main(): Void = {
     };
     // Optional export to a temporary directory for the official Vulkan validator.
     let stage = cell 0;
-    for shader in [coverShader(frame), skinShader(frame), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
-            guideShader(frame), diffuseShader(frame,true), diffuseShader(frame,false), stockingShader(frame), displayShader(frame),
-            veilShader(frame), depthShader(frame,false), depthShader(frame,true),
+    for shader in [strandShadow(frame),depthProgram(frame,false,true),depthProgram(frame,true,true),yarnShader(frame),rungShader(frame,true),rungShader(frame,false),coverShader(frame), skinShader(frame), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
+            guideShader(frame), diffuseShader(frame,true), diffuseShader(frame,false), stockingShader(frame,false), stockingShader(frame,true), displayShader(frame,0), displayShader(frame,1), displayShader(frame,2), displayShader(frame,4),
+            veilShader(frame),veilProgram(frame,true), depthShader(frame,false), depthShader(frame,true),
             floorShader(frame), waistCapShader(frame), skirtShader(frame), gizmoShader(frame)] {
         assert(strLen(emitWgslShader(shader)) > 0 && strLen(emitMslShader(shader)) > 0);
         let save = (words: MutArray Int32, suffix: String) -> {
@@ -175,6 +176,10 @@ def main(): Void = {
     exportCompute("knit_controls",kernelSpirv(surface.controls));
     exportCompute("knit_midpoints",kernelSpirv(surface.midpoints));
     let gpu = @(sim.gpu);
+    exportCompute("cells",kernelSpirv(gpu.cells.collect));
+    exportCompute("seal",kernelSpirv(gpu.cells.seal));
+    exportCompute("pile",kernelSpirv(gpu.brush));
+    exportCompute("tensile",kernelSpirv(gpu.tensile));
     let pair = gpu.coupling;
     let table = pair.contact;
     let body = sim.fixed.layer.body;
@@ -219,6 +224,8 @@ def main(): Void = {
         assert(stockingCutSegment(host, sim, 10, a, b, 1) == -1);
         stockingSampleStressPeaks(host, sim, 1, true);
         assert(!stockingApplyReadyStressFracture(host, sim, a, 1, true, 0.016));
+        advanceLoops(host,sim,720);
+        assert(@(sim.fixed.net.count) == 0 && vecLen(@(sim.fixed.net.tips)) == 0);
         assert(stockingIndexCount(sim) == intact && @(stats.kernelDispatches) == dispatched)
     };
     sim.style <- SheerHigh;
@@ -226,6 +233,24 @@ def main(): Void = {
     let clean = stockingIndexCount(sim);
     stockingSeedTears(host,sim,true,0);
     assert(stockingIndexCount(sim) > clean);
+    gpuFrame(host,() -> advanceLoops(host,sim,180));
+    let bridges = @(sim.fixed.net.count);
+    assert(bridges > 0);
+    gpuFrame(host,() -> advanceLoops(host,sim,360));
+    assert(@(sim.fixed.net.count) == bridges);
+    for tip in @(sim.fixed.net.tips) { tip.load <- 0.15 };
+    gpuFrame(host,() -> advanceLoops(host,sim,48));
+    assert(@(sim.fixed.net.count) > bridges);
+    let fm = (@(sim.cpu)).fm;
+    let i = cell 0;
+    while (@i < @(sim.fixed.net.count)) {
+        for j in [0,1,2,3] {
+            let v = f32ToInt(arrayGet(sim.fixed.net.rods,@i*8+j));
+            assert(v >= 0 && v < @(fm.activeVertCount));
+            assert(meshVertUv(fm.mesh,v).y >= releaseV(SheerHigh))
+        };
+        i <- @i+1
+    };
     stockingSeedTears(host,sim,false,0);
     let seeded = stockingIndexCount(sim);
     assert(seeded == clean && @((@(sim.cpu)).tipCount) == 0);
@@ -233,6 +258,8 @@ def main(): Void = {
     assert(@(stats.kernelDispatches) > before && seeded == 12* @((@(sim.cpu)).fm.activeTriCount));
     gpuFrame(host, () -> {
         let tip = stockingCutSegment(host, sim, -1, vec3(0.03, 0.46, 0.044), vec3(0.06, 0.46, 0.044), 1);
+        advanceLoops(host,sim,720);
+        assert(@(sim.fixed.net.count) == 0 && vecLen(@(sim.fixed.net.tips)) == 0);
         assert(tip == -1 && stockingIndexCount(sim) == seeded)
     });
     // Free courses are exact material cuts, also on the periodic seam.

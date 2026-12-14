@@ -36,8 +36,12 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/contact.sdr` | Spatial grid, closest features, contact history, paired impulses and plane limits |
 | `src/volume.sdr` | Tetrahedral skin, deep attachment, local block solve and pose volume guard |
 | `src/cloth.sdr` | Knife-pleat skirt XPBD assembly and hem light profile |
-| `src/stocking_kernels.sdr` | Orthotropic membrane block assembly, thin-shell bending, stress peaks, ladder stamps and pose transport |
+| `src/stocking_kernels.sdr` | Orthotropic membrane block assembly, thin-shell bending, directional stress peaks and pose transport |
 | `src/stocking.sdr` | Pattern and opaque draw ranges, shared geodesic pinch, dynamic `fracture.FractureMesh` lifecycle, GPU buffer growth, stress-driven Mode-I crack propagation, blade slashing, and 360 Hz stepping |
+| `src/ladder.sdr` | Irreversible slip, natural length transfer, persistent anchor pairs and unilateral bridge forces |
+| `src/stitches.sdr`, `src/yarn.sdr` | GPU compaction of projected material cells, indirect stitch geometry, instanced rungs and emitter coverage |
+| `src/nap.sdr` | Material-space pile tilt, compression, relaxation and directional response |
+| `src/layers.sdr`, `src/peel.sdr` | Camera depth intervals, MRT RGB reflection and transmission, weighted tail and screen-space resources |
 | `src/knit_surface.sdr` | GPU render subdivision, incident-face normals, UV tangents, and material-frame strain over split FEM indices |
 | `src/stance.sdr` | Planted weight-transfer stance skinning, footwork transitions, and cursor local/world transforms |
 | `src/lighting.sdr`, `src/photometry.sdr` | Rectangular emitter, rectangular PCSS with per-leg transmission, studio SH, prefiltered octahedron, DFG and diffusion tables |
@@ -80,3 +84,10 @@ After any geometry, shader, physics, or interaction edit:
    - All 4 articulated poses (`pose0`..`pose3`) — check skin, stocking fit, skirt drape, and leg/waist silhouette from front, side, back, and 3/4 views.
    - Appearance modes: `tights`, `sheer`, `velvet`, `cotton`, `crew` (keys 5–9), each in `black` and `white`. Check the protected welt, intact-style guards, and both mobile HUD orientations.
    - Interactions: stocking pull & stress fracture, blade cut (`mode_cut`), `sample` / `repair`, `pin`, `wind`, skirt drag, orbit rotation, and two-finger pinch zoom.
+
+
+### Testing textile changes
+
+- Use `make test` for slip arrest/reload, length conservation, protected materials, LOD coverage and Metal readback of the 2/4-layer recurrence and pile recovery. Include new render and compute variants in `tests/hosiery_test.sdr` for `make test-spirv`.
+- Keep camera and light depths independent. The opaque camera blocker, every previous peel depth and the first emitter depth are readable single-sample attachments. The opaque HDR resolve remains 4× MSAA.
+- Reproduce a run by cutting below the welt, zooming over that point, pulling beside the tip, releasing, then reloading. Check that the same instance count persists after relaxation. The mesh fan owns the opening even with the macro geometry outside the view.

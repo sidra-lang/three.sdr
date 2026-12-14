@@ -1,0 +1,90 @@
+use std.math.{abs,exp,sin,cos,sqrt}
+use std.str.{floatToStr,intToStr}
+use three.math.{maxF,pi,smoothstep}
+use hosiery.{garmentFor,SheerTights,SheerHigh,VelvetTights,CottonCrew,CottonHigh}
+use garment.{Filament,RibKnit,BrushedPile,Stitch}
+use ladder.{locked,withdraw,releaseRatio,cost,tension as tensileLoad}
+use nap.{tiltRate,crushRate,combRate,contrast}
+use stitches.{beginPitch,fullPitch,extinction}
+
+def checkChain(s: Stitch): Void = {
+    let state = cell locked();
+    let run = (ticks: Int,tension: Float) -> {
+        let i = cell 0;
+        while (@i < ticks) {
+            let q = @state;
+            let after = withdraw(s,q,tension,0.006);
+            if (after.dropped > q.dropped) {
+                assert(after.dropped == q.dropped+1);
+                assert(tensileLoad(after,tension,0.006) < tensileLoad(q,tension,0.006))
+            };
+            let before = 128.0*s.loopLength;
+            let count = intToFloat(after.dropped);
+            let remaining = (128.0-count)*s.loopLength;
+            let total = remaining+after.left+after.right+count*s.bridge;
+            assert(abs(total/before-1.0) < 0.01);
+            state <- after;
+            i <- @i+1
+        };
+        (@state).dropped
+    };
+    let a = run(120,0.18);
+    let b = run(180,0.045);
+    let c = run(720,0.045);
+    let d = run(180,0.32);
+    assert(a > 0 && b == c && c < d);
+    printLn("Courses loaded/released/resting/reloaded "+intToStr(a)+"/"+intToStr(b)+"/"+intToStr(c)+"/"+intToStr(d))
+}
+
+// Integrate the actual eight-segment yarn polygon over a 1 mm x
+// 1.12 mm cell. Compare its mean opacity against the sheet allocation.
+def checkPitch(): Void = {
+    let x = (t: Float) -> t-0.5+0.27*sin(t*2.0*pi());
+    let y = (t: Float) -> 1.12*0.60*cos(t*2.0*pi());
+    let arc = cell 0.0;
+    let i = cell 0;
+    while (@i < 8) {
+        let t = intToFloat(@i)/8.0;
+        let dx = x(t+0.125)-x(t); let dy = y(t+0.125)-y(t);
+        arc <- @arc+sqrt(dx*dx+dy*dy); i <- @i+1
+    };
+    let worst = cell 0.0;
+    for pitch in [3.0,3.3,4.0,5.0,5.5,6.0,7.0,8.0] {
+        let lod = smoothstep(beginPitch(),fullPitch(),pitch);
+        let width = maxF(0.062,0.60/pitch);
+        let coverage = 2.0*width* @arc/1.12;
+        let alpha = 0.42*lod*0.062/width;
+        let mean = exp(-coverage*alpha);
+        let sheet = 0.54*exp(extinction()*lod);
+        worst <- maxF(@worst,abs(mean*sheet/0.54-1.0))
+    };
+    printLn("Mean LOD transmission relative error "+floatToStr(@worst));
+    assert(@worst < 0.03)
+}
+
+def main(): Void = {
+    for style in [SheerTights,SheerHigh] {
+        let material = garmentFor(style);
+        let g = material.fractureEnergy;
+        assert(material.surface == Filament);
+        for c in [0.0,0.25,0.75,1.0] {
+            assert(abs(cost(g,c,0.032)-8.0*cost(g,c,0.004)) < 1.0e-10);
+            let critical = cost(g,c,1.0)*2.0/g.z;
+            assert(releaseRatio(g,c,critical*0.99,true) < 1.0);
+            assert(releaseRatio(g,c,critical*1.01,true) > 1.0)
+        };
+        match material.stitch { Some(s) -> checkChain(s), None -> assert(false) }
+    };
+    for style in [VelvetTights,CottonCrew,CottonHigh] {
+        let material = garmentFor(style);
+        assert(material.surface == (if (style == VelvetTights) BrushedPile else RibKnit));
+        assert(releaseRatio(material.fractureEnergy,0.5,1.0e12,true) == 0.0);
+        match material.stitch { Some(_) -> assert(false), None -> () }
+    };
+    checkPitch();
+    let response = (rate: Float) -> combRate()/(rate+combRate())*(1.0-exp(-0.25*(rate+combRate())));
+    let lean = response(tiltRate()); let pressure = response(crushRate());
+    let value = (sign: Float,t: Float) -> 1.0+contrast()*sign*lean*exp(-t*tiltRate())-0.23*pressure*exp(-t*crushRate());
+    assert(value(1.0,0.0)-value(-1.0,0.0) > 0.5);
+    assert(abs(value(-1.0,6.0)-1.0) < 0.01)
+}

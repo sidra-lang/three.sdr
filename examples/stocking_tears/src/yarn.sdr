@@ -1,0 +1,157 @@
+// Curved strips carry a cylindrical surface frame. The tips and every
+// course span fetch their current endpoints from the solved world mesh.
+use three.shader_ir.*
+use scene_config.{FrameUniforms,veilSize}
+use lighting.{projectLight,span as lightSpan}
+use fabric.{fabricOffset,ribCount}
+use layers.{interval,clip,outputs}
+
+def point(h: SStorageF32,i: SI): S3 = sVec3(sLoadF32(h,i),sLoadF32(h,i+1),sLoadF32(h,i+2))
+
+def strand(mesh: SStorageF32,rods: SStorageF32): (S3,S3,SF,SF,SF,SB) = {
+    let id = sInstanceId();
+    // One continuous strand, two short coiling broken ends.
+    let slot = sModI(id,sI(3));
+    let at = (j: Int) -> sLoadF32(rods,(id/3)*8+j);
+    let vertex = (j: Int) -> sF2I(at(j))*12;
+    let a = sMix3(point(mesh,vertex(0)),point(mesh,vertex(2)),at(4));
+    let b = sMix3(point(mesh,vertex(1)),point(mesh,vertex(3)),at(4));
+    let n = sNorm3(point(mesh,vertex(0)+3)+point(mesh,vertex(1)+3)+s3(0.0,0.0,0.00001));
+    let v = sStdVertIn().uv;
+    let t = x2(v);
+    let end = sGtF(sI2F(slot),0.5);
+    let flat = sLen3(b-a);
+    let slack = sSqrt(sMax(sF(0.0),at(5)*at(5)-flat*flat))*0.39;
+    let sag = n*(0.00018+slack)+s3(0.0,-0.00012,0.0);
+    let axis = sNorm3(b-a+s3(0.000001,0.0,0.0));
+    let side = sNorm3(sCross3(n,axis)+s3(0.0,0.000001,0.0));
+    let sign = sSelectF(sEqII(slot,1),1.0,-1.0);
+    let start = sSelect3(sEqII(slot,1),a,b);
+    let angle = t*3.8;
+    let curl = (axis*(sign*sSin(angle))+n*(1.0-sCos(angle))+side*t)*0.00042;
+    let center = sSelect3(end,start+curl,sMix3(a,b,t)+sag*(4.0*t*(1.0-t)));
+    let derivative = sSelect3(end,axis*(sign*sCos(angle))+n*sSin(angle)+side*0.263,
+        b-a+sag*(4.0-8.0*t)+axis*0.000001);
+    let d = sNorm3(derivative);
+    let leg = sSelectF(sGtF(sLoadF32(mesh,vertex(0)+11),0.0),1.0,-1.0);
+    (center,d,sSelectF(end,0.000042,0.000082),y2(v)*2.0-1.0,leg,sAnd(end,sGtF(at(6),1.5)))
+}
+
+pub def strandShadow(frame: FrameUniforms): ShaderProgram =
+    compileShader("bridge_incident",() -> {
+        let u = sUniform(0,"u",frame);
+        let mesh = sStorageF32(1,"worldMesh"); let rods = sStorageF32(2,"rods");
+        let coverage = sVary1("coverage");
+        (() -> {
+            let (center,d,radius,x,leg,hide) = strand(mesh,rods);
+            let light = xyz4(sField4(u,"lightKey"))-center;
+            let pixel = w4(projectLight(u,center))*lightSpan()/intToFloat(veilSize());
+            let width = sMax(radius,pixel*0.58);
+            let q = projectLight(u,center+sNorm3(sCross3(d,light))*(x*width));
+            sWriteVary1(coverage,radius/width);
+            sSelect4(hide,s4(2.0,2.0,2.0,1.0),sVec4((x4(q)+leg*w4(q))*0.5,y4(q),z4(q),w4(q)))
+        },() -> sVec4(sReadVary1(coverage)*0.92,z4(sFragCoord()),sF(0.0),sF(1.0)))
+    })
+
+pub def rungShader(frame: FrameUniforms,tail: Bool): ShaderProgram =
+    compileShaderMrt("ladder_rung",() -> {
+        let u = sUniform(0,"u",frame);
+        let mesh = sStorageF32(1,"worldMesh");
+        let rods = sStorageF32(2,"rods");
+        let span = interval();
+        let delta = sVary3("frameAxis");
+        let across = sVary2("cylinder");
+        let pos = sVary3("p");
+        (() -> {
+            let (center,d,radius,x,leg,hide) = strand(mesh,rods);
+            let eye = xyz4(sField4(u,"camPos"))-center;
+            let pixel = sLen3(eye)*0.001/z4(sField4(u,"screen"));
+            let width = sMax(radius,pixel*0.64);
+            let p = center+sNorm3(sCross3(d,eye))*(x*width);
+            sWriteVary3(delta,d); sWriteVary3(pos,p);
+            sWriteVary2(across,sVec2(x,radius/width));
+            let q = sFieldM4(u,"viewProj")*sVec4From3F(p,1.0);
+            sSelect4(hide,s4(2.0,2.0,2.0,1.0),q)
+        },() -> {
+            clip(span);
+            let p = sReadVary3(pos);
+            let a = sNorm3(sReadVary3(delta));
+            let eye = sNorm3(xyz4(sField4(u,"camPos"))-p);
+            let l = sNorm3(xyz4(sField4(u,"lightKey"))-p);
+            let side = sNorm3(sCross3(a,eye));
+            let c = sReadVary2(across);
+            let x = x2(c);
+            let n = side*x+sCross3(side,a)*sSqrt(sMax(sF(0.0),1.0-x*x));
+            let glint = sPowF(sMax(sF(0.0),sDot3(n,sNorm3(eye+l))),24.0);
+            let white = w4(sField4(u,"lightKey"));
+            let light = sMix3(s3(0.013,0.011,0.015),s3(0.87,0.81,0.76),white)
+                *(0.45+0.78*sMax(sDot3(n,l),sF(0.0)))+s3All(1.0)*(0.40*glint+0.049*x*x);
+            let alpha = 0.92*y2(c);
+            outputs(tail,light*alpha,alpha,white)
+        })
+    })
+
+// Cylindrical micro-yarn on the local deformed chart. The cross-section
+// integrates subpixel coverage, including the two shoulders of the lobe.
+pub def yarnShader(frame: FrameUniforms): ShaderProgram =
+    compileShader("stitch_curves",() -> {
+        let u = sUniform(0,"u",frame);
+        let cells = sStorageF32(1,"cells");
+        let axis = sVary3("thread");
+        let world = sVary3("worldPos");
+        let cover = sVary2("coverage");
+        (() -> {
+            let k = sInstanceId()*13;
+            let p = point(cells,k);
+            let a = point(cells,k+3); let b = point(cells,k+6);
+            let n = sNorm3(sCross3(a,b))*sLoadF32(cells,k+12);
+            let w = sLoadF32(cells,k+9);
+            let col = sLoadF32(cells,k+10); let row = sLoadF32(cells,k+11);
+            let uv = sStdVertIn().uv;
+            let t = x2(uv); let across = y2(uv)*2.0-1.0;
+            let f = sField4(u,"fabric");
+            let cotton = sGtF(w4(f),0.5);
+            let phase = t*6.2831853;
+            let x = t-0.5+0.27*sSin(phase);
+            let y = 0.60*sCos(phase);
+            let z = 0.00015+0.00012*sSin(phase*2.0);
+            let loop = p+a*x+b*y+n*z;
+            let dir = a*(1.0+1.69646*sCos(phase))-b*(3.76991*sSin(phase))+n*(0.001508*sCos(phase*2.0));
+            let seed = sFract(sSin(col*17.0+row*51.0)*431.74);
+            let v = sVec2(col/(2.0*ribCount(f)),(row+0.5)/368.0);
+            let height = fabricOffset(f,v)+0.00023*sCos(col*3.14159265);
+            let fly = sGtF(seed,0.90);
+            let tuft = p+n*(height+t*t*(0.0006+seed*0.0009))+a*(t*(seed-0.72))+b*(t*0.24);
+            let ridge = p+n*(height+0.00012+0.00012*sCos(phase))+b*(t-0.5)+a*(0.09*sSin(phase));
+            let fiber = sSelect3(fly,tuft,ridge);
+            let fd = sSelect3(fly,a*(seed-0.72)+b*0.24+n*(0.003*t),b+a*(0.565*sCos(phase))-n*(0.000754*sSin(phase)));
+            let centre = sSelect3(cotton,fiber,loop);
+            let d = sNorm3(sSelect3(cotton,fd,dir));
+            let eye = xyz4(sField4(u,"camPos"))-centre;
+            let pixel = sLen3(eye)*0.001/z4(sField4(u,"screen"));
+            let radius = sSelect(cotton,sSelectF(fly,0.000027,0.00019),sF(0.000062));
+            let width = sMax(radius,pixel*0.60);
+            let q = centre+sNorm3(sCross3(d,eye))*(across*width);
+            sWriteVary3(axis,d); sWriteVary3(world,q);
+            sWriteVary2(cover,sVec2(across,w*radius/width));
+            sFieldM4(u,"viewProj")*sVec4From3F(q,1.0)
+        },() -> {
+            let p = sReadVary3(world);
+            let a = sNorm3(sReadVary3(axis));
+            let eye = sNorm3(xyz4(sField4(u,"camPos"))-p);
+            let light = sNorm3(xyz4(sField4(u,"lightKey"))-p);
+            let c = sReadVary2(cover);
+            let side = sNorm3(sCross3(a,eye));
+            let glint = sVarF(sF(0.0));
+            sFor(sI(0),sI(2),j -> {
+                let x = sClampF(x2(c)+(sI2F(j)-0.5)*0.26,-1.0,1.0);
+                let n = side*x+sCross3(side,a)*sSqrt(sMax(sF(0.0),1.0-x*x));
+                sSetF(glint,sGetF(glint)+sPowF(sMax(sF(0.0),sDot3(n,sNorm3(eye+light))),14.0))
+            });
+            let white = w4(sField4(u,"lightKey"));
+            let tint = sMix3(s3(0.012,0.011,0.014),s3(0.80,0.76,0.72),white);
+            let lightness = 0.48+0.56*sMax(sF(0.0),sDot3(sCross3(side,a),light));
+            let alpha = y2(c)*0.42;
+            sVec4From3((tint*lightness+s3All(0.068)*sGetF(glint))*alpha,alpha)
+        })
+    })

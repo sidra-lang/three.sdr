@@ -1,0 +1,120 @@
+// Rasterize the permanent material lattice into a compact list of visible
+// yarn cells. Each invocation owns one subdivided triangle. Every cell is
+// attached barycentrically, including on either side of an evolving cut.
+use kernel.edsl.{ExprF,threadId,i32,f32,f2i,i2f,kMaxF,kMinF,kFloor,kAbs,kMinI,
+    kWrite,(@),selectF,ifThen,forRangeStep,andB,(>~),(<~),(>=~)}
+use kernel.webgpu.{WgBuf,useWgBufF,useWgBufI,wgAtomicFetchAddI,wgWriteI,wgReadI}
+use kernel.linalg.{cross3,dot3,norm3,normalize3}
+use three.compute.*
+use three.gpu.*
+use three.math.{vec3,Vec3}
+use volume.store
+
+pub def maxCells(): Int = 65536
+pub def cols(): Float = 352.0
+pub def rows(): Float = 880.0
+pub def beginPitch(): Float = 3.1
+pub def fullPitch(): Float = 6.8
+pub def radius(): Float = 0.054
+pub def extinction(): Float = 0.148
+
+pub data View {
+    eye: Vec3, forward: Vec3, scale: Float, cotton: Bool,
+    first: Int, count: Int, ribs: Float,
+}
+pub data Cells {
+    records: BufferId, args: BufferId,
+    collect: Kernel View, seal: Kernel Void,
+    initial: MutArray Int32,
+}
+
+pub def cells(h: GpuHost,world: WgBuf,indices: WgBuf,rim: WgBuf): Cells = {
+    let dataBuf = gpuCreateBuffer(h,maxCells()*13*4,bufStorage());
+    let args = gpuCreateBuffer(h,24,bufStorage() | bufIndirect() | bufCopyDst());
+    let initial: MutArray Int32 = arrayNewZeroed(6);
+    arraySet(initial,0,48i32);
+    let commands = gpuBufferAsWgBuf(args,6);
+    let collect = compileKernel("visible_stitches",1,() -> {
+        let mesh = useMeshVerts(world,0);
+        let ids = useWgBufI(indices);
+        let outlines = useWgBufF(rim);
+        let out = useWgBufF(gpuBufferAsWgBuf(dataBuf,maxCells()*13));
+        let count = useWgBufI(commands);
+        let (pe,eye) = kParamVec3(vec3(0.0,0.0,0.0)); let (pf,forward) = kParamVec3(vec3(0.0,0.0,-1.0));
+        let (ps,scale) = kParamF(1.0); let (pc,cotton) = kParamBool(false);
+        let (pb,ribs) = kParamF(76.0);
+        let (po,first) = kParamI(0); let (pn,n) = kParamI(0);
+        let j = threadId();
+        ifThen(j <~ n,() -> {
+            let index = (k: Int) -> ids @ (first+j*i32(3)+i32(k));
+            let a = index(0); let b = index(1); let c = index(2);
+            let p = kVertPos(mesh,a); let e = kVertPos(mesh,b)-p; let f = kVertPos(mesh,c)-p;
+            let v = p-eye; let d = dot3(v,forward);
+            let side = norm3(v-forward*d);
+            let limit = f32(radius()+0.022)+cotton*f32(0.36);
+            let border = kMaxF(outlines @ a,kMaxF(outlines @ b,outlines @ c));
+            let visible = andB(side <~ limit,andB(d >~ f32(0.035),d*f32(beginPitch()) <~ scale*(f32(1.85)+border+cotton)));
+            ifThen(visible,() -> {
+                let lattice = (u: ExprF,v: ExprF) ->
+                    (u*(f32(cols())+cotton*(ribs*f32(2.0)-f32(cols())))-f32(0.5)*(f32(1.0)-cotton),v*(f32(rows())-cotton*f32(512.0))-f32(0.5));
+                let (ua,va) = kVertUv(mesh,a); let (ub,vb) = kVertUv(mesh,b); let (uc,vc) = kVertUv(mesh,c);
+                let (x,y) = lattice(ua,va); let (x1,y1) = lattice(ub,vb); let (x2,y2) = lattice(uc,vc);
+                let du = x1-x; let dv = y1-y; let hu = x2-x; let hv = y2-y;
+                let det = du*hv-hu*dv;
+                ifThen(kAbs(det) >~ f32(0.0001),() -> {
+                    let inv = f32(1.0)/det;
+                    let axis = (e*hv-f*dv)*inv;
+                    let up = (f*du-e*hu)*inv;
+                    let lo = (a: ExprF,b: ExprF,c: ExprF) -> f2i(-kFloor(-kMinF(a,kMinF(b,c))));
+                    let hi = (a: ExprF,b: ExprF,c: ExprF) -> f2i(kFloor(kMaxF(a,kMaxF(b,c))))+i32(1);
+                    let ix = lo(x,x1,x2); let iy = lo(y,y1,y2);
+                    forRangeStep(iy,kMinI(iy+i32(40),hi(y,y1,y2)),i32(1),row -> {
+                        forRangeStep(ix,kMinI(ix+i32(40),hi(x,x1,x2)),i32(1),col -> {
+                            let s = i2f(col)-x; let t = i2f(row)-y;
+                            let r = (s*hv-t*hu)*inv; let q = (du*t-dv*s)*inv;
+                            ifThen(andB(kMinF(r,q) >=~ f32(0.0),r+q <~ f32(1.0)),() -> {
+                                let center = p+e*r+f*q;
+                                let nrm = normalize3(kVertNormal(mesh,a)*(f32(1.0)-r-q)+kVertNormal(mesh,b)*r+kVertNormal(mesh,c)*q);
+                                let delta = center-eye;
+                                let dist = norm3(delta);
+                                let grazing = f32(1.0)-kAbs(dot3(nrm,delta))/kMaxF(dist,f32(0.001));
+                                let lip = (outlines @ a)*(f32(1.0)-r-q)+(outlines @ b)*r+(outlines @ c)*q;
+                                let pitch = scale/kMaxF(dist,f32(0.001))*(f32(1.0)+grazing*f32(0.68)+lip+cotton);
+                                let window = f32(1.0)-kSmoothstep(f32(radius()*0.62),f32(radius()),norm3(delta-forward*dot3(delta,forward)));
+                                let w = kSmoothstep(f32(beginPitch()),f32(fullPitch()),pitch)*(window+cotton*(f32(1.0)-window));
+                                ifThen(andB(w >~ f32(0.001),andB(norm3(axis) <~ f32(0.008),norm3(up) <~ f32(0.009))),() -> {
+                                    let id = wgAtomicFetchAddI(count,i32(5),i32(1));
+                                    ifThen(id <~ i32(maxCells()),() -> {
+                                        let off = id*i32(13);
+                                        store(out,off,center); store(out,off+i32(3),axis); store(out,off+i32(6),up);
+                                        kWrite(out,off+i32(9),w);
+                                        kWrite(out,off+i32(10),i2f(col));
+                                        kWrite(out,off+i32(11),i2f(row));
+                                        let flip = dot3(cross3(axis,up),nrm);
+                                        kWrite(out,off+i32(12),selectF(flip >~ f32(0.0),f32(1.0),f32(-1.0)))
+                                    })
+                                })
+                            })
+                        })
+                    })
+                })
+            })
+        });
+        (k,a: View) -> {
+            setParamF(k,pb,a.ribs); setParamI(k,po,a.first); setParamI(k,pn,a.count);
+            setParamVec3(k,pe,a.eye); setParamVec3(k,pf,a.forward);
+            setParamF(k,ps,a.scale); setParamBool(k,pc,a.cotton)
+        }
+    });
+    let seal = compileKernelUnit("seal_stitches",1,() -> {
+        let h = useWgBufI(commands);
+        wgWriteI(h,i32(1),kMinI(i32(maxCells()),wgReadI(h,i32(5))))
+    });
+    Cells { records: dataBuf,args: args,collect: collect,seal: seal,initial: initial }
+}
+
+pub def gather(h: GpuHost,c: Cells,v: View): Void = {
+    gpuWriteBufferI32(h,c.args,0,c.initial,6);
+    dispatchKernelCount(h,c.collect,v,v.count);
+    dispatchKernel(h,c.seal,())
+}

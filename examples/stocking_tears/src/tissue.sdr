@@ -50,24 +50,30 @@ def embed(body: Tissue,src: WgBuf,dst: WgBuf,bones: WgBuf,skin: Bool,n: Int): Ke
         let p = load(source,b); let rn = load(source,b+i32(3));
         let sign = source @ (b+i32(11));
         let leg = selectI(sign >~ f32(0.0),i32(1),i32(0));
-        let (q,normal) = if (skin) {
+        let original = load(source,b+i32(8));
+        let (q,normal,axis) = if (skin) {
             let d = useWgBufF(buf(body.state,body.size*6));
             let ring = useWgBufI(buf(body.rings,body.ringWords));
             let u = load(d,i*i32(6));
+            let tx = kVar(0.0); let ty = kVar(0.0); let tz = kVar(0.0);
             let x = kVar(0.0); let y = kVar(0.0); let z = kVar(0.0); let area = kVar(0.0);
             forRangeStep(ring @ i,ring @ (i+i32(1)),i32(2),j -> {
                 let a = ring @ j; let c = ring @ (j+i32(1));
                 let e = load(source,a*i32(12))-p; let f = load(source,c*i32(12))-p;
                 let r = cross(e,f);
-                let change = cross(e+load(d,a*i32(6))-u,f+load(d,c*i32(6))-u)-r;
+                let de = load(d,a*i32(6))-u; let df = load(d,c*i32(6))-u;
+                // Area-weighted push-forward of the material tangent.
+                let dt = de*dot(cross(original,f),rn)+df*dot(cross(e,original),rn);
+                tx := val(tx)+dt.x; ty := val(ty)+dt.y; tz := val(tz)+dt.z;
+                let change = cross(e+de,f+df)-r;
                 x := val(x)+change.x; y := val(y)+change.y; z := val(z)+change.z;
                 area := val(area)+dot(r,rn)
             });
-            (p+u,unit(rn+v3(val(x),val(y),val(z))*(f32(1.0)/kMaxF(kAbs(val(area)),f32(1.0e-10))
-                *selectF(val(area) <~ f32(0.0),f32(-1.0),f32(1.0)))))
-        } else (p,rn);
+            let inv = selectF(val(area) <~ f32(0.0),f32(-1.0),f32(1.0))/kMaxF(kAbs(val(area)),f32(1.0e-10));
+            (p+u,unit(rn+v3(val(x),val(y),val(z))*inv),original+v3(val(tx),val(ty),val(tz))*inv)
+        } else (p,rn,original);
         let norm = unit(pose(m,slot,leg,normal,p.y,0.0));
-        let t = pose(m,slot,leg,load(source,b+i32(8)),p.y,0.0);
+        let t = pose(m,slot,leg,axis,p.y,0.0);
         store(output,b,pose(m,slot,leg,q,p.y,1.0));
         store(output,b+i32(3),norm);
         kWrite(output,b+i32(6),source @ (b+i32(6)));
@@ -139,7 +145,7 @@ def safeguard(layer: Layer,l: Layout,x: WgBuf,d: WgBuf,ids: WgBuf): Kernel Void 
         })
     })
 
-pub def bindLayer(host: GpuHost,layer: Layer,live: BufferId,snapshotBuf: BufferId,cap: Int,
+pub def bindLayer(host: GpuHost,layer: Layer,live: BufferId,rest: BufferId,snapshotBuf: BufferId,cap: Int,
                   indexBuf: BufferId,capT: Int,rim: BufferId,surface: BufferId,world: BufferId,drawCount: Int): Coupling = {
     let body = layer.body;
     let ns = body.size;
@@ -186,12 +192,18 @@ pub def bindLayer(host: GpuHost,layer: Layer,live: BufferId,snapshotBuf: BufferI
     let gather = compileKernel("pack_shell",cap,() -> {
         let h = useWgBufF(x); let knit = useMeshVerts(buf(live,cap*12),0);
         let old = useWgBufF(buf(snapshotBuf,cap*4)); let lip = useWgBufF(buf(rim,cap));
-        let (pr,r) = kParamF(0.0); let (pg,g) = kParamBool(false);
+        let (pr,r) = kParamF(0.0); let (pe,end) = kParamF(-1.0); let (pd,extra) = kParamF(0.0); let (pg,g) = kParamBool(false);
         let i = threadId(); let p = stepPosition(old,i);
         let q = kVertPos(knit,i);
         let release = kMaxF(g,kMaxF(lip @ i,kSmoothstep(f32(0.0005),f32(0.001),length(q-p))));
-        pack(h,i+i32(ns+nk),p,stepInvMass(old,i),q,r,kVertTangent(knit,i),release);
+        let pattern = useMeshVerts(buf(rest,cap*12),0);
+        let (_,v) = kVertUv(pattern,i);
+        let gauge = r+extra*(f32(1.0)-kSmoothstep(end-f32(0.011),end+f32(0.012),v));
+        pack(h,i+i32(ns+nk),p,stepInvMass(old,i),q,gauge,kVertTangent(knit,i),release);
         (kernel,s: Step) -> {
+            let spec = s.material;
+            setParamF(kernel,pe,spec.optics.y);
+            setParamF(kernel,pd,if (spec.optics.w > 0.5) 0.00032 else (spec.optics.z-spec.thickness)*0.5);
             setParamF(kernel,pr,0.00085+s.material.thickness*0.5); setParamBool(kernel,pg,s.grip)
         }
     });
@@ -211,7 +223,10 @@ pub def bindLayer(host: GpuHost,layer: Layer,live: BufferId,snapshotBuf: BufferI
             ifThen(i >=~ i32(ns+nk),() -> {
                 let j = i-i32(ns+nk);
                 kSetVertPos(knit,j,p);
-                kSetVertTangentW(knit,j,memory @ ((i-i32(ns))*i32(16)+i32(7)))
+                let at = (i-i32(ns))*i32(16);
+                let loadN = memory @ (at+i32(7));
+                kSetVertTangentW(knit,j,loadN);
+                ifThen(loadN >~ f32(0.0),() -> kSetVertNormal(knit,j,load(memory,at+i32(3))))
             })
         })
     });
