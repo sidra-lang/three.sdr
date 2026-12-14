@@ -7,7 +7,8 @@ use three.host_metal.metalOffscreenHost
 use three.math.{vec3, len3, maxF, minF, dot3, cross3, normalize3, Vec3}
 use three.geometry.{MeshData,meshVertPos,meshVertNormal,meshVertUv}
 use three.gpu.{gpuCreateBufferF32,bufStorage,bufCopySrc,bufCopyDst,gpuFrame,gpuReadbackF32,BufferId}
-use generated_model.generateModel
+use generated_model.modelForViewport
+use contact.{Build,Reproject}
 use knit_surface.updateKnitSurface
 use fascia.{depth,stepSeconds}
 use stance.{footwork,standingPose}
@@ -18,10 +19,12 @@ use stocking_kernels.{StockingPoseArgs, StockingPullParams}
 use hosiery.{SheerTights,SheerHigh,VelvetTights,CottonHigh,CottonCrew,fabricParams,styleName}
 use studio_model.{skirtRows,skirtColumns}
 
-def main(): Void = match metalOffscreenHost(32,32) {
+def main(): Void = { exercise(false); exercise(true) }
+
+def exercise(compact: Bool): Void = match metalOffscreenHost(32,32) {
     None -> printLn("SKIP knit readback, Metal unavailable"),
     Some((host,_)) -> {
-        let m = generateModel();
+        let m = modelForViewport(compact);
         let upload = (a: MutArray Float32) -> gpuCreateBufferF32(host,a,bufStorage()|bufCopySrc()|bufCopyDst());
         let skirt = (skirtRows()+1)*(skirtColumns()+1);
         let sim = stockingSimCreate(host,m.nylonInitCapVerts,4,m.skin.vertexCount,
@@ -50,7 +53,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                     gpuFrame(host,() -> {
                         let end = @t+12;
                         while (@t < ticks && @t < end) {
-                            stockingStepCloth(host,sim,StockingPullParams {
+                            stockingStepCloth(host,sim,if (@t%6 == 0) Build else Reproject,StockingPullParams {
                                 style: style,active: active,delta: delta,
                                 slide: slide,dt: stepSeconds(),poseFrom:0,poseTo:0,poseAlpha:1.0,
                             });
@@ -83,7 +86,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                     j <- @j+1
                 };
                 printLn(styleName(style)+" front ankle peak area strain "+floatToStr(@peak));
-                assert(@count >= 8 && @peak < 0.12)
+                assert(@count >= (if (compact) 2 else 8) && @peak < 0.12)
             };
             let foot = cell 0; let worst = cell 0.0; let rms = cell 0.0; let nf = cell 0;
             while (@foot < fm.baseVertCount) {
@@ -250,7 +253,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                                 let frame = footwork(@source,target,intToFloat(@tick)/intToFloat(steps));
                                 stockingStepPoseMorph(host,sim,StockingPoseArgs {
                                     poseFrom: @source,poseTo: target,step: frame,stockCapVerts: 0 });
-                                stockingStepCloth(host,sim,StockingPullParams {
+                                stockingStepCloth(host,sim,if ((@tick-1)%3 == 0) Build else Reproject,StockingPullParams {
                                     style: style,active: false,delta: origin,slide: 0.0,dt: stepSeconds(),
                                     poseFrom: @source,poseTo: target,poseAlpha: frame.progress.z })
                             }

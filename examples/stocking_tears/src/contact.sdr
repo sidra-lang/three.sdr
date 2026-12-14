@@ -22,7 +22,8 @@ pub data Layout {
     skinFaces: Int, skirtFaces: Int, knitFaces: Int,
 }
 
-pub data Step { active: Int, triangles: Int, material: GarmentSpec, grip: Bool }
+pub data Search : Eq { Build, Sweep, Refresh, Reproject }
+pub data Step { active: Int, triangles: Int, material: GarmentSpec, grip: Bool, search: Search }
 pub data Contact {
     grid: GpuSpatialGrid, points: BufferId, boxes: BufferId, indices: BufferId,
     impulses: BufferId, history: BufferId, segments: BufferId,
@@ -67,14 +68,18 @@ def bounds(l: Layout,x: WgBuf,ids: WgBuf,knit: WgBuf,boxes: WgBuf): Kernel Step 
         });
         let (a,b,c) = corners(f,t);
         let p = base(h,a); let q = base(h,b); let r = base(h,c);
+        let (pr,pad) = kParamF(radius());
         let write = (j: Int,u: ExprF,v: ExprF,w: ExprF) -> {
-            let lo = kMinF(u,kMinF(v,w))-f32(radius());
-            let hi = kMaxF(u,kMaxF(v,w))+f32(radius());
+            let lo = kMinF(u,kMinF(v,w))-pad;
+            let hi = kMaxF(u,kMaxF(v,w))+pad;
             kWrite(out,t*i32(6)+i32(j),selectF(k <~ n,lo,f32(1.0)));
             kWrite(out,t*i32(6)+i32(j+3),selectF(k <~ n,hi,f32(-1.0)))
         };
         write(0,p.x,q.x,r.x); write(1,p.y,q.y,r.y); write(2,p.z,q.z,r.z);
-        (kernel,s: Step) -> setParamI(kernel,pt,s.triangles)
+        (kernel,s: Step) -> {
+            setParamI(kernel,pt,s.triangles);
+            setParamF(kernel,pr,radius()+(if (s.search == Sweep) 0.008 else 0.0))
+        }
     })
 
 def edge(p: V,a: V,e: V): ExprF =
@@ -293,7 +298,7 @@ pub def createContact(host: GpuHost,l: Layout,staticFaces: MutArray Int32,knit: 
     let hist = gpuCreateBufferF32(host,arrayNewZeroed(16*(n-l.skin)),bufStorage() | bufCopySrc());
     let hits = alloc(2*(n-l.skin));
     let segments = alloc(8192);
-    let grid = gpuSpatialGrid(host,boxes,nf,size(),16,nf*24);
+    let grid = gpuSpatialGrid(host,boxes,nf,size(),16,nf*48);
     let view = gpuBufferAsWgBuf;
     let ranges = compileBlockKernelUnit("grid_segments",64,64,() -> {
         let offsets = useWgBufI(view(grid.offsets,4096));
@@ -323,12 +328,16 @@ pub def createContact(host: GpuHost,l: Layout,staticFaces: MutArray Int32,knit: 
 
 pub def dispatchContacts(host: GpuHost,c: Contact,s: Step): Void = {
     dispatchKernel(host,c.clear,());
-    dispatchKernel(host,c.expand,s);
-    dispatchSpatialGrid(host,c.grid);
-    dispatchBlockKernel(host,c.ranges,());
-    dispatchBlockKernelCount(host,c.pairs,s,workgroupCount(c.layout.skirt+s.active,8));
+    // The batch begins after topology edits. Reuse only feature IDs:
+    // resolve and the plane limits reproject onto current vertices every tick.
+    if (s.search == Build || s.search == Sweep) {
+        dispatchKernel(host,c.expand,s);
+        dispatchSpatialGrid(host,c.grid);
+        dispatchBlockKernel(host,c.ranges,())
+    };
+    if (s.search != Reproject) dispatchBlockKernelCount(host,c.pairs,s,workgroupCount(c.layout.skirt+s.active,8));
     dispatchKernelCount(host,c.resolve,s,c.layout.skirt+s.active);
-    dispatchKernel(host,c.reverse,s);
+    if (s.search != Reproject) dispatchKernel(host,c.reverse,s);
     dispatchKernelCount(host,c.planes,(),c.layout.skirt+s.active)
 }
 

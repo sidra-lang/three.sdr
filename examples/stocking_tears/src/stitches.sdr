@@ -19,7 +19,7 @@ pub def radius(): Float = 0.054
 pub def extinction(): Float = 0.148
 
 pub data View {
-    eye: Vec3, forward: Vec3, scale: Float, cotton: Bool,
+    eye: Vec3, forward: Vec3, scale: Float, cotton: Bool, compact: Bool,
     first: Int, count: Int, ribs: Float,
 }
 pub data Cells {
@@ -43,6 +43,7 @@ pub def cells(h: GpuHost,world: WgBuf,indices: WgBuf,rim: WgBuf): Cells = {
         let (pe,eye) = kParamVec3(vec3(0.0,0.0,0.0)); let (pf,forward) = kParamVec3(vec3(0.0,0.0,-1.0));
         let (ps,scale) = kParamF(1.0); let (pc,cotton) = kParamBool(false);
         let (pb,ribs) = kParamF(76.0);
+        let (pl,limitCells) = kParamI(maxCells());
         let (po,first) = kParamI(0); let (pn,n) = kParamI(0);
         let j = threadId();
         ifThen(j <~ n,() -> {
@@ -84,7 +85,7 @@ pub def cells(h: GpuHost,world: WgBuf,indices: WgBuf,rim: WgBuf): Cells = {
                                 let w = kSmoothstep(f32(beginPitch()),f32(fullPitch()),pitch)*(window+cotton*(f32(1.0)-window));
                                 ifThen(andB(w >~ f32(0.001),andB(norm3(axis) <~ f32(0.008),norm3(up) <~ f32(0.009))),() -> {
                                     let id = wgAtomicFetchAddI(count,i32(5),i32(1));
-                                    ifThen(id <~ i32(maxCells()),() -> {
+                                    ifThen(id <~ limitCells,() -> {
                                         let off = id*i32(13);
                                         store(out,off,center); store(out,off+i32(3),axis); store(out,off+i32(6),up);
                                         kWrite(out,off+i32(9),w);
@@ -101,6 +102,7 @@ pub def cells(h: GpuHost,world: WgBuf,indices: WgBuf,rim: WgBuf): Cells = {
             })
         });
         (k,a: View) -> {
+            setParamI(k,pl,if (a.compact) maxCells()/2 else maxCells());
             setParamF(k,pb,a.ribs); setParamI(k,po,a.first); setParamI(k,pn,a.count);
             setParamVec3(k,pe,a.eye); setParamVec3(k,pf,a.forward);
             setParamF(k,ps,a.scale); setParamBool(k,pc,a.cotton)
@@ -108,12 +110,13 @@ pub def cells(h: GpuHost,world: WgBuf,indices: WgBuf,rim: WgBuf): Cells = {
     });
     let seal = compileKernelUnit("seal_stitches",1,() -> {
         let h = useWgBufI(commands);
-        wgWriteI(h,i32(1),kMinI(i32(maxCells()),wgReadI(h,i32(5))))
+        wgWriteI(h,i32(1),kMinI(wgReadI(h,i32(1)),wgReadI(h,i32(5))))
     });
     Cells { records: dataBuf,args: args,collect: collect,seal: seal,initial: initial }
 }
 
 pub def gather(h: GpuHost,c: Cells,v: View): Void = {
+    arraySet(c.initial,1,intToI32(if (v.compact) maxCells()/2 else maxCells()));
     gpuWriteBufferI32(h,c.args,0,c.initial,6);
     dispatchKernelCount(h,c.collect,v,v.count);
     dispatchKernel(h,c.seal,())

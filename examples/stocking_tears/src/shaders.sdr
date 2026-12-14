@@ -8,7 +8,7 @@
 use stitches.{radius,extinction as cellDepth,beginPitch,fullPitch}
 use nap.napLight
 use lighting.transmittedBehind
-use layers.{rejected,interval,outputs,resolve}
+use layers.{rejected,interval,layerShader,resolve}
 use photometry.keyRadiance
 use lighting.{boxDiffuse, boxSpec, keyVisibility, knitVisibility, keyRay, diffuseSky, reflection, incoming, curvature, dx3, dy3, projectLight}
 use three.shader_ir.{
@@ -86,7 +86,7 @@ def sampleSkirtHemLight(hemBuf: SStorageF32, p: S3): SF = {
 // Pass 1: Skin Shader — Dermal Micro-Grain + Pre-Integrated SSS + Hem AO
 // ============================================================================
 
-pub data SkinStage : Eq { LocalSkin, DiffuseSkin, ResolveSkin }
+pub data SkinStage : Eq { LocalSkin, CompactSkin, DiffuseSkin, ResolveSkin }
 
 pub def skinShader(frame: FrameUniforms): ShaderProgram = skinProgram(frame,LocalSkin)
 
@@ -118,7 +118,7 @@ def interfaceProgram(frame: FrameUniforms): ShaderProgram =
             let pore = sClampF(0.34+1.35*sSqrt(sMax(0.5*w4(micro),sq(x4(micro)-0.5)+sq(y4(micro)-0.5))),0.0,1.0);
             let wide = 0.46+0.10*pore; let fine = 0.34+0.024*pore; let oil = 0.65-0.21*pore;
             let (a,_) = reflection(env,dfg,smp,n,view,wide); let (c,_) = reflection(env,dfg,smp,n,view,fine);
-            let direct = boxSpec(u,p,n,view,wide,fine,oil);
+            let direct = boxSpec(u,p,n,view,wide,fine,oil,false);
             let q = sFieldM4(u,"viewProj")*sVec4From3F(p,1.0);
             let screen = xy4(q)*s2(0.5,-0.5)/w4(q)+s2(0.5,0.5);
             let irradiance = sSampleLevel(blurred,smp,screen,sF(0.0));
@@ -229,10 +229,13 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 });
                 let albedo = sGet3(albedoV);
 
-                let visible = knitVisibility(u,sm,incident,clampSampler,worldPos,n0,legId,true);
+                let visible = knitVisibility(u,sm,incident,clampSampler,worldPos,n0,legId,true,stage == CompactSkin);
                 let tau = sVarF(sF(1.0));
-                sIf(sGtF(w4(sField4(u,"optics")),0.5),() ->
-                    sSetF(tau,incoming(u,incident,clampSampler,worldPos,baseN,legId)*transmittedBehind(u,rear,clampSampler,worldPos,legId)));
+                sIf(sGtF(w4(sField4(u,"optics")),0.5),() -> {
+                    sSetF(tau,incoming(u,incident,clampSampler,worldPos,baseN,legId));
+                    sIf(sGtF(y4(sField4(u,"textile")),0.5),() ->
+                        sSetF(tau,sGetF(tau)*transmittedBehind(u,rear,clampSampler,worldPos,legId)))
+                });
                 let direct = visible * sGetF(tau);
                 let ndl0 = sClampF(sDot3(n0,lDir),-1.0,1.0);
                 let ndv = sClampF(sDot3(n,vDir),0.001,1.0);
@@ -252,7 +255,7 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let (broadSky,br) = reflection(env,dfg,clampSampler,n,vDir,wide);
                 let (fineSky,fr) = reflection(env,dfg,clampSampler,n,vDir,fine);
                 let interfaceLoss = sMix(br,fr,oil);
-                let spec = boxSpec(u,worldPos,n,vDir,wide,fine,oil);
+                let spec = boxSpec(u,worldPos,n,vDir,wide,fine,oil,stage == CompactSkin);
                 let skirtAO = 0.78+0.22*sampleSkirtHemLight(hemBuf,localPos);
                 let innerAO = 0.82+0.18*sSmoothstepF(0.005,0.063,sAbs(x3(localPos)));
                 let ao = skirtAO*innerAO*(1.0-0.18*navelOcclusion(localPos,n0));
@@ -336,10 +339,9 @@ pub def coverShader(frame: FrameUniforms): ShaderProgram =
 // Pass 2: 50D Velvety Elastic Micro-Knit Stocking Shader
 // ============================================================================
 
-pub def stockingShader(uSample: FrameUniforms,tail: Bool): ShaderProgram =
-    compileShaderMrt("stocking_sheer", () -> {
+pub def stockingShader(uSample: FrameUniforms,tail: Bool,direct: Bool): ShaderProgram =
+    layerShader("stocking_sheer",tail,direct, () -> {
         let u          = sUniform(0, "u", uSample);
-        let span = interval();
         let liftBuf    = sStorageF32(2, "liftBuf");
         let hemBuf     = sStorageF32(3, "hemBuf");
         let knitTex    = sTex2D(4, "knitTex");
@@ -398,7 +400,7 @@ pub def stockingShader(uSample: FrameUniforms,tail: Bool): ShaderProgram =
                 // Keep all implicit gradients above the divergent branch.
                 // Discard alone need not stop helper invocations on tiled GPUs.
                 let litLayer = sVar4(s4(0.0,0.0,0.0,0.0));
-                sIfElse(rejected(span),() -> sDiscard(),() -> {
+                let shade = () -> {
                     sIf(sGtF(y3(localPos),stockingTopY()),() -> sDiscard());
 
                     let lift       = x3(liftStrain);
@@ -458,7 +460,7 @@ pub def stockingShader(uSample: FrameUniforms,tail: Bool): ShaderProgram =
                     let lod = sSmoothstepF(beginPitch(),fullPitch(),pitch)*(1.0-sSmoothstepF(radius()*0.62,radius(),distance));
                     // Allocate extinction to the resolved curves first. The
                     // remaining sheet multiplies their mean transmission.
-                    let optical = lod*cellDepth()/sMax(ndvGeo,sF(0.35));
+                    let optical = z4(sField4(u,"textile"))*lod*cellDepth()/sMax(ndvGeo,sF(0.35));
                     let alpha = sMax(sF(0.0),1.0-(1.0-alpha0)*sExp(optical));
                     sIf(sLtF(alpha, 0.018), () -> sDiscard());
 
@@ -485,7 +487,7 @@ pub def stockingShader(uSample: FrameUniforms,tail: Bool): ShaderProgram =
                     let interior = sSelectF(isFront,1.0,0.72);
                     let ao = 0.94+0.06*sampleSkirtHemLight(hemBuf,localPos);
                     let sky = diffuseSky(n)*ao;
-                    let visibility = knitVisibility(u,sm,incident,lookup,worldPos,n0,legId,false);
+                    let visibility = knitVisibility(u,sm,incident,lookup,worldPos,n0,legId,false,direct);
                     let key = s3(1.0,0.956,0.91)*(visibility*boxDiffuse(u,worldPos,n));
                     let fibres = (0.042*yarnSatin+0.015*yarnBroad+0.015*velvetEdge)*yarnTexture
                         + 0.065*microLip + 0.019*yarnBroad*toePad;
@@ -501,9 +503,9 @@ pub def stockingShader(uSample: FrameUniforms,tail: Bool): ShaderProgram =
                     let opacity = alpha;
                     let covered = sMin(opacity,opacityAt(extinction(lDir)));
                     sSet4(litLayer,sVec4From3(reflected*opacity+(key*reflectance+through)*covered,opacity))
-                });
-                let layer = sGet4(litLayer);
-                outputs(tail,xyz4(layer),w4(layer),w4(sField4(u,"lightKey")))
+                };
+                if (direct) shade() else sIfElse(rejected(interval()),() -> sDiscard(),shade);
+                (sGet4(litLayer),w4(sField4(u,"lightKey")))
             }
         )
     })

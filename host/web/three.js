@@ -745,47 +745,39 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   api.three_step?.(0.016);
   onProgress?.(1.0);
 
-  // Some visible surfaces lose display callbacks (including embedded
-  // previews). Use a deadline only while the display clock is starved.
-  // Both sources measure elapsed wall time, preserving any excess over
-  // the per-update limit. Never run a timer in a hidden tab.
-  const period = 1000 / 60;
-  let last = performance.now(), display = last, deadline = last;
-  let rafId = 0, timer = 0, regular = 0;
-  const advance = (until) => {
-    const elapsed = Math.min(50, until - last);
-    if (elapsed < 1) return;
-    last += elapsed;
+  // Only a visible embed with no display callbacks gets a watchdog.
+  // Coalesce stalls and bound outstanding GPU work even if rAF keeps firing.
+  const embedded = window.self !== window.top;
+  let last = performance.now(), rafId = 0, timer = 0, pending = 0;
+  const advance = (now) => {
+    if (document.hidden || pending >= 2 || now - last < 1) return;
+    const elapsed = Math.min(50, now - last);
+    last = now;
     api.three_step?.(elapsed / 1000);
+    pending++;
+    const done = () => { pending--; };
+    device.queue.onSubmittedWorkDone().then(done, done);
   };
   const fallback = () => {
-    timer = 0;
     if (document.hidden) return;
-    const now = performance.now();
-    if (now >= deadline) {
-      // Submit only elapsed deadlines. Coalesce long stalls so queued
-      // work stays bounded even on a device that cannot keep up.
-      if (now - deadline > 6 * period) deadline = now;
-      advance(deadline);
-      deadline += period;
-    }
-    timer = setTimeout(fallback, Math.max(0, deadline - performance.now()));
+    advance(performance.now());
+    timer = setTimeout(fallback, 100);
   };
-  const tick = () => {
-    const now = performance.now();
-    regular = now - display < 1.5 * period ? regular + 1 : 0;
-    display = now;
-    if (timer && regular >= 60) { clearTimeout(timer); timer = 0; }
-    if (!timer && !document.hidden) {
-      if (now - last > 3 * period) { deadline = last + period; fallback(); }
-      else advance(now);
-    }
+  const watchdog = () => {
+    if (!embedded) return;
+    clearTimeout(timer);
+    if (!document.hidden) timer = setTimeout(fallback, 450);
+  };
+  const tick = (timestamp) => {
+    advance(timestamp);
+    watchdog();
     rafId = requestAnimationFrame(tick);
   };
   const visibility = () => {
-    clearTimeout(timer); timer = 0;
-    last = display = performance.now();
+    last = performance.now();
+    watchdog();
   };
+  watchdog();
   document.addEventListener("visibilitychange", visibility);
   rafId = requestAnimationFrame(tick);
 

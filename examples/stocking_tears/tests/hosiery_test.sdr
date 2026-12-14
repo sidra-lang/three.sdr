@@ -16,14 +16,14 @@ use three.codegen_wgsl.emitWgslShader
 use three.codegen_msl.emitMslShader
 use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment, spirvWordsToBytes}
 use generated_model.generateModel
-use fascia.{ticks, softness, depth}
+use fascia.{frameTicks,ticks, softness, depth}
 use volume.adjacency
 use three.compute.{kernelWgsl, kernelMsl, kernelSpirv}
 use surface_model.modelPoseCount
 use scene_config.FrameUniforms
 use diffusion.{guideShader, diffuseShader}
 use yarn.{rungShader,yarnShader,strandShadow}
-use shaders.{coverShader, skinShader, skinProgram, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilProgram, veilShader, depthShader,depthProgram,
+use shaders.{coverShader, skinShader, skinProgram, CompactSkin, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilProgram, veilShader, depthShader,depthProgram,
     floorShader, waistCapShader, skirtShader, gizmoShader}
 use stocking.{advanceLoops,stockingFlushRetiredBuffers, stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
     stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingOpaqueCount, stockingSetPinch, stockingClearPinch, stockingPinchSeed}
@@ -88,13 +88,13 @@ def main(): Void = {
     let m = mat4Identity();
     let z = vec4(0.0, 0.0, 0.0, 0.0);
     let frame = FrameUniforms {
-        viewProj: m, screen: z, lightVP: m, optics: z, pelvis: m,
+        viewProj: m, screen: z, lightVP: m, optics: z, textile: z, pelvis: m,
         hemMotion: z, camPos: z, lightKey: z, pullInfo: z, footPos: z, fabric: high,
     };
     // Optional export to a temporary directory for the official Vulkan validator.
     let stage = cell 0;
-    for shader in [strandShadow(frame),depthProgram(frame,false,true),depthProgram(frame,true,true),yarnShader(frame),rungShader(frame,true),rungShader(frame,false),coverShader(frame), skinShader(frame), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
-            guideShader(frame), diffuseShader(frame,true), diffuseShader(frame,false), stockingShader(frame,false), stockingShader(frame,true), displayShader(frame,0), displayShader(frame,1), displayShader(frame,2), displayShader(frame,4),
+    for shader in [strandShadow(frame),depthProgram(frame,false,true),depthProgram(frame,true,true),yarnShader(frame),rungShader(frame,true,false),rungShader(frame,false,false),rungShader(frame,false,true),coverShader(frame), skinShader(frame), skinProgram(frame,CompactSkin), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
+            guideShader(frame), diffuseShader(frame,true), diffuseShader(frame,false), stockingShader(frame,false,false), stockingShader(frame,true,false), stockingShader(frame,false,true), displayShader(frame,0), displayShader(frame,1), displayShader(frame,2), displayShader(frame,4),
             veilShader(frame),veilProgram(frame,true), depthShader(frame,false), depthShader(frame,true),
             floorShader(frame), waistCapShader(frame), skirtShader(frame), gizmoShader(frame)] {
         assert(strLen(emitWgslShader(shader)) > 0 && strLen(emitMslShader(shader)) > 0);
@@ -144,6 +144,12 @@ def main(): Void = {
     let (host, stats) = headlessGpuHost();
     let stub = () -> gpuCreateBuffer(host, 16, bufStorage());
     // The remainder must work for non-divisors and sub-tick frame times.
+    for narrow in [true,false] {
+        let (n,r) = frameTicks(0.5,0.25,narrow);
+        assert(n == (if (narrow) 6 else 8) && abs(r-0.25) < 0.000001);
+        let (next,_) = frameTicks(1.0/120.0,r,narrow);
+        assert(next == 3)
+    };
     for fps in [30,59,60,90,120,144,500] {
         let frameNo = cell 0;
         let carry = cell 0.0; let steps = cell 0;

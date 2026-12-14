@@ -6,7 +6,7 @@
 
 use nap.{Stroke,brush}
 use tissue.{Layer, Coupling, bindLayer, createLayer, solveLayer, finishLayer}
-use contact.{Step,Contact,destroyContacts}
+use contact.{Search,Step,Contact,destroyContacts}
 use clearance.{surfaceContact,updateGrid}
 use garment.{Filament,GarmentSpec}
 use hosiery.garmentFor
@@ -30,8 +30,8 @@ use three.gpu.{
     gpuWriteBufferF32, gpuWriteBufferI32, gpuCopyBuffer, gpuDestroyBuffer, gpuReadbackF32,
     gpuBufferAsWgBuf, gpuFrame
 }
-use three.compute.{Kernel, dispatchKernel, dispatchKernelCount, rebindKernelBuf}
-use xpbd.{VelStepArgs, xpbdFixedSubsteps, xpbdMeshVelSeamKernel}
+use three.compute.{Kernel, dispatchKernel, dispatchKernelCount, dispatchBlockKernelCount, workgroupCount, rebindKernelBuf}
+use xpbd.{VelStepArgs, xpbdMeshVelSeamKernel}
 use knit_surface.{
     KnitSurface, GpuScatter, kRingStride, knitSurfaceCapacity, createKnitSurface, growKnitSurface,
     syncKnitSurface, syncKnitSurfaceIncremental, updateKnitSurface,
@@ -52,14 +52,14 @@ use stocking_kernels.{
     KnitStep, gripReach, stressPeakChunks, knitHz, knitElastaneConfig,
     StockingPoseArgs, StockingPullParams, StressPeakArgs,
     buildKnitElastaneKernel, buildKnitBendKernel, buildKnitStressPeaksKernel,
-    buildBlockSolve, buildInterpMidKernel, buildZeroVelKernel, buildResetLiveKernel,
+    buildBlockSolve, buildInterpMidKernel, buildResetLiveKernel,
     buildPoseMorphKernel, buildStockingPredictKernel
 }
 
 /// Fixed-size GPU resources that never reallocate across fracture growth.
 data StockingFixed {
     layer: Layer,
-    parity: Cell Int,
+    parity: Cell Int, fitTicks: Cell Int,
     skinVertCount: Int,
     fullIndices: MutArray Int32,
     weltIndices: Cell Int,
@@ -75,7 +75,7 @@ data StockingFixed {
 /// Dynamically growable GPU buffers + render subdivision surface + compute kernels.
 data StockingGpu {
     cells: Cells, pile: BufferId, brush: Kernel Stroke,
-    guard: Kernel (Int,Int,GarmentSpec), world: BufferId, tensile: Kernel Int,
+    guard: Kernel (Int,Int,Int,GarmentSpec), world: BufferId, tensile: Kernel Int,
     coupling: Coupling,
     capVerts: Int,
     capTris: Int,
@@ -96,7 +96,6 @@ data StockingGpu {
     pinchAreaBuf: BufferId,
     interpMidKernel: Kernel (Int, Int),
     resetLiveKernel: Kernel Void,
-    zeroVelKernel: Kernel Void,
     skinPoseKernel: Kernel StockingPoseArgs,
     poseKernel: Kernel StockingPoseArgs,
     predictKernel: Kernel StockingPullParams,
@@ -257,7 +256,6 @@ def buildStockingGpu(
         pinchAreaBuf: pinchAreaBuf,
         interpMidKernel:   buildInterpMidKernel(capVerts, wgLive, wgVel, wgMids),
         resetLiveKernel:   buildResetLiveKernel(capVerts, wgRest, wgLive, wgVel, wgLift, wgPoseStock, wgOrigin),
-        zeroVelKernel:     buildZeroVelKernel(capVerts, wgVel),
         skinPoseKernel: skinPose, poseKernel: knitPose,
         predictKernel:     buildStockingPredictKernel(capVerts, wgRest, wgLive, wgSnapshot, wgVel, wgPinchArea, wgBlock),
         blockBuf: blocks, solve: buildBlockSolve(capVerts,wgLive,wgSnapshot,wgBlock),
@@ -405,7 +403,6 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         rebindKernelBuf(gpu0.resetLiveKernel, gpu0.velBuf, newVelBuf);
         rebindKernelBuf(gpu0.resetLiveKernel, gpu0.liftBuf, newLiftBuf);
 
-        rebindKernelBuf(gpu0.zeroVelKernel, gpu0.velBuf, newVelBuf);
 
         rebindKernelBuf(gpu0.poseKernel, gpu0.restBuf, newRestBuf);
         rebindKernelBuf(gpu0.poseKernel, gpu0.liveBuf, newLiveBuf);
@@ -489,7 +486,6 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             pinchAreaBuf: newPABuf,
             interpMidKernel: gpu0.interpMidKernel,
             resetLiveKernel: gpu0.resetLiveKernel,
-            zeroVelKernel: gpu0.zeroVelKernel,
             skinPoseKernel: gpu0.skinPoseKernel, poseKernel: gpu0.poseKernel,
             predictKernel: gpu0.predictKernel,
             femTriKernel: gpu0.femTriKernel,
@@ -906,7 +902,7 @@ pub def stockingSimCreate(
 
     let fixed = StockingFixed {
         layer: createLayer(host,skinMeshData,skinBuf,worldSkin,shell,previous,shellCount),
-        parity: cell 0,
+        parity: cell 0, fitTicks: cell 0,
         fullIndices: fullIndices, weltIndices: cell 0,
         skinVertCount: skinVertCount,
         poseCount: poseCount,
@@ -1061,8 +1057,8 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
     }
 }
 
-def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams, fit: Float): Void = {
-    let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, knitHz(), 0, 18);
+def integrateCloth(host: GpuHost, sim: StockingSim, search: Search, p: StockingPullParams, fit: Float): Void = {
+    let hSafe = 1.0/knitHz();
     let invH2 = 1.0 / (hSafe * hSafe);
     let material = garmentFor(p.style);
     let subParams = StockingPullParams { ..p, dt: hSafe };
@@ -1075,43 +1071,39 @@ def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams, fit: 
     let hc = cpu.hingeColor;
     let nHingeColors = @(hc.usedColors);
 
-    let sub = cell 0;
-    while (@sub < nSub) {
-        dispatchKernelCount(host, gpu.predictKernel, subParams, activeV);
-        let c = cell 0;
-        while (@c < nColors) {
-            let cnt = arrayGet(tc.bucketCnt, @c);
+    dispatchKernelCount(host, gpu.predictKernel, subParams, activeV);
+    let c = cell 0;
+    while (@c < nColors) {
+        let cnt = arrayGet(tc.bucketCnt, @c);
+        if (cnt > 0) {
+            let off = arrayGet(tc.bucketOff, @c);
+            dispatchKernelCount(host, gpu.femTriKernel, KnitStep { fit: fit, spec: material, offset: off, count: cnt, invH2: invH2 }, cnt)
+        };
+        c <- @c + 1
+    };
+    dispatchKernelCount(host,gpu.solve,(),activeV);
+    sim.fixed.parity <- 1 - @(sim.fixed.parity);
+    if (@(sim.fixed.parity) == 0) {
+        let invH2Bend = invH2 * 0.25;
+        let hb = cell 0;
+        while (@hb < nHingeColors) {
+            let cnt = arrayGet(hc.bucketCnt, @hb);
             if (cnt > 0) {
-                let off = arrayGet(tc.bucketOff, @c);
-                dispatchKernelCount(host, gpu.femTriKernel, KnitStep { fit: fit, spec: material, offset: off, count: cnt, invH2: invH2 }, cnt)
+                let off = arrayGet(hc.bucketOff, @hb);
+                dispatchKernelCount(host, gpu.bendHingeKernel, KnitStep { fit: fit, spec: material, offset: off, count: cnt, invH2: invH2Bend }, cnt)
             };
-            c <- @c + 1
-        };
-        dispatchKernelCount(host,gpu.solve,(),activeV);
-        sim.fixed.parity <- 1 - @(sim.fixed.parity);
-        if (@(sim.fixed.parity) == 0) {
-            let invH2Bend = invH2 * 0.25;
-            let hb = cell 0;
-            while (@hb < nHingeColors) {
-                let cnt = arrayGet(hc.bucketCnt, @hb);
-                if (cnt > 0) {
-                    let off = arrayGet(hc.bucketOff, @hb);
-                    dispatchKernelCount(host, gpu.bendHingeKernel, KnitStep { fit: fit, spec: material, offset: off, count: cnt, invH2: invH2Bend }, cnt)
-                };
-                hb <- @hb + 1
-            }
-        };
-        let n = @(sim.fixed.net.count);
-        if (n > 0) dispatchKernel(host,gpu.tensile,n);
-        solveLayer(host,sim.fixed.layer,gpu.coupling,Step {
-            active: activeV, triangles: @(cpu.fm.activeTriCount), material: garmentFor(p.style), grip: p.active,
-        });
-        dispatchKernelCount(host, gpu.velSeamKernel, velArgs, activeV);
-        sub <- @sub + 1
-    }
+            hb <- @hb + 1
+        }
+    };
+    let n = @(sim.fixed.net.count);
+    if (n > 0) dispatchKernel(host,gpu.tensile,n);
+    solveLayer(host,sim.fixed.layer,gpu.coupling,Step {
+        active: activeV, triangles: @(cpu.fm.activeTriCount), material: garmentFor(p.style), grip: p.active, search: search,
+    });
+    dispatchKernelCount(host, gpu.velSeamKernel, velArgs, activeV)
 }
 
-/// Reset mesh & seed starter (1) or rich (5) topological slits, then settle into equilibrium.
+/// Reset the pattern and optionally seed the five sample slits.
 pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: Int): Void = {
     gpuFrame(host, () -> {
         resetGpuScatter(sim.fixed.scatter);
@@ -1152,30 +1144,9 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
         syncTopologyToGpu(host, sim, vecNew(), false, true)
     });
 
-    let settleP = StockingPullParams {
-        style: @(sim.style),
-        active: false, slide: 0.0, delta: vec3(0.0, 0.0, 0.0), dt: 1.0/360.0,
-        poseFrom: poseIdx, poseTo: poseIdx, poseAlpha: 1.0,
-    };
-    let s = cell 0;
-    // Intact cloth starts fitted and has no crack-tip relaxation.
-    let batches = if (rich && tearable(@(sim.style))) 64 else 32;
-    while (@s < batches) {
-        gpuFrame(host, () -> {
-            let k = cell 0;
-            while (@k < 16 && @s + @k < batches) {
-                integrateCloth(host,sim,settleP,three.math.smoothstep(0.0,16.0,intToFloat(@s+ @k+1)));
-                k <- @k + 1
-            }
-        });
-        s <- @s + 16
-    };
-    gpuFrame(host, () -> {
-        let gpu = @(sim.gpu);
-        let activeV = @((@(sim.cpu)).fm.activeVertCount);
-        dispatchKernelCount(host, gpu.zeroVelKernel, (), activeV);
-        updateKnitSurface(host, gpu.surface, activeV)
-    })
+    // Fit over the next 16 normal solver ticks, inside the frame budget.
+    // resetLive already zeroes velocity and initializes the pattern.
+    sim.fixed.fitTicks <- 0
 }
 
 /// Phase A (run BEFORE `stockingStepCloth`): consume completed GPU Cauchy stress snapshot and
@@ -1419,12 +1390,14 @@ pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, pose: StockingPos
 
 pub def stockingLayer(sim: StockingSim): Layer = sim.fixed.layer
 
-pub def stockingStepCloth(host: GpuHost,sim: StockingSim,p: StockingPullParams): Void = {
+pub def stockingStepCloth(host: GpuHost,sim: StockingSim,search: Search,p: StockingPullParams): Void = {
     let fm = (@(sim.cpu)).fm;
     if (stockingIndexCount(sim) != @(fm.activeTriCount)*12) {
         syncTopologyToGpu(host,sim,vecNew(),true,true)
     };
-    integrateCloth(host,sim,p,1.0)
+    let age = @(sim.fixed.fitTicks);
+    if (age < 16) sim.fixed.fitTicks <- age+1;
+    integrateCloth(host,sim,search,p,three.math.smoothstep(0.0,16.0,intToFloat(age+1)))
 }
 
 pub def stockingFinish(host: GpuHost,sim: StockingSim,slot: Int): Void = {
@@ -1434,6 +1407,6 @@ pub def stockingFinish(host: GpuHost,sim: StockingSim,slot: Int): Void = {
     finishLayer(host,sim.fixed.layer,gpu.coupling,slot,stockingDrawVerts(sim));
     updateGrid(host,sim.fixed.layer.grid);
     let active = @(fm.activeVertCount);
-    dispatchKernelCount(host,gpu.guard,(gpu.capVerts,active,garmentFor(@(sim.style))),
-        active+ @(gpu.surface.edgeCount))
+    let total = active+ @(gpu.surface.edgeCount);
+    dispatchBlockKernelCount(host,gpu.guard,(gpu.capVerts,active,total,garmentFor(@(sim.style))),workgroupCount(total,8))
 }

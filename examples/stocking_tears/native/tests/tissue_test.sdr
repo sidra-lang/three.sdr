@@ -6,7 +6,7 @@ use std.str.{intToStr,floatToStr}
 use three.host_metal.metalOffscreenHost
 use three.math.{vec3,Vec3,tau,maxF,dot3,len3}
 use three.gpu.*
-use contact.{Layout,Step,createContact,dispatchContacts}
+use contact.{Build,Sweep,Refresh,Reproject,Layout,Step,createContact,dispatchContacts}
 use hosiery.{garmentFor,SheerTights}
 use garment.GarmentSpec
 
@@ -55,11 +55,28 @@ def main(): Void = match metalOffscreenHost(32,32) {
             };
             let required: MutArray Int32 = arrayNewZeroed(1);
             let words = (l.skin+n)*4;
+            let step = Step { material: material,active: n,triangles: 0,grip: true,search: Build };
+            // Sector zero crosses a cell boundary after translating 5 mm.
+            // Build on the original positions, then exercise both the
+            // cached and refreshed paths at the translated positions.
+            let moving = !overflow && gap < 0.0;
+            if (moving) {
+                let old = arrayNewZeroed(arrayLen(points));
+                let j = cell 0;
+                while (@j < arrayLen(old)) {
+                    let dx = if (@j%12 == 0 || @j%12 == 4) 0.005f32 else 0.0f32;
+                    arraySet(old,@j,arrayGet(points,@j)-dx);
+                    j <- @j+1
+                };
+                gpuWriteBufferF32(host,c.points,0,old,arrayLen(old));
+                gpuFrame(host,() -> dispatchContacts(host,c,Step { ..step,search: Sweep }))
+            };
             gpuWriteBufferF32(host,c.points,0,points,arrayLen(points));
             let hist: MutArray Float32 = arrayNewZeroed(n*16);
             let deltas: MutArray Int32 = arrayNewZeroed(words);
             gpuFrame(host,() -> {
-                dispatchContacts(host,c,Step { material: material,active: n,triangles: 0,grip: true });
+                if (moving) dispatchContacts(host,c,Step { ..step,search: Reproject });
+                dispatchContacts(host,c,Step { ..step,search: if (moving) Refresh else Build });
                 let _ = gpuReadbackF32(host,c.history,0,hist,n*16,true);
                 let _ = gpuReadbackI32(host,c.grid.required,0,required,1,true);
                 let _ = gpuReadbackI32(host,c.impulses,0,deltas,words,true);
