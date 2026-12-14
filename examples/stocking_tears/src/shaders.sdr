@@ -216,13 +216,6 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 });
                 let albedo = sGet3(albedoV);
 
-                let kneeHollow = (
-                    sExp(-sq((dyK + 0.026) / 0.022)) * sExp(-sq((medial + 0.48) / 0.28))
-                    + 0.78 * sExp(-sq((dyK + 0.016) / 0.025)) * sExp(-sq((medial - 0.55) / 0.25))
-                    + 0.48 * sExp(-sq((dyK + 0.036) / 0.016)) * sExp(-sq((medial - 0.06) / 0.36))
-                    + 0.35 * sExp(-sq((dyK - 0.035) / 0.019)) * sExp(-sq(medial / 0.38))
-                ) * frontF;
-                let backKneeAO = sExp(-sq(dyK / 0.046)) * sSmoothstepF(0.10, 0.85, -sCos(angle)) * 0.14;
                 let visible = knitVisibility(u,sm,incident,clampSampler,worldPos,n0,legId);
                 let tau = sVarF(sF(1.0));
                 sIf(sGtF(w4(sField4(u,"optics")),0.5),() ->
@@ -249,8 +242,14 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let spec = boxSpec(u,worldPos,n,vDir,wide,fine,oil);
                 let skirtAO = 0.78+0.22*sampleSkirtHemLight(hemBuf,localPos);
                 let innerAO = 0.82+0.18*sSmoothstepF(0.005,0.063,sAbs(x3(localPos)));
-                let ao = skirtAO*innerAO*(1.0-0.18*navelOcclusion(localPos,n0)-0.08*kneeHollow-backKneeAO);
-                let sky = diffuseSky(n0)*ao;
+                let ao = skirtAO*innerAO*(1.0-0.18*navelOcclusion(localPos,n0));
+                // Hemisphere illumination is independent of the key's
+                // direction. Only a local, facing sheet can tell us about
+                // an opening. A backlit lookup sees the opposite surface.
+                let sheet = w4(sField4(u,"optics"))*sSmoothstepF(0.0,0.004,y2(clothUv)-y4(f));
+                let clear = sSmoothstepF(0.66,0.98,sGetF(tau))*sSmoothstepF(0.25,0.70,ndl0);
+                let ambient = 1.0-sheet*(1.0-clear)*0.46;
+                let sky = diffuseSky(n0)*(ao*ambient);
                 let fuzz = sPowF(1.0-ndv,3.4)*0.022;
                 let light = s3(1.0,0.956,0.91)*direct;
                 let local = albedo*((soft*light+sky)*((1.0-interfaceLoss)*0.972));
@@ -262,11 +261,10 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                     sMix3(local,xyz4(tap),w4(tap))
                 } else local;
                 let col = diffuse
-                    + sMix3(broadSky,fineSky,oil)*ao + light*spec + (sky+light*rect)*fuzz;
+                    + sMix3(broadSky,fineSky,oil)*(ao*ambient) + light*spec + (sky+light*rect)*fuzz;
                 // Contact occlusion and perfusion follow the compressed skin.
-                let calf = sGtF(x4(f), 0.5);
-                let edge = sSelectF(calf, 0.26, 0.075) * sExp(-sq(d / sSelectF(calf, 0.0031, 0.0013)));
-                let flush = sSelectF(calf, 1.0, 0.12) * sExp(-sq((d + 0.004) / 0.006));
+                let edge = 0.075 * sExp(-sq(d / 0.0013));
+                let flush = 0.12 * sExp(-sq((d + 0.004) / 0.006));
                 let load = sClampF(2.0*sDot3(worldTan,tDir)-1.0,0.0,1.0);
                 let epidermis = (col + s3(0.019, -0.012, -0.009) * (flush*load)) * (1.0 - edge*load);
                 if (stage == DiffuseSkin) sVec4From3F(local,1.0)
@@ -411,21 +409,6 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let bunchVis = sClampF(1.0 - areaRatio, 0.0, 0.76);
                 let yarn = (loopCover - 0.45) * (0.24 + 0.76 * resolve);
 
-                let legAngle   = (x2(uv) - 0.5) * 6.2831853;
-                let frontFace  = sSmoothstepF(0.16, 0.76, sCos(legAngle));
-                let jwV = sVarF(sF(0.0));
-                sIf(sGtF(frontFace, 0.0), () -> {
-                    let kneeZone   = sExp(-sq((y2(uv) - 0.48) / 0.038)) * frontFace;
-                    let ankleFoldV = y2(uv) - 0.008 * sq(sSin(legAngle));
-                    let ankleZone  = sExp(-sq((ankleFoldV - 0.819) / 0.022)) * frontFace;
-                    let wrA        = sPowF(0.5 + 0.5 * sSin(y2(uv) * 610.0 + nWarp * 3.5), 6.0);
-                    let wrB        = sPowF(0.5 + 0.5 * sSin(y2(uv) * 930.0 - nWarp * 2.7), 7.0);
-                    let ankleFold  = sPowF(0.5 + 0.5 * sSin(ankleFoldV * 638.0 + nWarp * 3.5), 6.0);
-                    sSetF(jwV, kneeZone * 0.26 * (wrA * 0.65 + wrB * 0.35) + ankleZone * 0.34 * ankleFold)
-                });
-                let jointWrinkle = sGetF(jwV);
-                let wrinkleHighlight = jointWrinkle * (1.0 - liftedTent) * 0.85;
-
                 // Broken final-course stitch fragments & dropped-stitch ladders (skip snag/rung ALU when intact).
                 let wale = x2(knitUv) * 8.0;
                 let course = y2(knitUv) * 10.0;
@@ -481,13 +464,13 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 // The contrast term is linear in filtered open area.
                 let extinction = (ray: S3) -> {
                     let t = open(ray);
-                    sClampF((1.0-t)*(1.0+t*(coverage-1.0+toePad*0.27)),0.0,1.0)
+                    sClampF((1.0-t)*(1.0+t*(coverage-1.0+toePad*0.13)),0.0,1.0)
                 };
                 let density = extinction(vDir);
                 let backLiftFade = sSmoothstepF(0.0004, 0.0022, lift);
                 let faceWeight = sSelect(isFront, sF(1.0), 0.72 * backLiftFade);
                 let opacityAt = (d: SF) -> sClampF((d*runAlphaScale+microLip*0.09
-                    +runBorder*0.055+wrinkleHighlight*0.09)*(1.0-broken)*faceWeight,0.0,0.998);
+                    +runBorder*0.055)*(1.0-broken)*faceWeight,0.0,0.998);
                 let alpha = opacityAt(density);
                 sIf(sLtF(alpha, 0.018), () -> sDiscard());
 
@@ -510,15 +493,15 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let yarnBroad = cylinder(waleDir,-0.075,sF(0.37));
                 let velvetEdge = sPowF(1.0 - ndv, 2.6) * sSmoothstepF(-0.12, 0.55, sDot3(n, lDir));
                 let yarnTexture = sClampF(1.0+0.55*yarn+0.34*slub+0.14*fiberDrift,0.46,1.60);
-                let albedo = sSelect3(isWhite,s3(0.82,0.79,0.77),s3(0.010,0.014,0.021));
+                let albedo = sSelect3(isWhite,s3(0.82,0.79,0.77),s3(0.010,0.009,0.011));
                 let interior = sSelectF(isFront,1.0,0.72);
                 let ao = 0.94+0.06*sampleSkirtHemLight(hemBuf,localPos);
                 let sky = diffuseSky(n)*ao;
                 let visibility = knitVisibility(u,sm,incident,lookup,worldPos,n0,legId);
                 let key = s3(1.0,0.956,0.91)*(visibility*boxDiffuse(u,worldPos,n));
                 let thread = sClampF(ladderMask*ladderRungs*0.42,0.0,1.0);
-                let fibres = (0.065*yarnSatin+0.023*yarnBroad+0.015*velvetEdge)*yarnTexture
-                    + 0.035*wrinkleHighlight + 0.065*microLip + 0.04*thread + 0.019*yarnBroad*toePad;
+                let fibres = (0.042*yarnSatin+0.015*yarnBroad+0.015*velvetEdge)*yarnTexture
+                    + 0.065*microLip + 0.04*thread + 0.019*yarnBroad*toePad;
                 let diffuse = albedo*((0.96+0.16*yarn+0.09*slub)*interior*(1.0-0.08*runBorder));
                 // Reciprocal covered fraction and a pointwise BRDF bound
                 // of .91/pi leave at least .09 for forward scattering.

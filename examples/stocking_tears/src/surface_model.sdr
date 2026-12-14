@@ -5,7 +5,7 @@
 
 use fascia.sculpt
 use std.math.{sin, cos, atan2}
-use three.math.{vec2, vec3, normalize3, pi}
+use three.math.{vec2, vec3, normalize3, pi, dot3, cross3, maxF, smoothstep}
 use three.geometry.{
     MeshData, meshVertNormal, meshSetVert, meshRecomputeNormalsAndTangents,
     loopPlanBuild, loopSubdivideChannels
@@ -173,12 +173,91 @@ pub data GeneratedSurface {
     seamSources: MutArray Int,
 }
 
+// Relax a tensioned foot pocket on the welded control cage, before
+// subdivision. The one-ring membrane can bridge a hollow in the last,
+// but cannot move inward through its local support plane. Keep each
+// course registered to the foot across all four articulated poses.
+def fitPocket(x: MutArray Float, faces: MutArray Int, paired: Bool): Void = {
+    let count = arrayLen(x)/6;
+    let zero = vec3(0.0,0.0,0.0);
+    let normal = arrayNew(count,zero);
+    let shift = arrayNew(count,zero);
+    let sum = arrayNew(count,zero);
+    let degree: MutArray Int = arrayNewZeroed(count);
+    let at = (i: Int) -> vec3(arrayGet(x,6*i),arrayGet(x,6*i+1),arrayGet(x,6*i+2));
+    let eachEdge = (visit: (Int,Int,Int) -> Void) -> {
+        let j = cell 0;
+        while (@j < arrayLen(faces)) {
+            let a = arrayGet(faces,@j); let b = arrayGet(faces,@j+1); let c = arrayGet(faces,@j+2);
+            visit(a,b,c); visit(b,c,a); visit(c,a,b);
+            j <- @j+3
+        }
+    };
+    eachEdge((i,j,k) -> {
+        arraySet(normal,i,arrayGet(normal,i)+cross3(at(j)-at(i),at(k)-at(i)));
+        arraySet(degree,i,arrayGet(degree,i)+1)
+    });
+    // A knit spans several stitch rows. Filter the support normals
+    // before projecting, particularly where toe creases converge.
+    eachEdge((i,j,_) -> arraySet(sum,i,arrayGet(sum,i)+arrayGet(normal,j)));
+    let k = cell 0;
+    while (@k < count) {
+        arraySet(normal,@k,normalize3(arrayGet(normal,@k)+arrayGet(sum,@k)));
+        arraySet(sum,@k,zero);
+        k <- @k+1
+    };
+    // Projected descent on tension plus squared discrete curvature.
+    // A first-order membrane alone kinks over isolated support points.
+    let lap = arrayNew(count,zero);
+    let average = (i: Int) -> arrayGet(sum,i)*(1.0/maxF(1.0,intToFloat(arrayGet(degree,i))));
+    let pass = cell 0;
+    while (@pass < 20) {
+        eachEdge((i,j,_) -> arraySet(sum,i,arrayGet(sum,i)+arrayGet(shift,j)+at(j)-at(i)));
+        let i = cell 0;
+        while (@i < count) {
+            arraySet(lap,@i,average(@i)-arrayGet(shift,@i));
+            arraySet(sum,@i,zero);
+            i <- @i+1
+        };
+        eachEdge((i,j,_) -> arraySet(sum,i,arrayGet(sum,i)+arrayGet(lap,j)));
+        i <- 0;
+        while (@i < count) {
+            let n = arrayGet(normal,@i);
+            let w = smoothstep(0.80,0.86,arrayGet(x,6* @i+5));
+            let delta = arrayGet(shift,@i)+(arrayGet(lap,@i)*1.25-average(@i))*0.38;
+            let gap = dot3(n,delta);
+            let tangent = delta-n*gap;
+            let offset = (n*maxF(0.00050,gap)+tangent*0.90)*w;
+            // The opposite pocket is the reflected obstacle in the
+            // paired stance. Never change leg ownership during fitting.
+            let px = at(@i).x;
+            let side = if (px < 0.0) -1.0 else 1.0;
+            let dx = if (paired && w > 0.0) side*maxF(0.00015,(px+offset.x)*side)-px else offset.x;
+            arraySet(shift,@i,vec3(dx,offset.y,offset.z));
+            arraySet(sum,@i,zero);
+            i <- @i+1
+        };
+        pass <- @pass+1
+    };
+    let i = cell 0;
+    while (@i < count) {
+        let p = at(@i)+arrayGet(shift,@i);
+        arraySet(x,6* @i,p.x); arraySet(x,6* @i+1,p.y); arraySet(x,6* @i+2,p.z);
+        i <- @i+1
+    }
+}
+
 pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
                         triangleText: String, needProxy: Bool): GeneratedSurface = {
     let rows = modelIntegers(pointText, pointCount * 14);
     let triangles = modelIntegers(triangleText, triangleCount * 3);
     let loop = loopPlanBuild(pointCount, triangles);
-    let start = loopSubdivideChannels(loop, evalPoseControls(rows, pointCount, 0), 6);
+    let evaluate = (pose: Int) -> {
+        let x = evalPoseControls(rows,pointCount,pose);
+        if (needProxy) fitPocket(x,triangles,pose == 0);
+        loopSubdivideChannels(loop,x,6)
+    };
+    let start = evaluate(0);
     let topology = seamUnwrapPlanBuild(pointCount + loop.edgeCount, loop.faces, start);
     let neutral = meshFromCircleUvSamples(topology, start, start, 0);
     let posed: MutArray Float32 = arrayNewZeroed(modelPoseCount() * topology.count * 6);
@@ -197,7 +276,7 @@ pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
 
     let pose = cell 1;
     while (@pose < modelPoseCount()) {
-        let evaluated = loopSubdivideChannels(loop, evalPoseControls(rows, pointCount, @pose), 6);
+        let evaluated = evaluate(@pose);
         writePoseSlice(posed, meshFromCircleUvSamples(topology, evaluated, start, @pose), @pose, 6);
         if (needProxy) {
             writePoseSlice(proxyPoses, meshFromCircleUvSamples(proxyPlan, evaluated, start, @pose), @pose, 3)

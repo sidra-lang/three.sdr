@@ -80,8 +80,8 @@ data DragMode : Eq {
 }
 
 data TearSeed : Eq {
+    NoReset,
     SeedNone,
-    SeedStarter,
     SeedRich,
 }
 
@@ -151,24 +151,25 @@ def isPinned(g: GrabState): Bool = match g {
 /// A stroke along an open sleeve can translate the material course.
 /// Keep its axial component out of the screen-to-depth lift gesture.
 def knitDelta(stroke: Vec3, grabNormal: Vec3, open: Bool): Vec3 = {
-    let axial = if (open) smoothstep(0.65,0.94,std.math.abs(stroke.y)/(len3(stroke)+0.00001)) else 0.0;
-    let slide = vec3(0.0,axial*0.15*tanh(stroke.y/0.15),0.0);
-    let raw = stroke-vec3(0.0,axial*stroke.y,0.0);
-    let nComp = dot3(raw, grabNormal);
-    let tanRaw = raw - nComp * grabNormal;
-    let tanLen = len3(tanRaw);
-    let maxTan = 0.032;
-    let tanVec = if (tanLen > maxTan && tanLen > 1.0e-6) (maxTan / tanLen) * tanRaw else tanRaw;
-    // A short stroke shears the loaded knit. A longer stroke tents it.
-    let minOut = -0.001+smoothstep(0.010,0.032,tanLen)*clampF(tanLen*0.72,0.0,0.088);
-    let effN = if (nComp > minOut) nComp else minOut;
-    let lifted = tanVec + effN * grabNormal;
-    let dist = len3(lifted);
-    if (dist < 1.0e-6) lifted+slide
-    else {
-        let eff = 0.072 * tanh(dist / 0.090);
-        (eff / dist) * lifted+slide
-    }
+    // Resolve a sleeve stroke in the camera plane. Its longitudinal
+    // travel slides along the last. Only transverse travel can lift it.
+    let slide = if (open) stroke.y else 0.0;
+    let raw = if (open) vec3(stroke.x,0.0,stroke.z) else stroke;
+    let depth = dot3(raw,grabNormal);
+    let shear = raw-depth*grabNormal;
+    let lateral = len3(shear);
+    let tangent = shear*(0.032*tanh(lateral/0.032)/(lateral+0.000001));
+    let outward = three.math.maxF(depth,0.0);
+    let lift = if (open) sqrt(outward*outward+0.36*lateral*lateral)
+               else three.math.maxF(depth,-0.001+smoothstep(0.010,0.032,lateral)*clampF(lateral*0.72,0.0,0.088));
+    let pull = tangent+grabNormal*lift;
+    // One shared reach ellipse. A diagonal stroke spends part of
+    // its available travel lifting the welt, leaving less for slip.
+    let axial = slide/0.13;
+    let radial = len3(pull)/0.090;
+    let reach = sqrt(axial*axial+radial*radial);
+    let gain = if (reach < 0.000001) 1.0 else tanh(reach)/reach;
+    gain*(vec3(0.0,slide,0.0)+0.8*pull)
 }
 
 /// Keep the skirt grip within the rest reach of its waistband pivot.
@@ -633,7 +634,7 @@ def initDemo(host: GpuHost, w: Float, h: Float): Void = {
         skirtInited: cell false,
         skirtIdleTime: cell 3.0,
         stockingIdleTime: cell 3.0,
-        pendingTearSeed: cell SeedStarter,
+        pendingTearSeed: cell SeedNone,
         lastCutTip: cell -1,
         lastCutWorld: cell None,
         pinchDirty: cell false,
@@ -858,9 +859,9 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         // Reset before transporting the rest mesh on this frame, so a
         // style change in mid-step cannot show a cut in the new welt.
         let seed = @(st.pendingTearSeed);
-        if (seed != SeedNone) {
+        if (seed != NoReset) {
             stockingSeedTears(host, st.stockingSim, seed == SeedRich, if (morphing) pFrom else pTo);
-            st.pendingTearSeed <- SeedNone;
+            st.pendingTearSeed <- NoReset;
             st.stockingIdleTime <- 2.50
         };
 
@@ -1199,7 +1200,7 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
                 st.pendingCutSeg <- None;
                 st.lastCutWorld <- None;
                 st.lastCutTip <- -1;
-                st.pendingTearSeed <- SeedStarter;
+                st.pendingTearSeed <- SeedNone;
                 if (!tearable(next)) st.dragMode <- ModePull
             }
         },
@@ -1209,8 +1210,12 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
         ActRepairTears    -> {
             st.lastGrip <- None;
             st.grab <- GrabIdle;
+            st.pinchDirty <- false;
             st.pinchNeedClear <- true;
-            st.pendingTearSeed <- SeedStarter
+            st.pendingCutSeg <- None;
+            st.lastCutWorld <- None;
+            st.lastCutTip <- -1;
+            st.pendingTearSeed <- SeedNone
         },
         ActTogglePin      -> {
             st.grab <- match @(st.grab) {

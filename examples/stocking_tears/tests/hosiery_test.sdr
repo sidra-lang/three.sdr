@@ -104,6 +104,17 @@ def main(): Void = {
     };
 
     let model = generateModel();
+    // One triangle spanning both leg IDs stretches across the entire
+    // light atlas. Check both carrier meshes below the bifurcation.
+    for mesh in [model.skin,model.nylonBase] {
+        let j = cell 0;
+        while (@j < mesh.indexCount) {
+            let id = (k: Int) -> i32ToInt(arrayGet(mesh.indices,@j+k));
+            let side = (k: Int) -> arrayGet(mesh.verts,id(k)*12+11);
+            if (meshVertUv(mesh,id(0)).y > 0.35) assert(side(0) == side(1) && side(1) == side(2));
+            j <- @j+3
+        }
+    };
     let skin = model.skin;
     assert(arrayLen(model.skinPoses) == skin.vertexCount * 6 * modelPoseCount());
     for course in [thighV(), calfV()] {
@@ -193,7 +204,7 @@ def main(): Void = {
     exportCompute("fem",kernelSpirv(gpu.femTriKernel));
     exportCompute("bend",kernelSpirv(gpu.bendHingeKernel));
     let before = @(stats.kernelDispatches);
-    let count = stockingIndexCount(sim);
+
     let a = vec3(0.045, 0.38, 0.048);
     let b = vec3(0.059, 0.36, 0.046);
     for style in [VelvetTights, CottonHigh, CottonCrew] {
@@ -210,9 +221,14 @@ def main(): Void = {
     };
     sim.style <- SheerHigh;
     stockingSeedTears(host, sim, false, 0);
+    let clean = stockingIndexCount(sim);
+    stockingSeedTears(host,sim,true,0);
+    assert(stockingIndexCount(sim) > clean);
+    stockingSeedTears(host,sim,false,0);
     let seeded = stockingIndexCount(sim);
+    assert(seeded == clean && @((@(sim.cpu)).tipCount) == 0);
     assert(stockingOpaqueCount(sim) > 0 && stockingOpaqueCount(sim) < seeded);
-    assert(@(stats.kernelDispatches) > before && seeded > count);
+    assert(@(stats.kernelDispatches) > before && seeded == 12* @((@(sim.cpu)).fm.activeTriCount));
     gpuFrame(host, () -> {
         let tip = stockingCutSegment(host, sim, -1, vec3(0.03, 0.46, 0.044), vec3(0.06, 0.46, 0.044), 1);
         assert(tip == -1 && stockingIndexCount(sim) == seeded)
@@ -241,10 +257,11 @@ def main(): Void = {
         gpuFrame(host,() -> {
             stockingSetPinch(host,sim,meshVertPos(fm.mesh,@found),1);
             assert(f32ToFloat(arrayGet((@(sim.cpu)).pinchAreaCpu,@found*2)) > 0.9);
+            assert(@(sim.tearableGrip) == (style == SheerTights));
             stockingClearPinch(host,sim)
         })
     };
-    // Nine crossing pairs on the leg without the starter slit.
+    // Nine crossing pairs on an intact pattern.
     for style in [SheerTights,SheerHigh] {
         sim.style <- style;
         stockingSeedTears(host,sim,false,0);

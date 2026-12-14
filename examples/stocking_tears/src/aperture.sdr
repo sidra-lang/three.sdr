@@ -1,7 +1,7 @@
 // Two crossing thread families. Integrate the projected width of a
 // round filament over a distribution of loop inclinations. The atlas stores
 // mean open fractions, never logarithmic density or display-encoded colour.
-use std.math.{sqrt, sin, cos, abs}
+use std.math.{sqrt, sin, cos, abs, exp}
 use three.math.{clampF, pi, vec4}
 use three.texture.{TexImage, texGenerate}
 use three.shader_ir.{SF, S3, STex2D, SSampler2D, sVec2, sSampleLevel, sF,
@@ -15,9 +15,13 @@ pub def forwardLimit(): Float = 0.075
 
 def width(p: Float, strain: Float, slope: Float, course: Bool): Float = {
     let tilt = (if (course) 0.34 else 0.23)*sin(p*2.0*pi());
-    let t = slope+tilt;
-    let gauge = if (course) 0.335 else 0.273;
-    gauge*(1.0+0.085*cos(p*4.0*pi()))*sqrt(1.0+t*t)/strain
+    let t = 0.96*slope+tilt;
+    let gauge = if (course) 0.352 else 0.273;
+    // Unresolved filaments overlap in projection. A Poisson line
+    // process with mean projected count m leaves exp(-m) clear,
+    // including where the projected bundle exceeds one pitch.
+    let m = gauge*(1.0+0.085*cos(p*4.0*pi()))*sqrt(1.0+t*t)/strain;
+    1.0-exp(-m)
 }
 
 // Midpoint angular integration. Reference additionally traces the finite
@@ -45,7 +49,9 @@ pub def apertureAtlas(): TexImage = {
     let n = apertureSize();
     let f = (x: Float) -> (x*intToFloat(n)-0.5)/intToFloat(n-1);
     texGenerate(n,n,(x,y) -> {
-        let slope = f(x)*10.0;
+        // Quadratic spacing resolves normal incidence and reaches
+        // the grazing slope at the shader cosine floor (1/0.035).
+        let slope = f(x)*f(x)*30.0;
         let strain = 0.4+f(y)*2.1;
         vec4(openness(strain,slope,true,16,0),openness(strain,slope,false,16,0),0.0,1.0)
     })
@@ -62,7 +68,7 @@ pub def transmission(atlas: STex2D, sampler: SSampler2D, eye: S3, n: S3, t: S3, 
     let x = sDot3(eye,t);
     let y = sDot3(eye,b);
     let fetch = (slope: SF, pitch: SF) -> {
-        let u = sClampF(sAbs(slope)/nv,0.0,10.0)*0.1;
+        let u = sSqrt(sClampF(sAbs(slope)/(nv*30.0),0.0,1.0));
         let v = sClampF((pitch-0.4)/2.1,0.0,1.0);
         let size = intToFloat(apertureSize());
         sSampleLevel(atlas,sampler,sVec2((u*(size-1.0)+0.5)/size,(v*(size-1.0)+0.5)/size),sF(0.0))
