@@ -169,7 +169,7 @@ pub data SUnaryOp : Eq {
     SuDpdx,
     SuDpdy,
     SuI2F,
-    SuF2I,
+    SuF2I, SuF32ToBits, SuBitsToF32,
 }
 
 pub data SBinOp : Eq {
@@ -191,7 +191,7 @@ pub data SBinOp : Eq {
     SbEq,
     SbNe,
     SbAnd,
-    SbOr,
+    SbOr, SbBitAnd, SbBitOr, SbBitXor, SbShl, SbShr,
 }
 
 pub data STernOp : Eq {
@@ -206,7 +206,7 @@ pub data SRVal {
     SrLitI(Int),
     SrLitB(Bool),
     SrVertAttr(Int),
-    SrVertId,
+    SrVertId, SrInstanceId, SrFragCoord,
     SrFrontFacing,
     SrReadVary(Int),
     SrUniformField(Int, Int, String, SFieldTy),
@@ -230,6 +230,7 @@ pub data SStmt {
     SsVar(Int, SValTy, Int),
     SsStore(Int, Int),
     SsWriteVary(Int, Int),
+    SsFor(Int, Int, Int, Vec SStmt),
     SsIf(Int, Vec SStmt, Vec SStmt),
     SsDiscard,
     SsReturn(Int),
@@ -252,6 +253,8 @@ pub data ShaderProgram {
     vsUsesAttrs: Bool,
     fsStmts: Vec SStmt,
     fsOutId: Int,
+    fsOutIds: Vec Int,
+    vsUsesInstance: Bool,
     fsUsesFrontFacing: Bool,
 }
 
@@ -264,6 +267,9 @@ data SStageCtx {
     nextVar: Cell Int,
     blocks: Cell (Vec (Vec SStmt)),
     usesVid: Cell Bool,
+    usesInstance: Cell Bool,
+    usesCoord: Cell Bool,
+    earlyReturn: Cell Bool,
     usesAttrs: Cell Bool,
     usesFrontFacing: Cell Bool,
 }
@@ -286,6 +292,9 @@ def makeStageCtx(): SStageCtx = {
         nextVar: cell 0,
         blocks: cell st,
         usesVid: cell false,
+        usesInstance: cell false,
+        usesCoord: cell false,
+        earlyReturn: cell false,
         usesAttrs: cell false,
         usesFrontFacing: cell false,
     }
@@ -490,6 +499,18 @@ pub def sVertexId(): SI = {
     SI(sEmit(StI32, SrVertId))
 }
 
+pub def sInstanceId(): SI = {
+    let s = getStage();
+    s.usesInstance <- true;
+    SI(sEmit(StI32, SrInstanceId))
+}
+
+pub def sFragCoord(): S4 = {
+    let s = getStage();
+    s.usesCoord <- true;
+    S4(sEmit(StVec4, SrFragCoord))
+}
+
 /// Fragment stage `@builtin(front_facing)` / `[[front_facing]]` / `FrontFacing`.
 pub def sFrontFacing(): SB = {
     let s = getStage();
@@ -645,6 +666,13 @@ pub def sEqI(SI(a): SI, SI(b): SI): SB = SB(sEmit(StBool, SrBinary(SbEq, a, b)))
 pub def sLtI(SI(a): SI, SI(b): SI): SB = SB(sEmit(StBool, SrBinary(SbLt, a, b)))
 pub def sGtI(SI(a): SI, SI(b): SI): SB = SB(sEmit(StBool, SrBinary(SbGt, a, b)))
 pub def sEqII(a: SI, b: Int): SB = sEqI(a, sI(b))
+pub def sBitAnd(a: SI, b: SI): SI = binSI(SbBitAnd, a, b)
+pub def sBitOr(a: SI, b: SI): SI = binSI(SbBitOr, a, b)
+pub def sBitXor(a: SI, b: SI): SI = binSI(SbBitXor, a, b)
+pub def sShl(a: SI, b: SI): SI = binSI(SbShl, a, b)
+pub def sShr(a: SI, b: SI): SI = binSI(SbShr, a, b)
+pub def sF32ToBits(SF(a): SF): SI = SI(sEmit(StI32, SrUnary(SuF32ToBits, a)))
+pub def sBitsToF32(SI(a): SI): SF = SF(sEmit(StF32, SrUnary(SuBitsToF32, a)))
 pub def sModI(SI(a): SI, SI(b): SI): SI = SI(sEmit(StI32, SrBinary(SbMod, a, b)))
 
 pub def sAnd(SB(a): SB, SB(b): SB): SB = SB(sEmit(StBool, SrBinary(SbAnd, a, b)))
@@ -750,6 +778,18 @@ pub def sSet2(SVar2(v): SVar2, S2(x): S2): Void = sEmitStmt(SsStore(v, x))
 pub def sSet3(SVar3(v): SVar3, S3(x): S3): Void = sEmitStmt(SsStore(v, x))
 pub def sSet4(SVar4(v): SVar4, S4(x): S4): Void = sEmitStmt(SsStore(v, x))
 
+/// Trace the body once. The shader iterates over [start, end) with unit stride.
+pub def sFor(SI(start): SI, SI(end): SI, body: (SI) -> Void): Void = {
+    let s = getStage();
+    let id = @(s.nextId);
+    s.nextId <- id + 1;
+    let block = vecNew();
+    stagePushBlock(s, block);
+    body(SI(id));
+    stagePopBlock(s);
+    sEmitStmt(SsFor(id, start, end, block))
+}
+
 pub def sIf(SB(cond): SB, thenFn: () -> Void): Void = {
     let s = getStage();
     let tb: Vec SStmt = vecNew();
@@ -776,7 +816,11 @@ pub def sIfElse(SB(cond): SB, thenFn: () -> Void, elseFn: () -> Void): Void = {
 pub def sDiscard(): Void = sEmitStmt(SsDiscard)
 
 /// Early return from fragment stage with an RGBA `S4` color.
-pub def sReturn4(S4(col): S4): Void = sEmitStmt(SsReturn(col))
+pub def sReturn4(S4(col): S4): Void = {
+    let s = getStage();
+    s.earlyReturn <- true;
+    sEmitStmt(SsReturn(col))
+}
 
 // ============================================================================
 // Program Entry Builder (`compileShader`)
@@ -788,6 +832,16 @@ pub def compileShader(
     name: String,
     build: () -> (() -> S4, () -> S4)
 ): ShaderProgram = {
+    traceShader(name, false, () -> {
+        let (vs, fs) = build();
+        (vs, () -> [fs()])
+    })
+}
+
+pub def compileShaderMrt(name: String, build: () -> (() -> S4, () -> List S4)): ShaderProgram =
+    traceShader(name, true, build)
+
+def traceShader(name: String, mrt: Bool, build: () -> (() -> S4, () -> List S4)): ShaderProgram = {
     let prev = @gProgCtx;
     let prog = SProgCtx {
         name: name,
@@ -811,7 +865,12 @@ pub def compileShader(
     // Trace Fragment Stage
     let fsCtx = makeStageCtx();
     prog.stage <- Some(fsCtx);
-    let S4(fsOutId) = fsFn();
+    let colors = vecNew();
+    for S4(id) in fsFn() { vecPush(colors, id) };
+    if (@(vsCtx.usesCoord) || @(fsCtx.usesInstance)) panic("shader builtin used in wrong stage");
+    if (mrt && (vecLen(colors) < 2 || vecLen(colors) > 4 || @(fsCtx.earlyReturn)))
+        panic("MRT requires 2..4 outputs and cannot return a single color early");
+    let fsOutId = match vecGet(colors, 0) { Some(id) -> id, None -> panic("missing fragment output") };
     let fsRoot = match vecGet(@(fsCtx.blocks), 0) {
         Some(b) -> b,
         None -> vecNew(),
@@ -830,6 +889,8 @@ pub def compileShader(
         vsUsesAttrs: @(vsCtx.usesAttrs),
         fsStmts: fsRoot,
         fsOutId: fsOutId,
+        fsOutIds: colors,
+        vsUsesInstance: @(vsCtx.usesInstance),
         fsUsesFrontFacing: @(fsCtx.usesFrontFacing),
     }
 }

@@ -15,6 +15,7 @@ function mapBufferUsage(mask) {
   if (mask & 8) u |= GPUBufferUsage.STORAGE;
   if (mask & 16) u |= GPUBufferUsage.COPY_DST;
   if (mask & 32) u |= GPUBufferUsage.COPY_SRC;
+  if (mask & 64) u |= GPUBufferUsage.INDIRECT;
   return u;
 }
 
@@ -248,10 +249,10 @@ export class ThreeWebGpuHost {
         if (!src || n <= 0) return 0;
         const bytes = n * 4;
         let slot = self.readbacks.get(bid);
-        if (!slot || slot.bytes !== bytes) {
+        if (!slot || slot.bytes !== bytes || slot.offset !== off) {
           if (slot) { slot.state = "destroyed"; slot.staging.destroy(); }
           slot = {
-            bytes,
+            bytes, offset: off,
             count: n,
             state: "idle",
             staging: self.device.createBuffer({
@@ -282,6 +283,21 @@ export class ThreeWebGpuHost {
         return slot && slot.cpu && i >= 0 && i < slot.cpu.length ? slot.cpu[i] : 0;
       },
 
+      three_host_storage_buffer_limit() { return self.device.limits.maxStorageBuffersPerShaderStage; },
+      three_host_readback_elem_i32(id, idx) { return self.readbacks.get(id)?.words?.[idx] ?? 0; },
+      three_host_begin_mrt(colors, clears, depth, z) {
+        self.endComputePass();
+        self.pass = self.encoder.beginRenderPass({
+          colorAttachments: Array.from(colors, (id, i) => ({
+            view: self.textures.get(id).view, clearValue: clears.slice(i * 4, i * 4 + 4),
+            loadOp: "clear", storeOp: "store",
+          })),
+          depthStencilAttachment: {
+            view: self.textures.get(depth).view, depthClearValue: z,
+            depthLoadOp: "clear", depthStoreOp: "store",
+          },
+        });
+      },
       three_host_pixel_size(axis) { return axis ? self.canvas.height : self.canvas.width; },
       three_host_destroy_texture(id) {
         self.textures.get(id)?.tex.destroy();
@@ -348,7 +364,7 @@ export class ThreeWebGpuHost {
 
       three_host_create_render_pipeline(
         label, wgsl, vsEntry, fsEntry,
-        blendMode, cullMode, depthTest, depthWrite, topology, vertexLayoutKind, target, bias, slope
+        blendMode, cullMode, depthTest, depthWrite, topology, vertexLayoutKind, target, bias, slope, targets
       ) {
         const mod = self.device.createShaderModule({ label, code: wgsl });
         mod.getCompilationInfo?.().then((info) => {
@@ -368,7 +384,10 @@ export class ThreeWebGpuHost {
           fragment: target === 2 ? undefined : {
             module: mod,
             entryPoint: fsEntry || "fs_main",
-            targets: [{ format: target && target !== 5 ? "rgba16float" : self.format, blend: makeBlendState(blendMode | 0) }],
+            targets: targets.length ? Array.from({ length: targets.length / 2 }, (_, i) => ({
+              format: ["rgba8unorm", "rgba16float"][targets[i * 2]],
+              blend: makeBlendState(targets[i * 2 + 1]),
+            })) : [{ format: target && target !== 5 ? "rgba16float" : self.format, blend: makeBlendState(blendMode | 0) }],
           },
           primitive: {
             topology: TOPOLOGIES[topology | 0] || "triangle-list",
@@ -460,7 +479,7 @@ export class ThreeWebGpuHost {
         return id;
       },
 
-      three_host_kernel_dispatch(pipeId, bufIds, scalarBits, gridX, gridY, blockSize, wgX) {
+      three_host_kernel_dispatch(pipeId, bufIds, scalarBits, gridX, gridY, blockSize, wgX, indirect, offset) {
         const pid = pipeId | 0;
         const pipe = self.computePipelines.get(pid);
         const meta = self.kernelMeta.get(pid);
@@ -536,7 +555,8 @@ export class ThreeWebGpuHost {
         self.dynOffsets[0] = dimsOff;
         self.dynOffsets[1] = scOff;
         self.computePass.setBindGroup(0, bg, self.dynOffsets);
-        self.computePass.dispatchWorkgroups(Math.max(1, wgX | 0), Math.max(1, gridY | 0), 1);
+        if (indirect) self.computePass.dispatchWorkgroupsIndirect(self.buffers.get(indirect), offset);
+        else self.computePass.dispatchWorkgroups(Math.max(1, wgX | 0), Math.max(1, gridY | 0), 1);
       },
 
       three_host_begin_render_pass(clearColor, r, g, b, a, clearDepth) {
@@ -587,9 +607,13 @@ export class ThreeWebGpuHost {
         if (self.pass && buf) self.pass.setIndexBuffer(buf, "uint32");
       },
 
+      three_host_draw_indexed_indirect(id, offset) {
+        self.pass.drawIndexedIndirect(self.buffers.get(id), offset);
+      },
+
       three_host_draw_indexed(indexCount, firstIndex, instanceCount) {
         if (self.pass) {
-          self.pass.drawIndexed(indexCount | 0, Math.max(1, instanceCount | 0), firstIndex | 0, 0, 0);
+          self.pass.drawIndexed(indexCount | 0, instanceCount | 0, firstIndex | 0, 0, 0);
         }
       },
 
@@ -621,6 +645,7 @@ export class ThreeWebGpuHost {
               slot.staging.mapAsync(GPUMapMode.READ).then(() => {
                 if (slot.state === "mapping") {
                   slot.cpu = new Float32Array(slot.staging.getMappedRange(0, slot.bytes).slice(0));
+                  slot.words = new Int32Array(slot.cpu.buffer);
                   slot.staging.unmap();
                   slot.state = "ready";
                 }

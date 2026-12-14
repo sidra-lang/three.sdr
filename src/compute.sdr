@@ -6,19 +6,19 @@
 use std.option.{Some, None}
 use std.vec.{vecLen, vecGet}
 use kernel.ir.{
-    KernelIR, LaunchElements, builderNew, builderFinish, withActiveBuilder, activeBuilder, f32ToBits
+    KernelIR, LaunchMode, LaunchElements, LaunchBlocks, irAtomicBufSlots, irWrittenBufSlots, slotFlag, builderNew, builderFinish, withActiveBuilder, activeBuilder, f32ToBits
 }
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, paramI32, kClampF,
     selectF, selectI, (<~), (>~), (@), kWrite
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, norm3 as kNorm3}
-use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF}
+use kernel.webgpu.{WgBuf, WgHandleF, WgHandleI, useWgBufF, wgReadF, wgReadI}
 use kernel.codegen_wgsl.emitWgslKernelNamed
 use kernel.codegen_msl.emitMslKernel
 use three.codegen_spirv.emitSpirvCompute
 use three.math.{Vec3, pi, tau}
-use three.gpu.{GpuHost, BufferId, bufferRawId, BackendMetal, BackendVulkan}
+use three.gpu.{GpuHost, BufferId, bufferRawId, gpuStorageBufferLimit, BackendMetal, BackendWebGpu, BackendVulkan}
 
 // ============================================================================
 // Opaque Typed Kernel Parameter Handles & Zero-Alloc Typed `Kernel a`
@@ -105,14 +105,26 @@ pub opaque data Kernel a {
     bind: (KernelParams, a) -> Void,
 }
 
-/// Compile an element-wise GPU compute kernel whose closure returns its own typed parameter binder.
-pub def compileKernel(
-    name: String,
-    count: Int,
-    buildFn: () -> ((KernelParams, a) -> Void)
-): Kernel a = {
+def validateBindings(ir: KernelIR, ids: MutArray Int32): Void = {
+    let atomic = irAtomicBufSlots(ir);
+    let written = irWrittenBufSlots(ir);
+    let writable = (i) -> slotFlag(atomic, i) || slotFlag(written, i);
+    let i = cell 0;
+    while (@i < arrayLen(ids)) {
+        let j = cell 0;
+        while (@j < @i) {
+            if (arrayGet(ids, @i) == arrayGet(ids, @j) && (writable(@i) || writable(@j)))
+                panic("writable buffer alias: capture once and slice the view");
+            j <- @j + 1
+        };
+        i <- @i + 1
+    }
+}
+
+def compileLaunch(name: String, count: Int, mode: LaunchMode,
+    buildFn: () -> ((KernelParams, a) -> Void)): Kernel a = {
     let bindRef: Cell ((KernelParams, a) -> Void) = cell ((_k, _a) -> ());
-    let b = builderNew(name, LaunchElements);
+    let b = builderNew(name, mode);
     withActiveBuilder(b, () -> {
         bindRef <- buildFn()
     });
@@ -129,6 +141,7 @@ pub def compileKernel(
         i <- @i + 1
     };
 
+    validateBindings(ir, bufIds);
     let ns = vecLen(b.scalarBits);
     let scalars: MutArray Int32 = arrayNewZeroed(if (ns > 0) ns else 1);
     let s = cell 0;
@@ -145,11 +158,32 @@ pub def compileKernel(
         bufIds: bufIds,
         params: KernelParams { scalars: scalars },
         gridX: count,
-        blockSize: 64,
+        blockSize: match mode { LaunchElements -> 64, LaunchBlocks(bs) -> bs },
         pipelineId: cell (-1i32),
         bind: @bindRef,
     }
 }
+
+/// Compile an element-wise GPU compute kernel whose closure returns its own typed parameter binder.
+pub def compileKernel(
+    name: String,
+    count: Int,
+    buildFn: () -> ((KernelParams, a) -> Void)
+): Kernel a = {
+    compileLaunch(name, count, LaunchElements, buildFn)
+}
+
+pub def compileBlockKernel(name: String, nBlocks: Int, blockSize: Int,
+    buildFn: () -> ((KernelParams, a) -> Void)): Kernel a = {
+    if (blockSize <= 0 || blockSize > 256) panic("blockSize must be in 1..256");
+    compileLaunch(name, nBlocks, LaunchBlocks(blockSize), buildFn)
+}
+
+pub def compileBlockKernelUnit(name: String, nBlocks: Int, blockSize: Int, buildFn: () -> Void): Kernel Void =
+    compileBlockKernel(name, nBlocks, blockSize, () -> {
+        buildFn();
+        (_k, _u) -> ()
+    })
 
 /// Compile a zero-parameter element-wise GPU compute kernel (`Kernel Void`).
 pub def compileKernelUnit(name: String, count: Int, buildFn: () -> Void): Kernel Void =
@@ -158,19 +192,15 @@ pub def compileKernelUnit(name: String, count: Int, buildFn: () -> Void): Kernel
         (_k, _u) -> ()
     })
 
-/// Bind typed arguments `args` and dispatch `kernel` for exactly `activeCount` elements
-/// (avoiding idle workgroups on growable capacity buffers or variable-size color buckets).
-pub def dispatchKernelCount(
-    host: GpuHost,
+def dispatch(host: GpuHost,
     Kernel { ir, bufIds, params, gridX: _, blockSize, pipelineId, bind }: Kernel a,
-    args: a,
-    activeCount: Int
-): Void = {
-    let eff = if (activeCount <= 0) 0 else activeCount;
-    let wgX = if (eff == 0 || blockSize <= 0) 0 else workgroupCount(eff, blockSize);
+    args: a, eff: Int, indirect: Int32, offset: Int): Void = {
+    let wgX = if (eff <= 0) 0 else if (ir.launchMode == LaunchElements) workgroupCount(eff, blockSize) else eff;
     if (wgX > 0) {
         bind(params, args);
         let pid = if (@pipelineId < 0i32) {
+            if (host.backend == BackendWebGpu && arrayLen(bufIds) + 1 > gpuStorageBufferLimit(host))
+                panic("storage binding count including scalar storage exceeds WebGPU device limit");
             let compiled = match host.backend {
                 BackendMetal  -> host.kernelCompile(ir.signature, "k_main", emitMslKernel(ir)),
                 BackendVulkan -> host.kernelCompileSpirv(ir.signature, "k_main", emitSpirvCompute(ir)),
@@ -187,15 +217,40 @@ pub def dispatchKernelCount(
             intToI32(eff),
             1i32,
             intToI32(blockSize),
-            intToI32(wgX)
+            intToI32(wgX), indirect, intToI32(offset)
         )
     }
+}
+
+/// Bind typed arguments `args` and dispatch `kernel` for exactly `activeCount` elements
+/// (avoiding idle workgroups on growable capacity buffers or variable-size color buckets).
+pub def dispatchKernelCount(host: GpuHost, k: Kernel a, args: a, activeCount: Int): Void = {
+    if (k.ir.launchMode != LaunchElements) panic("expected element kernel");
+    dispatch(host, k, args, activeCount, 0i32, 0)
+}
+
+pub def dispatchBlockKernelCount(host: GpuHost, k: Kernel a, args: a, nBlocks: Int): Void = {
+    if (k.ir.launchMode == LaunchElements) panic("expected block kernel");
+    dispatch(host, k, args, nBlocks, 0i32, 0)
+}
+
+pub def dispatchBlockKernel(host: GpuHost, k: Kernel a, args: a): Void =
+    dispatchBlockKernelCount(host, k, args, k.gridX)
+
+/// The GPU supplies the workgroup counts. The logical grid bound remains the compiled capacity.
+pub def dispatchKernelIndirect(host: GpuHost, k: Kernel a, args: a, indirectBuf: BufferId, offsetBytes: Int): Void = {
+    if (offsetBytes < 0 || offsetBytes % 4 != 0 || offsetBytes > 2147483635) panic("invalid indirect offset");
+    let id = bufferRawId(indirectBuf);
+    for bid in k.bufIds {
+        if (bid == id) panic("indirect arguments must be separate from storage bindings")
+    };
+    dispatch(host, k, args, k.gridX, id, offsetBytes)
 }
 
 /// Replace every reference to `oldBuf` with `newBuf` in an already-compiled `Kernel`'s buffer bindings
 /// without regenerating IR or recompiling GPU shader pipelines.
 pub def rebindKernelBuf(
-    Kernel { ir: _, bufIds, params: _, gridX: _, blockSize: _, pipelineId: _, bind: _ }: Kernel a,
+    Kernel { ir, bufIds, params: _, gridX: _, blockSize: _, pipelineId: _, bind: _ }: Kernel a,
     oldBuf: BufferId,
     newBuf: BufferId
 ): Void = {
@@ -206,7 +261,8 @@ pub def rebindKernelBuf(
     while (@i < n) {
         if (arrayGet(bufIds, @i) == oldId) arraySet(bufIds, @i, newId);
         i <- @i + 1
-    }
+    };
+    validateBindings(ir, bufIds)
 }
 
 /// Bind typed arguments `args` and dispatch `kernel` for its full compiled `gridX` count.
@@ -234,6 +290,14 @@ pub def kernelSpirv(Kernel { ir, bufIds: _, params: _, gridX: _, blockSize: _, p
 // ============================================================================
 // Typed Zero-Copy GPU Buffer Views (`MeshVertView`, `Vec3BufView`)
 // ============================================================================
+
+/// Read-only word slices over one captured handle. Derive as many readers as
+/// needed without adding storage bindings. The offset can be a kernel parameter.
+pub def readSliceI32(h: WgHandleI, offset: ExprI): (ExprI) -> ExprI =
+    (i) -> wgReadI(h, offset + i)
+
+pub def readSliceF32(h: WgHandleF, offset: ExprI): (ExprI) -> ExprF =
+    (i) -> wgReadF(h, offset + i)
 
 /// Zero-copy eDSL view over `three.geometry`'s standard 48-byte (12-float) vertex layout.
 pub opaque data MeshVertView {

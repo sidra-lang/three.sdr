@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>three.sdr WebGPU device test</title>
+<pre id="result">Running</pre>
+<script type="module">
+import { ThreeWebGpuHost } from "../../host/web/three.js";
+import * as probe from "../../build/probe-web/probe.mjs";
+
+async function run() {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter || adapter.info.isFallbackAdapter) throw Error("Hardware WebGPU required");
+  const device = await adapter.requestDevice();
+  device.pushErrorScope("validation");
+  const output = device.createTexture({
+    size: [16, 16], format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+  const context = { getCurrentTexture: () => output };
+  const host = new ThreeWebGpuHost(device, context, output.format, {width: 16, height: 16});
+  await probe.instantiate(undefined, {env: host.makeEnvImports()});
+  probe.probe_submit();
+  const staging = device.createBuffer({size: 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer({texture: output, origin: [8, 8]}, {buffer: staging}, [1, 1]);
+  device.queue.submit([enc.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  const error = await device.popErrorScope();
+  if (error) throw Error(error.message);
+  await staging.mapAsync(GPUMapMode.READ);
+  const rgba = [...new Uint8Array(staging.getMappedRange())];
+  staging.unmap();
+  const deadline = performance.now() + 5000;
+  while ([...host.readbacks.values()].some(s => s.state !== "ready")) {
+    if (performance.now() > deadline) throw Error("GPU readback timeout");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  probe.probe_verify();
+  if (rgba.join() !== "8,255,191,255") throw Error("MRT mismatch " + rgba);
+  return "PASS " + adapter.info.vendor + " " + adapter.info.architecture + " pixel " + rgba;
+}
+const result = document.querySelector("#result");
+run().then(msg => result.textContent = msg).catch(e => {
+  result.textContent = "FAIL " + e.message;
+  console.error(e);
+});
+</script>

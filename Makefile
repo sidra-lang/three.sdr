@@ -4,7 +4,7 @@ check:
 	MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
 
 verify:
-	MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
+	MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify --timeout 30000
 
 test:
 	MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
@@ -13,8 +13,9 @@ test:
 
 test-spirv:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	MACOSX_DEPLOYMENT_TARGET=14.0 THREE_SPIRV_TEST_DIR="$$tmp" sidra test; \
 	(cd examples/stocking_tears && MACOSX_DEPLOYMENT_TARGET=14.0 THREE_SPIRV_TEST_DIR="$$tmp" sidra test); \
-	for shader in "$$tmp"/*; do spirv-val --target-env vulkan1.1 "$$shader"; done
+	for shader in "$$tmp"/*; do echo "Validating $$shader"; spirv-val --target-env vulkan1.1 "$$shader"; done
 
 showcase:
 	cd examples/stocking_tears && sidra build --target wasm-gc -o build/web/stocking_tears.wasm
@@ -41,3 +42,14 @@ serve: showcase
 
 serve-site: site
 	cd dist && python3 -m http.server 8743 --bind 127.0.0.1
+
+.PHONY: test-metal probe-web
+# Keep test dependencies in sync with the library without a separate version pin.
+test-metal probe-web:
+	mkdir -p build/$@
+	{ echo 'name = "probe_device"'; echo 'src_dir = "../../tests/device"'; \
+	  echo 'entry = "../../tests/device/$(if $(filter test-metal,$@),metal,web).sdr"'; \
+	  echo '[deps]'; echo 'three = { path = "../.." }'; grep '^kernel =' sidra.toml; \
+	  echo '[target.wasm-gc]'; echo 'owns_main = true'; echo 'exports = ["probe_submit", "probe_verify"]'; \
+	} > build/$@/sidra.toml
+	cd build/$@ && MACOSX_DEPLOYMENT_TARGET=14.0 $(if $(filter test-metal,$@),sidra run,sidra build --target wasm-gc -o probe.wasm)

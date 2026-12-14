@@ -1,0 +1,167 @@
+// GPU-resident integer scans and periodic 3D spatial hashing.
+use kernel.edsl.{
+    ExprI, storageBarrier, i32, f32, globalId, groupId, localId, ifThen, eqI, ltI, selectI,
+    kMinI, kFloor, f2i, bitAnd, forRangeStep
+}
+use kernel.parallel.blockExclusiveScanI
+use kernel.webgpu.{
+    useWgBufI, useWgBufF, wgReadI, wgWriteI, wgAtomicFetchAddI, wgAtomicAddI
+}
+use three.gpu.{GpuHost, BufferId, gpuCreateBuffer, bufStorage, bufCopySrc, gpuBufferAsWgBuf, gpuDestroyBuffer}
+use three.compute.{
+    Kernel, readSliceF32, compileBlockKernelUnit, compileKernelUnit, dispatchKernel, dispatchBlockKernel, workgroupCount
+}
+
+pub data GpuPrefixScan {
+    output: BufferId,
+    totals: BufferId,
+    localScan: Kernel Void,
+    totalScan: Kernel Void,
+    addOffsets: Kernel Void,
+}
+
+def words(host: GpuHost, n: Int): BufferId = gpuCreateBuffer(host, 4 * n, bufStorage() | bufCopySrc())
+
+/// Reusable 64 x 64 exclusive scan. The caller owns input, the plan owns output and totals.
+pub def gpuPrefixScan(host: GpuHost, input: BufferId, count: Int): GpuPrefixScan = {
+    if (count < 1 || count > 4096) panic("scan length must be in 1..4096");
+    let groups = workgroupCount(count, 64);
+    let output = words(host, count);
+    let totals = words(host, groups);
+    let local = compileBlockKernelUnit("prefix_local", groups, 64, () -> {
+        let src = useWgBufI(gpuBufferAsWgBuf(input, count));
+        let dst = useWgBufI(gpuBufferAsWgBuf(output, count));
+        let sums = useWgBufI(gpuBufferAsWgBuf(totals, groups));
+        let i = globalId();
+        let valid = ltI(i, i32(count));
+        // Clamp before loading. selectI eagerly evaluates both operands.
+        let x = selectI(valid, wgReadI(src, kMinI(i, i32(count - 1))), i32(0));
+        let prefix = blockExclusiveScanI(x);
+        ifThen(valid, () -> wgWriteI(dst, i, prefix));
+        ifThen(eqI(localId(), i32(63)), () -> wgWriteI(sums, groupId(), prefix + x))
+    });
+    let total = compileBlockKernelUnit("prefix_totals", 1, 64, () -> {
+        let sums = useWgBufI(gpuBufferAsWgBuf(totals, groups));
+        let i = localId();
+        let valid = ltI(i, i32(groups));
+        let x = selectI(valid, wgReadI(sums, kMinI(i, i32(groups - 1))), i32(0));
+        // Tail lanes also read the last valid slot. Finish those storage reads
+        // before replacing any totals in place.
+        storageBarrier();
+        let prefix = blockExclusiveScanI(x);
+        ifThen(valid, () -> wgWriteI(sums, i, prefix))
+    });
+    let add = compileKernelUnit("prefix_add", count, () -> {
+        let dst = useWgBufI(gpuBufferAsWgBuf(output, count));
+        let sums = useWgBufI(gpuBufferAsWgBuf(totals, groups));
+        let i = globalId();
+        wgWriteI(dst, i, wgReadI(dst, i) + wgReadI(sums, i / 64))
+    });
+    GpuPrefixScan { output: output, totals: totals, localScan: local, totalScan: total, addOffsets: add }
+}
+
+pub def dispatchPrefixScan(host: GpuHost, scan: GpuPrefixScan): Void = {
+    dispatchBlockKernel(host, scan.localScan, ());
+    dispatchBlockKernel(host, scan.totalScan, ());
+    dispatchKernel(host, scan.addOffsets, ())
+}
+
+pub def destroyPrefixScan(host: GpuHost, scan: GpuPrefixScan): Void = {
+    gpuDestroyBuffer(host, scan.output);
+    gpuDestroyBuffer(host, scan.totals)
+}
+
+pub data GpuSpatialGrid {
+    axis: Int,
+    capacity: Int,
+    counts: BufferId,
+    offsets: BufferId,
+    entries: BufferId,
+    cursors: BufferId,
+    required: BufferId,
+    scan: GpuPrefixScan,
+    clear: Kernel Void,
+    count: Kernel Void,
+    scatter: Kernel Void,
+}
+
+/// Wrap each axis independently. A hash collision adds candidates, never removes one.
+pub def spatialHash(x: ExprI, y: ExprI, z: ExprI, axis: Int): ExprI = {
+    let mask = i32(axis - 1);
+    bitAnd(x, mask) + (bitAnd(y, mask) + bitAnd(z, mask) * axis) * axis
+}
+
+def visitBuckets(boxes: BufferId, n: Int, axis: Int, cellSize: Float, visit: (ExprI, ExprI) -> Void): Void = {
+    let src = useWgBufF(gpuBufferAsWgBuf(boxes, n * 6));
+    let id = globalId();
+    let size = f32(cellSize);
+    let box = readSliceF32(src, id * 6);
+    let coord = (j: Int) -> f2i(kFloor(box(i32(j)) / size));
+    let x0 = coord(0);
+    let y0 = coord(1);
+    let z0 = coord(2);
+    // A full period visits every bucket once, even for boxes wider than the grid.
+    let stop = (lo: ExprI, j: Int) -> kMinI(lo + axis, coord(j) + 1);
+    let x1 = stop(x0, 3);
+    let y1 = stop(y0, 4);
+    let z1 = stop(z0, 5);
+    let step = i32(1);
+    forRangeStep(z0, z1, step, (z) ->
+        forRangeStep(y0, y1, step, (y) ->
+            forRangeStep(x0, x1, step, (x) -> visit(spatialHash(x, y, z, axis), id))))
+}
+
+/// Packed f32 [minX,minY,minZ,maxX,maxY,maxZ]. Inspect required[0] on GPU
+/// before consuming segments when capacity is below the worst case n * axis^3.
+pub def gpuSpatialGrid(host: GpuHost, boxes: BufferId, n: Int, cellSize: Float, axis: Int, capacity: Int): GpuSpatialGrid = {
+    if (axis < 1 || axis > 16 || (axis & (axis - 1)) != 0) panic("grid axis must be 1, 2, 4, 8 or 16");
+    let cells = axis * axis * axis;
+    if (!(cellSize > 0.0) || n < 1 || n > 2147483647 / cells || n > 89478485 ||
+        capacity < 1 || capacity > 536870911) panic("invalid grid dimensions");
+    let counts = words(host, cells);
+    let cursors = words(host, cells);
+    let required = words(host, 1);
+    let entries = words(host, capacity);
+    let scan = gpuPrefixScan(host, counts, cells);
+    let clear = compileKernelUnit("grid_clear", cells, () -> {
+        let a = useWgBufI(gpuBufferAsWgBuf(counts, cells));
+        let b = useWgBufI(gpuBufferAsWgBuf(cursors, cells));
+        wgWriteI(a, globalId(), i32(0));
+        wgWriteI(b, globalId(), i32(0))
+    });
+    let count = compileKernelUnit("grid_count", n, () -> {
+        let a = useWgBufI(gpuBufferAsWgBuf(counts, cells));
+        visitBuckets(boxes, n, axis, cellSize, (key, _) -> wgAtomicAddI(a, key, i32(1)))
+    });
+    let scatter = compileKernelUnit("grid_scatter", n, () -> {
+        let starts = useWgBufI(gpuBufferAsWgBuf(scan.output, cells));
+        let lengths = useWgBufI(gpuBufferAsWgBuf(counts, cells));
+        let next = useWgBufI(gpuBufferAsWgBuf(cursors, cells));
+        let dst = useWgBufI(gpuBufferAsWgBuf(entries, capacity));
+        let total = useWgBufI(gpuBufferAsWgBuf(required, 1));
+        ifThen(eqI(globalId(), i32(0)), () -> {
+            let last = i32(cells - 1);
+            wgWriteI(total, i32(0), wgReadI(starts, last) + wgReadI(lengths, last))
+        });
+        visitBuckets(boxes, n, axis, cellSize, (key, id) -> {
+            let i = wgReadI(starts, key) + wgAtomicFetchAddI(next, key, i32(1));
+            ifThen(ltI(i, i32(capacity)), () -> wgWriteI(dst, i, id))
+        })
+    });
+    GpuSpatialGrid {
+        axis: axis, capacity: capacity, counts: counts, cursors: cursors, required: required,
+        offsets: scan.output, entries: entries, scan: scan, clear: clear, count: count, scatter: scatter,
+    }
+}
+
+pub def dispatchSpatialGrid(host: GpuHost, grid: GpuSpatialGrid): Void = {
+    dispatchKernel(host, grid.clear, ());
+    dispatchKernel(host, grid.count, ());
+    dispatchPrefixScan(host, grid.scan);
+    dispatchKernel(host, grid.scatter, ())
+}
+
+pub def destroySpatialGrid(host: GpuHost, grid: GpuSpatialGrid): Void = {
+    destroyPrefixScan(host, grid.scan);
+    for id in [grid.counts, grid.entries, grid.cursors, grid.required] { gpuDestroyBuffer(host, id) }
+}
