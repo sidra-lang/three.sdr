@@ -49,23 +49,32 @@ def depthScale(): Float = keyNear()*keyFar()/(keyFar()-keyNear())
 
 // Interleave adjacent screen pixels, including the skin diffusion prepass.
 // Project the actual receiver, never the biased light-space sample.
-def latticeShift(u: SUniform, p: S3): S2 = {
+def screenPixel(u: SUniform, p: S3): S2 = {
     let clip = sFieldM4(u,"viewProj")*sVec4From3F(p,1.0);
-    let pixel = sFloor2(shadowUv(clip)/xy4(sField4(u,"screen")));
-    // Decouple the rectangular lattice from the screen grid and the
-    // periodic stitch field. The phase is stationary across frames.
-    let a = sFract(x2(pixel)*0.1031);
-    let b = sFract(y2(pixel)*0.1030);
-    let c = sFract(x2(pixel)*0.0973);
+    sFloor2(shadowUv(clip)/xy4(sField4(u,"screen")))
+}
+
+def latticeShift(pixel: S2): S2 = {
+    // Interleaved gradient noise (Jimenez) across 2x2 blocks. Scramble
+    // the other axis once per block to break alignment with the knit.
+    // Inside each block, interleave quarter strata on the 16-point grid.
+    let block = sFloor2(pixel*0.5);
+    let q = pixel-block*2.0;
+    let ign = sFract(52.9829189*sFract(sDot2(block,s2(0.06711056,0.00583715))));
+    let a = sFract(x2(block)*0.1031);
+    let b = sFract(y2(block)*0.1030);
+    let c = sFract(x2(block)*0.0973);
     let d = a*(b+33.33)+b*(c+33.33)+c*(a+33.33);
-    sVec2(sFract((a+b+2.0*d)*(c+d)),sFract((a+c+2.0*d)*(b+d)))
+    let scramble = sFract((a+b+2.0*d)*(c+d));
+    let sub = x2(q)*0.5+y2(q)*0.25;
+    sVec2(scramble+sub/16.0,ign+(x2(q)*0.25+y2(q)*0.5)*(17.0/16.0))
 }
 
 // A shifted rank-1 lattice covers the emitter rectangle without rotating
 // its aspect ratio or dropping the corners. Each axis is stratified.
 def onBox(rot: S2, i: Int, count: Int): S2 = {
     let t = (j: Int) -> (intToFloat(j)+0.5)/intToFloat(count);
-    let stride = if (count == 16) 5 else 7;
+    let stride = 5; // Coprime to both the search and filter counts.
     let x = sFract(x2(rot)+t(i));
     let y = sFract(y2(rot)+t(i*stride%count));
     sVec2(x*2.0-1.0,y*2.0-1.0)
@@ -94,7 +103,8 @@ def lightBasis(u: SUniform): (S3,S3,S3) = {
     (right,sCross3(axis,right),axis)
 }
 
-def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF) -> SF): SF = {
+def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF,SF) -> SF): SF = {
+    let pixel = screenPixel(u,p);
     let size = x4(sField4(u,"optics"));
     let ray = keyRay(u,p);
     let cosine = sClampF(sDot3(n,sNorm3(ray)),-1.0,1.0);
@@ -120,7 +130,7 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF) -> 
             let plane = sDot2(sVec2(x,y)-pt,grad);
             z+sClampF(plane,-0.004,0.004)-d
         };
-        let rot = latticeShift(u,p);
+        let rot = latticeShift(pixel);
         let box = s2(halfWidth(),halfHeight());
         let search = box*(size*0.14);
         let sum = cell sF(0.0); let count = cell sF(0.0);
@@ -139,8 +149,12 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF) -> 
         };
         probe(s2(0.0,0.0));
         let i = cell 0;
-        while (@i < 16) {
-            probe(onBox(rot,@i,16)*search);
+        // Bias the search towards small separations without shrinking
+        // its outer rectangle. A near hem can otherwise fall between taps.
+        while (@i < 12) {
+            let tap = onBox(rot,@i,12);
+            let extent = sMax(sAbs(x2(tap)),sAbs(y2(tap)));
+            probe(tap*(0.22+0.78*extent)*search);
             i <- @i+1
         };
         // Continuous contact limit even for a nearly empty search.
@@ -157,33 +171,55 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF) -> 
         // At sub-texel separation the broad estimate has zero weight.
         // Both paths converge to the same bilinear contact integral.
         let blend = sSmoothstepF(0.0,0.008,separation);
-        let contact = bilinear(pt,size,compare)*transmit(uv,z);
+        let contact = transmit(uv,z,bilinear(pt,size,compare));
         sSetF(result,contact);
         sIf(sGtF(blend,0.0),() -> {
+            // One comparison per stratum. The entire contact footprint
+            // above is bilinear, so the wide kernel can sample texel centres.
+            // Reflect adjacent lattices to cancel directional error.
+            let mirror = 1.0-4.0*sFract((x2(pixel)+y2(pixel))*0.5);
+            let reach = radius*sVec2(sF(1.0),mirror);
+            let shift = sVec2(x2(rot),-y2(rot));
             let visibility = cell sF(0.0);
             i <- 0;
-            while (@i < 24) {
-                let tap = pt+onBox(rot,@i,24)*radius;
-                let open = bilinear(tap,size,compare);
-                visibility <- @visibility+open*transmit((tap+s2(0.5,0.5))/size,z);
+            while (@i < 16) {
+                let tap = pt+onBox(shift,@i,16)*reach;
+                let xy = sMin2(sMax2(sFloor2(tap+s2(0.5,0.5)),s2(0.0,0.0)),s2(1.0,1.0)*(size-1.0));
+                let open = compare(x2(xy),y2(xy));
+                visibility <- @visibility+transmit((xy+s2(0.5,0.5))/size,z,open);
                 i <- @i+1
             };
-            sSetF(result,sMix(contact,@visibility/24.0,blend))
+            sSetF(result,sMix(contact,@visibility/16.0,blend))
         })
     });
-    sMix(sGetF(result),sF(1.0),sSmoothstepF(0.485,0.5,border))
+    // Reconstruct the interleaved visibility across the neighbouring
+    // fragment lanes on this primitive. Leave discontinuities and the
+    // separate near-sheet transmission untouched.
+    let v = sGetF(result);
+    let parity = s2(1.0,1.0)-(pixel-sFloor2(pixel*0.5)*2.0)*2.0;
+    let dx = sDpdx(v)*x2(parity);
+    let dy = sDpdy(v)*y2(parity);
+    let contribution = (d: SF) -> d*(1.0-sSmoothstepF(0.30,0.70,sAbs(d)));
+    let filtered = v+0.30*(contribution(dx)+contribution(dy));
+    sMix(sClampF(filtered,0.0,1.0),sF(1.0),sSmoothstepF(0.485,0.5,border))
 }
 
 pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF =
-    boxVisibility(u,sm,p,n,(_,_) -> sF(1.0))
+    boxVisibility(u,sm,p,n,(_,_,open) -> open)
 
 // The other leg's nylon and opaque surface share each visibility test.
 // Integrating their product avoids double occlusion in the penumbra.
 pub def knitVisibility(u: SUniform, sm: SDepth2D, layer: STex2D, sampler: SSampler2D,
                        p: S3, n: S3, leg: SF): SF =
-    boxVisibility(u,sm,p,n,(uv,z) -> {
-        let t = sheet(layer,sampler,uv,1.0-leg);
-        1.0-w4(sField4(u,"optics"))*x4(t)*sSmoothstepF(0.0,0.002,z-y4(t))
+    boxVisibility(u,sm,p,n,(uv,z,open) -> {
+        // A covered ray has no useful transmission lookup. The opaque
+        // pipelines also bypass the veil atlas when no sheer is drawn.
+        let result = sVarF(open);
+        sIf(sAnd(sGtF(open,0.001),sGtF(w4(sField4(u,"optics")),0.5)),() -> {
+            let t = sheet(layer,sampler,uv,1.0-leg);
+            sSetF(result,open*(1.0-x4(t)*sSmoothstepF(0.0,0.002,z-y4(t))))
+        });
+        sGetF(result)
     })
 
 pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3, leg: SF): SF = {
@@ -223,12 +259,14 @@ pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3, 
     let blend = sSmoothstepF(0.002,0.010,z4(t));
     sIf(sGtF(blend,0.0),() -> {
         let radius = s2(halfWidth(),halfHeight())*(size*sMin(distance,sF(0.14)));
-        let rot = latticeShift(u,p);
+        let rot = latticeShift(screenPixel(u,p));
+        let shift = sVec2(x2(rot),-y2(rot));
         let sum = cell sF(0.0);
         let i = cell 0;
         while (@i < 16) {
-            let tap = pt+onBox(rot,@i,16)*radius;
-            sum <- @sum+bilinear(tap,size,blocked);
+            let tap = pt+onBox(shift,@i,16)*radius;
+            let xy = sFloor2(tap+centre);
+            sum <- @sum+blocked(x2(xy),y2(xy));
             i <- @i+1
         };
         sSetF(result,sMix(contact,@sum/16.0,blend))
