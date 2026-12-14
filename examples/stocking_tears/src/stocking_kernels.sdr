@@ -92,6 +92,9 @@ def knitMaterial(style: Hosiery): Vec3 = {
     vec3(f.y,if (tearable(style)) 0.0 else 1.0,f.w)
 }
 
+def relativeMass(material: KVec3): ExprF =
+    f32(1.0)+material.y*f32(0.85)+material.z*f32(0.65)
+
 // Only circumferential preload changes across the rib transition.
 def binding(v: ExprF, end: ExprF): ExprF =
     f32(1.0)-kSmoothstep(end-f32(0.017),end+f32(0.016),v)
@@ -216,9 +219,14 @@ pub def buildKnitElastaneKernel(
                     // A traction-free opening has no axial load at its edge.
                     // Grade the relaxed pattern through the upper courses.
                     let body = kSmoothstep(material.x-f32(0.028),material.x+f32(0.094),course);
-                    let axial = f32(sVVal)+dense*f32(1.11-sVVal)-material.z*f32(0.11);
+                    let axial = f32(sVVal)+dense*f32(1.11-sVVal)-material.z*f32(0.075);
                     let wale = axial-(f32(1.0)-body)*(axial-f32(1.0));
-                    let lock = f32(spec.lockFactor)+dense*f32(0.055);
+                    // Dense knits have more yarn per unit area. Scale the
+                    // tangent modulus and lock response with the same mass
+                    // used by the predictor. Longitudinal tension spreads
+                    // the normal load well beyond the fingertip.
+                    let mass = relativeMass(material);
+                    let lock = f32(spec.lockFactor)+dense*f32(0.020);
                     let invSVH = f32(1.0)/(hoop*wale);
                     let (nR,h0,vA,h1,vB) = kComputeKnitDmInv(uR,vR,nRaw,twoA,u1,1.0,1.0);
                     let b00 = h0*hoop; let b10 = h1*hoop;
@@ -260,8 +268,8 @@ pub def buildKnitElastaneKernel(
                     };
 
                     // 1. Circumferential hoop yarn & 2. Vertical wale yarn
-                    let (p0a, p1a, p2a) = stepYarn(pInit0, pInit1, pInit2, b00, b10, spec.kHoop, spec.kLockHoop, hoop*lock, f32(1.0)+dense*f32(0.21),f32(0.0));
-                    let (p0b, p1b, p2b) = stepYarn(p0a, p1a, p2a, b01, b11, spec.kVert, spec.kLockVert, wale*lock, f32(1.0)+dense*f32(0.65),material.z*f32(0.21));
+                    let (p0a, p1a, p2a) = stepYarn(pInit0, pInit1, pInit2, b00, b10, spec.kHoop, spec.kLockHoop, hoop*lock, mass*(f32(1.0)+dense*f32(0.14)),f32(0.0));
+                    let (p0b, p1b, p2b) = stepYarn(p0a, p1a, p2a, b01, b11, spec.kVert, spec.kLockVert, wale*lock, mass*(f32(1.0)+dense*f32(1.25)),material.z*f32(0.095));
 
                     // 3. Course-wale knit angle shear
                     let d1b = p1b - p0b;
@@ -276,7 +284,7 @@ pub def buildKnitElastaneKernel(
                     let gS0 = (gS1 + gS2) * f32(-1.0);
                     let mS = w0 * kDot3(gS0, gS0) + w1 * kDot3(gS1, gS1) + w2 * kDot3(gS2, gS2);
                     let cDotS = kDot3(gS0, p0b - q0) + kDot3(gS1, p1b - q1) + kDot3(gS2, p2b - q2);
-                    let eAS = f32(spec.kShear) * effArea * (f32(1.0)+dense+band);
+                    let eAS = f32(spec.kShear) * effArea * (f32(1.0)+dense*f32(2.3)+band);
                     let dLamS = (-eAS * cS - ray * eAS * cDotS) / kMaxF(onePlusRay * eAS * mS + invH2, f32(1.0e-10));
                     let p0c = p0b + gS0 * (dLamS * w0);
                     let p1c = p1b + gS1 * (dLamS * w1);
@@ -428,8 +436,9 @@ pub def buildKnitBendKernel(
                         let dense = material.y;
                         let relaxCurl = (f32(1.0)-dense)*(f32(1.0)-kSmoothstep(f32(0.49),f32(0.68),areaJ));
                         let kEff = f32(kBendVal)*(f32(0.01)+relaxCurl*f32(0.006)
-                            +material.y*f32(0.10)+material.z*f32(0.025))*geomFac;
-                        let theta0 = thetaRest*(f32(1.0)-relaxCurl)
+                            +dense*f32(0.046))*geomFac;
+                        // A dense unworn knit has no preferred leg radius.
+                        let theta0 = thetaRest*(f32(1.0)-dense)*(f32(1.0)-relaxCurl)
                             - kMinF(f32(curlVal) * hDualU * relaxCurl, f32(maxAngVal));
 
                         let invE = f32(1.0) / eLen;
@@ -910,7 +919,7 @@ pub def buildStockingPredictKernel(
         let connected = selectF(area >~ f32(0.0),hasNorm,f32(0.0));
         let baseW = (f32(1.0)-underSkirt)*(f32(1.0)-footAnchor)*(f32(1.0)-topAnchor)*connected;
         let pinchW = active*baseW*(hPinchArea @ paBase);
-        let mass = f32(1.0)+material.y*f32(0.85)+material.z*f32(0.65);
+        let mass = relativeMass(material);
         let effInvMass = baseW*(area*(f32(1.0)-pinchW)+f32(0.012)*pinchW)/mass;
         writeStep(snapshot,tid,cp,effInvMass);
 
@@ -1076,7 +1085,9 @@ pub def buildStockingCollideKernel(
             // projections by material address, invariant under heel lift.
             // The last already includes the fitted distance to the skin.
             let (_,course) = kVertUv(rest,tid);
-            let foot = kSmoothstep(f32(0.68),f32(0.815),course);
+            // Keep the calf free to feed the lifted patch. Only
+            // register the dense knit at the turn into the heel.
+            let foot = kSmoothstep(f32(0.68)+mat.y*f32(0.11),f32(0.815)+mat.y*f32(0.035),course);
             let projectLeg = (pt: KVec3) -> {
                 let otherLeg = i32(1) - legIdx;
                 let (pOther,_) = projectLegPoint(hLegAxis,hLegRad,poseA,poseB,alpha,pt,otherLeg,f32(0.0006));

@@ -99,7 +99,8 @@ def main(): Void = match metalOffscreenHost(32,32) {
             // Check the actual subdivided buffer against an independent
             // raycast of the neutral skin. Include the interiors of child
             // triangles, where testing FEM vertices alone misses cut-through.
-            let checkSurface = (course: Float) -> {
+            let checkSurface = (course: Float, rear: Bool) -> {
+                let side = if (rear) -1.0 else 1.0;
                 let gpu = @(sim.gpu);
                 let surface = gpu.surface;
                 gpuFrame(host,() -> stocking.stockingFinish(host,sim,Tick {
@@ -113,10 +114,10 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 };
                 let worst = cell 0.0; let tested = cell 0;
                 let checkPoint = (p: Vec3) -> {
-                    let ray = Ray { origin: vec3(p.x,p.y,0.25), dir: vec3(0.0,0.0,-1.0) };
+                    let ray = Ray { origin: vec3(p.x,p.y,side*0.25), dir: vec3(0.0,0.0,-side) };
                     match bvhRaycast(skinBvh,m.skin,ray) {
-                        Some(hit) if (hit.normal.z > 0.55) -> {
-                            worst <- maxF(@worst,hit.point.z-p.z);
+                        Some(hit) if (side*hit.normal.z > 0.55) -> {
+                            worst <- maxF(@worst,side*(hit.point.z-p.z));
                             tested <- @tested+1
                         },
                         _ -> (),
@@ -129,7 +130,8 @@ def main(): Void = match metalOffscreenHost(32,32) {
                     let u = f32ToFloat(arrayGet(draw,a*12+6));
                     let v = f32ToFloat(arrayGet(draw,a*12+7));
                     let p = xyz(a);
-                    if (abs(v-course) < 0.034 && abs(u-0.50) < 0.075 && p.x > 0.012 && p.z > 0.0) {
+                    let across = if (rear) three.math.minF(u,1.0-u) else abs(u-0.5);
+                    if (abs(v-course) < 0.034 && across < 0.075 && p.x > 0.012 && side*p.z > 0.0) {
                         let q = xyz(at(1)); let r = xyz(at(2));
                         checkPoint(p); checkPoint(q); checkPoint(r);
                         checkPoint((p+q+r)*(1.0/3.0))
@@ -163,7 +165,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 gpuFrame(host,() -> stockingSetPinch(host,sim,body,1));
                 advance(72,true,delta);
                 let actual = displacement();
-                if (delta.x > 0.03 && style == SheerTights) checkSurface(0.677);
+                if (delta.x > 0.03 && style == SheerTights) checkSurface(0.677,false);
                 gpuFrame(host,() -> stockingClearPinch(host,sim));
                 advance(180,false,origin);
                 let back = len3(displacement());
@@ -320,7 +322,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 let (_,bodyGap) = gaps();
                 printLn(styleName(style)+" lift below rib while pulling edge mm"+mm(bodyGap));
                 assert(bodyGap > 0.010);
-                checkSurface(f.y);
+                checkSurface(f.y,false);
                 gpuFrame(host,() -> stockingClearPinch(host,sim));
                 advance(240,false,origin);
                 let (_,gap,back,reload,_) = measure("release");
@@ -340,13 +342,57 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 let (rimGap,localGap) = gaps();
                 printLn(styleName(style)+" lift at edge / body mm"+mm(rimGap)+mm(localGap));
                 assert(localGap > 0.030 && rimGap > 0.010);
-                checkSurface(f.y);
+                checkSurface(f.y,false);
                 gpuFrame(host,() -> stockingClearPinch(host,sim));
                 advance(240,false,origin);
                 let (rimAfter,bodyAfter) = gaps();
                 printLn(styleName(style)+" released edge / body mm"+mm(rimAfter)+mm(bodyAfter));
                 assert(rimAfter < 0.002 && bodyAfter < 0.002);
                 assert(stockingIndexCount(sim) == indices)
+            };
+            // Rear calf tug, independent of pointer travel limits.
+            // Measure the shoulders beyond the directly driven patch.
+            if (style == CottonCrew || style == CottonHigh) {
+                stocking.stockingFlushRetiredBuffers(host,sim);
+                stockingSeedTears(host,sim,false,0);
+                advance(108,false,origin);
+                let pick = site(0.048,0.705,true);
+                let profile = hosiery.gripProfile(style);
+                let sample = (dy: Float) -> {
+                    let best = cell 10.0; let id = cell 0;
+                    let j = cell 0;
+                    while (@j < fm.baseVertCount) {
+                        let p = meshVertPos(fm.mesh,@j);
+                        let d = abs(meshVertUv(fm.mesh,@j).x-0.048)*0.30+abs(p.y-pick.y-dy);
+                        if (p.x > 0.0 && (p.y-pick.y)*dy > profile.support*abs(dy)
+                            && d < @best && arrayGet(fm.vTriHead,@j) >= 0) {
+                            best <- d; id <- @j
+                        };
+                        j <- @j+1
+                    };
+                    assert(@best < 0.012);
+                    @id
+                };
+                let upper = sample(0.040);
+                let lower = sample(-0.040);
+                gpuFrame(host,() -> stockingSetPinch(host,sim,pick,1));
+                let seed = stocking.stockingPinchSeed(sim);
+                for i in [lower,upper] { assert(arrayGet((@(sim.cpu)).pinchAreaCpu,2*i) == 0.0f32) };
+                let frame = cell 1;
+                while (@frame <= 20) {
+                    advance(6,true,vec3(-0.012,0.0,-0.060)*(intToFloat(@frame)/20.0));
+                    frame <- @frame+1
+                };
+                let live = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
+                let gap = (i: Int) -> f32ToFloat(arrayGet(live,i*12+11));
+                printLn(styleName(style)+" rear lower / peak / upper mm"+mm(gap(lower))+mm(gap(seed))+mm(gap(upper)));
+                assert(gap(seed) > 0.050 && gap(lower) > 0.015 && gap(upper) > 0.015);
+                checkSurface(0.705,true);
+                checkSurface(0.705,false);
+                gpuFrame(host,() -> stockingClearPinch(host,sim));
+                advance(240,false,origin);
+                let relaxed = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
+                for i in [lower,seed,upper] { assert(f32ToFloat(arrayGet(relaxed,i*12+11)) < 0.002) }
             };
             // Run the same async reduction and fracture decision as the
             // browser. Use a fresh chart for each trajectory. Sample in

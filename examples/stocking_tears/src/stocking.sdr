@@ -1009,8 +1009,6 @@ pub def stockingClearPinch(host: GpuHost, sim: StockingSim): Void = {
 // list is replaced on fracture and cleared on release.
 pub def stockingPinchSeed(sim: StockingSim): Int = vecGetOr(@(sim.pinchTouched),0,-1)
 
-def gripRadius(): Float = 0.020
-
 pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: Int): Void = {
     let dirty: Vec Int = vecNew();
     let hadPrev = clearPinchCpu(sim, dirty);
@@ -1028,12 +1026,20 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
         // moving handle or the global stress maximum, for this decision.
         sim.tearableGrip <- vertInTearableZone(sim,cpu.fm,seedV,leg);
         let pwTmp: MutArray Float32 = arrayNewZeroed(gpu.capVerts);
-        let touched = fractureGeodesicWeights(cpu.fm,seedV,gripRadius(),0.011,pwTmp);
+        let profile = hosiery.gripProfile(@(sim.style));
+        let sheer = tearable(@(sim.style));
+        let cutoff = profile.support/profile.sigma;
+        let edge = std.math.exp(-cutoff*cutoff);
+        let touched = fractureGeodesicWeights(cpu.fm,seedV,profile.support,profile.sigma,pwTmp);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
             if (v >= 0 && v < gpu.capVerts) {
-                arraySet(cpu.pinchAreaCpu, v * 2 + 0, arrayGet(pwTmp, v));
+                let w = f32ToFloat(arrayGet(pwTmp,v));
+                // Taper the heavier fabric's wider Gaussian to zero at
+                // the support boundary, including its first derivative.
+                let weight = if (sheer) w else w*three.math.smoothstep(edge,0.16,w);
+                arraySet(cpu.pinchAreaCpu,v*2,floatToF32(weight));
                 vecPush(dirty, v)
             };
             i <- @i + 1
@@ -1149,11 +1155,12 @@ pub def stockingSeedTears(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: 
 pub def fractureSensitivity(travel: Float): (Float,Float) = {
     let sigmaIntact = 1800000.0;
     let sigmaTip = 1100000.0;
-    let stretch = three.math.clampF(travel/0.079,0.0,0.091/0.079);
+    let profile = hosiery.sheerGrip();
+    let stretch = three.math.clampF(travel/0.079,0.0,profile.reach/0.079);
     let square = stretch*stretch;
     let fourth = square*square;
     let initiation = fourth*fourth;
-    let grip = three.math.clampF(travel/gripRadius(),0.0,1.0);
+    let grip = three.math.clampF(travel/profile.support,0.0,1.0);
     (initiation/sigmaIntact,three.math.maxF(grip*grip,initiation)/sigmaTip)
 }
 
