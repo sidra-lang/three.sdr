@@ -16,8 +16,8 @@ use three.codegen_wgsl.emitWgslShader
 use three.codegen_msl.emitMslShader
 use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment, spirvWordsToBytes}
 use generated_model.generateModel
-use fascia.{nodes, ticks, atlas, softness}
-use tissue.{bindLayer, createLayer}
+use fascia.{ticks, softness, depth}
+use volume.adjacency
 use three.compute.{kernelWgsl, kernelMsl, kernelSpirv}
 use surface_model.modelPoseCount
 use scene_config.FrameUniforms
@@ -153,24 +153,10 @@ def main(): Void = {
         assert(@steps == 360 && abs(@carry) < 0.000001)
     };
     assert(softness(0.40,0.25,1.0) > 1.3 && softness(0.48,0.50,1.0) < 0.2);
-    let data0 = atlas(model.colliderSkin,model.colliderPoses,model.nylonBase);
-    let owner: MutArray Int = arrayNew(model.nylonBase.vertexCount,-1);
-    let idx = cell 0;
-    while (@idx < nodes()) {
-        let v = floatToInt(f32ToFloat(arrayGet(data0,25*nodes()+ @idx)));
-        if (v >= 0) {
-            assert(arrayGet(owner,v) < 0);
-            arraySet(owner,v,@idx)
-        };
-        for pose in [0,1,2,3] {
-            let k = (pose*nodes()+ @idx)*6;
-            let n = (j: Int) -> f32ToFloat(arrayGet(data0,k+j+3));
-            assert(n(0)*n(0)+n(1)*n(1)+n(2)*n(2) > 0.6)
-        };
-        idx <- @idx+1
-    };
-    let layer = createLayer(host,data0,stub(),stub(),1);
-    let pair = bindLayer(layer,stub(),stub(),stub(),1,stub(),stub(),stub(),1);
+    let ring = adjacency(skin);
+    assert(arrayLen(ring) == skin.vertexCount+1+skin.indexCount*2);
+    assert(i32ToInt(arrayGet(ring,skin.vertexCount)) == arrayLen(ring));
+    assert(depth(0.61,0.50,1.0) < depth(0.61,0.0,1.0));
     let exportCompute = (name: String,words: MutArray Int32) -> {
         assert(arrayLen(words) > 256);
         match getEnv("THREE_SPIRV_TEST_DIR") {
@@ -181,35 +167,42 @@ def main(): Void = {
             },
         }
     };
-    for k in [layer.predict,pair.cuff,pair.contact,layer.skin,pair.knit] {
-        assert(strLen(kernelMsl(k)) > 500 && strLen(kernelWgsl(k)) > 500);
-        exportCompute("layer"+intToStr(@stage),kernelSpirv(k));
-        stage <- @stage+1
-    };
-    exportCompute("strain",kernelSpirv(pair.wale));
-    exportCompute("volume",kernelSpirv(layer.volume));
     let sim = stockingSimCreate(host, model.nylonInitCapVerts, modelPoseCount(), skin.vertexCount,
-        model.colliderSkin, model.colliderPoses, model.nylonBase, model.fullIndices, model.nylonBaseSeamSources,
-        model.nylonPoses, stub(), stub(), stub(), stub(), stub(), stub());
+        model.skin, model.nylonBase, model.fullIndices, model.nylonBaseSeamSources,
+        model.nylonPoses, stub(), stub(), stub(), stub(), stub(), stub(), model.studio.atlas.mesh.vertexCount);
     let surface = (@(sim.gpu)).surface;
     exportCompute("knit_smooth",kernelSpirv(surface.smooth));
     exportCompute("knit_controls",kernelSpirv(surface.controls));
     exportCompute("knit_midpoints",kernelSpirv(surface.midpoints));
     let gpu = @(sim.gpu);
-    // Binding 0 holds the dispatch dimensions, 1 the compiler scalar
-    // block. The remaining six slots are for application storage.
-    for source in [kernelWgsl(gpu.predictKernel),kernelWgsl(gpu.collideKernel),
-            kernelWgsl(gpu.femTriKernel),kernelWgsl(gpu.bendHingeKernel),
-            kernelWgsl(gpu.stressPeaksKernel),kernelWgsl(gpu.velSeamKernel),
-            kernelWgsl(gpu.poseKernel),kernelWgsl(gpu.skinPoseKernel),
-            kernelWgsl(pair.contact),kernelWgsl(pair.knit),kernelWgsl(pair.cuff),
-            kernelWgsl(pair.wale),kernelWgsl(surface.smooth)] {
-        assert(strContains(source,"@binding(1)") && !strContains(source,"@binding(8)"))
+    let pair = gpu.coupling;
+    let table = pair.contact;
+    let body = sim.fixed.layer.body;
+    for k in [body.solve,body.clearPose,body.guardPose,body.acceptPose,pair.reset,pair.prepare,pair.commit,pair.safeguard,
+              table.clear,table.ranges,table.planes,gpu.solve,gpu.resetLiveKernel] {
+        assert(strLen(kernelMsl(k)) > 100 && strLen(kernelWgsl(k)) > 100);
+        assert(!strContains(kernelWgsl(k),"@binding(9)"));
+        exportCompute("layer"+intToStr(@stage),kernelSpirv(k));
+        stage <- @stage+1
+    };
+    for k in [table.pairs,table.resolve,table.reverse,table.expand,pair.gather] {
+        assert(strLen(kernelMsl(k)) > 500 && !strContains(kernelWgsl(k),"@binding(9)"));
+        exportCompute("contact"+intToStr(@stage),kernelSpirv(k));
+        stage <- @stage+1
+    };
+    for k in [sim.fixed.layer.draw,pair.knit] {
+        exportCompute("embed"+intToStr(@stage),kernelSpirv(k));
+        stage <- @stage+1
+    };
+    for source in [kernelWgsl(gpu.predictKernel),kernelWgsl(gpu.femTriKernel),kernelWgsl(gpu.bendHingeKernel),
+            kernelWgsl(gpu.stressPeaksKernel),kernelWgsl(gpu.velSeamKernel),kernelWgsl(gpu.poseKernel),
+            kernelWgsl(gpu.skinPoseKernel),kernelWgsl(surface.smooth)] {
+        assert(strContains(source,"@binding(1)") && !strContains(source,"@binding(9)"))
     };
     exportCompute("pose_skin",kernelSpirv(gpu.skinPoseKernel));
     exportCompute("pose_knit",kernelSpirv(gpu.poseKernel));
     exportCompute("predict",kernelSpirv(gpu.predictKernel));
-    exportCompute("collide",kernelSpirv(gpu.collideKernel));
+    exportCompute("stress",kernelSpirv(gpu.stressPeaksKernel));
     exportCompute("fem",kernelSpirv(gpu.femTriKernel));
     exportCompute("bend",kernelSpirv(gpu.bendHingeKernel));
     let before = @(stats.kernelDispatches);

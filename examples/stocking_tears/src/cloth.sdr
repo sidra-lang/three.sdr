@@ -2,7 +2,7 @@
 //
 // Composes `xpbd` staged conservative GPU cloth combinators with skirt-specific
 // knife-pleat functions (12-column Z-pleat compliance, 3-layer thickness stack, crease-split
-// normals, shell lining/rim sync, hem/bound profile extraction, and symmetric pleat-layer contact)
+// normals, shell lining/rim sync, hem profile extraction, and symmetric pleat-layer contact)
 // at fixed substep `h = 1/360 s`.
 
 use kernel.edsl.{
@@ -25,13 +25,13 @@ use three.compute.{
     useVec3Buf, kReadVec3, kWriteVec3,
     kSmoothstep, kWrapInt, kWrapPi, kClampStep
 }
+use garment.{pleated,compliance}
 use xpbd.{
     GridTopo, EdgeStepArgs, DihedralStepArgs, VelStepArgs,
     xpbdFixedSubsteps, xpbdInitWarpLenKernel, xpbdEdgePairsKernel, xpbdDihedralKernel,
     xpbdWarpSweepKernel, xpbdVelSeamKernel
 }
-use collider.{PolarGridSpec, PosePolarCollider, CollidePoseArgs, buildPolarCollideKernel}
-use scene_config.{sceneCenterZ, waistLevelY, skirtBaseHemY, hemProfileBins, skirtBoundSpec}
+use scene_config.{sceneCenterZ, waistLevelY, skirtBaseHemY, hemProfileBins}
 use studio_model.skirtLiningBaseThick
 
 // ============================================================================
@@ -78,18 +78,16 @@ data PredictArgs {
 
 pub data SkirtClothSim {
     hemProfileBuf: BufferId,
-    skirtBoundBuf: BufferId,
+    shell: BufferId, previous: BufferId, shellCount: Int,
     initWarpKernel: Kernel Void,
     predictKernel: Kernel PredictArgs,
     edgePairKernel: Kernel EdgeStepArgs,
     dihedralKernel: Kernel DihedralStepArgs,
     layerContactKernel: Kernel Int,
     warpSweepKernel: Kernel Void,
-    collideKernel: Kernel CollidePoseArgs,
     velSeamKernel: Kernel VelStepArgs,
     normalsKernel: Kernel Void,
     hemKernel: Kernel Void,
-    boundKernel: Kernel Void,
     resetKernel: Kernel Void,
 }
 
@@ -116,31 +114,6 @@ def kPleatRadScale(vFrac: ExprF): ExprF =
 def kSkirtThickness(vFrac: ExprF): ExprF =
     (f32(skirtLiningBaseThick()) + f32(0.0005) * (f32(1.0) - kSmoothstep(f32(0.0), f32(0.14), vFrac))) * kPleatRadScale(vFrac)
 
-/// Physical 3-layer folded wool stack thickness when Z-pleats rest against the thigh.
-def kPleatStackThickness(col: ExprI, vFrac: ExprF): ExprF = {
-    let k = col - (col / i32(12)) * i32(12);
-    let stack =
-        selectF(k ==~ i32(0),  f32(0.0042),
-        selectF(k ==~ i32(1),  f32(0.0022),
-        selectF(k ==~ i32(2),  f32(0.0016),
-        selectF(k ==~ i32(3),  f32(0.0008),
-        selectF(k ==~ i32(4),  f32(0.0000),
-        selectF(k ==~ i32(5),  f32(0.0004),
-        selectF(k ==~ i32(6),  f32(0.0012),
-        selectF(k ==~ i32(7),  f32(0.0028),
-        selectF(k ==~ i32(8),  f32(0.0032),
-        selectF(k ==~ i32(9),  f32(0.0036),
-        selectF(k ==~ i32(10), f32(0.0039),
-            f32(0.0041)
-        )))))))))));
-    stack * kPleatRadScale(vFrac)
-}
-
-def kPleatCollideMargin(col: ExprI, vFrac: ExprF): ExprF = {
-    let yokeFade = f32(1.0) - kSmoothstep(f32(0.68), f32(0.90), vFrac);
-    f32(0.0040) * yokeFade + kPleatStackThickness(col, vFrac)
-}
-
 def kPleatRestAngle(rowsF: Float): (ExprB, ExprI, ExprF) -> ExprF =
     (isWeft, rowC, theta0Raw) -> {
         let vFrac = i2f(rowC) / f32(rowsF);
@@ -153,7 +126,7 @@ def kPleatRestAngle(rowsF: Float): (ExprB, ExprI, ExprF) -> ExprF =
 def kPleatBendCompliance(isWeft: ExprB, theta0: ExprF, dTheta: ExprF): ExprF = {
     let crease = selectF(dTheta * theta0 >~ f32(0.0), f32(13.0), f32(2.2));
     let weft = selectF(kAbs(theta0) <~ f32(1.5), crease, f32(2.35));
-    selectF(isWeft, weft, f32(6.5))
+    selectF(isWeft, weft, f32(6.5/pleated().bendRatio))*f32(1.0/pleated().bending)
 }
 
 def kPleatCreaseDu(col: ExprI, vFrac: ExprF, unfold: ExprF, pL: KVec3, p: KVec3, pR: KVec3): KVec3 = {
@@ -487,58 +460,12 @@ def buildSkirtHemProfileKernel(topo: GridTopo, liveBuf: WgBuf, hemBuf: WgBuf, bi
     })
 }
 
-def buildSkirtInnerBoundKernel(
-    topo: GridTopo, liveBuf: WgBuf, boundBuf: WgBuf, spec: PolarGridSpec, azOffset: Float, clearance: Float
-): Kernel Void = {
-    let nY = spec.yBins;
-    let nA = spec.azBins;
-    let total = nY * nA;
-    let cols = topo.cols;
-    let rows = topo.rows;
-    let stride = cols + 1;
-    let shiftCols = floatToInt((azOffset / tau()) * intToFloat(cols));
-
-    compileKernelUnit("skirt_inner_bound", total, () -> {
-        let live   = useMeshVerts(liveBuf, topo.vertOffset);
-        let hBound = useWgBufF(boundBuf);
-        let tid = threadId();
-        let yBin = tid / i32(nA);
-        let aBin = tid - yBin * i32(nA);
-
-        let yC = f32(spec.yMin) + (i2f(yBin) / f32(intToFloat(nY - 1))) * f32(spec.yMax - spec.yMin);
-        let c0 = aBin * i32(cols) / i32(nA);
-        let colCenter = kWrapInt(c0 + i32(cols - shiftCols), cols);
-
-        let minR = kVar(1.0);
-        let cz = f32(spec.centerZ);
-        forRange(0, 11, (dc) -> {
-            let col = kWrapInt(colCenter + dc - i32(5), cols);
-            forRange(0, 13, (rk) -> {
-                let row = rk * i32(2);
-                let safeRow = selectI(row <=~ i32(rows), row, i32(rows));
-                let p = kVertPos(live, safeRow * i32(stride) + col);
-                ifThen(kAbs(p.y - yC) <=~ f32(0.022), () -> {
-                    let r = kSqrt(p.x * p.x + (p.z - cz) * (p.z - cz) + f32(1.0e-8));
-                    minR := kMinF(val(minR), r)
-                })
-            })
-        });
-        let safeR = selectF(val(minR) <~ f32(0.9), kMaxF(val(minR) - f32(clearance), f32(0.04)), f32(1.0));
-        kWrite(hBound, tid, safeR)
-    })
-}
-
-// ============================================================================
-// Public Skirt Cloth Lifecycle
-// ============================================================================
-
 pub def skirtClothCreate(
     host: GpuHost,
     spec: SkirtClothSpec,
     meshBuf: BufferId,
     restBuf: BufferId,
-    totalMeshVerts: Int,
-    bodyCollider: PosePolarCollider
+    totalMeshVerts: Int
 ): SkirtClothSim = {
     let vertCount = (spec.topo.cols + 1) * (spec.topo.rows + 1);
     let velBuf     = gpuCreateBufferF32(host, arrayNewZeroed(vertCount * 3), bufStorage());
@@ -555,18 +482,12 @@ pub def skirtClothCreate(
     };
     let hemProfileBuf = gpuCreateBufferF32(host, hemInit, bufStorage() | bufCopyDst());
 
-    let bSpec = skirtBoundSpec();
-    let boundSize = bSpec.yBins * bSpec.azBins;
-    let boundInit: MutArray Float32 = arrayNew(boundSize, 1.0f32);
-    let skirtBoundBuf = gpuCreateBufferF32(host, boundInit, bufStorage() | bufCopyDst());
-
     let wgLive  = gpuBufferAsWgBuf(meshBuf, totalMeshVerts * 12);
     let wgRest  = gpuBufferAsWgBuf(restBuf, totalMeshVerts * 12);
     let wgVel   = gpuBufferAsWgBuf(velBuf, vertCount * 3);
     let wgPrev  = gpuBufferAsWgBuf(prevPosBuf, vertCount * 3);
     let wgWarp  = gpuBufferAsWgBuf(warpLenBuf, vertCount);
     let wgHem   = gpuBufferAsWgBuf(hemProfileBuf, nHem * 2);
-    let wgBound = gpuBufferAsWgBuf(skirtBoundBuf, boundSize);
 
     let rowsF = intToFloat(spec.topo.rows);
     let pinStart = 1.0 - spec.pinTopFrac;
@@ -579,30 +500,25 @@ pub def skirtClothCreate(
 
     SkirtClothSim {
         hemProfileBuf: hemProfileBuf,
-        skirtBoundBuf: skirtBoundBuf,
+        shell: meshBuf, previous: prevPosBuf, shellCount: totalMeshVerts,
         initWarpKernel: xpbdInitWarpLenKernel(spec.topo, wgRest, wgWarp),
         predictKernel: buildSkirtPredictKernel(spec, wgLive, wgRest, wgVel, wgPrev, isPinnedFn, invMassFn),
-        edgePairKernel: xpbdEdgePairsKernel(spec.topo, wgLive, wgRest, invMassFn, 0.0, 2.0e-6),
+        edgePairKernel: xpbdEdgePairsKernel(spec.topo, wgLive, wgRest, invMassFn, compliance(pleated().stretch.x), compliance(pleated().stretch.z)),
         dihedralKernel: xpbdDihedralKernel(spec.topo, wgLive, wgRest, wgPrev, invMassFn, kPleatRestAngle(rowsF), kPleatBendCompliance),
         layerContactKernel: buildPleatLayerContactKernel(spec.topo, wgLive, wgPrev, invMassFn),
         warpSweepKernel: xpbdWarpSweepKernel(spec.topo, wgLive, wgRest, wgWarp, isPinnedFn, invMassFn),
-        collideKernel: buildPolarCollideKernel(spec.topo, wgLive, wgPrev, bodyCollider, invMassFn, kPleatCollideMargin, 0.47, 0.30),
         velSeamKernel: xpbdVelSeamKernel(spec.topo, wgLive, wgPrev, wgVel, isPinnedFn),
         normalsKernel: buildSkirtNormalsShellKernel(spec, wgLive, wgRest),
         hemKernel: buildSkirtHemProfileKernel(spec.topo, wgLive, wgHem, nHem, spec.hemAzimuthOffset, sceneCenterZ()),
-        boundKernel: buildSkirtInnerBoundKernel(spec.topo, wgLive, wgBound, bSpec, spec.hemAzimuthOffset, skirtLiningBaseThick() + 0.0038),
         resetKernel: buildSkirtResetShellKernel(spec, wgLive, wgRest, wgVel),
     }
 }
 
-/// Dispatch pure physics substeps (`h = 1/360 s`) without final render-normal/hem/bound passes.
+/// Dispatch pure physics substeps (`h = 1/360 s`) without final render-normal/hem passes.
 pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
     let (nSub, hSafe) = xpbdFixedSubsteps(p.dt, 360.0, 0, 18);
     let invH2 = 1.0 / (hSafe * hSafe);
-    let isActive = p.pinch.active || p.wind.strength > 0.001;
     let predArgs = PredictArgs { dt: hSafe, pinch: p.pinch, wind: p.wind };
-    let colArgs  = CollidePoseArgs { poseFrom: p.poseFrom, poseTo: p.poseTo, poseAlpha: p.poseAlpha };
-    let velArgs  = VelStepArgs { dt: hSafe, isActive: isActive };
 
     let sub = cell 0;
     while (@sub < nSub) {
@@ -620,29 +536,22 @@ pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams
         dispatchKernel(host, sim.warpSweepKernel, ());
         dispatchKernel(host, sim.layerContactKernel, 0);
         dispatchKernel(host, sim.layerContactKernel, 1);
-        dispatchKernel(host, sim.collideKernel, colArgs);
-        dispatchKernel(host, sim.velSeamKernel, velArgs);
         sub <- @sub + 1
-    };
-    dispatchKernel(host, sim.normalsKernel, ())
+    }
 }
 
-/// Recompute skirt hem light profile and inner radial bound (only needed after settling, before stocking/render).
+pub def skirtCommit(host: GpuHost, sim: SkirtClothSim, active: Bool): Void =
+    dispatchKernel(host,sim.velSeamKernel,VelStepArgs { dt: 1.0/360.0, isActive: active })
+
+/// The hem profile is used only by studio lighting.
 pub def skirtClothFinalize(host: GpuHost, sim: SkirtClothSim): Void = {
-    dispatchKernel(host, sim.hemKernel, ());
-    dispatchKernel(host, sim.boundKernel, ())
-}
-
-/// Dispatch one frame of fixed-step `h = 1/360 s` pure variational XPBD cloth simulation.
-pub def skirtClothStep(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams): Void = {
-    skirtClothSubsteps(host, sim, p);
-    skirtClothFinalize(host, sim)
+    dispatchKernel(host,sim.normalsKernel,());
+    dispatchKernel(host, sim.hemKernel, ())
 }
 
 pub def skirtClothReset(host: GpuHost, sim: SkirtClothSim): Void = {
     dispatchKernel(host, sim.initWarpKernel, ());
     dispatchKernel(host, sim.resetKernel, ());
     dispatchKernel(host, sim.normalsKernel, ());
-    dispatchKernel(host, sim.hemKernel, ());
-    dispatchKernel(host, sim.boundKernel, ())
+    dispatchKernel(host, sim.hemKernel, ())
 }

@@ -1,0 +1,49 @@
+// Rotate the undeformed and deformed triangle together, including through
+// the former world-up singularity. Compare all three entries of C = F^T F.
+use std.option.{None,Some}
+use std.math.abs
+use std.str.floatToStr
+use three.host_metal.metalOffscreenHost
+use three.gpu.{gpuCreateBufferF32,bufStorage,bufCopySrc,gpuFrame,gpuReadbackF32,gpuBufferAsWgBuf}
+use three.compute.{compileKernelUnit,dispatchKernel}
+use kernel.edsl.{f32,i32,i2f,kSin,kCos,threadId,kWrite}
+use kernel.linalg.{vec3,Vec3,cross3,dot3,norm3}
+use kernel.webgpu.useWgBufF
+use stocking_kernels.kComputeKnitDmInv
+
+def main(): Void = match metalOffscreenHost(32,32) {
+    None -> printLn("SKIP material readback, Metal unavailable"),
+    Some((host,_)) -> {
+        let out: MutArray Float32 = arrayNewZeroed(768);
+        let src = gpuCreateBufferF32(host,out,bufStorage() | bufCopySrc());
+        let probe = compileKernelUnit("rotating_patch",256,() -> {
+            let dst = useWgBufF(gpuBufferAsWgBuf(src,768));
+            let angle = i2f(threadId())*f32(6.2831853/256.0);
+            let rotate = (v: Vec3) -> vec3(v.x,v.y*kCos(angle)-v.z*kSin(angle),v.y*kSin(angle)+v.z*kCos(angle));
+            let e = rotate(vec3(f32(0.01),f32(0.004),f32(0.0)));
+            let f = rotate(vec3(f32(-0.002),f32(0.012),f32(0.0)));
+            let n = cross3(e,f);
+            let (_,a,b,c,d) = kComputeKnitDmInv(e,f,n,norm3(n),norm3(e),f32(0.004),f32(0.012));
+            let u = rotate(vec3(f32(0.014),f32(0.004),f32(0.002)));
+            let v = rotate(vec3(f32(-0.003),f32(0.013),f32(0.001)));
+            let x = u*a+v*c; let y = u*b+v*d;
+            let j = threadId()*i32(3);
+            kWrite(dst,j,dot3(x,x)); kWrite(dst,j+i32(1),dot3(y,y)); kWrite(dst,j+i32(2),dot3(x,y))
+        });
+        gpuFrame(host,() -> {
+            dispatchKernel(host,probe,());
+            let _ = gpuReadbackF32(host,src,0,out,768,true);
+            ()
+        });
+        assert(gpuReadbackF32(host,src,0,out,768,false) == 768);
+        let error = cell 0.0;
+        let i = cell 0;
+        while (@i < 768) {
+            let x = f32ToFloat(arrayGet(out,@i));
+            error <- three.math.maxF(@error,abs(x-f32ToFloat(arrayGet(out,@i%3))));
+            i <- @i+1
+        };
+        assert(arrayGet(out,0) > 1.0f32 && @error < 0.00001);
+        printLn("256 material rotations, max metric error "+floatToStr(@error))
+    },
+}

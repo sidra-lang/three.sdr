@@ -1,0 +1,215 @@
+// Skin triangles are the outer faces of bone-supported tetrahedra.
+// Each fourth vertex is fixed in the current deep fascia frame. The
+// deformation unknown is a 3-vector per skin vertex in that frame.
+use three.geometry.{MeshData,meshVertUv}
+use three.gpu.{GpuHost,BufferId,gpuCreateBufferI32,gpuCreateBufferF32,bufStorage,bufCopySrc,gpuBufferAsWgBuf,gpuCreateBuffer}
+use three.compute.{Kernel,compileKernelUnit,useMeshVerts,kVertPos,kVertNormal,kClampStep}
+use kernel.edsl.{ExprF,ExprI,f32,i32,kMaxF,kMinF,kAbs,kVar,val,(:=),threadId,forRangeStep,forRange,selectF,ifThen,(<~),(@),kWrite}
+use kernel.webgpu.{WgBuf,WgHandleF,useWgBufI,useWgBufF,wgAtomicMinI,wgWriteI}
+use kernel.linalg.{Vec3 as V,vec3 as v3,cross3 as cross,dot3 as dot,norm3 as length,normalize3 as unit}
+use fascia.depth
+use kernel.parallel.{kFloatToOrderedI32,kOrderedI32ToFloat}
+
+pub def load(h: WgHandleF,i: ExprI): V = v3(h @ i,h @ (i+i32(1)),h @ (i+i32(2)))
+pub def store(h: WgHandleF,i: ExprI,p: V): Void = {
+    kWrite(h,i,p.x); kWrite(h,i+i32(1),p.y); kWrite(h,i+i32(2),p.z)
+}
+
+pub data Tissue {
+    state: BufferId, predicted: BufferId, rings: BufferId, depths: BufferId,
+    solve: Kernel Void, clearPose: Kernel Void, guardPose: Kernel Void, acceptPose: Kernel Void, size: Int, ringWords: Int,
+}
+
+// CSR in cyclic order per face. No valence cap, including the small
+// triangles inserted by material cuts and the UV seam.
+pub def adjacency(mesh: MeshData): MutArray Int32 = {
+    let n = mesh.vertexCount;
+    let out: MutArray Int32 = arrayNewZeroed(n+1+mesh.indexCount*2);
+    let offset: MutArray Int = arrayNewZeroed(n);
+    let vertex = (i: Int) -> i32ToInt(arrayGet(mesh.indices,i));
+    let i = cell 0;
+    while (@i < mesh.indexCount) {
+        let a = vertex(@i);
+        arraySet(offset,a,arrayGet(offset,a)+2);
+        i <- @i+1
+    };
+    let start = cell (n+1);
+    i <- 0;
+    while (@i < n) {
+        let count = arrayGet(offset,@i);
+        arraySet(out,@i,intToI32(@start));
+        arraySet(offset,@i,@start);
+        start <- @start+count;
+        i <- @i+1
+    };
+    arraySet(out,n,intToI32(@start));
+    i <- 0;
+    while (@i < mesh.indexCount) {
+        let a = vertex(@i);
+        let j = arrayGet(offset,a);
+        let at = (k: Int) -> intToI32(vertex(@i/3*3+(@i+k)%3));
+        arraySet(out,j,at(1)); arraySet(out,j+1,at(2));
+        arraySet(offset,a,j+2);
+        i <- @i+1
+    };
+    out
+}
+
+// Positive definite 3x3 local Hessian, stored as three columns.
+pub def solveBlock(a: V,b: V,c: V,r: V): V = {
+    let x = cross(b,c);
+    let y = cross(c,a);
+    let z = cross(a,b);
+    v3(dot(x,r),dot(y,r),dot(z,r))*(f32(1.0)/kMaxF(dot(a,x),f32(1.0e-18)))
+}
+
+pub def buildTissue(host: GpuHost,mesh: MeshData,skin: WgBuf): Tissue = {
+    let n = mesh.vertexCount;
+    let csr = adjacency(mesh);
+    let depths: MutArray Float32 = arrayNewZeroed(n);
+    let idx = cell 0;
+    while (@idx < n) {
+        let uv = meshVertUv(mesh,@idx);
+        arraySet(depths,@idx,floatToF32(depth(uv.y,uv.x,f32ToFloat(arrayGet(mesh.verts,@idx*12+11)))));
+        idx <- @idx+1
+    };
+    let state = gpuCreateBufferF32(host,arrayNewZeroed(n*6),bufStorage() | bufCopySrc());
+    let predicted = gpuCreateBufferF32(host,arrayNewZeroed(n*8),bufStorage());
+    let rings = gpuCreateBufferI32(host,csr,bufStorage());
+    let thickness = gpuCreateBufferF32(host,depths,bufStorage());
+    let solve = compileKernelUnit("tissue_block",n,() -> {
+        let rest = useMeshVerts(skin,0);
+        let ring = useWgBufI(gpuBufferAsWgBuf(rings,arrayLen(csr)));
+        let depthMap = useWgBufF(gpuBufferAsWgBuf(thickness,n));
+        let d = useWgBufF(gpuBufferAsWgBuf(state,n*6));
+        let out = useWgBufF(gpuBufferAsWgBuf(predicted,n*8));
+        let i = threadId();
+        let u = load(d,i*i32(6));
+        let v = load(d,i*i32(6)+i32(3));
+        let pos = kVertPos(rest,i);
+        let xx = kVar(0.0); let yy = kVar(0.0); let zz = kVar(0.0);
+        let xy = kVar(0.0); let xz = kVar(0.0); let yz = kVar(0.0);
+        let gx = kVar(0.0); let gy = kVar(0.0); let gz = kVar(0.0);
+        let minJ = kVar(1.0);
+        let mass = kVar(0.0); let curvature = kVar(0.0);
+        forRangeStep(ring @ i,ring @ (i+i32(1)),i32(2),j -> {
+            let b = ring @ j; let c = ring @ (j+i32(1));
+            let e = kVertPos(rest,b)-pos; let f = kVertPos(rest,c)-pos;
+            // If the skin bows out between adjacent positions, the
+            // opposite shell can cut this vertex despite valid end gaps.
+            curvature := kMaxF(val(curvature),-dot(kVertNormal(rest,i),e));
+            let area = cross(e,f);
+            let h = ((depthMap @ i)+(depthMap @ b)+(depthMap @ c))*f32(1.0/3.0);
+            let a0 = unit(area*f32(100000.0))*h-(e+f)*f32(1.0/3.0);
+            let b0 = a0+e; let c0 = a0+f;
+            let det = kMaxF(dot(a0,area),f32(1.0e-16));
+            let inv = f32(1.0)/det;
+            let ga = cross(b0,f-e)*inv; let gb = cross(f,a0)*inv; let gc = cross(a0,e)*inv;
+            let a1 = a0+u; let b1 = b0+load(d,b*i32(6)); let c1 = c0+load(d,c*i32(6));
+            // W = mu/2 (F:F-3) - mu log J + K/2 (J-1)^2.
+            // det is affine in one vertex. D²W_ii = mu |ga|² I + (K+mu/J²) q qᵀ.
+            let q: V = cross(b1,c1-b1)*inv;
+            let J = dot(a1,cross(b1-a1,c1-a1))*inv;
+            minJ := kMinF(val(minJ),J);
+            let vol = det*f32(1.0/6.0);
+            let mu = vol*f32(3200.0);
+            let invJ = f32(1.0)/kMaxF(J,f32(0.001));
+            let K = vol*f32(42000.0);
+            let bulk = K+mu*invJ*invJ;
+            let diag = mu*dot(ga,ga);
+            let g: V = a1*diag+(b1*dot(gb,ga)+c1*dot(gc,ga))*mu+q*(K*(J-f32(1.0))-mu*invJ);
+            gx := val(gx)+g.x; gy := val(gy)+g.y; gz := val(gz)+g.z;
+            xx := val(xx)+diag+bulk*q.x*q.x; yy := val(yy)+diag+bulk*q.y*q.y;
+            zz := val(zz)+diag+bulk*q.z*q.z; xy := val(xy)+bulk*q.x*q.y;
+            yz := val(yz)+bulk*q.y*q.z; xz := val(xz)+bulk*q.x*q.z;
+            mass := val(mass)+vol*f32(250.0)
+        });
+        let m = kMaxF(val(mass),f32(0.000002));
+        let inertia = m*f32(129600.0);
+        // The remaining deep wedge is integrated with the bottom face
+        // fixed, F = I + u n^T / h. This removes the zero-energy spin
+        // of a surface tetrahedron about its single fixed apex.
+        let normal = kVertNormal(rest,i);
+        let h = depthMap @ i;
+        let stiffness = m*f32(1.0)/(h*h);
+        let shear = stiffness*f32(3.2);
+        let bulk = stiffness*f32(42.0);
+        let a = normal*(normal.x*bulk);
+        let b = normal*(normal.y*bulk);
+        let c = normal*(normal.z*bulk);
+        let diagonal = inertia+shear;
+        let gradient = v3(val(gx),val(gy),val(gz))+u*shear+normal*(bulk*dot(normal,u));
+        let delta = solveBlock(v3(val(xx)+diagonal,val(xy),val(xz))+a,
+            v3(val(xy),val(yy)+diagonal,val(yz))+b,v3(val(xz),val(yz),val(zz)+diagonal)+c,
+            v*(inertia*f32(0.86))-gradient);
+        store(out,i*i32(8),pos+u+kClampStep(delta*f32(0.52),f32(0.001)));
+        // The contact inverse uses the same volumetric stiffening as
+        // the displacement block near collapse.
+        let ratio = kMinF(f32(1.0),val(minJ)/f32(0.75));
+        let compliance = f32(0.000012*129600.0)*ratio*ratio/diagonal;
+        kWrite(out,i*i32(8)+i32(7),val(curvature)-f32(0.00085));
+        kWrite(out,i*i32(8)+i32(3),compliance)
+    });
+    // A pose changes Dm before the contact step. Check the path
+    // from the new unloaded reference to its transported displacement.
+    // For cubic J(t), a positive lower bound on all four Bernstein
+    // coefficients certifies the entire prefix, even for nonmonotone J.
+    // A common scalar preserves that certificate on shared faces.
+    let scale = gpuCreateBuffer(host,4,bufStorage() | bufCopySrc());
+    let tris = gpuCreateBufferI32(host,mesh.indices,bufStorage());
+    let clearPose = compileKernelUnit("pose_budget",1,() -> {
+        let t = useWgBufI(gpuBufferAsWgBuf(scale,1));
+        wgWriteI(t,i32(0),kFloatToOrderedI32(f32(1.0)))
+    });
+    let guardPose = compileKernelUnit("pose_volume",mesh.indexCount/3,() -> {
+        let rest = useMeshVerts(skin,0);
+        let ids = useWgBufI(gpuBufferAsWgBuf(tris,mesh.indexCount));
+        let depthMap = useWgBufF(gpuBufferAsWgBuf(thickness,n));
+        let d = useWgBufF(gpuBufferAsWgBuf(state,n*6));
+        let scaleOut = useWgBufI(gpuBufferAsWgBuf(scale,1));
+        let j = threadId()*i32(3);
+        let a = ids @ j; let b = ids @ (j+i32(1)); let c = ids @ (j+i32(2));
+        let p = kVertPos(rest,a);
+        let e = kVertPos(rest,b)-p; let f = kVertPos(rest,c)-p;
+        let area = cross(e,f);
+        let h = ((depthMap @ a)+(depthMap @ b)+(depthMap @ c))*f32(1.0/3.0);
+        let x = unit(area*f32(100000.0))*h-(e+f)*f32(1.0/3.0);
+        let u = load(d,a*i32(6));
+        let de = load(d,b*i32(6))-u; let df = load(d,c*i32(6))-u;
+        let linear = cross(de,f)+cross(e,df); let quadratic = cross(de,df);
+        let j0 = dot(x,area);
+        let j1 = dot(u,area)+dot(x,linear);
+        let j2 = dot(u,linear)+dot(x,quadratic);
+        let j3 = dot(u,quadratic);
+        let lower = (s: ExprF) -> {
+            let a1 = j1*s; let a2 = j2*s*s;
+            let third = f32(1.0/3.0);
+            j0+kMinF(f32(0.0),kMinF(a1*third,kMinF((a1+a1+a2)*third,a1+a2+j3*s*s*s)))
+        };
+        let bound = j0*f32(0.12);
+        ifThen(lower(f32(1.0)) <~ bound,() -> {
+            let lo = kVar(0.0); let hi = kVar(1.0);
+            forRange(0,12,_ -> {
+                let mid = (val(lo)+val(hi))*f32(0.5);
+                let bad = lower(mid) <~ bound;
+                lo := selectF(bad,val(lo),mid);
+                hi := selectF(bad,mid,val(hi))
+            });
+            wgAtomicMinI(scaleOut,i32(0),kFloatToOrderedI32(val(lo)))
+        })
+    });
+    let acceptPose = compileKernelUnit("accept_pose_volume",n,() -> {
+        let d = useWgBufF(gpuBufferAsWgBuf(state,n*6));
+        let t = useWgBufI(gpuBufferAsWgBuf(scale,1));
+        let factor = kOrderedI32ToFloat(t @ i32(0));
+        ifThen(factor <~ f32(1.0),() -> {
+            for k in [0,3] {
+                let at = threadId()*i32(6)+i32(k);
+                store(d,at,load(d,at)*factor)
+            }
+        })
+    });
+    Tissue { state: state, predicted: predicted, rings: rings, depths: thickness,
+             clearPose: clearPose, guardPose: guardPose, acceptPose: acceptPose,
+             solve: solve, size: n, ringWords: arrayLen(csr) }
+}
