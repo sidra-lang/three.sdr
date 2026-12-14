@@ -7,13 +7,13 @@
 
 use std.math.sqrt
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kAtan2, kFloor, f2i,
+    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kAtan2, andB,
     kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
     selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRange, forRangeStep
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF, useWgBufI}
-use three.math.{Vec3, vec3, tau}
+use three.math.{Vec3, vec3}
 use three.compute.{
     Kernel, compileKernel, compileKernelUnit,
     kParamF, kParamI, kParamBool, kParamVec3, setParamF, setParamI, setParamBool, setParamVec3,
@@ -25,11 +25,13 @@ use knit_surface.kIsLipEdge
 use volume.solveBlock
 use garment.GarmentSpec
 use xpbd.{stepPosition, stepInvMass, writeStep}
-use hosiery.{Hosiery, SheerTights, garmentFor, fabricParams, tearable}
+use hosiery.{Hosiery, SheerTights, garmentFor}
 
 use stance.Footwork
 
 pub def stressPeakChunks(): Int = 256
+// Material-space support for the load transferred by the moving grip.
+pub def gripReach(): Float = 0.085
 pub def knitHz(): Float = 360.0
 
 // Kernel defaults and the tear evaluator share the same constitutive data.
@@ -66,7 +68,7 @@ pub data StockingPullParams {
 
 pub data StressPeakArgs {
     spec: GarmentSpec, triCount: Int,
-    legSign: Float,
+    legSign: Float, grip: Vec3, release: Float,
 }
 
 // ============================================================================
@@ -415,6 +417,8 @@ pub def buildKnitStressPeaksKernel(
         let (pl,locking) = kParamVec3(spec.locking);
         let (pCnt, triCount) = kParamI(0);
         let (pLeg, legSign)  = kParamF(0.0);
+        let (pg,grip) = kParamVec3(vec3(0.0,0.0,0.0));
+        let (pr,release) = kParamF(0.0);
 
         let tid = threadId();
         let bestS1  = kVar(0.0);
@@ -483,7 +487,16 @@ pub def buildKnitStressPeaksKernel(
                         let rad      = kSqrt(halfDiff * halfDiff + tauS * tauS + f32(1.0e-6));
                         let sigma1   = halfSum + rad;
 
-                        ifThen(sigma1 >~ val(bestS1), () -> {
+                        // Reject protected and remote triangles before
+                        // reduction. A high stress in a dense binding must
+                        // never mask a loaded stitch in the same bucket.
+                        let vmin = kMinF(v0,kMinF(v1uv,v2uv));
+                        let vmax = kMaxF(v0,kMaxF(v1uv,v2uv));
+                        let y = kMaxF(kVertPos(rest,i0).y,kMaxF(kVertPos(rest,i1).y,kVertPos(rest,i2).y));
+                        let zone = andB(y <~ f32(0.625),andB(vmin >=~ release,vmax <~ f32(0.845)));
+                        let dr = (kVertPos(rest,i0)+kVertPos(rest,i1)+kVertPos(rest,i2))*f32(1.0/3.0)-grip;
+                        let local = andB(zone,kDot3(dr,dr) <~ f32(gripReach()*gripReach()));
+                        ifThen(andB(local,sigma1 >~ val(bestS1)), () -> {
                             let hDom = selectF(sHH >=~ sVV, f32(1.0), f32(0.0));
                             let v1e = hDom * (halfDiff + rad) + (f32(1.0) - hDom) * tauS;
                             let v2e = hDom * tauS + (f32(1.0) - hDom) * (rad - halfDiff);
@@ -518,6 +531,8 @@ pub def buildKnitStressPeaksKernel(
             setParamVec3(k,pk,args.spec.stretch);
             setParamVec3(k,pl,args.spec.locking);
             setParamI(k, pCnt, args.triCount);
+            setParamF(k,pr,args.release);
+            setParamVec3(k,pg,args.grip);
             setParamF(k, pLeg, args.legSign)
         }
     })
