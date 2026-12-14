@@ -1,0 +1,158 @@
+// Exercise the actual 360 Hz free boundary and read its live vertices,
+// collision clearance and fascia projection. No synthetic handle mesh.
+use std.option.{Some, None}
+use std.math.abs
+use std.str.floatToStr
+use three.host_metal.metalOffscreenHost
+use three.math.{vec3, len3, maxF, Vec3}
+use three.geometry.{meshVertPos,meshVertUv}
+use three.gpu.{gpuCreateBufferF32,bufStorage,bufCopySrc,bufCopyDst,gpuFrame,gpuReadbackF32,BufferId}
+use generated_model.generateModel
+use fascia.{nodes,columns,samples,firstV,pitch,stepSeconds}
+use stance.{footwork,standingPose}
+use tissue.{Tick,setBones,uploadBones}
+use stocking.{stockingSimCreate,stockingSeedTears,stockingLayer,stockingStepCloth,
+              stockingSetPinch,stockingClearPinch,stockingIndexCount}
+use stocking_kernels.StockingPullParams
+use hosiery.{SheerTights,SheerHigh,VelvetTights,CottonHigh,CottonCrew,fabricParams,styleName}
+use scene_config.{hemProfileBins,skirtBoundSpec}
+
+def main(): Void = match metalOffscreenHost(32,32) {
+    None -> printLn("SKIP knit readback, Metal unavailable"),
+    Some((host,_)) -> {
+        let m = generateModel();
+        let upload = (a: MutArray Float32) -> gpuCreateBufferF32(host,a,bufStorage()|bufCopySrc()|bufCopyDst());
+        let bound = skirtBoundSpec();
+        let sim = stockingSimCreate(host,m.nylonInitCapVerts,4,m.skin.vertexCount,
+            m.colliderSkin,m.colliderPoses,m.nylonBase,m.fullIndices,m.nylonBaseSeamSources,m.nylonPoses,
+            upload(m.skin.verts),upload(m.skin.verts),upload(m.skinPoses),upload(m.nylonPoses),
+            upload(arrayNew(2*hemProfileBins(),0.525f32)),upload(arrayNew(bound.yBins*bound.azBins,1.0f32)));
+        let read = (buf: BufferId,n: Int) -> {
+            let a: MutArray Float32 = arrayNewZeroed(n);
+            gpuFrame(host,() -> { let _ = gpuReadbackF32(host,buf,0,a,n,true); () });
+            assert(gpuReadbackF32(host,buf,0,a,n,false) == n);
+            a
+        };
+        let layer = stockingLayer(sim);
+        setBones(layer,0,standingPose(0.0,0.0,0.0,0.0));
+        uploadBones(host,layer,1);
+        let mm = (x: Float) -> " "+floatToStr(x*1000.0);
+        for style in [SheerTights,SheerHigh,CottonHigh,CottonCrew,VelvetTights] {
+            sim.style <- style;
+            stockingSeedTears(host,sim,false,0);
+            let indices = stockingIndexCount(sim);
+            let fm = (@(sim.cpu)).fm;
+            let f = fabricParams(style);
+            let advance = (ticks: Int, active: Bool, delta: Vec3) -> {
+                let t = cell 0;
+                while (@t < ticks) {
+                    gpuFrame(host,() -> {
+                        let end = @t+12;
+                        while (@t < ticks && @t < end) {
+                            stockingStepCloth(host,sim,StockingPullParams {
+                                style: style,active: active,delta: delta,dt: stepSeconds(),poseFrom:0,poseTo:0,poseAlpha:1.0,
+                            },Tick { slot: 0,a:0,b:0,step:footwork(0,0,1.0),top:f.x,cotton:f.w,knit:1.0 });
+                            t <- @t+1
+                        }
+                    })
+                }
+            };
+            let origin = vec3(0.0,0.0,0.0);
+            advance(108,false,origin);
+            let field = () -> read(layer.ring,10*columns());
+            let lane = (columns()+columns()/2)*5;
+            // Hold the same patch on the shin under identical world-space
+            // displacement in every pattern, independent of screen picking.
+            let closest = cell 0; let d = cell 10.0;
+            let i = cell 0;
+            while (@i < fm.baseVertCount) {
+                let uv = meshVertUv(fm.mesh,@i);
+                let dist = abs(uv.x-0.5)+abs(uv.y-0.677);
+                if (dist < @d && meshVertPos(fm.mesh,@i).x > 0.0 && arrayGet(fm.vTriHead,@i) >= 0) {
+                    closest <- @i; d <- dist
+                };
+                i <- @i+1
+            };
+            let body = meshVertPos(fm.mesh,@closest);
+            let displacement = () -> {
+                let live = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
+                let v = (k: Int) -> f32ToFloat(arrayGet(live,@closest*12+k));
+                vec3(v(0),v(1),v(2))-body
+            };
+            for delta in [vec3(0.0,0.0,0.055),vec3(0.032,-0.012,0.055),vec3(-0.032,0.0,0.045)] {
+                gpuFrame(host,() -> stockingSetPinch(host,sim,body,1));
+                advance(72,true,delta);
+                let actual = displacement();
+                gpuFrame(host,() -> stockingClearPinch(host,sim));
+                advance(180,false,origin);
+                let back = len3(displacement());
+                printLn(styleName(style)+" shin xyz, released distance (mm)"+mm(actual.x)+mm(actual.y)+mm(actual.z)+mm(back));
+                assert(len3(actual-delta) < 0.024 && back < 0.008);
+                assert(stockingIndexCount(sim) == indices)
+            };
+            if (f.x > 0.0) {
+                let id = floatToInt(f32ToFloat(arrayGet(field(),lane+4)));
+                let point = meshVertPos(fm.mesh,id);
+                let measure = (name: String) -> {
+                    let live = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
+                    let v = (k: Int) -> f32ToFloat(arrayGet(live,id*12+k));
+                    let offset = vec3(v(0),v(1),v(2))-point;
+                    let ankle = cell 0.0;
+                    let j = cell 0;
+                    while (@j < fm.baseVertCount) {
+                        let course = meshVertUv(fm.mesh,@j).y;
+                        if (course >= 0.752 && course < 0.82 && meshVertPos(fm.mesh,@j).x > 0.0 &&
+                            arrayGet(fm.vTriHead,@j) >= 0) {
+                            let gap = f32ToFloat(arrayGet(live,@j*12+11));
+                            ankle <- maxF(@ankle,gap)
+                        };
+                        j <- @j+1
+                    };
+                    let cuff = field();
+                    let pressure = f32ToFloat(arrayGet(cuff,lane+2));
+                    let state = read(layer.state,nodes()*16);
+                    let pred = read(layer.predicted,nodes()*10);
+                    let dent = cell 0.0;
+                    let i = cell 0;
+                    while (@i < 100) {
+                        let j = samples()+ @i*columns()+columns()/2;
+                        let normal = (k: Int) -> f32ToFloat(arrayGet(pred,j*10+3+k))*f32ToFloat(arrayGet(state,j*16+k));
+                        if (abs(firstV()+pitch()*intToFloat(@i)-f.x) < 0.025)
+                            dent <- maxF(@dent,-normal(0)-normal(1)-normal(2));
+                        i <- @i+1
+                    };
+                    printLn(styleName(style)+" "+name+" xyz, air, dent (mm)"+mm(offset.x)+mm(offset.y)+mm(offset.z)+mm(v(11))+mm(@dent)+" Pa "+floatToStr(pressure)+" ankle max mm"+mm(@ankle));
+                    (offset,v(11),@dent,pressure,@ankle)
+                };
+                let (_,_,rest,_,baseGap) = measure("rest");
+                gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
+                advance(96,true,vec3(0.032,-0.012,0.055));
+                let (pull,air,flat,load,_) = measure("pull");
+                gpuFrame(host,() -> stockingClearPinch(host,sim));
+                advance(240,false,origin);
+                let (_,gap,back,reload,_) = measure("release");
+                assert(stockingIndexCount(sim) == indices);
+                assert(pull.x > 0.018 && pull.y < -0.004 && pull.z > 0.035);
+                assert(air > 0.030 && gap < 0.002);
+                assert(rest >= 0.00086 && rest <= 0.00148);
+                assert(load == 0.0 && flat < rest*0.4);
+                assert(reload > 0.0 && abs(back-rest) < 0.0003);
+                if (f.w > 0.5) {
+                    gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
+                    advance(144,true,vec3(0.0,-0.085,0.0));
+                    let (down,_,_,_,fold) = measure("down");
+                    gpuFrame(host,() -> stockingClearPinch(host,sim));
+                    advance(180,false,origin);
+                    let (stay,_,_,_,remaining) = measure("stay");
+                    assert(down.y < -0.025 && stay.y < -0.005 && stay.y > down.y);
+                    assert(fold > baseGap+0.0005 && remaining > baseGap+0.0003);
+                    gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
+                    advance(120,true,vec3(0.0,0.015,0.0));
+                    let (raised,_,_,_,_) = measure("raise");
+                    assert(raised.y > stay.y+0.010);
+                    gpuFrame(host,() -> stockingClearPinch(host,sim))
+                }
+            }
+        }
+    },
+}

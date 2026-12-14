@@ -6,11 +6,10 @@ use three.shader_ir.{
     x2, y2, x3, y3, z3, x4, y4, z4, w4, xy4, xyz4,
     sNorm3, sCross3, sDot3, sLen3, sSelect3, sSelectF, sSelect, sGtF, sLtF, sAnd, sDot2, sFloor2, sFloor, sMax2, sMin2,
     sMax, sMin, sAbs, sClampF, sClamp, sF2I, sSmoothstep, sSqrt, sPowF, sAtan2,
-    sCos, sSin, sFract, sVarF, sSetF, sGetF, sIf, sIfElse, sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
+    sFract, sVarF, sSetF, sGetF, sIf, sDepthLoad, sSampleLevel, sDpdx, sDpdy, sSmoothstepF, sMix, sMix3, sGgxNdf, sSmithGgx
 }
 use scene_config.veilSize
 use photometry.{shCoefficient, keyRadiance, gaussShort, gaussLong}
-use std.math.{sin, cos, sqrt}
 
 def keyFov(): Float = 0.82
 def keyNear(): Float = 0.8
@@ -50,17 +49,42 @@ def depthScale(): Float = keyNear()*keyFar()/(keyFar()-keyNear())
 
 // Interleave adjacent screen pixels, including the skin diffusion prepass.
 // Project the actual receiver, never the biased light-space sample.
-def rotation(u: SUniform, p: S3): S2 = {
+def screenPixel(u: SUniform, p: S3): S2 = {
     let clip = sFieldM4(u,"viewProj")*sVec4From3F(p,1.0);
-    let pixel = sFloor2(shadowUv(clip)/xy4(sField4(u,"screen")));
-    // Interleaved Gradient Noise (Jimenez, 2014).
-    let phase = 6.2831853*sFract(52.9829189*sFract(sDot2(pixel,s2(0.06711056,0.00583715))));
-    sVec2(sCos(phase),sSin(phase))
+    sFloor2(shadowUv(clip)/xy4(sField4(u,"screen")))
 }
 
-def spiral(rot: S2, i: Int, r: Float): S2 = {
-    let a = intToFloat(i)*2.39996323;
-    rot*(r*cos(a))+sVec2(-y2(rot),x2(rot))*(r*sin(a))
+def latticeShift(pixel: S2): S2 = {
+    // Interleaved gradient noise (Jimenez) across 2x2 blocks. Scramble
+    // the other axis once per block to break alignment with the knit.
+    // Inside each block, interleave quarter strata on the 16-point grid.
+    let block = sFloor2(pixel*0.5);
+    let q = pixel-block*2.0;
+    let ign = sFract(52.9829189*sFract(sDot2(block,s2(0.06711056,0.00583715))));
+    let a = sFract(x2(block)*0.1031);
+    let b = sFract(y2(block)*0.1030);
+    let c = sFract(x2(block)*0.0973);
+    let d = a*(b+33.33)+b*(c+33.33)+c*(a+33.33);
+    let scramble = sFract((a+b+2.0*d)*(c+d));
+    let sub = x2(q)*0.5+y2(q)*0.25;
+    sVec2(scramble+sub/16.0,ign+(x2(q)*0.25+y2(q)*0.5)*(17.0/16.0))
+}
+
+// A shifted rank-1 lattice covers the emitter rectangle without rotating
+// its aspect ratio or dropping the corners. Each axis is stratified.
+def onBox(rot: S2, i: Int, count: Int): S2 = {
+    let t = (j: Int) -> (intToFloat(j)+0.5)/intToFloat(count);
+    let stride = 5; // Coprime to both the search and filter counts.
+    let x = sFract(x2(rot)+t(i));
+    let y = sFract(y2(rot)+t(i*stride%count));
+    sVec2(x*2.0-1.0,y*2.0-1.0)
+}
+
+// Two independent nearest-sheet maps. A far leg must never replace the
+// receiver's own local sheet in a contact reconstruction.
+def sheet(layer: STex2D, lookup: SSampler2D, uv: S2, leg: SF): S4 = {
+    let x = sClampF(x2(uv),0.001,0.999);
+    sSampleLevel(layer,lookup,sVec2((x+leg)*0.5,y2(uv)),sF(0.0))
 }
 
 // Interpolate visibility, not depth. Keep each comparison on the receiver
@@ -79,7 +103,8 @@ def lightBasis(u: SUniform): (S3,S3,S3) = {
     (right,sCross3(axis,right),axis)
 }
 
-pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF = {
+def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF,SF) -> SF): SF = {
+    let pixel = screenPixel(u,p);
     let size = x4(sField4(u,"optics"));
     let ray = keyRay(u,p);
     let cosine = sClampF(sDot3(n,sNorm3(ray)),-1.0,1.0);
@@ -98,46 +123,106 @@ pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF = {
         // normal into the light basis instead of inverting screen derivatives.
         let grad = sVec2(sDot3(n,right),-sDot3(n,up))
             *((depthScale()*span())/(size*sMax(sDot3(n,ray),w4(q)*0.12)));
+        // Only extrapolate across the local footprint. A distant
+        // occluder has its own depth, independent of the receiver slope.
         let delta = (x: SF,y: SF) -> {
             let d = sDepthLoad(sm,sF2I(x),sF2I(y));
             let plane = sDot2(sVec2(x,y)-pt,grad);
-            // Limit extrapolation away from the light on curved surfaces.
-            z+sMin(plane,sF(0.01))-d
+            z+sClampF(plane,-0.004,0.004)-d
         };
-        let rot = rotation(u,p);
+        let rot = latticeShift(pixel);
+        let box = s2(halfWidth(),halfHeight());
+        let search = box*(size*0.14);
         let sum = cell sF(0.0); let count = cell sF(0.0);
-        let i = cell 0;
-        while (@i < 8) {
-            let probe = pt+spiral(rot,@i,0.004*intToFloat(@i))*size;
-            let x = sClamp(sFloor(x2(probe)+0.5),sF(0.0),size-1.0);
-            let y = sClamp(sFloor(y2(probe)+0.5),sF(0.0),size-1.0);
+        let probe = (offset: S2) -> {
+            let xy = pt+offset;
+            let x = sClamp(sFloor(x2(xy)+0.5),sF(0.0),size-1.0);
+            let y = sClamp(sFloor(y2(xy)+0.5),sF(0.0),size-1.0);
             let gap = delta(x,y);
-            let hit = sSmoothstepF(0.00025,0.002,gap);
+            // A blocker can only affect this receiver if some point of
+            // the box projects it here. Reject off-axis self samples.
+            let reach = sMax(sAbs(x2(offset))/halfWidth(),sAbs(y2(offset))/halfHeight());
+            let minGap = reach*(depthScale()*span())/size;
+            let hit = sSmoothstep(minGap*0.45+0.00025,minGap+0.002,gap);
             sum <- @sum+gap*hit;
-            count <- @count+hit;
+            count <- @count+hit
+        };
+        probe(s2(0.0,0.0));
+        let i = cell 0;
+        // Bias the search towards small separations without shrinking
+        // its outer rectangle. A near hem can otherwise fall between taps.
+        while (@i < 12) {
+            let tap = onBox(rot,@i,12);
+            let extent = sMax(sAbs(x2(tap)),sAbs(y2(tap)));
+            probe(tap*(0.22+0.78*extent)*search);
             i <- @i+1
         };
-        let compare = (x: SF,y: SF) -> sSelectF(sGtF(delta(x,y),0.0),0.0,1.0);
-        // Empty search regions only need the contact footprint. Still test
-        // the four neighbours to retain contact with thin blockers.
-        sIfElse(sGtF(@count,0.0),() -> {
-            // Project the emitter's half extents through the mean blocker.
-            let separation = @sum/((@count+0.25)*(depthScale()*span()));
-            let radius = sMax2(s2(1.35,1.35),s2(halfWidth(),halfHeight())*(size*sMin(separation,sF(0.14))));
+        // Continuous contact limit even for a nearly empty search.
+        let separation = @sum/((@count+0.12)*(depthScale()*span()));
+        let radius = sMax2(s2(1.35,1.35),box*(size*sMin(separation,sF(0.14))));
+        // Taps outside a blocker's projected penumbra cannot
+        // occlude the receiver. This also excludes the rising half of
+        // a curved receiver when the slope correction saturates.
+        let compare = (x: SF,y: SF) -> {
+            let reach = sMax(sAbs(x-x2(pt))/halfWidth(),sAbs(y-y2(pt))/halfHeight());
+            let near = sMax(sF(0.0),reach-4.5)*(depthScale()*span())/size;
+            1.0-sSmoothstep(near*0.48,near*0.90+0.00065,delta(x,y))
+        };
+        // At sub-texel separation the broad estimate has zero weight.
+        // Both paths converge to the same bilinear contact integral.
+        let blend = sSmoothstepF(0.0,0.008,separation);
+        let contact = transmit(uv,z,bilinear(pt,size,compare));
+        sSetF(result,contact);
+        sIf(sGtF(blend,0.0),() -> {
+            // One comparison per stratum. The entire contact footprint
+            // above is bilinear, so the wide kernel can sample texel centres.
+            // Reflect adjacent lattices to cancel directional error.
+            let mirror = 1.0-4.0*sFract((x2(pixel)+y2(pixel))*0.5);
+            let reach = radius*sVec2(sF(1.0),mirror);
+            let shift = sVec2(x2(rot),-y2(rot));
             let visibility = cell sF(0.0);
             i <- 0;
             while (@i < 16) {
-                let tap = pt+spiral(rot,@i,sqrt((intToFloat(@i)+0.5)/16.0))*radius;
-                visibility <- @visibility+bilinear(tap,size,compare);
+                let tap = pt+onBox(shift,@i,16)*reach;
+                let xy = sMin2(sMax2(sFloor2(tap+s2(0.5,0.5)),s2(0.0,0.0)),s2(1.0,1.0)*(size-1.0));
+                let open = compare(x2(xy),y2(xy));
+                visibility <- @visibility+transmit((xy+s2(0.5,0.5))/size,z,open);
                 i <- @i+1
             };
-            sSetF(result,@visibility/16.0)
-        },() -> sSetF(result,bilinear(pt,size,compare)))
+            sSetF(result,sMix(contact,@visibility/16.0,blend))
+        })
     });
-    sMix(sGetF(result),sF(1.0),sSmoothstepF(0.485,0.5,border))
+    // Reconstruct the interleaved visibility across the neighbouring
+    // fragment lanes on this primitive. Leave discontinuities and the
+    // separate near-sheet transmission untouched.
+    let v = sGetF(result);
+    let parity = s2(1.0,1.0)-(pixel-sFloor2(pixel*0.5)*2.0)*2.0;
+    let dx = sDpdx(v)*x2(parity);
+    let dy = sDpdy(v)*y2(parity);
+    let contribution = (d: SF) -> d*(1.0-sSmoothstepF(0.30,0.70,sAbs(d)));
+    let filtered = v+0.30*(contribution(dx)+contribution(dy));
+    sMix(sClampF(filtered,0.0,1.0),sF(1.0),sSmoothstepF(0.485,0.5,border))
 }
 
-pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3): SF = {
+pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF =
+    boxVisibility(u,sm,p,n,(_,_,open) -> open)
+
+// The other leg's nylon and opaque surface share each visibility test.
+// Integrating their product avoids double occlusion in the penumbra.
+pub def knitVisibility(u: SUniform, sm: SDepth2D, layer: STex2D, sampler: SSampler2D,
+                       p: S3, n: S3, leg: SF): SF =
+    boxVisibility(u,sm,p,n,(uv,z,open) -> {
+        // A covered ray has no useful transmission lookup. The opaque
+        // pipelines also bypass the veil atlas when no sheer is drawn.
+        let result = sVarF(open);
+        sIf(sAnd(sGtF(open,0.001),sGtF(w4(sField4(u,"optics")),0.5)),() -> {
+            let t = sheet(layer,sampler,uv,1.0-leg);
+            sSetF(result,open*(1.0-x4(t)*sSmoothstepF(0.0,0.002,z-y4(t))))
+        });
+        sGetF(result)
+    })
+
+pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3, leg: SF): SF = {
     let q = projectLight(u,p);
     let size = sF(intToFloat(veilSize()));
     let centre = s2(0.5,0.5);
@@ -151,7 +236,7 @@ pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3):
     // Clear texels intercept no light. Mixing their far-plane depth
     // into the sheet before the test opens false holes along its silhouette.
     let blocked = (x: SF,y: SF) -> {
-        let t = sSampleLevel(layer,sampler,(sVec2(x,y)+centre)/size,sF(0.0));
+        let t = sheet(layer,sampler,(sVec2(x,y)+centre)/size,leg);
         let dz = z-y4(t);
         let lift = sSmoothstepF(0.001,0.007,z4(t));
         x4(t)*sSmoothstep(-0.0015+0.0015*lift,0.0015*lift,dz)
@@ -167,7 +252,26 @@ pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3):
         tent(blocked(x-1.0,y),blocked(x,y),blocked(x+1.0,y),blocked(x+2.0,y),x2(f))
     };
     let y = y2(lo);
-    1.0-tent(row(y-1.0),row(y),row(y+1.0),row(y+2.0),y2(f))
+    let contact = tent(row(y-1.0),row(y),row(y+1.0),row(y+2.0),y2(f));
+    let result = sVarF(contact);
+    let t = sheet(layer,sampler,(pt+centre)/size,leg);
+    let distance = sMax(sF(0.0),z-y4(t))/(depthScale()*span());
+    let blend = sSmoothstepF(0.002,0.010,z4(t));
+    sIf(sGtF(blend,0.0),() -> {
+        let radius = s2(halfWidth(),halfHeight())*(size*sMin(distance,sF(0.14)));
+        let rot = latticeShift(screenPixel(u,p));
+        let shift = sVec2(x2(rot),-y2(rot));
+        let sum = cell sF(0.0);
+        let i = cell 0;
+        while (@i < 16) {
+            let tap = pt+onBox(shift,@i,16)*radius;
+            let xy = sFloor2(tap+centre);
+            sum <- @sum+blocked(x2(xy),y2(xy));
+            i <- @i+1
+        };
+        sSetF(result,sMix(contact,@sum/16.0,blend))
+    });
+    1.0-sGetF(result)
 }
 
 pub def diffuseSky(n: S3): S3 = {
