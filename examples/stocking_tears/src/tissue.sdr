@@ -20,6 +20,7 @@ use three.gpu.{GpuHost, BufferId, gpuBufferAsWgBuf, gpuCreateBufferF32, gpuWrite
 use three.geometry.{MeshData, meshVertUv}
 use fascia.{columns, rows, nodes, samples, firstV, pitch, stepSeconds, writeBones}
 use stocking_kernels.stepVertex
+use xpbd.stepInvMass
 use stance.{Footwork, Stance}
 
 pub data Tick {
@@ -166,15 +167,15 @@ def cuffContact(pred: WgBuf, ring: WgBuf, live: WgBuf, rest: WgBuf): Kernel Tick
 // collision. This carries compression across many short FEM edges in a
 // single tick. The foot is fixed and the intervening shell can buckle.
 // No second set of positions or prescribed fold profile.
-def waleStrain(live: WgBuf, rest: WgBuf, mass: WgBuf, ring: WgBuf, cap: Int): Kernel Void =
+def waleStrain(live: WgBuf, rest: WgBuf, snapshotBuf: WgBuf, ring: WgBuf, cap: Int): Kernel Void =
     compileKernelUnit("cotton_wale_strain",cap,() -> {
         let cloth = useMeshVerts(live,0);
         let pattern = useMeshVerts(rest,0);
-        let inv = useWgBufF(mass);
+        let snapshot = useWgBufF(snapshotBuf);
         let samples0 = useWgBufF(ring);
         let i = threadId();
         let (_,course) = kVertUv(pattern,i);
-        ifThen((inv @ i) >~ f32(0.0001),() -> {
+        ifThen(stepInvMass(snapshot,i) >~ f32(0.0001),() -> {
             let leg = selectI(kVertTangentW(pattern,i) >~ f32(0.0),i32(1),i32(0));
             let sum = kVar(0.0); let total = kVar(0.0);
             forRange(0,columns(),c -> {
@@ -203,16 +204,15 @@ def waleStrain(live: WgBuf, rest: WgBuf, mass: WgBuf, ring: WgBuf, cap: Int): Ke
 // Each original FEM node owns at most one contact sample, selected in the
 // rest atlas. Fracture duplicates get the envelope solve, never a second
 // pressure load. Positions of the membrane are relative to the moving last.
-def contact(pred: WgBuf, state: WgBuf, solved: WgBuf, atlas: WgBuf,
-            live: WgBuf, rest: WgBuf, mass: WgBuf): Kernel Tick =
+def contact(pred: WgBuf, state: WgBuf, solved: WgBuf,
+            live: WgBuf, rest: WgBuf, snapshotBuf: WgBuf): Kernel Tick =
     compileKernel("leg_and_knit_contact",nodes(),() -> {
         let p = useWgBufF(pred);
         let old = useWgBufF(state);
         let out = useWgBufF(solved);
-        let ref = useWgBufF(atlas);
         let cloth = useMeshVerts(live,0);
         let last = useMeshVerts(rest,0);
-        let w0 = useWgBufF(mass);
+        let snapshot = useWgBufF(snapshotBuf);
         let (pk,knit) = kParamF(0.0);
         let i = threadId();
         let j = i*i32(10);
@@ -257,10 +257,10 @@ def contact(pred: WgBuf, state: WgBuf, solved: WgBuf, atlas: WgBuf,
         store(out,k+i32(3),zero());
         kWrite(out,k+i32(6),val(penetration));
         kWrite(out,k+i32(7),f32(0.0));
-        let id = f2i(ref @ (i+i32(25*nodes())));
+        let id = f2i(p @ (i+i32(10*nodes())));
         ifThen(knit >~ f32(0.0),() -> {
             ifThen(id >=~ i32(0),() -> {
-                let free = w0 @ id;
+                let free = stepInvMass(snapshot,id);
                 ifThen(free >~ f32(0.001),() -> {
                     let normal = kVertNormal(last,id);
                     let cp = kVertPos(cloth,id);
@@ -417,11 +417,20 @@ pub def createLayer(host: GpuHost, data0: MutArray Float32, skin: BufferId,
     let packets: MutArray Float32 = arrayNewZeroed(18*60);
     let bones = gpuCreateBufferF32(host,packets,bufStorage() | bufCopyDst());
     let ref = gpuCreateBufferF32(host,data0,bufStorage());
-    let state = init(16*nodes()); let predicted = init(10*nodes());
+    let state = init(16*nodes());
+    // Contact reads the immutable needle map alongside the predictor.
+    // The first ten words per site remain the dynamic readback prefix.
+    let packet: MutArray Float32 = arrayNewZeroed(11*nodes());
+    let i = cell 0;
+    while (@i < nodes()) {
+        arraySet(packet,10*nodes()+ @i,arrayGet(data0,25*nodes()+ @i));
+        i <- @i+1
+    };
+    let predicted = gpuCreateBufferF32(host,packet,bufStorage() | bufCopySrc());
     let solved = init(8*nodes());
     let resettable = (n: Int) -> gpuCreateBufferF32(host,arrayNewZeroed(n),bufStorage() | bufCopySrc() | bufCopyDst());
     let ring = resettable(10*columns());
-    let p = buf(predicted,10*nodes()); let s = buf(state,16*nodes());
+    let p = buf(predicted,11*nodes()); let s = buf(state,16*nodes());
     let r = buf(ring,10*columns()); let b = buf(bones,18*60);
     Layer {
         courses: arrayNewZeroed(10*columns()), sampleUntil: cell 0.0,
@@ -432,18 +441,18 @@ pub def createLayer(host: GpuHost, data0: MutArray Float32, skin: BufferId,
     }
 }
 
-pub def bindLayer(layer: Layer, live: BufferId, rest: BufferId, mass: BufferId, cap: Int,
+pub def bindLayer(layer: Layer, live: BufferId, rest: BufferId, snapshotBuf: BufferId, cap: Int,
                   surface: BufferId, world: BufferId, lift: BufferId, count: Int): Coupling = {
     let s = buf(layer.state,16*nodes());
     let r = buf(layer.ring,10*columns()); let b = buf(layer.bones,18*60);
     let dst = buf(world,count*12);
     let last = buf(rest,cap*12);
     Coupling {
-        contact: contact(buf(layer.predicted,10*nodes()),s,buf(layer.solved,8*nodes()),buf(layer.rest,26*nodes()),
-                         buf(live,cap*12),last,buf(mass,cap)),
+        contact: contact(buf(layer.predicted,11*nodes()),s,buf(layer.solved,8*nodes()),
+                         buf(live,cap*12),last,buf(snapshotBuf,cap*4)),
         knit: embed(buf(surface,count*12),dst,s,b,r,buf(lift,count*4),Knit,count),
-        wale: waleStrain(buf(live,cap*12),last,buf(mass,cap),r,cap),
-        cuff: cuffContact(buf(layer.predicted,10*nodes()),r,buf(live,cap*12),last),
+        wale: waleStrain(buf(live,cap*12),last,buf(snapshotBuf,cap*4),r,cap),
+        cuff: cuffContact(buf(layer.predicted,11*nodes()),r,buf(live,cap*12),last),
     }
 }
 

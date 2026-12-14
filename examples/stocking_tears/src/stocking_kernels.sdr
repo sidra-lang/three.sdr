@@ -22,7 +22,7 @@ use three.compute.{
     kSmoothstep, kClampStep
 }
 use knit_surface.kIsLipEdge
-use xpbd.kSurfaceFriction
+use xpbd.{kSurfaceFriction, stepPosition, stepInvMass, writeStep}
 use hosiery.{Hosiery, SheerTights, fabricParams, tearable}
 use collider.{
     kAzimuthU, kSampleGridBilinear, kSampleRingPair0, kSamplePolarField,
@@ -156,8 +156,7 @@ pub def buildKnitElastaneKernel(
     triVertsBuf: WgBuf,
     liveBuf: WgBuf,
     restBuf: WgBuf,
-    prevPosBuf: WgBuf,
-    invMassBuf: WgBuf,
+    snapshotBuf: WgBuf,
     ringBuf: WgBuf,
     spec: KnitElastaneSpec
 ): Kernel KnitStep = {
@@ -171,8 +170,7 @@ pub def buildKnitElastaneKernel(
         let hTris    = useWgBufI(triVertsBuf);
         let live     = useMeshVerts(liveBuf, 0);
         let rest     = useMeshVerts(restBuf, 0);
-        let prev     = useVec3Buf(prevPosBuf);
-        let hInvMass = useWgBufF(invMassBuf);
+        let snapshot = useWgBufF(snapshotBuf);
 
         let (pOff, offset)  = kParamI(0);
         let (pCnt, count)   = kParamI(0);
@@ -185,9 +183,9 @@ pub def buildKnitElastaneKernel(
             let i0 = hTris @ (tBase + i32(0));
             let i1 = hTris @ (tBase + i32(1));
             let i2 = hTris @ (tBase + i32(2));
-            let w0 = hInvMass @ i0;
-            let w1 = hInvMass @ i1;
-            let w2 = hInvMass @ i2;
+            let w0 = stepInvMass(snapshot,i0);
+            let w1 = stepInvMass(snapshot,i1);
+            let w2 = stepInvMass(snapshot,i2);
 
             ifThen((w0 + w1 + w2) >~ f32(1.0e-5), () -> {
                 let r0 = kVertPos(rest, i0);
@@ -223,9 +221,9 @@ pub def buildKnitElastaneKernel(
                     let pInit0 = kVertPos(live, i0);
                     let pInit1 = kVertPos(live, i1);
                     let pInit2 = kVertPos(live, i2);
-                    let q0 = kReadVec3(prev, i0);
-                    let q1 = kReadVec3(prev, i1);
-                    let q2 = kReadVec3(prev, i2);
+                    let q0 = stepPosition(snapshot,i0);
+                    let q1 = stepPosition(snapshot,i1);
+                    let q2 = stepPosition(snapshot,i2);
 
                     let stepYarn = (pA: KVec3, pB: KVec3, pC: KVec3, ba: ExprF, bb: ExprF, kBase: Float, kLock: Float, lockLam: ExprF, modulus: ExprF, compression: ExprF) -> {
                         let fVec = (pB - pA) * ba + (pC - pA) * bb;
@@ -343,8 +341,7 @@ pub def buildKnitBendKernel(
     hingeVertsBuf: WgBuf,
     liveBuf: WgBuf,
     restBuf: WgBuf,
-    prevPosBuf: WgBuf,
-    invMassBuf: WgBuf,
+    snapshotBuf: WgBuf,
     spec: KnitElastaneSpec
 ): Kernel KnitStep = {
     let sHVal = if (spec.preHoop > 0.5) spec.preHoop else 1.0;
@@ -358,8 +355,7 @@ pub def buildKnitBendKernel(
         let hHinges  = useWgBufI(hingeVertsBuf);
         let live     = useMeshVerts(liveBuf, 0);
         let rest     = useMeshVerts(restBuf, 0);
-        let prev     = useVec3Buf(prevPosBuf);
-        let hInvMass = useWgBufF(invMassBuf);
+        let snapshot = useWgBufF(snapshotBuf);
 
         let (pOff, offset)  = kParamI(0);
         let (pCnt, count)   = kParamI(0);
@@ -373,10 +369,10 @@ pub def buildKnitBendKernel(
             let i1 = hHinges @ (hBase + i32(1));
             let i2 = hHinges @ (hBase + i32(2));
             let i3 = hHinges @ (hBase + i32(3));
-            let w0 = hInvMass @ i0;
-            let w1 = hInvMass @ i1;
-            let w2 = hInvMass @ i2;
-            let w3 = hInvMass @ i3;
+            let w0 = stepInvMass(snapshot,i0);
+            let w1 = stepInvMass(snapshot,i1);
+            let w2 = stepInvMass(snapshot,i2);
+            let w3 = stepInvMass(snapshot,i3);
 
             ifThen((w0 + w1 + w2 + w3) >~ f32(1.0e-5), () -> {
                 let r0 = kVertPos(rest, i0);
@@ -454,10 +450,10 @@ pub def buildKnitBendKernel(
                         let g1 = g2 * (-u1) + g3 * (-u2);
                         let g0 = g2 * (u1 - f32(1.0)) + g3 * (u2 - f32(1.0));
 
-                        let q0 = kReadVec3(prev, i0);
-                        let q1 = kReadVec3(prev, i1);
-                        let q2 = kReadVec3(prev, i2);
-                        let q3 = kReadVec3(prev, i3);
+                        let q0 = stepPosition(snapshot,i0);
+                        let q1 = stepPosition(snapshot,i1);
+                        let q2 = stepPosition(snapshot,i2);
+                        let q3 = stepPosition(snapshot,i3);
                         let m = w0 * kDot3(g0, g0) + w1 * kDot3(g1, g1) + w2 * kDot3(g2, g2) + w3 * kDot3(g3, g3);
                         let cDot = kDot3(g0, p0 - q0) + kDot3(g1, p1 - q1) + kDot3(g2, p2 - q2) + kDot3(g3, p3 - q3);
                         let ray = f32(rayVal);
@@ -493,7 +489,7 @@ pub def buildKnitStressPeaksKernel(
     indexBuf: WgBuf,
     liveBuf: WgBuf,
     restBuf: WgBuf,
-    invMassBuf: WgBuf,
+    snapshotBuf: WgBuf,
     peaksOutBuf: WgBuf,
     spec: KnitElastaneSpec
 ): Kernel StressPeakArgs = {
@@ -507,7 +503,7 @@ pub def buildKnitStressPeaksKernel(
         let hIdx     = useWgBufI(indexBuf);
         let live     = useMeshVerts(liveBuf, 0);
         let rest     = useMeshVerts(restBuf, 0);
-        let hInvMass = useWgBufF(invMassBuf);
+        let snapshot = useWgBufF(snapshotBuf);
         let hPeaks   = useWgBufF(peaksOutBuf);
 
         let (pCnt, triCount) = kParamI(0);
@@ -528,9 +524,9 @@ pub def buildKnitStressPeaksKernel(
                 let i0 = hIdx @ (tBase + i32(0));
                 let i1 = hIdx @ (tBase + i32(1));
                 let i2 = hIdx @ (tBase + i32(2));
-                let w0 = hInvMass @ i0;
-                let w1 = hInvMass @ i1;
-                let w2 = hInvMass @ i2;
+                let w0 = stepInvMass(snapshot,i0);
+                let w1 = stepInvMass(snapshot,i1);
+                let w2 = stepInvMass(snapshot,i2);
                 let tw0 = kVertTangentW(rest, i0);
                 let legOk = selectF(kAbs(legSign) <~ f32(0.1), f32(1.0), selectF((tw0 * legSign) >~ f32(0.0), f32(1.0), f32(0.0)));
                 ifThen(kMinF(w0, kMinF(w1, w2)) >~ f32(0.04), () -> {
@@ -787,17 +783,12 @@ pub def buildPoseMorphKernel(
     poseSkinBuf: WgBuf,
     poseStockBuf: WgBuf,
     originVertBuf: WgBuf
-): Kernel StockingPoseArgs = {
-    let launchCount = if (stockCapVerts > skinVertCount) stockCapVerts else skinVertCount;
-    compileKernel("stocking_pose_morph", launchCount, () -> {
-        let skin       = useMeshVerts(skinBuf, 0);
-        let rest       = useMeshVerts(restBuf, 0);
-        let live       = useMeshVerts(liveBuf, 0);
-        let vel        = useVec3Buf(velBuf);
-        let hPoseSkin  = useWgBufF(poseSkinBuf);
-        let hPoseStock = useWgBufF(poseStockBuf);
-        let hOrigin    = useWgBufI(originVertBuf);
-
+): (Kernel StockingPoseArgs, Kernel StockingPoseArgs) = {
+    // Specialize at IR construction. Skin and cloth share the same step
+    // packet but only bind and dispatch their own vertex ranges.
+    let morph = (skinPass: Bool) -> compileKernel(
+        if (skinPass) "skin_pose_morph" else "stocking_pose_morph",
+        if (skinPass) skinVertCount else stockCapVerts, () -> {
         let (pA, poseA)       = kParamI(0);
         let (pB, poseB)       = kParamI(0);
         let (pCap, stockCap)  = kParamI(stockCapVerts);
@@ -806,7 +797,9 @@ pub def buildPoseMorphKernel(
         let (pRight, right)   = kParamVec3(vec3(0.0, 0.0, 0.0));
 
         let tid = threadId();
-        ifThen(tid <~ i32(skinVertCount), () -> {
+        if (skinPass) {
+            let skin = useMeshVerts(skinBuf,0);
+            let hPoseSkin = useWgBufF(poseSkinBuf);
             let skinStride = i32(skinVertCount * 6);
             let sBaseA = poseA * skinStride + tid * i32(6);
             let sBaseB = poseB * skinStride + tid * i32(6);
@@ -814,9 +807,12 @@ pub def buildPoseMorphKernel(
             let (sp, sn) = stepVertex(hPoseSkin, sBaseA, sBaseB, tid * i32(6), lg, progress, left, right);
             kSetVertPos(skin, tid, sp);
             kSetVertNormal(skin, tid, sn)
-        });
-
-        ifThen(tid <~ stockCap, () -> {
+        } else {
+            let rest = useMeshVerts(restBuf,0);
+            let live = useMeshVerts(liveBuf,0);
+            let vel = useVec3Buf(velBuf);
+            let hPoseStock = useWgBufF(poseStockBuf);
+            let hOrigin = useWgBufI(originVertBuf);
             let stockStride = stockCap * i32(6);
             let origV = hOrigin @ tid;
             let tBaseA = poseA * stockStride + origV * i32(6);
@@ -840,7 +836,7 @@ pub def buildPoseMorphKernel(
             kSetVertPos(live, tid, next);
             kSetVertNormal(live, tid, tn);
             kWriteVec3(vel, tid, nextVelocity)
-        });
+        };
 
         (k, args: StockingPoseArgs) -> {
             setParamI(k, pA, args.poseFrom);
@@ -850,7 +846,8 @@ pub def buildPoseMorphKernel(
             setParamVec3(k, pLeft, args.step.left);
             setParamVec3(k, pRight, args.step.right)
         }
-    })
+    });
+    (morph(true),morph(false))
 }
 
 // ============================================================================
@@ -862,18 +859,16 @@ pub def buildStockingPredictKernel(
     vertCount: Int,
     restBuf: WgBuf,
     liveBuf: WgBuf,
-    prevPosBuf: WgBuf,
+    snapshotBuf: WgBuf,
     velBuf: WgBuf,
-    invMassBuf: WgBuf,
     hemBuf: WgBuf,
     pinchAreaBuf: WgBuf
 ): Kernel StockingPullParams =
     compileKernel("stocking_xpbd_predict", vertCount, () -> {
         let rest       = useMeshVerts(restBuf, 0);
         let live       = useMeshVerts(liveBuf, 0);
-        let prev       = useVec3Buf(prevPosBuf);
         let vel        = useVec3Buf(velBuf);
-        let hInvMass   = useWgBufF(invMassBuf);
+        let snapshot = useWgBufF(snapshotBuf);
         let hHem       = useWgBufF(hemBuf);
         let hPinchArea = useWgBufF(pinchAreaBuf);
 
@@ -887,7 +882,6 @@ pub def buildStockingPredictKernel(
         let rn = kVertNormal(rest, tid);
         let cp = kVertPos(live, tid);
         let v  = kReadVec3(vel, tid);
-        kWriteVec3(prev, tid, cp);
 
         let hasNorm = selectF(kNorm3(rn) >~ f32(0.5), f32(1.0), f32(0.0));
         let (_, uvY) = kVertUv(rest, tid);
@@ -907,7 +901,7 @@ pub def buildStockingPredictKernel(
         let band = selectF(uvY <~ material.x,f32(1.0),f32(0.0));
         let mass = f32(1.0)+material.y*f32(0.85)+material.z*f32(0.65)+band;
         let effInvMass = baseW*(area*(f32(1.0)-pinchW)+f32(0.15)*pinchW)/mass;
-        kWrite(hInvMass, tid, effInvMass);
+        writeStep(snapshot,tid,cp,effInvMass);
 
         ifThen(baseW >~ f32(1.0e-4), () -> {
             let h = kClampF(dt, f32(0.0005), f32(0.005));
@@ -955,8 +949,7 @@ pub def buildStockingCollideKernel(
     vertCount: Int,
     restBuf: WgBuf,
     liveBuf: WgBuf,
-    prevPosBuf: WgBuf,
-    invMassBuf: WgBuf,
+    snapshotBuf: WgBuf,
     skirtBoundBuf: WgBuf,
     legAxisBuf: WgBuf,
     legRadBuf: WgBuf
@@ -968,8 +961,7 @@ pub def buildStockingCollideKernel(
     compileKernel("stocking_xpbd_collide", vertCount, () -> {
         let rest     = useMeshVerts(restBuf, 0);
         let live     = useMeshVerts(liveBuf, 0);
-        let prev     = useVec3Buf(prevPosBuf);
-        let hInvMass = useWgBufF(invMassBuf);
+        let snapshot = useWgBufF(snapshotBuf);
         let hBound   = useWgBufF(skirtBoundBuf);
         let hLegAxis = useWgBufF(legAxisBuf);
         let hLegRad  = useWgBufF(legRadBuf);
@@ -980,12 +972,12 @@ pub def buildStockingCollideKernel(
         let (pAl, alpha) = kParamF(1.0);
 
         let tid = threadId();
-        let w = hInvMass @ tid;
+        let w = stepInvMass(snapshot,tid);
         ifThen(w >~ f32(1.0e-5), () -> {
             let rp = kVertPos(rest, tid);
             let rn = kVertNormal(rest, tid);
             let pTrial = kVertPos(live, tid);
-            let pPrev = kReadVec3(prev, tid);
+            let pPrev = stepPosition(snapshot,tid);
 
             // Air venting through the knit dissipates normal motion across the gap.
             let gap = kMaxF(f32(0.0), kDot3(pPrev - rp, rn));

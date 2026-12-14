@@ -10,7 +10,7 @@ use kernel.edsl.{
     selectF, selectI, (<~), (>~), (<=~), (==~), (!=~), (@), kWrite, ifThen, forRange
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
-use kernel.webgpu.{WgBuf, useWgBufF, useWgBufI}
+use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF, useWgBufI}
 use three.math.clampInt
 use three.compute.{
     Kernel, compileKernel, compileKernelUnit,
@@ -457,22 +457,35 @@ pub def xpbdVelSeamKernel(
     })
 }
 
+// A single prediction snapshot per node. Position and effective inverse
+// mass are written together and remain immutable through the entire solve.
+pub def stepPosition(snapshot: WgHandleF, i: ExprI): KVec3 = {
+    let b = i*i32(4);
+    kVec3(snapshot @ b,snapshot @ (b+i32(1)),snapshot @ (b+i32(2)))
+}
+
+pub def stepInvMass(snapshot: WgHandleF, i: ExprI): ExprF = snapshot @ (i*i32(4)+i32(3))
+
+pub def writeStep(snapshot: WgHandleF, i: ExprI, p: KVec3, w: ExprF): Void = {
+    let b = i*i32(4);
+    kWrite(snapshot,b,p.x); kWrite(snapshot,b+i32(1),p.y);
+    kWrite(snapshot,b+i32(2),p.z); kWrite(snapshot,b+i32(3),w)
+}
+
 /// Unstructured-mesh XPBD velocity derivation + periodic UV seam synchronization.
 pub def xpbdMeshVelSeamKernel(
     vertCount: Int,
     liveBuf: WgBuf,
-    prevPosBuf: WgBuf,
+    snapshotBuf: WgBuf,
     velBuf: WgBuf,
     seamSrcBuf: WgBuf,
-    invMassBuf: WgBuf,
     maxSpeed: Float
 ): Kernel VelStepArgs =
     compileKernel("xpbd_mesh_vel_seam", vertCount, () -> {
         let live     = useMeshVerts(liveBuf, 0);
-        let prev     = useVec3Buf(prevPosBuf);
+        let snapshot = useWgBufF(snapshotBuf);
         let vel      = useVec3Buf(velBuf);
         let hSeam    = useWgBufI(seamSrcBuf);
-        let hInvMass = useWgBufF(invMassBuf);
 
         let (pDt, dt)     = kParamF(0.0028);
         let (pAct, isAct) = kParamBool(false);
@@ -484,9 +497,9 @@ pub def xpbdMeshVelSeamKernel(
         let p = kVertPos(live, srcIdx);
         ifThen(isDup, () -> kSetVertPos(live, tid, p));
 
-        let wSrc = hInvMass @ srcIdx;
+        let wSrc = stepInvMass(snapshot,srcIdx);
         let freeMask = selectF(wSrc >~ f32(1.0e-5), f32(1.0), f32(0.0));
-        let pPrev = kReadVec3(prev, srcIdx);
+        let pPrev = stepPosition(snapshot,srcIdx);
         kWriteVec3(vel, tid, kDeriveClampedVel(p, pPrev, freeMask, dt, isAct, maxSpeed, 0.0012, 0.0045));
         (k, args: VelStepArgs) -> {
             setParamF(k, pDt, args.dt);

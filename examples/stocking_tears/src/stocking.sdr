@@ -84,8 +84,7 @@ data StockingGpu {
     indexBuf: BufferId,
     surface: KnitSurface,
     velBuf: BufferId,
-    prevPosBuf: BufferId,
-    invMassBuf: BufferId,
+    snapshotBuf: BufferId,
     triVertsBuf: BufferId,
     hingeVertsBuf: BufferId,
     seamSrcBuf: BufferId,
@@ -96,6 +95,7 @@ data StockingGpu {
     interpMidKernel: Kernel (Int, Int),
     resetLiveKernel: Kernel Void,
     zeroVelKernel: Kernel Void,
+    skinPoseKernel: Kernel StockingPoseArgs,
     poseKernel: Kernel StockingPoseArgs,
     predictKernel: Kernel StockingPullParams,
     femTriKernel: Kernel KnitStep,
@@ -190,8 +190,7 @@ def buildStockingGpu(
     liveBuf: BufferId,
     indexBuf: BufferId,
     velBuf: BufferId,
-    prevPosBuf: BufferId,
-    invMassBuf: BufferId,
+    snapshotBuf: BufferId,
     triVertsBuf: BufferId,
     hingeVertsBuf: BufferId,
     seamSrcBuf: BufferId,
@@ -215,8 +214,7 @@ def buildStockingGpu(
     let wgLive      = gpuBufferAsWgBuf(liveBuf, capVerts * 12);
     let wgIdx       = gpuBufferAsWgBuf(indexBuf, capTris * 3);
     let wgVel       = gpuBufferAsWgBuf(velBuf, capVerts * 3);
-    let wgPrev      = gpuBufferAsWgBuf(prevPosBuf, capVerts * 3);
-    let wgInvMass   = gpuBufferAsWgBuf(invMassBuf, capVerts);
+    let wgSnapshot      = gpuBufferAsWgBuf(snapshotBuf, capVerts * 4);
     let wgTris      = gpuBufferAsWgBuf(triVertsBuf, triColorTotalSlots(capTris) * 3);
     let wgHinges    = gpuBufferAsWgBuf(hingeVertsBuf, hingeColorTotalSlots(capTris) * 4);
     let wgSeam      = gpuBufferAsWgBuf(seamSrcBuf, capVerts);
@@ -231,9 +229,10 @@ def buildStockingGpu(
     let wgRings = gpuBufferAsWgBuf(surface.rings, capVerts * kRingStride());
     let count = knitSurfaceCapacity(capVerts,capTris);
     let world = gpuCreateBuffer(host,count*48,bufStorage() | bufVertex());
+    let (skinPose,knitPose) = buildPoseMorphKernel(fixed.skinVertCount,capVerts,wgSkin,wgRest,wgLive,wgVel,wgPoseSkin,wgPoseStock,wgOrigin);
     StockingGpu {
         world: world,
-        coupling: bindLayer(fixed.layer,liveBuf,restBuf,invMassBuf,capVerts,surface.vertices,world,liftBuf,count),
+        coupling: bindLayer(fixed.layer,liveBuf,restBuf,snapshotBuf,capVerts,surface.vertices,world,liftBuf,count),
         capVerts: capVerts,
         capTris: capTris,
         poseStockBuf: poseStockBuf,
@@ -243,8 +242,7 @@ def buildStockingGpu(
         indexBuf: indexBuf,
         surface: surface,
         velBuf: velBuf,
-        prevPosBuf: prevPosBuf,
-        invMassBuf: invMassBuf,
+        snapshotBuf: snapshotBuf,
         triVertsBuf: triVertsBuf,
         hingeVertsBuf: hingeVertsBuf,
         seamSrcBuf: seamSrcBuf,
@@ -255,13 +253,13 @@ def buildStockingGpu(
         interpMidKernel:   buildInterpMidKernel(capVerts, wgLive, wgVel, wgMids),
         resetLiveKernel:   buildResetLiveKernel(capVerts, wgRest, wgLive, wgVel, wgLift),
         zeroVelKernel:     buildZeroVelKernel(capVerts, wgVel),
-        poseKernel:        buildPoseMorphKernel(fixed.skinVertCount, capVerts, wgSkin, wgRest, wgLive, wgVel, wgPoseSkin, wgPoseStock, wgOrigin),
-        predictKernel:     buildStockingPredictKernel(capVerts, wgRest, wgLive, wgPrev, wgVel, wgInvMass, wgHem, wgPinchArea),
-        femTriKernel:      buildKnitElastaneKernel(femMaxBucket, wgTris, wgLive, wgRest, wgPrev, wgInvMass, wgRings, spec),
-        bendHingeKernel:   buildKnitBendKernel(femMaxBucket, wgHinges, wgLive, wgRest, wgPrev, wgInvMass, spec),
-        stressPeaksKernel: buildKnitStressPeaksKernel(stressPeakChunks(), wgIdx, wgLive, wgRest, wgInvMass, wgPeaks, spec),
-        collideKernel:     buildStockingCollideKernel(capVerts, wgRest, wgLive, wgPrev, wgInvMass, wgBound, wgLegAxis, wgLegRad),
-        velSeamKernel:     xpbdMeshVelSeamKernel(capVerts, wgLive, wgPrev, wgVel, wgSeam, wgInvMass, 10.0),
+        skinPoseKernel: skinPose, poseKernel: knitPose,
+        predictKernel:     buildStockingPredictKernel(capVerts, wgRest, wgLive, wgSnapshot, wgVel, wgHem, wgPinchArea),
+        femTriKernel:      buildKnitElastaneKernel(femMaxBucket, wgTris, wgLive, wgRest, wgSnapshot, wgRings, spec),
+        bendHingeKernel:   buildKnitBendKernel(femMaxBucket, wgHinges, wgLive, wgRest, wgSnapshot, spec),
+        stressPeaksKernel: buildKnitStressPeaksKernel(stressPeakChunks(), wgIdx, wgLive, wgRest, wgSnapshot, wgPeaks, spec),
+        collideKernel:     buildStockingCollideKernel(capVerts, wgRest, wgLive, wgSnapshot, wgBound, wgLegAxis, wgLegRad),
+        velSeamKernel:     xpbdMeshVelSeamKernel(capVerts, wgLive, wgSnapshot, wgVel, wgSeam, 10.0),
     }
 }
 
@@ -330,8 +328,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         let newLiveBuf      = gpuCreateBuffer(host, newCapV * 48, bufVertex() | bufStorage() | bufCopyDst() | bufCopySrc());
         let newIndexBuf     = gpuCreateBuffer(host, newCapT * 12, bufIndex() | bufStorage() | bufCopyDst());
         let newVelBuf       = gpuCreateBuffer(host, newCapV * 12, bufStorage() | bufCopyDst() | bufCopySrc());
-        let newPrevBuf      = gpuCreateBuffer(host, newCapV * 12, bufStorage() | bufCopyDst() | bufCopySrc());
-        let newInvMassBuf   = gpuCreateBuffer(host, newCapV * 4,  bufStorage() | bufCopyDst());
+        let newSnapshot      = gpuCreateBuffer(host, newCapV * 16, bufStorage() | bufCopyDst() | bufCopySrc());
         let newTriVertsBuf  = gpuCreateBuffer(host, triColorTotalSlots(newCapT) * 12, bufStorage() | bufCopyDst());
         let newHingeVertsBuf = gpuCreateBuffer(host, hingeColorTotalSlots(newCapT) * 16, bufStorage() | bufCopyDst());
         let newSeamSrcBuf   = gpuCreateBuffer(host, newCapV * 4,  bufStorage() | bufCopyDst());
@@ -343,7 +340,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         if (cloneLive) {
             gpuCopyBuffer(host, gpu0.liveBuf,    0, newLiveBuf, 0, actV * 48);
             gpuCopyBuffer(host, gpu0.velBuf,     0, newVelBuf,  0, actV * 12);
-            gpuCopyBuffer(host, gpu0.prevPosBuf, 0, newPrevBuf, 0, actV * 12);
+            gpuCopyBuffer(host, gpu0.snapshotBuf, 0, newSnapshot, 0, actV * 16);
             gpuCopyBuffer(host, gpu0.liftBuf,    0, newLiftBuf, 0, actV * 16)
         } else {
             gpuWriteBufferF32(host, newLiveBuf, 0, fmNew.mesh.verts, actV * 12)
@@ -361,8 +358,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         vecPush(ret, gpu0.surface.rings);
         vecPush(ret, gpu0.surface.edges);
         vecPush(ret, gpu0.velBuf);
-        vecPush(ret, gpu0.prevPosBuf);
-        vecPush(ret, gpu0.invMassBuf);
+        vecPush(ret, gpu0.snapshotBuf);
         vecPush(ret, gpu0.triVertsBuf);
         vecPush(ret, gpu0.hingeVertsBuf);
         vecPush(ret, gpu0.seamSrcBuf);
@@ -402,39 +398,34 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
 
         rebindKernelBuf(gpu0.predictKernel, gpu0.restBuf, newRestBuf);
         rebindKernelBuf(gpu0.predictKernel, gpu0.liveBuf, newLiveBuf);
-        rebindKernelBuf(gpu0.predictKernel, gpu0.prevPosBuf, newPrevBuf);
+        rebindKernelBuf(gpu0.predictKernel, gpu0.snapshotBuf, newSnapshot);
         rebindKernelBuf(gpu0.predictKernel, gpu0.velBuf, newVelBuf);
-        rebindKernelBuf(gpu0.predictKernel, gpu0.invMassBuf, newInvMassBuf);
         rebindKernelBuf(gpu0.predictKernel, gpu0.pinchAreaBuf, newPABuf);
 
         rebindKernelBuf(gpu0.femTriKernel, gpu0.triVertsBuf, newTriVertsBuf);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.surface.rings, newSurface.rings);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.liveBuf, newLiveBuf);
         rebindKernelBuf(gpu0.femTriKernel, gpu0.restBuf, newRestBuf);
-        rebindKernelBuf(gpu0.femTriKernel, gpu0.prevPosBuf, newPrevBuf);
-        rebindKernelBuf(gpu0.femTriKernel, gpu0.invMassBuf, newInvMassBuf);
+        rebindKernelBuf(gpu0.femTriKernel, gpu0.snapshotBuf, newSnapshot);
 
         rebindKernelBuf(gpu0.bendHingeKernel, gpu0.hingeVertsBuf, newHingeVertsBuf);
         rebindKernelBuf(gpu0.bendHingeKernel, gpu0.liveBuf, newLiveBuf);
         rebindKernelBuf(gpu0.bendHingeKernel, gpu0.restBuf, newRestBuf);
-        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.prevPosBuf, newPrevBuf);
-        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.invMassBuf, newInvMassBuf);
+        rebindKernelBuf(gpu0.bendHingeKernel, gpu0.snapshotBuf, newSnapshot);
 
         rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.indexBuf, newIndexBuf);
         rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.liveBuf, newLiveBuf);
         rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.restBuf, newRestBuf);
-        rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.invMassBuf, newInvMassBuf);
+        rebindKernelBuf(gpu0.stressPeaksKernel, gpu0.snapshotBuf, newSnapshot);
 
         rebindKernelBuf(gpu0.collideKernel, gpu0.restBuf, newRestBuf);
         rebindKernelBuf(gpu0.collideKernel, gpu0.liveBuf, newLiveBuf);
-        rebindKernelBuf(gpu0.collideKernel, gpu0.prevPosBuf, newPrevBuf);
-        rebindKernelBuf(gpu0.collideKernel, gpu0.invMassBuf, newInvMassBuf);
+        rebindKernelBuf(gpu0.collideKernel, gpu0.snapshotBuf, newSnapshot);
 
         rebindKernelBuf(gpu0.velSeamKernel, gpu0.liveBuf, newLiveBuf);
-        rebindKernelBuf(gpu0.velSeamKernel, gpu0.prevPosBuf, newPrevBuf);
+        rebindKernelBuf(gpu0.velSeamKernel, gpu0.snapshotBuf, newSnapshot);
         rebindKernelBuf(gpu0.velSeamKernel, gpu0.velBuf, newVelBuf);
         rebindKernelBuf(gpu0.velSeamKernel, gpu0.seamSrcBuf, newSeamSrcBuf);
-        rebindKernelBuf(gpu0.velSeamKernel, gpu0.invMassBuf, newInvMassBuf);
 
         sim.cpu <- StockingCpu {
             fm: fmNew,
@@ -451,7 +442,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         let newWorld = gpuCreateBuffer(host,drawCap*48,bufStorage() | bufVertex());
         sim.gpu <- StockingGpu {
             world: newWorld,
-            coupling: bindLayer(sim.fixed.layer,newLiveBuf,newRestBuf,newInvMassBuf,newCapV,newSurface.vertices,newWorld,newLiftBuf,drawCap),
+            coupling: bindLayer(sim.fixed.layer,newLiveBuf,newRestBuf,newSnapshot,newCapV,newSurface.vertices,newWorld,newLiftBuf,drawCap),
             capVerts: newCapV,
             capTris: newCapT,
             poseStockBuf: newPoseStockBuf,
@@ -461,8 +452,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             indexBuf: newIndexBuf,
             surface: newSurface,
             velBuf: newVelBuf,
-            prevPosBuf: newPrevBuf,
-            invMassBuf: newInvMassBuf,
+            snapshotBuf: newSnapshot,
             triVertsBuf: newTriVertsBuf,
             hingeVertsBuf: newHingeVertsBuf,
             seamSrcBuf: newSeamSrcBuf,
@@ -473,7 +463,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             interpMidKernel: gpu0.interpMidKernel,
             resetLiveKernel: gpu0.resetLiveKernel,
             zeroVelKernel: gpu0.zeroVelKernel,
-            poseKernel: gpu0.poseKernel,
+            skinPoseKernel: gpu0.skinPoseKernel, poseKernel: gpu0.poseKernel,
             predictKernel: gpu0.predictKernel,
             femTriKernel: gpu0.femTriKernel,
             bendHingeKernel: gpu0.bendHingeKernel,
@@ -875,8 +865,7 @@ pub def stockingSimCreate(
     let liveBuf       = gpuCreateBufferF32(host, fm.mesh.verts, bufVertex() | bufStorage() | bufCopyDst() | bufCopySrc());
     let indexBuf      = gpuCreateBufferI32(host, fm.mesh.indices, bufIndex() | bufStorage() | bufCopyDst());
     let velBuf        = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 3), bufStorage() | bufCopyDst() | bufCopySrc());
-    let prevPosBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 3), bufStorage() | bufCopyDst() | bufCopySrc());
-    let invMassBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts),     bufStorage());
+    let snapshotBuf    = gpuCreateBufferF32(host, arrayNewZeroed(capVerts * 4), bufStorage() | bufCopyDst() | bufCopySrc());
     let triVertsBuf   = gpuCreateBuffer(host, triColorTotalSlots(fm.capTris) * 12, bufStorage() | bufCopyDst());
     let hingeVertsBuf = gpuCreateBuffer(host, hingeColorTotalSlots(fm.capTris) * 16, bufStorage() | bufCopyDst());
     let seamSrcBuf    = gpuCreateBufferI32(host, seamI32,                      bufStorage() | bufCopyDst());
@@ -889,7 +878,7 @@ pub def stockingSimCreate(
     let gpu = buildStockingGpu(
         host, fixed, capVerts, fm.capTris,
         poseStockBuf, interpMidBuf, restBuf, liveBuf, indexBuf,
-        velBuf, prevPosBuf, invMassBuf, triVertsBuf, hingeVertsBuf, seamSrcBuf,
+        velBuf, snapshotBuf, triVertsBuf, hingeVertsBuf, seamSrcBuf,
         originVertBuf, liftBuf, rimBuf, pinchAreaBuf
     );
     let triColor = triColorCreate(capVerts, fm.capTris);
@@ -1337,8 +1326,8 @@ def cutSegment(host: GpuHost, sim: StockingSim, prevTip: Int, p0: Vec3, p1: Vec3
 pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, pose: StockingPoseArgs): Void = {
     let gpu = @(sim.gpu);
     let activeV = @((@(sim.cpu)).fm.activeVertCount);
-    let launchV = if (activeV > sim.fixed.skinVertCount) activeV else sim.fixed.skinVertCount;
-    dispatchKernelCount(host, gpu.poseKernel, StockingPoseArgs { ..pose, stockCapVerts: gpu.capVerts }, launchV)
+    dispatchKernel(host,gpu.skinPoseKernel,pose);
+    dispatchKernelCount(host, gpu.poseKernel, StockingPoseArgs { ..pose, stockCapVerts: gpu.capVerts }, activeV)
 }
 
 pub def stockingLayer(sim: StockingSim): Layer = sim.fixed.layer
