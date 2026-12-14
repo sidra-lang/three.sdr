@@ -742,16 +742,51 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   canvas.addEventListener("pointercancel", onUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
 
-  let lastTs = performance.now();
-  let rafId = 0;
-  const tick = (ts) => {
-    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
-    lastTs = ts;
-    api.three_step?.(dt);
-    rafId = requestAnimationFrame(tick);
-  };
   api.three_step?.(0.016);
   onProgress?.(1.0);
+
+  // Some visible surfaces lose display callbacks (including embedded
+  // previews). Use a deadline only while the display clock is starved.
+  // Both sources measure elapsed wall time, preserving any excess over
+  // the per-update limit. Never run a timer in a hidden tab.
+  const period = 1000 / 60;
+  let last = performance.now(), display = last, deadline = last;
+  let rafId = 0, timer = 0, regular = 0;
+  const advance = (until) => {
+    const elapsed = Math.min(50, until - last);
+    if (elapsed < 1) return;
+    last += elapsed;
+    api.three_step?.(elapsed / 1000);
+  };
+  const fallback = () => {
+    timer = 0;
+    if (document.hidden) return;
+    const now = performance.now();
+    if (now >= deadline) {
+      // Submit only elapsed deadlines. Coalesce long stalls so queued
+      // work stays bounded even on a device that cannot keep up.
+      if (now - deadline > 6 * period) deadline = now;
+      advance(deadline);
+      deadline += period;
+    }
+    timer = setTimeout(fallback, Math.max(0, deadline - performance.now()));
+  };
+  const tick = () => {
+    const now = performance.now();
+    regular = now - display < 1.5 * period ? regular + 1 : 0;
+    display = now;
+    if (timer && regular >= 60) { clearTimeout(timer); timer = 0; }
+    if (!timer && !document.hidden) {
+      if (now - last > 3 * period) { deadline = last + period; fallback(); }
+      else advance(now);
+    }
+    rafId = requestAnimationFrame(tick);
+  };
+  const visibility = () => {
+    clearTimeout(timer); timer = 0;
+    last = display = performance.now();
+  };
+  document.addEventListener("visibilitychange", visibility);
   rafId = requestAnimationFrame(tick);
 
   return {
@@ -760,6 +795,8 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
     action(name) { api.three_action?.(name); },
     destroy() {
       cancelAnimationFrame(rafId);
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("keydown", onKey);
       canvas.removeEventListener("contextmenu", prevent);

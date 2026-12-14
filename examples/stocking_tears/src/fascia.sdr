@@ -1,16 +1,9 @@
-// Rest atlas of the shallow layer. Each sample has a fixed material address,
-// four pre-equilibrated bone targets, and at most one owned FEM quadrature site.
+// Fascia depth and per-tick transforms for the posed, procedural body.
 use std.math.{floor, sin, cos, exp, abs}
 use three.math.{minF as min, maxF as max, tau, clampF, smoothstep, Mat4}
 use three.geometry.{MeshData, meshVertUv}
 use stance.Stance
 
-pub def columns(): Int = 24
-pub def rows(): Int = 100
-pub def samples(): Int = rows()*columns()
-pub def nodes(): Int = 2*samples()
-pub def firstV(): Float = 0.274
-pub def pitch(): Float = 0.006
 pub def stepSeconds(): Float = 1.0/360.0
 
 // Preserve the fractional tick. Drop elapsed time only on long UI stalls.
@@ -73,78 +66,10 @@ pub def sculpt(mesh: MeshData, neutral: MutArray Float, sources: MutArray Int, p
     }
 }
 
-pub def atlas(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray Float32 = {
-    let n = nodes();
-    let data0: MutArray Float32 = arrayNewZeroed(n*26);
-    let quality: MutArray Float32 = arrayNewZeroed(n);
-    let write = (i: Int,x: Float) -> arraySet(data0,i,floatToF32(x));
-    let count = columns();
-    let corner = (i: Int) -> i32ToInt(arrayGet(mesh.indices,i));
-    let t = cell 0;
-    while (@t < mesh.indexCount) {
-        let a = corner(@t);
-        let b = corner(@t+1);
-        let c = corner(@t+2);
-        let x = meshVertUv(mesh,a);
-        let y = meshVertUv(mesh,b);
-        let z = meshVertUv(mesh,c);
-        let du = y-x;
-        let dv = z-x;
-        let det = du.x*dv.y-du.y*dv.x;
-        let leg = if (f32ToFloat(arrayGet(mesh.verts,a*12+11)) > 0.0) samples() else 0;
-        let col = (u: Float) -> floatToInt(floor(u*intToFloat(count)));
-        let row = (v: Float) -> floatToInt(floor((v-firstV())/pitch()));
-        if (abs(det) > 1.0e-10 && abs(du.x)+abs(dv.x) < 0.45) {
-            let j = cell row(min(x.y,min(y.y,z.y)));
-            while (@j <= row(max(x.y,max(y.y,z.y)))+1) {
-                let k = cell col(min(x.x,min(y.x,z.x)));
-                while (@k <= col(max(x.x,max(y.x,z.x)))+1) {
-                    let u = intToFloat(@k)/intToFloat(count)-x.x;
-                    let v = firstV()+intToFloat(@j)*pitch()-x.y;
-                    let r = (u*dv.y-v*dv.x)/det;
-                    let s = (du.x*v-du.y*u)/det;
-                    if (@j >= 0 && @j < rows() && min(r,min(s,1.0-r-s)) >= -0.00001) {
-                        let i = leg+ @j*count+(@k+count)%count;
-                        let f = cell 0;
-                        while (@f < 24) {
-                            let read = (q: Int) -> f32ToFloat(arrayGet(poses,(@f/6*mesh.vertexCount+q)*6+ @f%6));
-                            write((@f/6*n+i)*6+ @f%6, (1.0-r-s)*read(a)+r*read(b)+s*read(c));
-                            f <- @f+1
-                        }
-                    };
-                    k <- @k+1
-                };
-                j <- @j+1
-            }
-        };
-        t <- @t+3
-    };
-    let i = cell 0;
-    while (@i < n) {
-        let uv = intToFloat(@i%count)/intToFloat(count);
-        let v = firstV()+intToFloat(@i%samples()/count)*pitch();
-        write(24*n+ @i,softness(v,uv,if (@i < samples()) -1.0 else 1.0));
-        write(25*n+ @i,-1.0);
-        i <- @i+1
-    };
-    i <- 0;
-    while (@i < knit.vertexCount) {
-        let uv = meshVertUv(knit,@i);
-        let u = uv.x*intToFloat(count);
-        let v = (uv.y-firstV())/pitch();
-        let x = floatToInt(floor(u+0.5));
-        let y = floatToInt(floor(v+0.5));
-        let leg = if (f32ToFloat(arrayGet(knit.verts,@i*12+11)) > 0.0) samples() else 0;
-        let q = 1.0-abs(u-intToFloat(x))-abs(v-intToFloat(y));
-        let id = leg+y*count+(x+count)%count;
-        if (y >= 0 && y < rows() && q > f32ToFloat(arrayGet(quality,id))) {
-            arraySet(quality,id,floatToF32(q));
-            write(25*n+id,intToFloat(@i))
-        };
-        i <- @i+1
-    };
-    data0
-}
+// Reference depth in metres. The tibial crest and patella carry
+// little subcutaneous tissue. These are synthetic regional parameters.
+pub def depth(v: Float,u: Float,side: Float): Float =
+    0.002+0.020*softness(v,u,side)
 
 // One immutable transform packet per tick. Queue writes happen before
 // execution of an entire command buffer, never between its dispatches.

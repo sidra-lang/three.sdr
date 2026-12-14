@@ -133,13 +133,11 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
         let vUv         = sVary2("uv");
         let vLeg = sVary1("leg");
         let vTan        = sVary3("worldTan");
-        let vSlide = sVary1("clothSlide");
         let vLocal      = sVary3("localPos");
         (
             () -> {
                 let inp = sStdVertIn();
                 let legId = sSelectF(sGtF(w4(inp.tan), 0.0), 1.0, 0.0);
-                sWriteVary1(vSlide,sAbs(w4(inp.tan))-1.0);
                 let bp = inp.pos;
                 sWriteVary3(vPos, bp);
                 sWriteVary3(vLocal, inp.pos);
@@ -153,7 +151,7 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let worldPos = sReadVary3(vPos);
                 let worldNrm = sReadVary3(vNrm);
                 let clothUv = sReadVary2(vUv);
-                let uv = sVec2(x2(clothUv),y2(clothUv)+sReadVary1(vSlide));
+                let uv = clothUv;
                 let legId = sReadVary1(vLeg);
                 let worldTan = sReadVary3(vTan);
                 let localPos = sReadVary3(vLocal);
@@ -161,8 +159,6 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let skinMicro = sSample2D(skinTex, texSampler, uv * s2(14.0, 28.0));
                 let skinBroad = sSample2D(skinTex, texSampler, uv * s2(4.5, 9.0));
 
-                let f = sField4(u, "fabric");
-                let d = y2(clothUv) - x4(f);
                 sIf(sGtF(y3(localPos), bodyCropY()), () -> sDiscard());
 
                 let baseN = sNorm3(worldNrm);
@@ -246,7 +242,7 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 // Hemisphere illumination is independent of the key's
                 // direction. Only a local, facing sheet can tell us about
                 // an opening. A backlit lookup sees the opposite surface.
-                let sheet = w4(sField4(u,"optics"))*sSmoothstepF(0.0,0.004,y2(clothUv)-y4(f));
+                let sheet = w4(sField4(u,"optics"));
                 let clear = sSmoothstepF(0.66,0.98,sGetF(tau))*sSmoothstepF(0.25,0.70,ndl0);
                 let ambient = 1.0-sheet*(1.0-clear)*0.46;
                 let sky = diffuseSky(n0)*(ao*ambient);
@@ -262,13 +258,13 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 } else local;
                 let col = diffuse
                     + sMix3(broadSky,fineSky,oil)*(ao*ambient) + light*spec + (sky+light*rect)*fuzz;
-                // Contact occlusion and perfusion follow the compressed skin.
-                let edge = 0.075 * sExp(-sq(d / 0.0013));
-                let flush = 0.12 * sExp(-sq((d + 0.004) / 0.006));
-                let load = sClampF(2.0*sDot3(worldTan,tDir)-1.0,0.0,1.0);
-                let epidermis = (col + s3(0.019, -0.012, -0.009) * (flush*load)) * (1.0 - edge*load);
                 if (stage == DiffuseSkin) sVec4From3F(local,1.0)
-                else sVec4From3F(epidermis,1.0)
+                else {
+                    // Inspection uses only the actual deformed surface and
+                    // geometric normal. No shadow, texture, UV or garment term.
+                    let clay = s3All(0.16)+s3All(0.54)*sMax(sF(0.0),ndl0);
+                    sVec4From3F(sSelect3(sGtF(w4(sField4(u,"screen")),0.5),clay,col),1.0)
+                }
             }
         )
     })
