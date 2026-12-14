@@ -4,10 +4,9 @@
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.option.{Some, None}
-use three.gpu.{GpuMesh, GpuHost, BufferId, gpuCreateBufferI32, bufIndex}
 use three.geometry.{MeshData, meshVertUv}
 use surface_model.modelPoseCount
-use hosiery.{thighV, calfV, weltEnd}
+use hosiery.{thighV, calfV, weltEnd, CottonHigh, CottonCrew, fabricParams}
 
 pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray Float32) = {
     let cuts: Vec Float = vecNew();
@@ -23,6 +22,23 @@ pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray F
             vecPush(cuts, weltEnd()+0.003)
         }
     };
+    let (mesh, expanded, _) = splitCourses(skin,poses,cuts,arrayNewZeroed(0));
+    (mesh,expanded)
+}
+
+// Weld each periodic edge intersection to its other UV copy. Preserve
+// original vertex ids for pose transport and the tissue quadrature.
+pub def knitPattern(mesh: MeshData, poses: MutArray Float32, seam: MutArray Int):
+        (MeshData, MutArray Float32, MutArray Int) = {
+    let cuts: Vec Float = vecNew();
+    for v in [thighV(),weltEnd(),fabricParams(CottonHigh).y,calfV(),fabricParams(CottonCrew).y] {
+        vecPush(cuts,f32ToFloat(floatToF32(v)))
+    };
+    splitCourses(mesh,poses,cuts,seam)
+}
+
+def splitCourses(skin: MeshData, poses: MutArray Float32, cuts: Vec Float, seam: MutArray Int):
+        (MeshData, MutArray Float32, MutArray Int) = {
     let edges: Vec (Int, Int, Float) = vecNew();
     let faces: Vec Int = vecNew();
     let atV = (i: Int) -> meshVertUv(skin, i).y;
@@ -65,21 +81,22 @@ pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray F
         let left = cell a;
         let right = cell a;
         let passed = cell false;
-        if (hi > thighV() - 0.035 && lo < calfV() + 0.024) {
+        if (hi > vecGetOr(cuts,0,0.0) && lo < vecGetOr(cuts,vecLen(cuts)-1,1.0)) {
             let course = cell 0;
             for v in cuts {
-                if (v > lo && v < hi && v != vm) {
+                if (v > lo && v < hi) {
                     if (v > vm && !@passed) {
                         emit(@left, mid, @right, flip);
                         left <- mid;
                         passed <- true
                     };
-                    let l = if (@passed) onEdge(mid, end, @course, v) else onEdge(a, mid, @course, v);
+                    let l = if (v == vm) mid else if (@passed) onEdge(mid, end, @course, v) else onEdge(a, mid, @course, v);
                     let h = onEdge(a, end, @course, v);
                     emit(@left, l, @right, flip);
                     emit(l, h, @right, flip);
                     left <- l;
-                    right <- h
+                    right <- h;
+                    if (v == vm) passed <- true
                 };
                 course <- @course + 1
             }
@@ -124,30 +141,26 @@ pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray F
         arraySet(indices, @i, intToI32(vecGetOr(faces, @i, 0)));
         i <- @i + 1
     };
+    let weld: MutArray Int = arrayNewZeroed(if (arrayLen(seam) > 0) count else 0);
+    if (arrayLen(seam) > 0) {
+        i <- 0;
+        while (@i < skin.vertexCount) {
+            arraySet(weld,@i,arrayGet(seam,@i));
+            i <- @i+1
+        };
+        let roots: Map Int Int = mapNew();
+        for (a,b,t) in edges {
+            let v = floatToInt((atV(a)+t*(atV(b)-atV(a)))*100000.0+0.5);
+            let key = (arrayGet(seam,a)*skin.vertexCount+arrayGet(seam,b))*100001+v;
+            let src = match mapGet(roots,key) {
+                Some(id) -> id,
+                None -> { mapInsert(roots,key,@i); @i },
+            };
+            arraySet(weld,@i,src);
+            i <- @i+1
+        }
+    };
     (MeshData { verts: expand(skin.verts, 1, 12), indices: indices,
                 vertexCount: count, indexCount: vecLen(faces) },
-     expand(poses, modelPoseCount(), 6))
-}
-
-// Reuse exact course cuts for a true open boundary. Camera and light
-// rasterize the same triangles, with no proxy cap across a lifted edge.
-pub def sleeveMesh(host: GpuHost, skin: MeshData, vertices: BufferId, top: Float, end: Float): GpuMesh = {
-    let indices: Vec Int32 = vecNew();
-    let i = cell 0;
-    while (@i < skin.indexCount) {
-        let at = (k: Int) -> arrayGet(skin.indices,@i+k);
-        let v = (k: Int) -> meshVertUv(skin,i32ToInt(at(k))).y;
-        let center = (v(0)+v(1)+v(2))/3.0;
-        if (center >= top && center <= end) {
-            vecPush(indices,at(0)); vecPush(indices,at(1)); vecPush(indices,at(2))
-        };
-        i <- @i+3
-    };
-    let faces: MutArray Int32 = arrayNewZeroed(vecLen(indices));
-    i <- 0;
-    while (@i < vecLen(indices)) {
-        arraySet(faces,@i,vecGetOr(indices,@i,0i32)); i <- @i+1
-    };
-    GpuMesh { vertexBuf: vertices, indexBuf: gpuCreateBufferI32(host,faces,bufIndex()),
-        vertexCount: skin.vertexCount, indexCount: vecLen(indices) }
+     expand(poses, modelPoseCount(), 6), weld)
 }

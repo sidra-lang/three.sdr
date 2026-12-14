@@ -6,7 +6,7 @@
 //     lower identically to WGSL (WebGPU), MSL (Apple Metal), and SPIR-V.
 
 use photometry.keyRadiance
-use lighting.{boxDiffuse, boxSpec, keyVisibility, keyRay, diffuseSky, reflection, incoming, curvature, dx3, dy3, projectLight}
+use lighting.{boxDiffuse, boxSpec, keyVisibility, knitVisibility, keyRay, diffuseSky, reflection, incoming, curvature, dx3, dy3, projectLight}
 use three.shader_ir.{
     ShaderProgram, compileShader,
     SF, SI, S2, S3, S4, SUniform, SStorageF32,
@@ -14,7 +14,7 @@ use three.shader_ir.{
     sVary1, sVary2, sVary3, sWriteVary1, sWriteVary2, sWriteVary3,
     sReadVary1, sReadVary2, sReadVary3,
     sFieldM4, sField4, sLoadF32, sSample2D, sStdVertIn, sVertexId, sFrontFacing,
-    sF, sI, s2, s3, s3v, sVec2, sVec3, sVec4From3, sVec4From3F,
+    sF, sI, s2, s3, s3v, sVec4, sVec2, sVec3, sVec4From3, sVec4From3F,
     x2, y2, x3, y3, z3, xz3, x4, y4, z4, w4, xy4, zw4, xyz4,
     sGtF, sLtF, sModI, sAnd, sOr, sNot, sI2F, sF2I,
     sAbs, sSqrt, sExp, sSin, sCos, sFloor, sFract, sFwidth, sFwidth2,
@@ -223,10 +223,10 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                     + 0.35 * sExp(-sq((dyK - 0.035) / 0.019)) * sExp(-sq(medial / 0.38))
                 ) * frontF;
                 let backKneeAO = sExp(-sq(dyK / 0.046)) * sSmoothstepF(0.10, 0.85, -sCos(angle)) * 0.14;
-                let visible = keyVisibility(u,sm,worldPos,n0);
+                let visible = knitVisibility(u,sm,incident,clampSampler,worldPos,n0,legId);
                 let tau = sVarF(sF(1.0));
                 sIf(sGtF(w4(sField4(u,"optics")),0.5),() ->
-                    sSetF(tau,incoming(u,incident,clampSampler,worldPos,baseN)));
+                    sSetF(tau,incoming(u,incident,clampSampler,worldPos,baseN,legId)));
                 let direct = visible * sGetF(tau);
                 let ndl0 = sClampF(sDot3(n0,lDir),-1.0,1.0);
                 let ndv = sClampF(sDot3(n,vDir),0.001,1.0);
@@ -341,6 +341,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
         let vUv         = sVary2("uv");
         let aperture = sTex2D(8,"aperture");
         let lookup = sSampler2D(9,"lookup");
+        let incident = sTex2D(10,"incident");
         let metric = sVary2("metric");
         let vLiftStrain = sVary3("liftStrainRim");
         let vLegId      = sVary1("legId");
@@ -384,9 +385,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 let fabric = sField4(u, "fabric");
                 let fromWelt = y2(uv) - y4(fabric);
-                let edgeAA = sMax(sF(0.0001), sFwidth(fromWelt) * 0.55);
-                let belowWelt = sSmoothstep(-edgeAA + 0.001, edgeAA + 0.003, fromWelt);
-                sIf(sOr(sGtF(y3(localPos), stockingTopY()), sLtF(belowWelt, 0.001)), () -> sDiscard());
+                sIf(sGtF(y3(localPos),stockingTopY()),() -> sDiscard());
 
                 let lift       = x3(liftStrain);
                 let areaStrain = sClampF(y3(liftStrain), -0.76, 3.5);
@@ -515,7 +514,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let interior = sSelectF(isFront,1.0,0.72);
                 let ao = 0.94+0.06*sampleSkirtHemLight(hemBuf,localPos);
                 let sky = diffuseSky(n)*ao;
-                let visibility = keyVisibility(u,sm,worldPos,n0);
+                let visibility = knitVisibility(u,sm,incident,lookup,worldPos,n0,legId);
                 let key = s3(1.0,0.956,0.91)*(visibility*boxDiffuse(u,worldPos,n));
                 let thread = sClampF(ladderMask*ladderRungs*0.42,0.0,1.0);
                 let fibres = (0.065*yarnSatin+0.023*yarnBroad+0.015*velvetEdge)*yarnTexture
@@ -529,8 +528,8 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 // are per covered area. Premultiply exactly once for source-over.
                 let forward = sPowF(sMax(sDot3(-lDir,vDir),sF(0.0)),3.0)*liftedTent;
                 let through = s3(forwardLimit(),0.069,0.061)*(forward*visibility);
-                let opacity = alpha*belowWelt;
-                let covered = sMin(opacity,opacityAt(extinction(lDir))*belowWelt);
+                let opacity = alpha;
+                let covered = sMin(opacity,opacityAt(extinction(lDir)));
                 sVec4From3(reflected*opacity+(key*reflectance+through)*covered,opacity)
             }
         )
@@ -805,7 +804,9 @@ pub def veilShader(frame: FrameUniforms): ShaderProgram =
             sWriteVary3(normal,i.nrm);
             sWriteVary2(opt,sVec2(sLoadF32(lift,k),sLoadF32(lift,k+1)));
             sWriteVary2(material,sVec2(h,y2(i.uv)));
-            projectLight(u,wp)
+            let q = projectLight(u,wp);
+            let side = sSelectF(sGtF(w4(i.tan),0.0),1.0,-1.0);
+            sVec4((x4(q)+side*w4(q))*0.5,y4(q),z4(q),w4(q))
         }, () -> {
             let coord = sReadVary2(material);
             sIf(sOr(sGtF(x2(coord),stockingTopY()),sLtF(y2(coord)-y4(sField4(u,"fabric")),0.0)),()->sDiscard());

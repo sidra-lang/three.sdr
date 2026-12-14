@@ -6,7 +6,7 @@ use model_coefficients.{
     nylonControls, nylonTriangles, nylonControlValues, nylonControlFaces, poseLandmarks
 }
 use surface_model.{GeneratedSurface, generateSurface, modelIntegers, modelPoseCount}
-use cuff_mesh.cuffMesh
+use cuff_mesh.{cuffMesh, knitPattern}
 use studio_model.{StudioModel, buildStudio}
 
 pub data GeneratedModel {
@@ -14,6 +14,7 @@ pub data GeneratedModel {
     colliderSkin: MeshData,
     colliderPoses: MutArray Float32,
     nylonBase: MeshData,
+    fullIndices: MutArray Int32,
     nylonBaseSeamSources: MutArray Int,
     nylonInitCapVerts: Int,
     studio: StudioModel,
@@ -55,8 +56,9 @@ def stampLegSign(mesh: MeshData): MeshData = {
 pub def generateModel(): GeneratedModel = {
     let body = generateSurface(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
     let cloth = generateSurface(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
-    let nylonCap = cloth.neutral.vertexCount + 16000;
-    let clothStamped = stampLegSign(cloth.neutral);
+    let (pattern, positions, seam) = knitPattern(stampLegSign(cloth.neutral),cloth.posePositionsNormals,cloth.seamSources);
+    let nylonCap = pattern.vertexCount + 16000;
+    let fitted = GeneratedSurface { ..cloth, neutral: pattern, posePositionsNormals: positions, seamSources: seam };
     let studio = buildStudio(body.neutral);
     let raw = modelIntegers(poseLandmarks(), modelPoseCount() * 8);
     let landmarks: MutArray Float32 = arrayNewZeroed(modelPoseCount() * 8);
@@ -73,12 +75,13 @@ pub def generateModel(): GeneratedModel = {
         skin: skin,
         colliderSkin: baseSkin,
         colliderPoses: body.posePositionsNormals,
-        nylonBase: clothStamped,
-        nylonBaseSeamSources: cloth.seamSources,
+        nylonBase: pattern,
+        fullIndices: cloth.neutral.indices,
+        nylonBaseSeamSources: seam,
         nylonInitCapVerts: nylonCap,
         studio: studio,
         skinPoses: poses,
-        nylonPoses: padPoses(cloth, nylonCap),
+        nylonPoses: padPoses(fitted, nylonCap),
         poseMeta: landmarks,
         nylonProxy: cloth.coarse,
         nylonProxyPoses: cloth.coarsePoses,

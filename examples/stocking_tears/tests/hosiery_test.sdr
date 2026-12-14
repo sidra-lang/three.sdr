@@ -1,5 +1,7 @@
 // Check the actual solver entrypoints as well as the material policy.
 // Tests use real pose controls with a headless GPU to observe submissions.
+use fracture.FractureMesh
+use std.vec.{Vec,vecLen,vecNew,vecGetOr,vecPush}
 use std.math.abs
 use std.option.{None, Some}
 use std.result.{Ok, Err}
@@ -21,10 +23,42 @@ use scene_config.FrameUniforms
 use diffusion.{guideShader, diffuseShader}
 use shaders.{coverShader, skinShader, skinProgram, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilShader, depthShader,
     floorShader, waistCapShader, skirtShader, gizmoShader}
-use stocking.{stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
-    stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingToeCap}
+use stocking.{stockingFlushRetiredBuffers, stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
+    stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingOpaqueCount, stockingSetPinch, stockingClearPinch}
 use hosiery.{SheerTights, SheerHigh, VelvetTights, CottonHigh, CottonCrew, fabricParams,
     canTearAt, tearable, thighV, calfV, weltEnd, releaseV}
+
+// Test-only global audit. The edit itself must touch just the local patch.
+def components(fm: FractureMesh): Int = {
+    let n = @(fm.activeTriCount);
+    let seen = arrayNew(n,false);
+    let count = cell 0;
+    let t = cell 0;
+    while (@t < n) {
+        if (arrayGet(fm.triGridCell,@t) >= 0 && !arrayGet(seen,@t)) {
+            let q: Vec Int = vecNew();
+            let i = cell 0;
+            count <- @count+1;
+            vecPush(q,@t);
+            arraySet(seen,@t,true);
+            while (@i < vecLen(q)) {
+                let f = vecGetOr(q,@i,0);
+                for k in [0,1,2] {
+                    let v = i32ToInt(arrayGet(fm.mesh.indices,3*f+k));
+                    let c = cell arrayGet(fm.vTriHead,v);
+                    while (@c >= 0) {
+                        let j = @c/3;
+                        if (!arrayGet(seen,j)) { arraySet(seen,j,true); vecPush(q,j) };
+                        c <- arrayGet(fm.cNext,@c)
+                    }
+                };
+                i <- @i+1
+            }
+        };
+        t <- @t+1
+    };
+    @count
+}
 
 def main(): Void = {
     let silk = fabricParams(SheerHigh);
@@ -127,22 +161,25 @@ def main(): Void = {
             },
         }
     };
-    for k in [layer.predict,layer.band,layer.garment,pair.contact,layer.skin,pair.knit,pair.toe] {
+    for k in [layer.predict,pair.cuff,pair.contact,layer.skin,pair.knit] {
         assert(strLen(kernelMsl(k)) > 500 && strLen(kernelWgsl(k)) > 500);
         exportCompute("layer"+intToStr(@stage),kernelSpirv(k));
         stage <- @stage+1
     };
-    exportCompute("sock_predict",kernelSpirv(layer.advance));
-    exportCompute("sock_contact",kernelSpirv(layer.constrain));
+    exportCompute("strain",kernelSpirv(pair.wale));
     exportCompute("volume",kernelSpirv(layer.volume));
     let sim = stockingSimCreate(host, model.nylonInitCapVerts, modelPoseCount(), skin.vertexCount,
-        model.colliderSkin, model.colliderPoses, model.nylonBase, model.nylonBaseSeamSources,
+        model.colliderSkin, model.colliderPoses, model.nylonBase, model.fullIndices, model.nylonBaseSeamSources,
         model.nylonPoses, stub(), stub(), stub(), stub(), stub(), stub());
     let surface = (@(sim.gpu)).surface;
     exportCompute("knit_smooth",kernelSpirv(surface.smooth));
     exportCompute("knit_controls",kernelSpirv(surface.controls));
     exportCompute("knit_midpoints",kernelSpirv(surface.midpoints));
-    assert(stockingToeCap(sim).indexCount > 0);
+    let gpu = @(sim.gpu);
+    exportCompute("predict",kernelSpirv(gpu.predictKernel));
+    exportCompute("collide",kernelSpirv(gpu.collideKernel));
+    exportCompute("fem",kernelSpirv(gpu.femTriKernel));
+    exportCompute("bend",kernelSpirv(gpu.bendHingeKernel));
     let before = @(stats.kernelDispatches);
     let count = stockingIndexCount(sim);
     let a = vec3(0.045, 0.38, 0.048);
@@ -151,18 +188,92 @@ def main(): Void = {
         sim.style <- style;
         assert(!tearable(style) && !canTearAt(style, 0.38, 0.48));
         stockingSeedTears(host, sim, true, 0);
+        let intact = stockingIndexCount(sim);
+        assert(intact > 0 && intact == stockingOpaqueCount(sim));
+        let dispatched = @(stats.kernelDispatches);
         assert(stockingCutSegment(host, sim, 10, a, b, 1) == -1);
         stockingSampleStressPeaks(host, sim, 1, true);
         assert(!stockingApplyReadyStressFracture(host, sim, a, 1, true, 0.016));
-        assert(stockingIndexCount(sim) == count && @(stats.kernelDispatches) == before)
+        assert(stockingIndexCount(sim) == intact && @(stats.kernelDispatches) == dispatched)
     };
     sim.style <- SheerHigh;
     stockingSeedTears(host, sim, false, 0);
     let seeded = stockingIndexCount(sim);
+    assert(stockingOpaqueCount(sim) > 0 && stockingOpaqueCount(sim) < seeded);
     assert(@(stats.kernelDispatches) > before && seeded > count);
     gpuFrame(host, () -> {
         let tip = stockingCutSegment(host, sim, -1, vec3(0.03, 0.46, 0.044), vec3(0.06, 0.46, 0.044), 1);
         assert(tip == -1 && stockingIndexCount(sim) == seeded)
     });
+    // Free courses are exact material cuts, also on the periodic seam.
+    // A pinch may land on the protected band even though a blade cannot.
+    for style in [SheerHigh,CottonHigh,CottonCrew,VelvetTights,SheerTights] {
+        sim.style <- style;
+        stockingSeedTears(host,sim,false,0);
+        let fm = (@(sim.cpu)).fm;
+        let f = fabricParams(style);
+        let v = cell 0; let found = cell (-1); let edge = cell 0;
+        while (@v < @(fm.activeVertCount)) {
+            if (arrayGet(fm.vTriHead,@v) >= 0) {
+                let uv = meshVertUv(fm.mesh,@v);
+                assert(uv.y >= f.x-0.000001);
+                let target = if (f.x > 0.0) f.x else 0.50;
+                if (abs(uv.y-target) < (if (f.x > 0.0) 0.000001 else 0.01)) {
+                    edge <- @edge+1;
+                    if (meshVertPos(fm.mesh,@v).x > 0.0 && abs(uv.x-0.5) < 0.03) found <- @v
+                }
+            };
+            v <- @v+1
+        };
+        assert(@edge > 24 && @found >= 0);
+        gpuFrame(host,() -> {
+            stockingSetPinch(host,sim,meshVertPos(fm.mesh,@found),1);
+            assert(f32ToFloat(arrayGet((@(sim.cpu)).pinchAreaCpu,@found*2)) > 0.9);
+            stockingClearPinch(host,sim)
+        })
+    };
+    // Nine crossing pairs on the leg without the starter slit.
+    for style in [SheerTights,SheerHigh] {
+        sim.style <- style;
+        stockingSeedTears(host,sim,false,0);
+        let base = (@(sim.cpu)).fm;
+        let intact = components(base);
+        let opaque = stockingOpaqueCount(sim);
+        let point = (u: Float, v: Float) -> {
+            let hit = cell 0; let best = cell 1.0;
+            let i = cell 0;
+            while (@i < base.baseVertCount) {
+                let uv = meshVertUv(base.mesh,@i);
+                let d = abs(uv.x-u)+abs(uv.y-v);
+                if (meshVertPos(base.mesh,@i).x < 0.0 && d < @best) {
+                    hit <- @i; best <- d
+                };
+                i <- @i+1
+            };
+            meshVertPos(base.mesh,@hit)
+        };
+        let peak = cell 0; let hits = cell 0;
+        let i = cell 0;
+        while (@i < 18) {
+            let y = 0.470+intToFloat(@i/2)*0.034;
+            let dy = if (@i%2 == 0) 0.011 else -0.011;
+            let a0 = point(0.447,y+dy);
+            let b0 = point(0.553,y-dy);
+            gpuFrame(host,() -> {
+                let tip = stockingCutSegment(host,sim,-1,a0,b0,0);
+                if (tip >= 0) hits <- @hits+1
+            });
+            stockingFlushRetiredBuffers(host,sim);
+            let fm = (@(sim.cpu)).fm;
+            let dirty = vecLen(@(fm.dirtyTris));
+            if (dirty > @peak) peak <- dirty;
+            assert(stockingOpaqueCount(sim) == opaque);
+            if (@i == 0) assert(@hits == 1 && components(fm) == intact);
+            i <- @i+1
+        };
+        let fm = (@(sim.cpu)).fm;
+        printLn("18 blade strokes, hits "+intToStr(@hits)+", peak dirty faces "+intToStr(@peak)+"/"+intToStr(@(fm.activeTriCount))+", components "+intToStr(intact)+" -> "+intToStr(components(fm)));
+        assert(@hits == 18 && @peak > 0 && @peak*4 < @(fm.activeTriCount) && components(fm) == intact)
+    };
     printLn("Hosiery geometry, shader backends, intact guards and protected welt passed")
 }

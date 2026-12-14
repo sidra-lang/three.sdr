@@ -43,12 +43,6 @@ pub data VelStepArgs {
     isActive: Bool,
 }
 
-pub data MeshTriStepArgs {
-    offset: Int,
-    count: Int,
-    invH2: Float,
-}
-
 /// Compute clamped fixed-frequency substep count (`h = 1 / subHz`) for frame-rate-invariant XPBD stiffness.
 pub def xpbdFixedSubsteps(dt: Float, subHz: Float, minSub: Int, maxSub: Int): (Int, Float) = {
     let h = 1.0 / subHz;
@@ -408,7 +402,9 @@ pub def xpbdWarpSweepKernel(
 /// Given post-projection `pCol`, pre-projection `p`, and substep start `pPrev`, returns friction-damped position.
 pub def kApplyCoulombFriction(
     pCol: KVec3, p: KVec3, pPrev: KVec3, muStatic: Float, muKinetic: Float
-): KVec3 = {
+): KVec3 = kSurfaceFriction(pCol,p,pPrev,f32(muStatic),f32(muKinetic))
+
+pub def kSurfaceFriction(pCol: KVec3, p: KVec3, pPrev: KVec3, muStatic: ExprF, muKinetic: ExprF): KVec3 = {
     let pushVec = pCol - p;
     let dN = kNorm3(pushVec);
     let hasContact = selectF(dN >~ f32(1.0e-6), f32(1.0), f32(0.0));
@@ -416,8 +412,8 @@ pub def kApplyCoulombFriction(
     let dx = pCol - pPrev;
     let dxT = dx - nC * kDot3(dx, nC);
     let slipLen = kNorm3(dxT) + f32(1.0e-8);
-    let isStatic = selectF(slipLen <=~ (f32(muStatic) * dN), f32(1.0), f32(0.0));
-    let kinFrac = kMinF(f32(1.0), (f32(muKinetic) * dN) / slipLen);
+    let isStatic = selectF(slipLen <=~ (muStatic * dN), f32(1.0), f32(0.0));
+    let kinFrac = kMinF(f32(1.0), (muKinetic * dN) / slipLen);
     let fricScale = (isStatic * f32(0.97) + (f32(1.0) - isStatic) * kinFrac) * hasContact;
     pCol - dxT * fricScale
 }

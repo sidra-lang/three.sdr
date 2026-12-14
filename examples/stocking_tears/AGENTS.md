@@ -27,7 +27,6 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/fabric.sdr` | Typed shader IR for thickness, ribbed cotton, velvet and welt relief |
 | `src/materials.sdr` | Periodic 512² skin and textile fields with linear coverage and slope moments |
 | `src/aperture.sdr` | Directional loop aperture, projected pitch and transmission shared by camera and emitter |
-| `src/sock_shell.sdr` | Non-fracturing orthotropic stocking chart, bending, friction and two-way normal contact |
 | `src/diffusion.sdr`, `src/closeup.sdr` | Desktop skin-only diffusion guide, separable passes and transient targets |
 | `src/xpbd.sdr` | Staged variational conservative cloth XPBD combinators (`GridTopo`, 2-color edges, 3-color dihedral, warp sweep, Coulomb friction, seam velocity) |
 | `src/fracture.sdr` | Dynamic `FractureMesh` topological vertex splitting, conformal Red-Green refinement, exact conformal plane splitting, geodesic weights, and rim marking |
@@ -35,14 +34,14 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/hinge_coloring.sdr` | Incremental `O(k_local)` canonical oriented hinge pool & bitmask conflict-free coloring for GPU thin-shell bending |
 | `src/collider.sdr` | GPU-baked cylindrical `PosePolarCollider` (skirt) and CPU-baked C2 dual-leg polar envelope collider (stocking) |
 | `src/cloth.sdr` | Knife-pleat skirt XPBD assembly (`xpbd` + skirt-specific shell/hem/bound kernels) |
-| `src/stocking_kernels.sdr` | 50D orthotropic knit elastane CST XPBD FEM, Kirchhoff-Love spontaneous-curvature thin-shell bending, Cauchy stress-peak reduction, `384×640` ladder/snag stamping, pose morph, and dual-leg collision compute kernels |
-| `src/stocking.sdr` | Dynamic `fracture.FractureMesh` lifecycle, GPU buffer growth, stress-driven Mode-I crack propagation, blade slashing, and 360 Hz stepping |
+| `src/stocking_kernels.sdr` | Orthotropic CST XPBD FEM for all five garments and their free welts, friction, Kirchhoff-Love spontaneous-curvature thin-shell bending, Cauchy stress-peak reduction, `384×640` ladder/snag stamping, pose morph, and dual-leg collision compute kernels |
+| `src/stocking.sdr` | Pattern and opaque draw ranges, shared geodesic pinch, dynamic `fracture.FractureMesh` lifecycle, GPU buffer growth, stress-driven Mode-I crack propagation, blade slashing, and 360 Hz stepping |
 | `src/knit_surface.sdr` | GPU render subdivision, incident-face normals, UV tangents, and material-frame strain over split FEM indices |
 | `src/stance.sdr` | Planted weight-transfer stance skinning, footwork transitions, and cursor local/world transforms |
-| `src/lighting.sdr`, `src/photometry.sdr` | Rectangular emitter, PCSS/PCF, studio SH, prefiltered octahedron, DFG and diffusion tables |
+| `src/lighting.sdr`, `src/photometry.sdr` | Rectangular emitter, rectangular PCSS with per-leg transmission, studio SH, prefiltered octahedron, DFG and diffusion tables |
 | `src/passes.sdr` | Offscreen target ownership, resize, bindings and pass descriptors |
 | `src/fascia.sdr` | Material atlas, regional compliance, bone packets, anatomical landmarks and tick accumulator |
-| `src/tissue.sdr` | GPU shallow layer, sliding pressure band, knit and leg contacts, regional volume projection and world-space mesh embedding |
+| `src/tissue.sdr` | GPU shallow layer, free-course contact quadrature and long-range wale strain, knit and leg contacts, regional volume projection and world-space mesh embedding |
 | `src/cuff_trial.sdr` | Isolated axisymmetric contact patch and analytic equilibrium reference |
 | `src/shaders.sdr` | Surface, depth, transmission and display shaders in pure-Sidra `three.shader_ir` (zero WGSL/MSL strings; lowers to WGSL, MSL, and SPIR-V) |
 | `src/scene.sdr` | Platform-agnostic app state, BVH picking (`three.bvh.pickNearest`), drag/tear/pin state machine, camera framing, and `stockingAppCallbacks` |
