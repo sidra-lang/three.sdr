@@ -9,7 +9,7 @@ use aperture.{apertureAtlas, transmission}
 use three.geometry.meshPlane
 use three.gpu.{
     gpuUniform, uniformBufId, BindBuffer, gpuFrame, gpuTarget, TexRgba16Float, HdrOnly, BlendPremultiplied,
-    gpuOffscreen, PassDesc, Attachment, clearedTexture, gpuRenderPass, gpuDraw,
+    gpuTargetMsaa, gpuPresent, CanvasOnly, gpuResolvePass, HdrDepthMsaa, TexDepth32Float, gpuOffscreen, PassDesc, Attachment, clearedTexture, gpuRenderPass, gpuDraw,
     gpuCreateRenderPipeline, RenderPipelineDesc, renderPipelineIr, CullNone,
     gpuBindGroup, BindTexture, BindSampler, gpuUploadMesh, gpuCreateSamplerDesc,
     SamplerDesc, FilterLinear, WrapClamp, gpuDestroyTexture, gpuReleaseGroup
@@ -67,6 +67,51 @@ def main(): Void = match metalOffscreenHost(32,32) {
             },
             None -> assert(false),
         };
+        // Resolve before tone mapping. The expected red exceeds 1.0.
+        let ms = gpuTargetMsaa(h,32,32,TexRgba16Float);
+        let depth = gpuTargetMsaa(h,32,32,TexDepth32Float);
+        let pipe = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+            ..renderPipelineIr("ms_blend",src), target: HdrDepthMsaa,
+            blend: BlendPremultiplied, cull: CullNone,
+        });
+        let group = gpuBindGroup(h,pipe,0,[]);
+        gpuFrame(h,() -> {
+            gpuResolvePass(h,ms,depth,color,pass.clearColor,() -> gpuDraw(h,pipe,group,plane));
+            gpuRenderPass(h,0.0,0.0,0.0,1.0,() -> gpuDraw(h,b,gb,plane))
+        });
+        match metalReadPixel(state,16,16) {
+            Some((r,g,blue,_)) -> assert(r < 204 && g < 10 && blue >= 127 && blue <= 128),
+            None -> assert(false),
+        };
+        // Place the right edge at the centre of pixel 16. Two of its
+        // four sample points see white, a single sample can only give 0/1.
+        let half = compileShader("half_pixel",() -> (() -> {
+            let uv = sStdVertIn().uv;
+            sVec4From3F(sVec3(x2(uv)*1.03125-1.0,y2(uv)*2.0-1.0,sF(0.0)),1.0)
+        }, () -> s4(1.0,1.0,1.0,1.0)));
+        let edge = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+            ..renderPipelineIr("edge",half), target: HdrDepthMsaa, cull: CullNone,
+        });
+        let show = compileShader("pixel",() -> {
+            let tex = sTex2D(0,"hdr");
+            let smp = sSampler2D(1,"linearClamp");
+            (vert, () -> sSampleLevel(tex,smp,s2(0.515625,0.515625),sF(0.0)))
+        });
+        let display = gpuCreateRenderPipeline(h,RenderPipelineDesc {
+            ..renderPipelineIr("pixel",show), target: CanvasOnly,
+            depthTest: false, depthWrite: false, cull: CullNone,
+        });
+        let eg = gpuBindGroup(h,edge,0,[]);
+        let dg = gpuBindGroup(h,display,0,[BindTexture(0,color),BindSampler(1,sampler)]);
+        gpuFrame(h,() -> {
+            gpuResolvePass(h,ms,depth,color,vec4(0.0,0.0,0.0,1.0),() -> gpuDraw(h,edge,eg,plane));
+            gpuPresent(h,() -> gpuDraw(h,display,dg,plane))
+        });
+        match metalReadPixel(state,16,16) {
+            Some((r,_,_,_)) -> { printLn("MSAA half pixel "+intToStr(r)); assert(r >= 127 && r <= 128) },
+            None -> assert(false),
+        };
+        gpuDestroyTexture(h,ms); gpuDestroyTexture(h,depth);
         // Same Jacobian but different pitch axes. Exercise the actual
         // typed sampling code and the channel ordering of the RGBA8 atlas.
         let optical = compileShader("aperture_check", () -> {

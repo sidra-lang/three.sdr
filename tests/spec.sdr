@@ -27,7 +27,7 @@ use three.gpu.{
     BindBuffer, BindTexture, BindSampler, gpuBindGroup,
     FilterLinear, WrapRepeat, SamplerDesc,
     headlessGpuHost, TexDepth32Float, TexRgba16Float,
-    gpuTarget, PassDesc, Attachment, clearedTexture, gpuOffscreen, gpuDestroyTexture,
+    gpuTarget, gpuTargetMsaa, gpuResolvePass, PassDesc, Attachment, clearedTexture, gpuOffscreen, gpuDestroyTexture,
     gpuUploadMesh, gpuCreateSamplerDesc,
     gpuCreateRenderPipeline, gpuBufferAsWgBuf, gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange,
     textureRawId, samplerRawId
@@ -122,9 +122,16 @@ def checkTargets(): Void = {
         gpuOffscreen(h,PassDesc { ..pass, depth: None,
             color: Some(Attachment { texture: hdr, load: true, store: true }) }, () -> ())
     });
+    let ms = gpuTargetMsaa(h,64,32,TexRgba16Float);
+    let z = gpuTargetMsaa(h,64,32,TexDepth32Float);
+    gpuFrame(h,() -> gpuResolvePass(h,ms,z,hdr,pass.clearColor,() -> ()));
+    check("Transient HDR resolves without storing color or depth samples",
+        @(stats.resolves) == 1 && @(stats.offscreenPasses) == 4);
+    gpuDestroyTexture(h,ms);
+    gpuDestroyTexture(h,z);
     gpuDestroyTexture(h,hdr);
     gpuDestroyTexture(h,depth);
-    check("Depth-only, HDR depth & load/store share one submission", @(stats.framesSubmitted) == 1)
+    check("Single-sample and resolve submissions release all targets", @(stats.framesSubmitted) == 2 && @(stats.textures) == 0)
 }
 
 def main(): Void = {

@@ -235,7 +235,9 @@ Choose a matching layout on each `RenderPipelineDesc` created with
 
 | Pipeline target | Color | Depth | Samples |
 |---|---|---|---|
+| `CanvasOnly` | canvas | absent | 1 |
 | `DepthOnly` | absent, vertex-only pipeline | `TexDepth32Float` | 1 |
+| `HdrDepthMsaa` | `TexRgba16Float` | `TexDepth32Float` | 4 |
 | `HdrDepth` | `TexRgba16Float` | `TexDepth32Float` | 1 |
 | `HdrOnly` | `TexRgba16Float` | absent | 1 |
 
@@ -258,6 +260,12 @@ gpuFrame(host, () -> {
 })
 ```
 
+For four-sample geometry, allocate color and depth with `gpuTargetMsaa`
+and a matching single-sample HDR texture with `gpuTarget`. Use
+`gpuResolvePass(host,color,depth,hdr,clearColor,draw)` with `HdrDepthMsaa`
+pipelines. Both transient attachments clear on entry and discard their samples
+after resolving linear color into `hdr`. Sample only `hdr` in later passes.
+
 An attachment with `load: true` keeps the previous stored contents. Otherwise
 the pass clears it. Set `store: true` for any later read. Use matching physical
 dimensions within each pass. Bind sampled attachments only in subsequent
@@ -273,7 +281,9 @@ on obsolete attachments. Reuse pipelines across size changes.
   `BlendPremultiplied`, return the source radiance and opacity
   `1 - transmittance`. Preweight covered-area radiance exactly once.
   Apply exposure, tone mapping and the display transfer function in the
-  final screen pass. The example uses a single-sampled HDR scene.
+  final screen pass. For a full-screen transfer, pair a depth-free
+  `CanvasOnly` pipeline with `gpuPresent(host,draw)`. This avoids allocating
+  a second set of multisample targets for the display pass.
 * `sGgxNdf(NoH,r)` and `sSmithGgx(NoV,NoL,r)` accept perceptual roughness
   with a 0.045 floor. Smith returns correlated visibility including the
   denominator. Multiply by Fresnel, the NDF and the incident cosine once.

@@ -6,8 +6,8 @@ use three.geometry.meshPlane
 use three.gpu.{
     GpuHost, GpuMesh, SamplerId, TextureId, BindGroupId, RenderPipelineId, BufferId,
     SamplerDesc, FilterLinear, WrapClamp, BindBuffer, BindSampler, BindTexture,
-    RenderPipelineDesc, renderPipelineIr, HdrDepth, DepthOnly, CullNone, CullBack,
-    gpuPixelSize, gpuTarget, TexRgba16Float, TexDepth32Float, gpuDestroyTexture, gpuReleaseGroup,
+    RenderPipelineDesc, renderPipelineIr, HdrDepth, CanvasOnly, DepthOnly, CullNone, CullBack,
+    gpuPixelSize, gpuTarget, gpuTargetMsaa, TexRgba16Float, TexDepth32Float, gpuDestroyTexture, gpuReleaseGroup,
     gpuCreateRenderPipeline, gpuCreateSamplerDesc, gpuBindGroup, gpuUploadMesh,
     PassDesc, Attachment, clearedTexture
 }
@@ -19,7 +19,7 @@ use shaders.{depthShader, veilShader, displayShader}
 
 pub data Film {
     width: Int, height: Int,
-    hdr: TextureId, z: TextureId,
+    hdr: TextureId, ms: TextureId, z: TextureId,
     display: BindGroupId,
 }
 
@@ -40,7 +40,8 @@ pub data StudioPasses {
 def createFilm(host: GpuHost, w: Int, h: Int, tone: RenderPipelineId, sampler: SamplerId, u: BufferId): Film = {
     let hdr = gpuTarget(host,w,h,TexRgba16Float);
     Film {
-        width: w, height: h, hdr: hdr, z: gpuTarget(host,w,h,TexDepth32Float),
+        width: w, height: h, hdr: hdr, ms: gpuTargetMsaa(host,w,h,TexRgba16Float),
+        z: gpuTargetMsaa(host,w,h,TexDepth32Float),
         display: gpuBindGroup(host,tone,0,[BindBuffer(0,u),BindTexture(1,hdr),BindSampler(2,sampler)]),
     }
 }
@@ -53,6 +54,7 @@ pub def ensureFilm(host: GpuHost, passes: StudioPasses, u: BufferId): Film = {
         gpuReleaseGroup(host,old.display);
         gpuDestroyTexture(host,old.hdr);
         gpuDestroyTexture(host,old.z);
+        gpuDestroyTexture(host,old.ms);
         passes.film <- next;
         next
     }
@@ -73,7 +75,7 @@ pub def newStudio(host: GpuHost, frame: FrameUniforms, u: BufferId, lift: Buffer
         ..renderPipelineIr("veil",veilShader(frame)), target: HdrDepth, cull: CullNone,
     });
     let tone = gpuCreateRenderPipeline(host,RenderPipelineDesc {
-        ..renderPipelineIr("display",displayShader(frame)), depthTest: false, depthWrite: false, cull: CullNone,
+        ..renderPipelineIr("display",displayShader(frame)), target: CanvasOnly, depthTest: false, depthWrite: false, cull: CullNone,
     });
     StudioPasses {
         film: cell createFilm(host,w,h,tone,sampler,u), tone: tone,

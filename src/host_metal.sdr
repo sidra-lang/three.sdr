@@ -213,8 +213,10 @@ def rebuildTargets(st: MetalState, w: Int, h: Int): Void = {
     match @(st.resolveColorTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
     match @(st.depthTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
     // BGRA8Unorm = 80, Depth32Float = 252, RenderTarget = 4, ShaderRead = 1, Shared = 0, Private = 2
-    st.msaaColorTex <- Some(allocMsaaTarget(st.device, cw, ch, 80, 4, 2, 4));
-    st.depthTex <- Some(allocMsaaTarget(st.device, cw, ch, 252, 4, 2, 4));
+    // Allocate canvas MSAA lazily. Offscreen renderers that use
+    // gpuPresent need only the drawable or offscreen readback texture.
+    st.msaaColorTex <- None;
+    st.depthTex <- None;
     match st.layer {
         None -> st.resolveColorTex <- Some(allocMsaaTarget(st.device, cw, ch, 80, 1, 0, 5)),
         Some(_) -> st.resolveColorTex <- None,
@@ -405,17 +407,19 @@ def buildMetalHost(st: MetalState): GpuHost = {
             },
         },
         releaseGroup: (id) -> vecSet(st.bindGroups, i32ToInt(id) - 1, MetalBindGroup { entries: vecNew() }),
-        createTexture2D: (w, h, fmt, mips, storage) -> {
+        createTexture2D: (w, h, fmt, mips, storage, samples) -> {
+            let transient = samples == 4i32;
             let td = mtlNew("MTLTextureDescriptor");
-            msg1_v_i64(td, c_sel("setTextureType:"), 2);
+            msg1_v_i64(td, c_sel("setTextureType:"), if (transient) 4 else 2);
+            msg1_v_i64(td, c_sel("setSampleCount:"), i32ToInt(samples));
             // RGBA8Unorm / RGBA16Float / Depth32Float
             msg1_v_i64(td, c_sel("setPixelFormat:"), if (fmt == 1i32) 115 else if (fmt == 2i32) 252 else 70);
             msg1_v_i64(td, c_sel("setWidth:"), i32ToInt(w));
             msg1_v_i64(td, c_sel("setHeight:"), i32ToInt(h));
             let ml = i32ToInt(mips);
             msg1_v_i64(td, c_sel("setMipmapLevelCount:"), if (ml < 1) 1 else ml);
-            msg1_v_i64(td, c_sel("setStorageMode:"), if (fmt == 0i32) 0 else 2);
-            msg1_v_i64(td, c_sel("setUsage:"), if (fmt != 0i32) 5 else if (storage != 0i32) 3 else 1);
+            msg1_v_i64(td, c_sel("setStorageMode:"), if (transient) 3 else if (fmt == 0i32) 0 else 2);
+            msg1_v_i64(td, c_sel("setUsage:"), if (transient) 4 else if (fmt != 0i32) 5 else if (storage != 0i32) 3 else 1);
             let tex = msg1_p(st.device, c_sel("newTextureWithDescriptor:"), td);
             msg0_v(td, c_sel("release"));
             vecPush(st.textures, Some(tex));
@@ -476,15 +480,15 @@ def buildMetalHost(st: MetalState): GpuHost = {
                             let pd = mtlNew("MTLRenderPipelineDescriptor");
                             msg1_v_p(pd, c_sel("setVertexFunction:"), vsFn);
                             if (layout != 2i32) msg1_v_p(pd, c_sel("setFragmentFunction:"), fsFn);
-                            msg1_v_i64(pd, c_sel("setRasterSampleCount:"), if (layout == 0i32) 4 else 1);
-                            if (layout != 3i32) msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
+                            msg1_v_i64(pd, c_sel("setRasterSampleCount:"), if (layout == 0i32 || layout == 4i32) 4 else 1);
+                            if (layout != 3i32 && layout != 5i32) msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
                             if (vertexLayout == 0i32) {
                                 msg1_v_p(pd, c_sel("setVertexDescriptor:"), makeStdVertexDesc())
                             };
 
                             let cas = msg0(pd, c_sel("colorAttachments"));
                             let ca0 = msg1_i64(cas, c_sel("objectAtIndexedSubscript:"), 0);
-                            if (layout != 2i32) msg1_v_i64(ca0, c_sel("setPixelFormat:"), if (layout == 0i32) 80 else 115);
+                            if (layout != 2i32) msg1_v_i64(ca0, c_sel("setPixelFormat:"), if (layout == 0i32 || layout == 5i32) 80 else 115);
                             if (blendMode != 0i32) {
                                 msg1_v_b(ca0, c_sel("setBlendingEnabled:"), true);
                                 let srcRgb = if (blendMode == 2i32) 1 else 4;
@@ -509,7 +513,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                                     vecPush(st.renderPipes, MetalRenderPipe {
                                         pso: pso, bias: floatToF32(intToFloat(i32ToInt(bias))), slope: slope,
                                         cull: i32ToInt(cullMode),
-                                        depthTest: layout != 3i32 && depthTest != 0i32,
+                                        depthTest: layout != 3i32 && layout != 5i32 && depthTest != 0i32,
                                         depthWrite: depthWrite != 0i32,
                                         topology: i32ToInt(topology),
                                     });
@@ -645,7 +649,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
 
         // The default Metal viewport covers the actual attachment, including
         // shadow maps whose size is independent of the screen's content scale.
-        beginOffscreen: (color, depth, flags, r, g, b, a, z) -> match @(st.cmdBuf) {
+        beginOffscreen: (color, depth, resolve, flags, r, g, b, a, z) -> match @(st.cmdBuf) {
             None -> (),
             Some(cb) -> {
                 match @(st.computeEnc) {
@@ -665,6 +669,15 @@ def buildMetalHost(st: MetalState): GpuHost = {
                             let colors = msg0(pass, c_sel("colorAttachments"));
                             let item = msg1_i64(colors, c_sel("objectAtIndexedSubscript:"), 0);
                             attach(item, t, ops);
+                            if (resolve != 0i32) {
+                                match getTex(resolve) {
+                                    Some(dst) -> {
+                                        msg1_v_p(item,c_sel("setResolveTexture:"),dst);
+                                        msg1_v_i64(item,c_sel("setStoreAction:"),2)
+                                    },
+                                    None -> panic("missing resolve attachment"),
+                                }
+                            };
                             msg1_v_clr(item, c_sel("setClearColor:"), MtlClearColor {
                                 r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
                             })
@@ -705,22 +718,35 @@ def buildMetalHost(st: MetalState): GpuHost = {
                     },
                     None -> @(st.resolveColorTex),
                 };
-                match (@(st.msaaColorTex), resolveTexOpt, @(st.depthTex)) {
-                    (Some(msaaT), Some(resT), Some(depT)) -> {
+                match resolveTexOpt {
+                    Some(resT) -> {
                         let rpd = msg0(c_objc_class("MTLRenderPassDescriptor"), c_sel("renderPassDescriptor"));
                         let cas = msg0(rpd, c_sel("colorAttachments"));
                         let ca0 = msg1_i64(cas, c_sel("objectAtIndexedSubscript:"), 0);
-                        msg1_v_p(ca0, c_sel("setTexture:"), msaaT);
-                        msg1_v_p(ca0, c_sel("setResolveTexture:"), resT);
                         msg1_v_i64(ca0, c_sel("setLoadAction:"), if (clearColor != 0i32) 2 else 1);
-                        msg1_v_i64(ca0, c_sel("setStoreAction:"), 2); // MultisampleResolve
                         msg1_v_clr(ca0, c_sel("setClearColor:"), MtlClearColor {
                             r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
                         });
-                        let da = msg0(rpd, c_sel("depthAttachment"));
-                        msg1_v_p(da, c_sel("setTexture:"), depT);
-                        msg1_v_i64(da, c_sel("setLoadAction:"), if (clearDepth != 0i32) 2 else 1);
-                        msg1_v_i64(da, c_sel("setStoreAction:"), 1); // Store
+                        if (clearDepth < 0i32) {
+                            msg1_v_p(ca0,c_sel("setTexture:"),resT);
+                            msg1_v_i64(ca0,c_sel("setStoreAction:"),1)
+                        } else {
+                            let attachment = (slot: Cell (Option Ptr), fmt: Int) -> match @slot {
+                                Some(t) -> t,
+                                None -> {
+                                    let t = allocMsaaTarget(st.device,@(st.width),@(st.height),fmt,4,2,4);
+                                    slot <- Some(t);
+                                    t
+                                },
+                            };
+                            msg1_v_p(ca0,c_sel("setTexture:"),attachment(st.msaaColorTex,80));
+                            msg1_v_p(ca0,c_sel("setResolveTexture:"),resT);
+                            msg1_v_i64(ca0,c_sel("setStoreAction:"),2);
+                            let da = msg0(rpd,c_sel("depthAttachment"));
+                            msg1_v_p(da,c_sel("setTexture:"),attachment(st.depthTex,252));
+                            msg1_v_i64(da,c_sel("setLoadAction:"),if (clearDepth != 0i32) 2 else 1);
+                            msg1_v_i64(da,c_sel("setStoreAction:"),1)
+                        };
                         let enc = msg1_p(cb, c_sel("renderCommandEncoderWithDescriptor:"), rpd);
                         // WebGPU default: CCW front face = 1
                         msg1_v_i64(enc, c_sel("setFrontFacingWinding:"), 1);
