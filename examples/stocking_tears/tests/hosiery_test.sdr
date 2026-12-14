@@ -1,5 +1,6 @@
 // Check the actual solver entrypoints as well as the material policy.
 // Tests use real pose controls with a headless GPU to observe submissions.
+use scene.{cuffSlide,knitDelta}
 use fracture.FractureMesh
 use std.vec.{Vec,vecLen,vecNew,vecGetOr,vecPush}
 use std.math.abs
@@ -24,7 +25,7 @@ use diffusion.{guideShader, diffuseShader}
 use shaders.{coverShader, skinShader, skinProgram, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilShader, depthShader,
     floorShader, waistCapShader, skirtShader, gizmoShader}
 use stocking.{stockingFlushRetiredBuffers, stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
-    stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingOpaqueCount, stockingSetPinch, stockingClearPinch}
+    stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingOpaqueCount, stockingSetPinch, stockingClearPinch, stockingPinchSeed}
 use hosiery.{SheerTights, SheerHigh, VelvetTights, CottonHigh, CottonCrew, fabricParams,
     canTearAt, tearable, thighV, calfV, weltEnd, releaseV}
 
@@ -61,6 +62,14 @@ def components(fm: FractureMesh): Int = {
 }
 
 def main(): Void = {
+    assert(cuffSlide(0.0,100.0) == 1.0 && cuffSlide(0.0,-100.0) == 0.0);
+    assert(cuffSlide(-30.0,128.0) == 0.0 && cuffSlide(100.0,0.0) == 0.0);
+    let down = vec3(0.0,-0.12,0.0);
+    let front = vec3(0.0,0.0,1.0);
+    let pinch = knitDelta(down,front,0.0);
+    let slide = knitDelta(down,front,1.0);
+    assert(pinch.y < -0.02 && pinch.z > 0.03);
+    assert(slide.y < -0.04 && slide.z == 0.0);
     let silk = fabricParams(SheerHigh);
     let high = fabricParams(CottonHigh);
     let crew = fabricParams(CottonCrew);
@@ -258,7 +267,9 @@ def main(): Void = {
             stockingSetPinch(host,sim,meshVertPos(fm.mesh,@found),1);
             assert(f32ToFloat(arrayGet((@(sim.cpu)).pinchAreaCpu,@found*2)) > 0.9);
             assert(@(sim.tearableGrip) == (style == SheerTights));
-            stockingClearPinch(host,sim)
+            assert(stockingPinchSeed(sim) == @found);
+            stockingClearPinch(host,sim);
+            assert(stockingPinchSeed(sim) == -1)
         })
     };
     // Nine crossing pairs on an intact pattern.

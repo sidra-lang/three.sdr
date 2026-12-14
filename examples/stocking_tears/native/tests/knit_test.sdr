@@ -8,6 +8,7 @@ use three.math.{vec3, len3, maxF, Vec3}
 use three.geometry.{meshVertPos,meshVertUv}
 use three.gpu.{gpuCreateBufferF32,bufStorage,bufCopySrc,bufCopyDst,gpuFrame,gpuReadbackF32,BufferId}
 use generated_model.generateModel
+use knit_surface.updateKnitSurface
 use fascia.{nodes,columns,samples,firstV,pitch,stepSeconds}
 use stance.{footwork,standingPose}
 use tissue.{Tick,setBones,uploadBones}
@@ -43,26 +44,47 @@ def main(): Void = match metalOffscreenHost(32,32) {
             let indices = stockingIndexCount(sim);
             let fm = (@(sim.cpu)).fm;
             let f = fabricParams(style);
-            let advance = (ticks: Int, active: Bool, delta: Vec3) -> {
+            let drive = (ticks: Int, active: Bool, delta: Vec3, slide: Float) -> {
                 let t = cell 0;
                 while (@t < ticks) {
                     gpuFrame(host,() -> {
                         let end = @t+12;
                         while (@t < ticks && @t < end) {
                             stockingStepCloth(host,sim,StockingPullParams {
-                                style: style,active: active,delta: delta,dt: stepSeconds(),poseFrom:0,poseTo:0,poseAlpha:1.0,
+                                style: style,active: active,delta: delta,
+                                slide: slide,dt: stepSeconds(),poseFrom:0,poseTo:0,poseAlpha:1.0,
                             },Tick { slot: 0,a:0,b:0,step:footwork(0,0,1.0),top:f.x,cotton:f.w,knit:1.0 });
                             t <- @t+1
                         }
                     })
                 }
             };
+            let advance = (ticks: Int, active: Bool, delta: Vec3) -> drive(ticks,active,delta,0.0);
             let origin = vec3(0.0,0.0,0.0);
             advance(108,false,origin);
             // Heel and outer sole used to drift by centimetres even
             // when the registered toes were stationary. Measure the
             // full displacement, not just the contact kernel's gap.
             let settled = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
+            if (style == SheerTights || style == SheerHigh) {
+                // The narrow transition used to produce a 27% area spike
+                // in this strip even at rest. Check the actual render field.
+                let gpu = @(sim.gpu);
+                gpuFrame(host,() -> updateKnitSurface(host,gpu.surface,@(fm.activeVertCount)));
+                let optical = read(gpu.liftBuf,fm.baseVertCount*4);
+                let peak = cell 0.0; let count = cell 0;
+                let j = cell 0;
+                while (@j < fm.baseVertCount) {
+                    let uv = meshVertUv(fm.mesh,@j);
+                    if (uv.y > 0.73 && uv.y < 0.76 && abs(uv.x-0.50) < 0.03) {
+                        peak <- maxF(@peak,abs(f32ToFloat(arrayGet(optical,@j*4+1))));
+                        count <- @count+1
+                    };
+                    j <- @j+1
+                };
+                printLn(styleName(style)+" front ankle peak area strain "+floatToStr(@peak));
+                assert(@count >= 8 && @peak < 0.12)
+            };
             let foot = cell 0;
             while (@foot < fm.baseVertCount) {
                 if (meshVertUv(fm.mesh,@foot).y >= 0.82 && arrayGet(fm.vTriHead,@foot) >= 0) {
@@ -153,9 +175,30 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 } else assert(rest >= 0.00086 && rest <= 0.00148);
                 assert(load == 0.0 && flat < rest*0.4);
                 assert(reload > 0.0 && abs(back-rest) < 0.0003);
+                // Even a mostly longitudinal pull must retain its outward
+                // component. The old axial projection discarded this gap.
+                gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
+                let diagonal = vec3(0.0,-0.052,0.021);
+                advance(96,true,diagonal);
+                let (held,space,_,_,_) = measure("diagonal");
+                assert(len3(held-diagonal) < 0.006 && space > 0.014);
+                gpuFrame(host,() -> stockingClearPinch(host,sim));
+                advance(240,false,origin);
+                assert(stockingIndexCount(sim) == indices);
                 if (f.w > 0.5) {
                     gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
-                    advance(144,true,vec3(0.0,-0.085,0.0));
+                    drive(144,true,vec3(0.0,-0.085,0.0),1.0);
+                    let ring = field();
+                    let moved = cell 0;
+                    let col = cell 0;
+                    while (@col < columns()) {
+                        let left = f32ToFloat(arrayGet(ring,@col*5));
+                        let right = f32ToFloat(arrayGet(ring,(@col+columns())*5));
+                        assert(abs(left) < 0.005);
+                        if (right > 0.025) moved <- @moved+1;
+                        col <- @col+1
+                    };
+                    assert(@moved >= columns()*3/4);
                     let (down,_,_,_,fold) = measure("down");
                     gpuFrame(host,() -> stockingClearPinch(host,sim));
                     advance(180,false,origin);

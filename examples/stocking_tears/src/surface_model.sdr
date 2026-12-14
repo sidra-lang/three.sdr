@@ -4,7 +4,8 @@
 // `[x, y, z, cos(u), sin(u), v]` cylindrical UV-seam unwrapping.
 
 use fascia.sculpt
-use std.math.{sin, cos, atan2}
+use std.vec.{Vec,vecNew,vecPush}
+use std.math.{exp, sin, cos, atan2}
 use three.math.{vec2, vec3, normalize3, pi, dot3, cross3, maxF, smoothstep}
 use three.geometry.{
     MeshData, meshVertNormal, meshSetVert, meshRecomputeNormalsAndTangents,
@@ -131,7 +132,7 @@ def seamUnwrapPlanBuild(corners: Int, triangles: MutArray Int32, values: MutArra
     SeamUnwrapPlan { sources: source, corners: corners, indices: indices, count: @next }
 }
 
-def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float, neutral: MutArray Float, pose: Int): MeshData = {
+def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float, neutral: MutArray Float, pose: Int, normals: MutArray Float): MeshData = {
     let verts: MutArray Float32 = arrayNewZeroed(plan.count * 12);
     let mesh = MeshData {
         verts: verts, indices: plan.indices, vertexCount: plan.count, indexCount: arrayLen(plan.indices),
@@ -148,6 +149,24 @@ def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float, neutra
     meshRecomputeNormalsAndTangents(mesh);
     sculpt(mesh,neutral,plan.sources,pose);
     meshRecomputeNormalsAndTangents(mesh);
+    // Interpolate the fit derivatives with the same Loop stencil. Face
+    // area weighting alone biases normals toward the sparsest courses.
+    i <- 0;
+    while (@i < plan.count) {
+        let src = arrayGet(plan.sources,@i);
+        let v = arrayGet(values,src*6+5);
+        let blend = smoothstep(0.665,0.728,v)*(1.0-smoothstep(0.793,0.833,v));
+        if (blend > 0.0) {
+            let j = src*3;
+            let axis = normalize3(vec3(arrayGet(normals,j),arrayGet(normals,j+1),arrayGet(normals,j+2)));
+            let face = meshVertNormal(mesh,@i);
+            let n = normalize3(face*(1.0-blend)+axis*(if (dot3(axis,face) < 0.0) -blend else blend));
+            arraySet(verts,@i*12+3,floatToF32(n.x));
+            arraySet(verts,@i*12+4,floatToF32(n.y));
+            arraySet(verts,@i*12+5,floatToF32(n.z))
+        };
+        i <- @i+1
+    };
     i <- plan.corners;
     while (@i < plan.count) {
         let src = arrayGet(plan.sources, @i);
@@ -171,6 +190,76 @@ pub data GeneratedSurface {
     coarse: MeshData,
     coarsePoses: MutArray Float32,
     seamSources: MutArray Int,
+}
+
+// Fair the ankle before subdivision, on both skin and last. Unevenly
+// spaced control courses otherwise imprint circumferential ridges. Fit
+// a locally tapered ellipse p = a + b cos(u) + c sin(u) + d v. Including
+// the circular coordinates preserves girth, unlike Laplacian smoothing.
+def fairAnkle(x: MutArray Float, rows: MutArray Int): MutArray Float = {
+    let normals: MutArray Float = arrayNewZeroed(arrayLen(x)/2);
+    let ids: Vec Int = vecNew();
+    let at = (i: Int) -> vec3(arrayGet(x,i),arrayGet(x,i+1),arrayGet(x,i+2));
+    let i = cell 0;
+    while (@i < arrayLen(x)) {
+        let v = arrayGet(x,@i+5);
+        if (v > 0.59 && v < 0.87) vecPush(ids,@i);
+        i <- @i+6
+    };
+    let zero = vec3(0.0,0.0,0.0);
+    let result = arrayNew(arrayLen(x)/6,zero);
+    let side = (k: Int) -> arrayGet(rows,k/6*14) < 0;
+    for a in ids {
+        let u = at(a+3);
+        let blend = smoothstep(0.65,0.735,u.z)*(1.0-smoothstep(0.795,0.84,u.z));
+        if (blend > 0.0) {
+            let weight = cell 0.0;
+            let mean = cell zero;
+            let xx = cell zero; let xy = cell zero; let xz = cell zero;
+            let neighbors: Vec (Int,three.math.Vec3,Float) = vecNew();
+            for b in ids {
+                let v = at(b+3);
+                let q = vec3(v.x-u.x,v.y-u.y,(v.z-u.z)*14.0);
+                let r = dot3(q,q);
+                if (side(a) == side(b) && r < 3.0) {
+                    let w = exp(-3.0*r);
+                    vecPush(neighbors,(b,q,w));
+                    weight <- @weight+w;
+                    mean <- @mean+q*w;
+                    xx <- @xx+q*(q.x*w);
+                    xy <- @xy+q*(q.y*w);
+                    xz <- @xz+q*(q.z*w)
+                }
+            };
+            // Eliminate the slope terms in the weighted normal equations.
+            let col = cross3(@xy,@xz);
+            let inverse = 1.0/maxF(dot3(@xx,col),1.0e-12);
+            let second = cross3(@xz,@xx);
+            let third = cross3(@xx,@xy);
+            let slope = (col*(@mean).x+second*(@mean).y+third*(@mean).z)*inverse;
+            let scale = 1.0/maxF(@weight-dot3(@mean,slope),1.0e-8);
+            let delta = cell zero;
+            let du = cell zero; let dv = cell zero;
+            // Evaluate both partial derivatives of the fitted surface.
+            let tangent = (second*u.x-col*u.y)*inverse;
+            let axial = third*inverse;
+            for (b,q,w) in neighbors {
+                let d = (at(b)-at(a))*w;
+                delta <- @delta+d*(1.0-dot3(q,slope));
+                du <- @du+d*dot3(tangent,q);
+                dv <- @dv+d*dot3(axial,q)
+            };
+            let offset = @delta*scale;
+            arraySet(result,a/6,offset*blend);
+            let n = normalize3(cross3(@du-offset*dot3(tangent,@mean),@dv-offset*dot3(axial,@mean)));
+            arraySet(normals,a/2,n.x); arraySet(normals,a/2+1,n.y); arraySet(normals,a/2+2,n.z)
+        }
+    };
+    for a in ids {
+        let p = at(a)+arrayGet(result,a/6);
+        arraySet(x,a,p.x); arraySet(x,a+1,p.y); arraySet(x,a+2,p.z)
+    };
+    normals
 }
 
 // Relax a tensioned foot pocket on the welded control cage, before
@@ -254,12 +343,13 @@ pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
     let loop = loopPlanBuild(pointCount, triangles);
     let evaluate = (pose: Int) -> {
         let x = evalPoseControls(rows,pointCount,pose);
+        let normals = fairAnkle(x,rows);
         if (needProxy) fitPocket(x,triangles,pose == 0);
-        loopSubdivideChannels(loop,x,6)
+        (loopSubdivideChannels(loop,x,6),loopSubdivideChannels(loop,normals,3))
     };
-    let start = evaluate(0);
+    let (start,n0) = evaluate(0);
     let topology = seamUnwrapPlanBuild(pointCount + loop.edgeCount, loop.faces, start);
-    let neutral = meshFromCircleUvSamples(topology, start, start, 0);
+    let neutral = meshFromCircleUvSamples(topology, start, start, 0,n0);
     let posed: MutArray Float32 = arrayNewZeroed(modelPoseCount() * topology.count * 6);
     writePoseSlice(posed, neutral, 0, 6);
 
@@ -270,16 +360,16 @@ pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
         index <- @index + 1
     };
     let proxyPlan = seamUnwrapPlanBuild(if (needProxy) pointCount else 0, coarseIndices, start);
-    let proxy = meshFromCircleUvSamples(proxyPlan, start, start, 0);
+    let proxy = meshFromCircleUvSamples(proxyPlan, start, start, 0,n0);
     let proxyPoses: MutArray Float32 = arrayNewZeroed(modelPoseCount() * proxyPlan.count * 3);
     writePoseSlice(proxyPoses, proxy, 0, 3);
 
     let pose = cell 1;
     while (@pose < modelPoseCount()) {
-        let evaluated = evaluate(@pose);
-        writePoseSlice(posed, meshFromCircleUvSamples(topology, evaluated, start, @pose), @pose, 6);
+        let (evaluated,n) = evaluate(@pose);
+        writePoseSlice(posed, meshFromCircleUvSamples(topology, evaluated, start, @pose,n), @pose, 6);
         if (needProxy) {
-            writePoseSlice(proxyPoses, meshFromCircleUvSamples(proxyPlan, evaluated, start, @pose), @pose, 3)
+            writePoseSlice(proxyPoses, meshFromCircleUvSamples(proxyPlan, evaluated, start, @pose,n), @pose, 3)
         };
         pose <- @pose + 1
     };
