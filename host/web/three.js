@@ -743,14 +743,29 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
   canvas.addEventListener("wheel", onWheel, { passive: false });
 
   let lastTs = performance.now();
+  let lastRaf = lastTs;
   let rafId = 0;
-  const tick = (ts) => {
-    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+  let pending = 0;
+  const complete = () => { pending--; };
+  const advance = ts => {
+    if (pending >= 2 || ts <= lastTs) return;
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
     lastTs = ts;
     api.three_step?.(dt);
+    pending++;
+    device.queue.onSubmittedWorkDone().then(complete, complete);
+  };
+  const tick = ts => {
+    lastRaf = performance.now();
+    advance(ts);
     rafId = requestAnimationFrame(tick);
   };
-  api.three_step?.(0.016);
+  // An embedded WebView may stop delivering rAF entirely. Never race
+  // the display clock in a top-level document, even on a slow GPU.
+  const fallback = window.top === window ? null : setInterval(() => {
+    const now = performance.now();
+    if (now - lastRaf >= 450 && now - lastTs >= 95) advance(now);
+  }, 100);
   onProgress?.(1.0);
   rafId = requestAnimationFrame(tick);
 
@@ -760,6 +775,7 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, onUiState = null
     action(name) { api.three_action?.(name); },
     destroy() {
       cancelAnimationFrame(rafId);
+      if (fallback !== null) clearInterval(fallback);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("keydown", onKey);
       canvas.removeEventListener("contextmenu", prevent);

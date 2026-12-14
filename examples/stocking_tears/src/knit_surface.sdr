@@ -414,7 +414,7 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let r = kVertPos(rest, i);
         let delta = p - r;
         let rn = kVertNormal(rest, i);
-        let lift = dot3(delta, rn);
+        let lift = kMaxF(dot3(delta,rn),kVertTangentW(live,i));
         let closed = kVar(1.0);
         // Integrate material mass and deformed area on the FEM mesh,
         // before lip and displacement smoothing change the render positions.
@@ -465,12 +465,17 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let avg = kVec3(val(dx), val(dy), val(dz)) * (interior / degree);
         let normal = rn * dot3(avg, rn);
         let shear = f32(0.65) * (f32(1.0) - w) * val(closed);
-        let dp = (avg - normal) * shear + avg * (beta * w);
+        // Filter the displacement along the open course. Never
+        // average in a vertex across the missing side of a rib.
+        let boundary = selectF(kind ==~ i32(0),f32(1.0),f32(0.0));
+        let gather = kSmoothstep(f32(0.005),f32(0.025),-delta.y);
+        let smooth = (avg - normal) * shear + avg * (beta * w);
+        let dp = smooth + kVec3(f32(0.0),val(dy)/degree,f32(0.0))*(boundary*gather*f32(0.66));
         kSetVertPos(draw, i + cap, p + dp);
         // The scratch normal is unused by the position stencil. Divide by
         // valence to distribute each measure equally to incident faces.
         let inv = f32(1.0)/kMaxF(val(mass),f32(1.0e-10));
-        kSetVertTangent(draw,i+cap,kVec3(val(pitch)*inv,val(skew)*inv,f32(0.0)),f32(1.0));
+        kSetVertTangent(draw,i+cap,kVec3(val(pitch)*inv,val(skew)*inv,lift),f32(1.0));
         kSetVertNormal(draw, i + cap, kVec3(val(area), val(mass), f32(0.0)) * (f32(1.0) / degree));
         ifThen(kind ==~ i32(2), () -> {
             let a = ring @ (base + i32(2));
@@ -510,7 +515,7 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
         let r = kVertPos(rest, i);
         let rn = kVertNormal(rest, i);
         let (u, v) = kVertUv(rest, i);
-        let lift = kMaxF(f32(0.0), dot3(p - r, rn));
+        let lift = kMaxF(f32(0.0),draw @ ((i+cap)*i32(12)+i32(10)));
         let nx = kVar(0.0); let ny = kVar(0.0); let nz = kVar(0.0);
         let tx = kVar(0.0); let ty = kVar(0.0); let tz = kVar(0.0);
         let area = kVar(0.0); let area0 = kVar(0.0);

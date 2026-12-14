@@ -13,7 +13,7 @@ use three.shader_ir.{
     sUniform, sStorageF32, sTex2D, sSampler2D,
     sVary1, sVary2, sVary3, sWriteVary1, sWriteVary2, sWriteVary3,
     sReadVary1, sReadVary2, sReadVary3,
-    sFieldM4, sField4, sLoadF32, sSample2D, sStdVertIn, sVertexId, sFrontFacing,
+    sFieldM4, sField4, sLoadF32, sSample2D, sStdVertIn, sVertexId, sFor, sStorageU32, sLoadU32, sInstanceId, sLen3, sFrontFacing,
     sF, sI, s2, s3, s3v, sVec4, sVec2, sVec3, sVec4From3, sVec4From3F,
     x2, y2, x3, y3, z3, xz3, x4, y4, z4, w4, xy4, zw4, xyz4,
     sGtF, sLtF, sModI, sAnd, sOr, sNot, sI2F, sF2I,
@@ -85,8 +85,7 @@ def sampleRunField(runBuf: SStorageF32, uv: S2, legId: SF, tw: SF, th: SF, now: 
     sMix(sMix(a, b, tx), sMix(c, d, tx), ty)
 }
 
-def sampleSkirtHemLight(hemBuf: SStorageF32, p: S3): SF = {
-    let radial = sVec2(x3(p), z3(p) - sceneCenterZ());
+def hemAt(hemBuf: SStorageF32, radial: S2): S2 = {
     let az = sAtan2(x2(radial), y2(radial));
     let u = sFract(az / 6.2831853);
     let bins = hemProfileBins();
@@ -97,7 +96,35 @@ def sampleSkirtHemLight(hemBuf: SStorageF32, p: S3): SF = {
     let t = fBin - sFloor(fBin);
     let h0 = sVec2(sLoadF32(hemBuf, b0 * 2), sLoadF32(hemBuf, b0 * 2 + 1));
     let h1 = sVec2(sLoadF32(hemBuf, b1 * 2), sLoadF32(hemBuf, b1 * 2 + 1));
-    let hem = sMix2(h0, h1, t);
+    sMix2(h0,h1,t)
+}
+
+// Integrate the vertical footprint of the area light across the moving
+// hem. Interpolate the nearby hem radii before projecting the penumbra.
+// At a distant receiver the full PCSS integral takes over.
+def hemVisibility(u: SUniform, hemBuf: SStorageF32, world: S3, pcss: SF): SF = {
+    let hip = sFieldM4(u,"pelvis")*sVec4From3F(s3(0.0,0.0,sceneCenterZ()),1.0);
+    let offset = xyz4(hip)+xyz4(sField4(u,"hemMotion"));
+    let p = world-offset;
+    let ray = sNorm3(keyRay(u,world));
+    let axis = xz3(ray)/sMax(sF(0.01),sLen2(xz3(ray)));
+    let along = sDot2(xz3(p),axis);
+    let lateral = xz3(p)-axis*along;
+    let tangent = sVec2(-y2(axis),x2(axis));
+    let rim = lateral+axis*sSqrt(sMax(sF(0.0001),0.024-sDot2(lateral,lateral)));
+    let spread = tangent*0.018;
+    let hem = (hemAt(hemBuf,rim-spread)+hemAt(hemBuf,rim)*2.0+hemAt(hemBuf,rim+spread))*0.25;
+    let distance = sMax(sF(0.0),sSqrt(sMax(sF(0.0001),sq(y2(hem))-sDot2(lateral,lateral)))-along);
+    let height = x2(hem)-y3(p)-distance*y3(ray)/sMax(sF(0.05),sLen2(xz3(ray)));
+    let radius = 0.006+0.47*distance;
+    let clear = sSmoothstep(-radius,radius,height);
+    let weight = sSmoothstepF(0.385,0.477,y3(p))*sSmoothstepF(-0.065,0.005,along);
+    sMix(pcss,clear,weight*0.93)
+}
+
+def sampleSkirtHemLight(hemBuf: SStorageF32, p: S3): SF = {
+    let radial = sVec2(x3(p), z3(p) - sceneCenterZ());
+    let hem = hemAt(hemBuf,radial);
     let below = x2(hem) - y3(p);
     let air = sClampF(y2(hem) - sLen2(radial), 0.0, 0.14);
     let penumbra = 0.022 + air * 0.52;
@@ -135,12 +162,21 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
         let vTan        = sVary3("worldTan");
         let vSlide = sVary1("clothSlide");
         let vLocal      = sVary3("localPos");
+        let vKey = sVary2("keyLight");
         (
             () -> {
                 let inp = sStdVertIn();
                 let legId = sSelectF(sGtF(w4(inp.tan), 0.0), 1.0, 0.0);
                 sWriteVary1(vSlide,sAbs(w4(inp.tan))-1.0);
                 let bp = inp.pos;
+                let facing = sDot3(inp.nrm,sNorm3(xyz4(sField4(u,"camPos"))-bp));
+                let energy = sVarF(sF(0.0));
+                let light = sVarF(sF(1.0));
+                sIf(sGtF(facing,-0.18),() -> {
+                    sSetF(energy,boxDiffuse(u,bp,inp.nrm));
+                    sSetF(light,knitVisibility(u,sm,incident,clampSampler,bp,inp.nrm,legId))
+                });
+                sWriteVary2(vKey,sVec2(hemVisibility(u,hemBuf,bp,sGetF(light)),sGetF(energy)));
                 sWriteVary3(vPos, bp);
                 sWriteVary3(vLocal, inp.pos);
                 sWriteVary3(vNrm, inp.nrm);
@@ -195,7 +231,7 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let perf = (z4(skinBroad) - 0.5) * 0.042 + mottleBroad * 0.032;
                 let melaninWarm = (z4(skinMicro)-0.5)*0.036;
                 // Linear pigment reflectance, shared by key and sky.
-                let alb0 = s3(0.724, 0.435, 0.354)
+                let alb0 = s3(0.744, 0.433, 0.342)
                     + sVec3(perf + melaninWarm * 0.6, -perf * 0.55 - melaninWarm * 0.25, -perf * 0.42 - melaninWarm * 0.45);
                 let bonyPallor = sClampF(shinCrest * 0.24 + kneeCap * 0.14 + ankleBone * 0.22, 0.0, 0.35);
                 let albBone = sMix3(alb0, s3(0.762, 0.498, 0.410), bonyPallor);
@@ -216,7 +252,7 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 });
                 let albedo = sGet3(albedoV);
 
-                let visible = knitVisibility(u,sm,incident,clampSampler,worldPos,n0,legId);
+                let visible = x2(sReadVary2(vKey));
                 let tau = sVarF(sF(1.0));
                 sIf(sGtF(w4(sField4(u,"optics")),0.5),() ->
                     sSetF(tau,incoming(u,incident,clampSampler,worldPos,baseN,legId)));
@@ -227,7 +263,7 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let lutUv = sVec2(ndl0*0.5+0.5,k/200.0);
                 let scatter = xyz4(sSampleLevel(skinLut,clampSampler,lutUv,sF(0.0)));
                 // Add only the curvature-dependent residual to the finite light.
-                let rect = boxDiffuse(u,worldPos,n0);
+                let rect = y2(sReadVary2(vKey));
                 let delta = scatter - s3All(1.0)*sMax(ndl0,sF(0.0));
                 let soft = sClamp3(s3All(1.0)*rect+delta*(0.06*keyRadiance()),s3All(0.0),s3All(3.0));
                 let meanSlope = sq(x4(skinMicro)-0.5)+sq(y4(skinMicro)-0.5);
@@ -268,7 +304,14 @@ pub def skinProgram(uSample: FrameUniforms, stage: SkinStage): ShaderProgram =
                 let load = sClampF(2.0*sDot3(worldTan,tDir)-1.0,0.0,1.0);
                 let epidermis = (col + s3(0.019, -0.012, -0.009) * (flush*load)) * (1.0 - edge*load);
                 if (stage == DiffuseSkin) sVec4From3F(local,1.0)
-                else sVec4From3F(epidermis,1.0)
+                else {
+                    // Grazing inspection light shows the signed surface
+                    // slope of the indentation without a painted band.
+                    let rake = sNorm3(s3(-0.34,0.84,0.42));
+                    let relief = sClampF(sDot3(n0,rake),0.0,1.0);
+                    let clay = s3(0.64,0.62,0.59)*(0.13+0.92*relief+0.14*ndv);
+                    sVec4From3F(sMix3(epidermis,clay,w4(sField4(u,"screen"))),1.0)
+                }
             }
         )
     })
@@ -345,6 +388,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
         let vLegId      = sVary1("legId");
         let vTan        = sVary3("worldTan");
         let vLocal      = sVary3("localPos");
+        let vKey = sVary2("keyLight");
         (
             () -> {
                 let inp = sStdVertIn();
@@ -355,6 +399,12 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 sWriteVary2(metric,sVec2(sLoadF32(liftBuf,vid*4+2),sLoadF32(liftBuf,vid*4+3)));
                 let rimV   = sLoadF32(rimBuf, vid);
                 let bp = inp.pos;
+                let vLight = sVarF(sF(1.0));
+                let facing = sDot3(inp.nrm,sNorm3(xyz4(sField4(u,"camPos"))-bp));
+                sIf(sGtF(facing,-0.18),() ->
+                    sSetF(vLight,knitVisibility(u,sm,incident,lookup,bp,inp.nrm,legId)));
+                let visibility = hemVisibility(u,hemBuf,bp,sGetF(vLight));
+                sWriteVary2(vKey,sVec2(visibility,boxDiffuse(u,bp,inp.nrm)));
                 sWriteVary3(vPos, bp);
                 sWriteVary3(vLocal, inp.pos);
                 sWriteVary3(vNrm, inp.nrm);
@@ -394,7 +444,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
 
                 sIf(sAnd(sNot(isFront), sLtF(lift, 0.00035)), () -> sDiscard());
 
-                let nWarp  = sFbm2(sVec2(x2(uv) * 38.0, y2(uv) * 64.0));
+                let nWarp = 0.5+fiberDrift;
                 let nFine  = sValueNoise2(sVec2(x2(uv) * 210.0, y2(uv) * 36.0));
                 let uvSampled = uv + sVec2((nWarp - 0.5) * 0.0012, (nFine - 0.5) * 0.0011);
                 let runVal = sSmoothstepF(0.0, 0.005, fromWelt) * sampleRunField(runBuf, uvSampled, legId, sF(intToFloat(tearW())), sF(intToFloat(tearH())), w4(sField4(u, "camPos")));
@@ -412,6 +462,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 // Broken final-course stitch fragments & dropped-stitch ladders (skip snag/rung ALU when intact).
                 let wale = x2(knitUv) * 8.0;
                 let course = y2(knitUv) * 10.0;
+                let courseWidth = sFwidth(y2(uv))*530.0;
                 let ends = sValueNoise2(sVec2(wale * 0.85, course * 0.84));
                 let strand = sSmoothstepF(0.26, 0.71, loopCover + (ends - 0.5) * 0.65);
                 let brokenV      = sVarF(sF(0.0));
@@ -421,14 +472,14 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 sIf(sOr(sGtF(rimAttr, 0.38), sGtF(runVal, 0.18)), () -> {
                     let snag = sValueNoise2(sVec2(wale * 0.24, course * 0.37));
                     let tip = sSmoothstepF(0.57, 0.99, rimAttr);
-                    sSetF(brokenV, tip * (1.0 - strand) * (0.40 + 0.59 * snag));
+                    sSetF(brokenV, tip * (0.32 + 0.27 * (1.0 - strand) + 0.13 * snag));
                     sSetF(microLipV, sSmoothstepF(0.38, 0.86, rimAttr) * (0.4 + 0.6 * strand)
                         * (0.56 + 0.44 * ends) * sSelectF(isFront, 1.0, 0.35));
-                    let lane = sSmoothstepF(0.18, 0.83, runVal);
-                    sSetF(ladderMaskV, lane * (0.60 + 0.40 * snag));
+                    let lane = sSmoothstepF(0.18, 0.70, runVal);
+                    sSetF(ladderMaskV, lane * (0.84 + 0.16 * snag));
                     sIf(sGtF(lane, 0.0), () -> {
-                        let courseAA = 1.0 - sSmoothstepF(0.30, 0.85, y2(footprint));
-                        let phase = course + 0.27 * (nWarp - 0.5) + 0.13 * (ends - 0.5);
+                        let courseAA = 1.0 - sSmoothstepF(0.35, 1.0, courseWidth);
+                        let phase = y2(uv) * 530.0 + 0.27 * (nWarp - 0.5) + 0.13 * (ends - 0.5);
                         let rung = sSmoothstepF(0.42, 0.97, sCos(phase * 6.2831853));
                         sSetF(ladderRungsV, sMix(sF(0.26), rung, courseAA) * (0.48 + 0.52 * ends))
                     })
@@ -438,7 +489,7 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let ladderMask  = sGetF(ladderMaskV);
                 let ladderRungs = sGetF(ladderRungsV);
                 let runBorder = sExp(-sq((runVal - 0.29) / 0.13)) * strand;
-                let runAlphaScale = 1.0 - ladderMask * (0.67 - 0.47 * ladderRungs);
+                let runAlphaScale = 1.0 - ladderMask * (0.88 - 0.58 * ladderRungs);
 
                 let nRaw = sNorm3(worldNrm);
                 let n0   = sSelect3(isFront, nRaw, -nRaw);
@@ -466,11 +517,13 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                     let t = open(ray);
                     sClampF((1.0-t)*(1.0+t*(coverage-1.0+toePad*0.13)),0.0,1.0)
                 };
-                let density = extinction(vDir);
+                // Stretch thins the filament itself after loop opening.
+                let thin = 1.0-0.42*stretchVis-0.12*liftedTent;
+                let density = extinction(vDir)*(thin+0.24*bunchVis);
                 let backLiftFade = sSmoothstepF(0.0004, 0.0022, lift);
                 let faceWeight = sSelect(isFront, sF(1.0), 0.72 * backLiftFade);
                 let opacityAt = (d: SF) -> sClampF((d*runAlphaScale+microLip*0.09
-                    +runBorder*0.055)*(1.0-broken)*faceWeight,0.0,0.998);
+                    +runBorder*0.15)*(1.0-broken)*faceWeight,0.0,0.998);
                 let alpha = opacityAt(density);
                 sIf(sLtF(alpha, 0.018), () -> sDiscard());
 
@@ -497,10 +550,13 @@ pub def stockingShader(uSample: FrameUniforms): ShaderProgram =
                 let interior = sSelectF(isFront,1.0,0.72);
                 let ao = 0.94+0.06*sampleSkirtHemLight(hemBuf,localPos);
                 let sky = diffuseSky(n)*ao;
-                let visibility = knitVisibility(u,sm,incident,lookup,worldPos,n0,legId);
-                let key = s3(1.0,0.956,0.91)*(visibility*boxDiffuse(u,worldPos,n));
+                let visibility = x2(sReadVary2(vKey));
+                let key = s3(1.0,0.956,0.91)*(visibility*y2(sReadVary2(vKey)));
                 let thread = sClampF(ladderMask*ladderRungs*0.42,0.0,1.0);
-                let fibres = (0.042*yarnSatin+0.015*yarnBroad+0.015*velvetEdge)*yarnTexture
+                let fresnel = 0.043+0.957*sPowF(1.0-ndvGeo,5.0);
+                let glint = cylinder(yarnT,-0.023,sSqrt(0.0064+0.08*variance));
+                let fibres = (0.049*yarnSatin+0.022*yarnBroad+0.021*velvetEdge
+                    +fresnel*(0.42*glint+0.12*yarnBroad))*yarnTexture
                     + 0.065*microLip + 0.04*thread + 0.019*yarnBroad*toePad;
                 let diffuse = albedo*((0.96+0.16*yarn+0.09*slub)*interior*(1.0-0.08*runBorder));
                 // Reciprocal covered fraction and a pointwise BRDF bound
@@ -679,7 +735,7 @@ pub def floorShader(uSample: FrameUniforms): ShaderProgram =
                 let midFoot = (xy4(footPos) + zw4(footPos)) * 0.5;
                 let diffMid = xz3(wp) - midFoot;
                 let spotPool = sExp(-sDot2(diffMid, diffMid) * 0.85);
-                let grain = 0.93 + 0.09 * sFbm2(xz3(wp) * 22.0);
+                let grain = 0.96 + 0.03 * sValueNoise2(xz3(wp) * 22.0);
                 let up = s3(0.0,1.0,0.0);
                 let direct = boxDiffuse(u,wp,up)*keyVisibility(u,sm,wp,up);
                 let floorLit = s3(0.126,0.148,0.178) * (grain*(0.165*footShadow+direct));
@@ -841,7 +897,125 @@ pub def displayShader(frame: FrameUniforms): ShaderProgram =
         }, () -> {
             let settings=sField4(u,"optics");
             let c=xyz4(sSampleLevel(scene,sampler,sReadVary2(uv),sF(0.0)))*z4(settings);
-            let out=sMix3(sAcesToneMap(c),agx(c),y4(settings));
+            let output=sVar3(sAcesToneMap(c));
+            sIf(sGtF(y4(settings),0.0),() -> sSet3(output,sMix3(sGet3(output),agx(c),y4(settings))));
+            let out=sGet3(output);
             sVec4From3F(sVec3(srgb(x3(out)),srgb(y3(out)),srgb(z3(out))),1.0)
+        })
+    })
+
+// One short strip per surviving course. The endpoint normals give the
+// sagitta of the contact arc (a straight chord would disappear inside
+// the calf). Fade the correction as the thread lifts off the last.
+pub def yarnShader(frame: FrameUniforms): ShaderProgram =
+    compileShader("bridging_yarn",() -> {
+        let u = sUniform(0,"u",frame);
+        let mesh = sStorageF32(1,"worldKnit");
+        let pairs = sStorageF32(2,"pairs");
+        let rings = sStorageU32(4,"boundary");
+        let lift = sStorageF32(3,"clearance");
+        let edge = sVary3("edge");
+        (() -> {
+            let uv = sStdVertIn().uv;
+            let j = sInstanceId();
+            let idx = j * 2;
+            let a = sF2I(sLoadF32(pairs,idx));
+            let b = sF2I(sLoadF32(pairs,idx+1));
+            let read = (i: SI) -> sVec3(sLoadF32(mesh,i),sLoadF32(mesh,i+1),sLoadF32(mesh,i+2));
+            // When stress follows an oblique path the fan duplicates
+            // can shear along the wale. Walk each lip back to a common
+            // course. Interpolate on the solved boundary, never in air.
+            let pa = read(a*12); let pb = read(b*12);
+            let height = (y3(pa)+y3(pb))*0.5;
+            let anchor = (id: SI, initial: S3) -> {
+                let best = sVar3(initial);
+                let error = sVarF(sAbs(y3(initial)-height));
+                sIf(sGtF(sGetF(error),0.0008),() -> {
+                    for side in [2,3] {
+                        let previous = sVarF(sI2F(id));
+                        let next = sVarF(sI2F(sLoadU32(rings,id*32+side)));
+                        sFor(sI(0),sI(9),_ -> {
+                            let from = sF2I(sGetF(previous));
+                            let to = sF2I(sGetF(next));
+                            let p0 = read(from*12); let p1 = read(to*12);
+                            let dy = y3(p1)-y3(p0);
+                            let t = sClampF((height-y3(p0))*dy/(dy*dy+0.0000000001),0.0,1.0);
+                            let point = sMix3(p0,p1,t);
+                            let distance = sAbs(y3(point)-height)+0.08*sLen3(point-initial);
+                            let valid = sAnd(sGtF(sI2F(sLoadU32(rings,from*32+1)),1.5),sGtF(sGetF(error)-distance,0.0));
+                            sSet3(best,sSelect3(valid,point,sGet3(best)));
+                            sSetF(error,sSelect(valid,distance,sGetF(error)));
+                            let x = sI2F(sLoadU32(rings,to*32+2));
+                            let y = sI2F(sLoadU32(rings,to*32+3));
+                            let onward = sSelect(sLtF(sAbs(x-sGetF(previous)),0.5),y,x);
+                            let lip = sGtF(sI2F(sLoadU32(rings,to*32+1)),1.5);
+                            sSetF(previous,sI2F(to));
+                            sSetF(next,sSelect(lip,onward,sI2F(to)))
+                        })
+                    }
+                });
+                sGet3(best)
+            };
+            let p = anchor(a,pa); let q = anchor(b,pb);
+            let n0 = read(a*12+3); let n1 = read(b*12+3);
+            let t = x2(uv);
+            let d = q-p;
+            let length = sLen3(d);
+            let n = sNorm3(sMix3(n0,n1,t)+s3(0.0,0.0,0.00001));
+            let onSkin = 1.0-sSmoothstepF(0.002,0.012,sMax(sLoadF32(lift,a*4),sLoadF32(lift,b*4)));
+            // A heavily rolled lip can point into the hole. Bound its
+            // curvature from below by the cross-section of the fitted last.
+            let course = sLoadF32(mesh,a*12+7);
+            let radius = 0.070-0.022*sSmoothstepF(0.40,0.53,course);
+            let across = sq(x3(d))+sq(z3(d));
+            let sag = radius-sSqrt(sMax(sF(0.000001),sq(radius)-0.25*across));
+            let curvature = sClampF(sMax(4.0*sag,sDot3(n1-n0,d)*0.5),0.0,0.045);
+            let center = sMix3(p,q,t)+n*(t*(1.0-t)*onSkin*(curvature+0.0024));
+            let eye = sNorm3(xyz4(sField4(u,"camPos"))-center);
+            let widthDir = sNorm3(sCross3(eye,d)+s3(0.0000001,0.0,0.0));
+            let key = sNorm3(keyRay(u,center));
+            let vp = sFieldM4(u,"viewProj");
+            let mm = z4(sField4(u,"screen"))/sMax(sF(0.05),w4(vp*sVec4From3F(center,1.0)));
+            let variation = sFract(sI2F(j)*0.618034);
+            let width = sMax(sF(0.00038),0.0011/mm);
+            let x = y2(uv)*2.0-1.0;
+            let visible = (1.0-sSmoothstepF(0.48,0.92,sAbs(y3(d))/(length+0.0001)))*sSmoothstepF(0.001,0.005,length)*(1.0-sSmoothstepF(0.065,0.095,length));
+            let side = sDot3(widthDir,key);
+            sWriteVary3(edge,sVec3(x,visible*(0.68+0.32*variation),side*onSkin));
+            vp*sVec4From3F(center+widthDir*(x*width),1.0)
+        }, () -> {
+            let f = sReadVary3(edge);
+            let x = x3(f);
+            let core = 1.0-sSmoothstepF(0.12,0.67,sAbs(x));
+            let shade = 0.19*sExp(-sq((x+z3(f)*0.52)/0.32))*sAbs(z3(f));
+            let highlight = sExp(-sq((x-z3(f)*0.25)/0.18));
+            let color = sMix3(s3(0.016,0.012,0.014),s3(0.69,0.65,0.59),w4(sField4(u,"lightKey")));
+            let alpha = y3(f)*core*0.84;
+            sVec4From3((color+s3All(0.095)*highlight)*alpha,alpha+shade*y3(f)*(1.0-alpha))
+        })
+    })
+
+// The reverse of a raised patch sees diffuse sky and filtered light
+// through the front sheet. It needs neither a second emitter integral
+// nor a second traversal of the run map.
+pub def returnShader(frame: FrameUniforms): ShaderProgram =
+    compileShader("knit_return",() -> {
+        let u = sUniform(0,"u",frame);
+        let field = sStorageF32(1,"gapStrain");
+        let dye = sVary1("coverage");
+        (() -> {
+            let i = sStdVertIn();
+            let j = sVertexId()*4;
+            let gap = sLoadF32(field,j);
+            let area = sClampF(1.0+sLoadF32(field,j+1),0.4,4.5);
+            let view = sNorm3(xyz4(sField4(u,"camPos"))-i.pos);
+            let cosine = sAbs(sDot3(i.nrm,view));
+            let opacity = (1.0-sExp(-0.48/(sMax(cosine,sF(0.16))*area)))*0.72;
+            sWriteVary1(dye,opacity*sSmoothstepF(0.0004,0.0022,gap));
+            sFieldM4(u,"viewProj")*sVec4From3F(i.pos,1.0)
+        },() -> {
+            let a = sReadVary1(dye);
+            let yarn = sMix3(s3(0.006,0.005,0.006),s3(0.37,0.35,0.34),w4(sField4(u,"lightKey")));
+            sVec4From3(yarn*a,a)
         })
     })

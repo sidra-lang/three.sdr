@@ -1,0 +1,98 @@
+// Material-space remnants of a split. Keep vertex IDs through pose
+// transport and buffer growth. Drawing samples the same world-space
+// controls as the smoothed lip, including the moving soft tissue.
+use std.vec.{Vec,vecNew,vecPush}
+use three.gpu.{BufferId,GpuHost,gpuCreateBufferF32,gpuWriteBufferF32,bufStorage,bufCopyDst}
+use three.math.{minF,maxF,len3}
+use three.geometry.{meshVertPos}
+use fracture.FractureMesh
+
+pub data Run {
+    root: Int, leg: Int, direction: Float,
+    courses: Cell Int, reserve: Cell Float, drive: Cell Float, credit: Cell Float,
+}
+
+pub data Yarn {
+    anchors: BufferId, records: MutArray Float32, count: Cell Int,
+    fronts: Cell (Vec Run),
+}
+
+pub def createYarn(host: GpuHost): Yarn = {
+    let a: MutArray Float32 = arrayNewZeroed(4096*2);
+    Yarn { anchors: gpuCreateBufferF32(host,a,bufStorage() | bufCopyDst()), records: a,
+           count: cell 0, fronts: cell vecNew() }
+}
+
+pub def reset(y: Yarn): Void = {
+    y.count <- 0;
+    y.fronts <- vecNew()
+}
+
+def anchor(y: Yarn, i: Int): Int = f32ToInt(arrayGet(y.records,i))
+
+// Skip disconnected scraps. Thin crowded crossings in material space,
+// independent of the number of conforming edge splits made by the blade.
+pub def split(host: GpuHost, y: Yarn, fm: FractureMesh, pairs: Vec (Int,Int)): Void = {
+    let keep = cell 0;
+    let offer = (a: Int,b: Int,existing: Bool) -> {
+        if (@keep*2 < arrayLen(y.records) && arrayGet(fm.vTriHead,a) >= 0 && arrayGet(fm.vTriHead,b) >= 0) {
+            let i = cell (if (existing) @keep else 0);
+            let p = meshVertPos(fm.mesh,a);
+            let spacing = 0.0027+0.0018*intToFloat((a*13)%17)/16.0;
+            while (@i < @keep && len3(meshVertPos(fm.mesh,anchor(y,2* @i))-p) > spacing) {
+                i <- @i+1
+            };
+            if (@i == @keep) {
+                arraySet(y.records,2* @keep,intToF32(a));
+                arraySet(y.records,2* @keep+1,intToF32(b));
+                keep <- @keep+1
+            }
+        }
+    };
+    let i = cell 0;
+    while (@i < @(y.count)) {
+        offer(anchor(y,2* @i),anchor(y,2* @i+1),true);
+        i <- @i+1
+    };
+    for (a,b) in pairs { offer(a,b,false) };
+    y.count <- @keep;
+    if (@keep > 0) gpuWriteBufferF32(host,y.anchors,0,y.records,2* @keep)
+}
+
+// One loop releases a course pitch of yarn to the ladder. A front
+// spends a finite reserve and only advances under positive loading.
+// Repeated motion at a held extension supplies no additional work.
+pub def pitch(): Float = 0.00082
+pub def newRun(root: Int, leg: Int, direction: Float): Run =
+    Run { root: root, leg: leg, direction: direction, courses: cell 0, reserve: cell 0.145, drive: cell 0.0, credit: cell 0.0 }
+
+pub def advance(r: Run, extension: Float, limit: Float): Bool = {
+    let barrier = 0.004+0.000018*intToFloat(@(r.courses));
+    let load = maxF(0.0,extension-barrier);
+    let travel = maxF(0.0,load- @(r.drive));
+    r.drive <- load;
+    let available = minF(@(r.reserve),maxF(0.0,limit-intToFloat(@(r.courses))*pitch()));
+    // Retain sub-course work across frames. Discard it on unloading.
+    r.credit <- if (load <= 0.0) 0.0 else minF(available,@(r.credit)+travel*0.68);
+    let take = floatToInt(@(r.credit)/pitch());
+    if (take <= 0) false else {
+        r.credit <- @(r.credit)-intToFloat(take)*pitch();
+        r.courses <- @(r.courses)+take;
+        r.reserve <- @(r.reserve)-intToFloat(take)*pitch();
+        true
+    }
+}
+
+pub def seed(y: Yarn, fm: FractureMesh, root: Int, leg: Int, sign: Float, length: Float): Void = {
+    let p = meshVertPos(fm.mesh,root);
+    let nearby = cell false;
+    for r in @(y.fronts) {
+        if (r.leg == leg && r.direction == sign && len3(p-meshVertPos(fm.mesh,r.root)) < 0.028) nearby <- true
+    };
+    if (!@nearby) {
+        let r = newRun(root,leg,sign);
+        let _ = advance(r,0.004+length/0.68,length);
+        r.drive <- 0.0;
+        vecPush(@(y.fronts),r)
+    }
+}

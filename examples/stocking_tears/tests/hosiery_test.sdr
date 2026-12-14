@@ -62,14 +62,32 @@ def components(fm: FractureMesh): Int = {
 }
 
 def main(): Void = {
-    assert(cuffSlide(0.0,100.0) == 1.0 && cuffSlide(0.0,-100.0) == 0.0);
+    assert(cuffSlide(0.0,100.0) == 1.0 && cuffSlide(0.0,-100.0) == 1.0);
     assert(cuffSlide(-30.0,128.0) == 0.0 && cuffSlide(100.0,0.0) == 0.0);
     let down = vec3(0.0,-0.12,0.0);
     let front = vec3(0.0,0.0,1.0);
     let pinch = knitDelta(down,front,0.0);
     let slide = knitDelta(down,front,1.0);
-    assert(pinch.y < -0.02 && pinch.z > 0.03);
+    assert(pinch.y < -0.02 && pinch.z > 0.0 && pinch.z < 0.012);
+    assert(knitDelta(vec3(0.0,0.12,0.0),front,1.0).y > 0.04);
     assert(slide.y < -0.04 && slide.z == 0.0);
+    assert(motion.quietSample(0.0,0.0));
+    assert(!motion.quietSample(0.00002,0.00004));
+    assert(!motion.quietSample(0.0000001,0.01));
+    let run = yarn.newRun(0,1,1.0);
+    let advance = (x: Float) -> yarn.advance(run,x,0.095);
+    assert(!advance(0.002));
+    let load = cell 0;
+    while (@load < 120) {
+        let _ = advance(intToFloat(@load)*0.00015);
+        load <- @load+1
+    };
+    let first = @(run.courses);
+    assert(first > 5 && !advance(0.0) && !advance(0.0) && @(run.courses) == first);
+    assert(advance(0.025) && @(run.courses) > first);
+    let _ = advance(1.0);
+    assert(intToFloat(@(run.courses))*yarn.pitch() <= 0.095);
+    assert(abs(@(run.reserve)+intToFloat(@(run.courses))*yarn.pitch()-0.145) < 0.000001);
     let silk = fabricParams(SheerHigh);
     let high = fabricParams(CottonHigh);
     let crew = fabricParams(CottonCrew);
@@ -92,7 +110,7 @@ def main(): Void = {
     };
     // Optional export to a temporary directory for the official Vulkan validator.
     let stage = cell 0;
-    for shader in [coverShader(frame), skinShader(frame), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
+    for shader in [shaders.yarnShader(frame), shaders.returnShader(frame), coverShader(frame), skinShader(frame), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
             guideShader(frame), diffuseShader(frame,true), diffuseShader(frame,false), stockingShader(frame), displayShader(frame),
             veilShader(frame), depthShader(frame,false), depthShader(frame,true),
             floorShader(frame), waistCapShader(frame), skirtShader(frame), gizmoShader(frame)] {
@@ -208,6 +226,8 @@ def main(): Void = {
     };
     exportCompute("pose_skin",kernelSpirv(gpu.skinPoseKernel));
     exportCompute("pose_knit",kernelSpirv(gpu.poseKernel));
+    exportCompute("motion",kernelSpirv(gpu.motion.reduce));
+    exportCompute("capture",kernelSpirv(gpu.capture));
     exportCompute("predict",kernelSpirv(gpu.predictKernel));
     exportCompute("collide",kernelSpirv(gpu.collideKernel));
     exportCompute("fem",kernelSpirv(gpu.femTriKernel));
@@ -232,9 +252,10 @@ def main(): Void = {
     stockingSeedTears(host, sim, false, 0);
     let clean = stockingIndexCount(sim);
     stockingSeedTears(host,sim,true,0);
-    assert(stockingIndexCount(sim) > clean);
+    assert(stockingIndexCount(sim) > clean && @(sim.strands.count) > 0);
     stockingSeedTears(host,sim,false,0);
     let seeded = stockingIndexCount(sim);
+    assert(@(sim.strands.count) == 0 && vecLen(@(sim.strands.fronts)) == 0);
     assert(seeded == clean && @((@(sim.cpu)).tipCount) == 0);
     assert(stockingOpaqueCount(sim) > 0 && stockingOpaqueCount(sim) < seeded);
     assert(@(stats.kernelDispatches) > before && seeded == 12* @((@(sim.cpu)).fm.activeTriCount));
@@ -308,7 +329,10 @@ def main(): Void = {
             let dirty = vecLen(@(fm.dirtyTris));
             if (dirty > @peak) peak <- dirty;
             assert(stockingOpaqueCount(sim) == opaque);
-            if (@i == 0) assert(@hits == 1 && components(fm) == intact);
+            if (@i == 0) {
+                assert(@hits == 1 && components(fm) == intact);
+                assert(@(sim.strands.count) > 0 && vecLen(@(sim.strands.fronts)) >= 2)
+            };
             i <- @i+1
         };
         let fm = (@(sim.cpu)).fm;

@@ -22,7 +22,9 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/surface_model.sdr` | Loop subdivision (`three.geometry.LoopPlan`) + demo 6-channel periodic-U seam unwrapping |
 | `src/studio_model.sdr` | Knife-pleat skirt (outer/lining/hem rim), waistband, studio floor, waist crop cap, and pull gizmo geometry |
 | `src/generated_model.sdr` | 4-pose anatomy and stocking rest mesh assembly |
-| `src/hosiery.sdr` | Style ADT, physical gauges, material coordinates and shared tear limits |
+| `src/garment.sdr`, `src/hosiery.sdr` | Pleated and fitted patterns, textile properties, material coordinates and tear limits |
+| `src/motion.sdr` | Local GPU velocity and displacement reductions, asynchronous rest detection |
+| `src/yarn.sdr` | Split-pair anchors and finite dropped-course reserves |
 | `src/cuff_mesh.sdr` | Pose-invariant subdivision at welt and skin compression courses |
 | `src/fabric.sdr` | Typed shader IR for thickness, ribbed cotton, velvet and welt relief |
 | `src/materials.sdr` | Periodic 512² skin and textile fields with linear coverage and slope moments |
