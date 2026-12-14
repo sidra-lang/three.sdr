@@ -91,16 +91,10 @@ data PickTarget : Eq {
     PickLeg,
 }
 
-// Keep the finger origin separate from the rest point on a slipped cuff.
-// The screen reference survives pinning and orbit changes.
-data Grip { start: Vec3, cuff: Option Vec2, slide: Float }
-
-def localGrip(p: Vec3): Grip = Grip { start: p, cuff: None, slide: 0.0 }
-
 data GrabState {
     GrabIdle,
     GrabOrbit,
-    GrabStocking { grip: Grip, leg: Int, world: Vec3, normal: Vec3, target: Vec3, pinned: Bool },
+    GrabStocking { grip: Vec3, leg: Int, world: Vec3, normal: Vec3, target: Vec3, pinned: Bool },
     GrabSkirt    { world: Vec3, target: Vec3, pinned: Bool },
 }
 
@@ -155,14 +149,7 @@ def isPinned(g: GrabState): Bool = match g {
     _                                                               -> false,
 }
 
-// The screen gesture determines whether we grasp the rib as a ring.
-// Direction comes from the signed 3D stroke, including reversals.
-pub def cuffSlide(dx: Float, dy: Float): Float = {
-    let axial = std.math.abs(dy);
-    smoothstep(2.0,8.0,axial)*(1.0-smoothstep(0.08,0.23,std.math.abs(dx)/three.math.maxF(axial,1.0)))
-}
-
-pub def knitDelta(stroke: Vec3, normal: Vec3, slide: Float): Vec3 = {
+pub def knitDelta(stroke: Vec3, normal: Vec3): Vec3 = {
     let depth = dot3(stroke,normal);
     let shear = stroke-depth*normal;
     // Roll the contact over a fingertip. In a frontal view a screen drag
@@ -173,8 +160,7 @@ pub def knitDelta(stroke: Vec3, normal: Vec3, slide: Float): Vec3 = {
     let pull = shear+normal*three.math.maxF(depth,separation);
     let reach = len3(pull)/0.091;
     let gain = if (reach < 0.000001) 1.0 else tanh(reach)/reach;
-    let travel = vec3(0.0,0.115*tanh(stroke.y/0.115),0.0);
-    (1.0-slide)*gain*pull+slide*travel
+    gain*pull
 }
 
 /// Keep the skirt grip within the rest reach of its waistband pivot.
@@ -770,10 +756,10 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let fRz = lerp(poseMetaVal(st, pFrom, 3), poseMetaVal(st, pTo, 3), step.progress.y) + step.right.z;
 
         let style = @(st.stockingSim.style);
-        let (stockActive, grabLeg, grabWorld, rawStockDelta, slide) = match @(st.grab) {
+        let (stockActive, grabLeg, grabWorld, rawStockDelta) = match @(st.grab) {
             GrabStocking { grip, leg, world, normal, target, pinned: _ } ->
-                (true, leg, world, knitDelta(target-grip.start,normal,grip.slide),grip.slide),
-            _ -> (false, 1, @(st.rightKnee), vec3(0.0, 0.0, 0.0),0.0),
+                (true, leg, world, knitDelta(target-grip,normal)),
+            _ -> (false, 1, @(st.rightKnee), vec3(0.0, 0.0, 0.0)),
         };
         // Sample a linear pointer path inside the fixed-step loop. The
         // exponential grip filter has the same time constant at every FPS.
@@ -836,7 +822,7 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
         let pullParams = StockingPullParams {
             style: style,
             active: stockActive && @(st.dragMode) == ModePull,
-            delta: stockDelta, slide: if (grabLeg == 0) -slide else slide,
+            delta: stockDelta,
             dt: clampedDt,
             poseFrom: pFrom,
             poseTo: pTo,
@@ -1088,14 +1074,13 @@ def onPointerDown(px: Float, py: Float, button: Int): Void = match @gState {
                         let p = localPoint(pose, lh.point, Leg(legId));
                         if (@(st.dragMode) == ModeCut) { st.lastCutWorld <- Some((p, legId)) }
                         else { st.pinchDirty <- true };
-                        // Recover the material point for a second grasp
-                        // after sliding. Pick and goal remain distinct.
+                        // A readback only identifies the material beneath the
+                        // pointer. The constraint starts on the live GPU mesh.
                         let travel = slip(lh)*(if (fabric.x > 0.5) 0.88 else 1.14);
-                        let follow = 1.0-smoothstep(tissue.slipStart(),tissue.slipEnd(),course(lh));
-                        let start = if (fabric.x > 0.0) p+vec3(0.0,travel*follow,0.0) else p;
+                        let local = 1.0-smoothstep(fabric.x,fabric.x+0.05,course(lh));
+                        let start = p+vec3(0.0,travel*local,0.0);
                         GrabStocking {
-                            grip: Grip { start: p, slide: 0.0,
-                                cuff: if (fabric.x > 0.0 && course(lh) <= fabric.y+0.003) Some(vec2(px,py)) else None },
+                            grip: p,
                             leg: legId,
                             world: start,
                             normal: normalize3(localPoint(pose,lh.point+0.001*lh.normal,Leg(legId))-p),
@@ -1149,7 +1134,7 @@ def onPointerMove(px: Float, py: Float, buttons: Int): Void = match @gState {
                                 _ -> st.lastCutWorld <- Some((point, legId)),
                             };
                             st.grab <- GrabStocking {
-                                grip: localGrip(point),
+                                grip: point,
                                 leg: legId,
                                 world: point,
                                 normal: n,
@@ -1160,13 +1145,9 @@ def onPointerMove(px: Float, py: Float, buttons: Int): Void = match @gState {
                         None -> (),
                     }
                 } else {
-                    match rayPlaneIntersect(ray, posedPoint(@(st.stance), grip.start, Leg(leg)), planeN) {
+                    match rayPlaneIntersect(ray, posedPoint(@(st.stance), grip, Leg(leg)), planeN) {
                         Some(t) -> {
-                            let slide = match grip.cuff {
-                                Some(screen) -> cuffSlide(px-screen.x,py-screen.y),
-                                None -> 0.0,
-                            };
-                            st.grab <- GrabStocking { grip: Grip { ..grip, slide: slide }, leg: leg, world: world, normal: normal,
+                            st.grab <- GrabStocking { grip: grip, leg: leg, world: world, normal: normal,
                                 target: localPoint(@(st.stance), rayAt(ray,t), Leg(leg)), pinned: false }
                         },
                         None    -> (),
@@ -1274,7 +1255,7 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
                             Some((_, lh)) -> {
                                 let n = normalize3(lh.normal);
                                 GrabStocking {
-                                    grip: localGrip(lh.point),
+                                    grip: lh.point,
                                     leg: hitLegId(st, lh.triIndex),
                                     world: lh.point,
                                     normal: n,
@@ -1283,7 +1264,7 @@ def applyAction(host: GpuHost, st: DemoState, act: DemoAction): Void = {
                                 }
                             },
                             None -> GrabStocking {
-                                grip: localGrip(vec3(-0.095,aim.y,rk.z+0.02)),
+                                grip: vec3(-0.095,aim.y,rk.z+0.02),
                                 leg: 0,
                                 world: vec3(-0.095, aim.y, rk.z + 0.02),
                                 normal: normalize3(vec3(-0.78, 0.0, 0.62)),

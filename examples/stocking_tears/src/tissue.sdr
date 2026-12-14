@@ -2,7 +2,7 @@
 // 24 periodic columns per leg. Separate predictor, contact and volume passes
 // keep all neighbour reads immutable. No surface scatter, including at cuts.
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, threadId, kSqrt, kSin, kCos, kExp, kFloor, f2i,
+    ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kFloor, f2i,
     kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
     selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRange
 }
@@ -166,59 +166,6 @@ def cuffContact(pred: WgBuf, ring: WgBuf, live: WgBuf, rest: WgBuf): Kernel Tick
         }
     })
 
-// Distribute slip over the calf before the heel locks. A shorter span
-// can reverse adjacent courses under compression. Picking uses the same
-// material falloff to recover a previously slipped grasp.
-pub def slipStart(): Float = 0.668
-pub def slipEnd(): Float = 0.800
-
-// Coarse axial strain of a ribbed tube. Restrict the live free edge
-// to its sliding part, then project the long wale mode before local leg
-// collision. This carries compression across many short FEM edges in a
-// single tick. The foot is fixed and the intervening shell can buckle.
-// No second set of positions or prescribed fold profile.
-def waleStrain(live: WgBuf, rest: WgBuf, snapshotBuf: WgBuf, ring: WgBuf, cap: Int): Kernel Void =
-    compileKernelUnit("cotton_wale_strain",cap,() -> {
-        let cloth = useMeshVerts(live,0);
-        let pattern = useMeshVerts(rest,0);
-        let snapshot = useWgBufF(snapshotBuf);
-        let samples0 = useWgBufF(ring);
-        let i = threadId();
-        let (_,course) = kVertUv(pattern,i);
-        ifThen(stepInvMass(snapshot,i) >~ f32(0.025),() -> {
-            let leg = selectI(kVertTangentW(pattern,i) >~ f32(0.0),i32(1),i32(0));
-            let sum = kVar(0.0); let total = kVar(0.0);
-            forRange(0,columns(),c -> {
-                let b = (leg*i32(columns())+c)*i32(5);
-                let slip = samples0 @ b;
-                let air = samples0 @ (b+i32(1));
-                let stick = f32(1.0)-kSmoothstep(f32(0.0015),f32(0.006),air);
-                let w = stick*sq(kClampF(slip/f32(0.045),f32(-1.0),f32(1.0)));
-                sum := val(sum)+slip*w;
-                total := val(total)+w
-            });
-            let shift = val(sum)/(val(total)+f32(0.08));
-            let rp = kVertPos(pattern,i);
-            let cp = kVertPos(cloth,i);
-            let n = kVertNormal(pattern,i);
-            let down = v3(f32(0.0),f32(-1.0),f32(0.0))+n*n.y;
-            let wale = f32(1.0)-kSmoothstep(f32(slipStart()),f32(slipEnd()),course);
-            // Use actual axial travel. A worn rib on a tapered
-            // calf also moves radially, which is not axial shortening.
-            let d = rp.y-cp.y;
-            let strain = shift*wale-d;
-            let free = kSmoothstep(f32(0.010),f32(0.022),kAbs(shift));
-            // A folded wale is slack in compression and transmits tension
-            // when straightened. Leave a stitch of freedom for buckling.
-            let excess = kMaxF(f32(0.0),kAbs(strain)-f32(0.002));
-            let correction = selectF(strain >~ f32(0.0),excess*f32(0.145),-excess*f32(0.16));
-            let rib = f32(1.0)-kSmoothstep(f32(0.012),f32(0.040),course-(samples0 @ (leg*i32(columns()*5)+i32(3))));
-            let transfer = correction+(strain*f32(0.25)-correction)*rib;
-            let corr = kClampF(transfer,f32(-0.002),f32(0.002))*free;
-            kSetVertPos(cloth,i,cp+down*corr)
-        })
-    })
-
 // Each original FEM node owns at most one contact sample, selected in the
 // rest atlas. Fracture duplicates get the envelope solve, never a second
 // pressure load. Positions of the membrane are relative to the moving last.
@@ -372,7 +319,6 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let cuff = useWgBufF(ring);
         let (ps,slot) = kParamI(0);
         let (pt,top) = kParamF(-1.0);
-        let (pc,cotton) = kParamF(0.0);
         let i = threadId();
         let b = i*i32(12);
         let p = load(source,b);
@@ -386,11 +332,8 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let tx = x-kFloor(x);
         let sampleRing = (col: ExprI,word: Int) -> cuff @ ((leg*i32(columns())+col)*i32(5)+i32(word));
         let interp = (word: Int) -> sampleRing(x0,word)+(sampleRing(x1,word)-sampleRing(x0,word))*tx;
-        let slide = interp(0)/selectF(top >~ f32(0.5),f32(0.88),f32(1.14));
-        // A migrated course bears on the tissue at its current height.
-        let travel = slide*(f32(1.0)-kSmoothstep(f32(slipStart()),f32(slipEnd()),v));
-        let contactV = if (surface == Knit) v+travel else v;
-        let y = kClampF((contactV-f32(firstV()))/f32(pitch()),f32(0.0),f32(intToFloat(rows()-1)-0.0001));
+        let contactShift = interp(0)/selectF(top >~ f32(0.5),f32(0.88),f32(1.14));
+        let y = kClampF((v-f32(firstV()))/f32(pitch()),f32(0.0),f32(intToFloat(rows()-1)-0.0001));
         let row = leg*i32(samples())+f2i(y)*i32(columns());
         let ty = y-kFloor(y);
         let sample = (j: ExprI) -> load(d,(row+j)*i32(16));
@@ -398,13 +341,8 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let e = sample(x1); let f = sample(x1+i32(columns()));
         let du = mix(e-a,f-c,ty);
         let dv = mix(c-a,f-e,tx);
-        let slack = kVar(0.0);
         let w = if (surface != Knit) f32(1.0) else {
             let height = useWgBufF(lift);
-            // The axial pitch follows from J divided by course stretch.
-            let axial = (f32(1.0)+(height @ (i*i32(4)+i32(1))))/
-                kMaxF(f32(0.3),height @ (i*i32(4)+i32(2)));
-            slack := kClampF(f32(0.96)-axial,f32(0.0),f32(0.56));
             f32(1.0)-kSmoothstep(f32(0.001),f32(0.008),height @ (i*i32(4)))
         };
         let gain = w*kSmoothstep(f32(0.0),f32(2.0),y)*(f32(1.0)-kSmoothstep(f32(intToFloat(rows()-3)),f32(intToFloat(rows()-1)),y));
@@ -421,25 +359,15 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let n = unit(cross(tv,tu));
         // Slip translates the contact mark on skin only. The live FEM
         // positions already contain all cloth motion, including at the hem.
-        let offset = if (surface == Skin) slide else f32(0.0);
+        let offset = if (surface == Skin) contactShift else f32(0.0);
         let loadScale = if (surface == Skin) f32(0.5)+f32(0.5)*saturate(interp(2)/f32(100.0)) else f32(1.0);
-        // Restore unresolved wale length after render subdivision.
-        // The small-slope excess length of a buckled course is
-        // (amplitude * wave number)^2 / 4. Anchor the trough at contact.
-        let gather = cotton*kSmoothstep(f32(0.012),f32(0.060),slide)
-            *kSmoothstep(f32(0.032),f32(0.060),v-top)
-            *(f32(1.0)-kSmoothstep(f32(0.768),f32(0.806),v));
-        let phase = (v-top)*f32(162.0)+f32(1.05)*kSin(u*f32(12.56637)+v*f32(29.0));
-        let slope = f32(1.28)*kSqrt(val(slack))*gather;
-        let fold = slope*f32(0.0038)*(f32(1.0)-kCos(phase));
-        let point = pose(m,slot,leg,p,p.y,1.0)+displacement;
-        store(output,b,if (surface == Knit) point+n*fold else point);
-        store(output,b+i32(3),if (surface == Knit) unit(n-down*(slope*kSin(phase))) else n);
+        store(output,b,pose(m,slot,leg,p,p.y,1.0)+displacement);
+        store(output,b+i32(3),n);
         kWrite(output,b+i32(6),u); kWrite(output,b+i32(7),v-offset);
         store(output,b+i32(8),unit(tu-n*dot(n,tu))*loadScale);
         let tag = if (surface == Skin) f32(1.0)+offset else f32(3.0);
         kWrite(output,b+i32(11),sign*tag);
-        (kernel,args: Tick) -> { setParamI(kernel,ps,args.slot); setParamF(kernel,pt,args.top); setParamF(kernel,pc,args.cotton) }
+        (kernel,args: Tick) -> { setParamI(kernel,ps,args.slot); setParamF(kernel,pt,args.top) }
     })
 
 pub data Layer {
@@ -449,7 +377,7 @@ pub data Layer {
     predict: Kernel Tick, volume: Kernel Void, skin: Kernel Tick,
 }
 
-pub data Coupling { contact: Kernel Tick, knit: Kernel Tick, cuff: Kernel Tick, wale: Kernel Void }
+pub data Coupling { contact: Kernel Tick, knit: Kernel Tick, cuff: Kernel Tick }
 
 def buf(id: BufferId, words: Int): WgBuf = gpuBufferAsWgBuf(id,words)
 
@@ -493,7 +421,6 @@ pub def bindLayer(layer: Layer, live: BufferId, rest: BufferId, snapshotBuf: Buf
         contact: contact(buf(layer.predicted,11*nodes()),s,buf(layer.solved,8*nodes()),
                          buf(live,cap*12),last,buf(snapshotBuf,cap*4)),
         knit: embed(buf(surface,count*12),dst,s,b,r,buf(lift,count*4),Knit,count),
-        wale: waleStrain(buf(live,cap*12),last,buf(snapshotBuf,cap*4),r,cap),
         cuff: cuffContact(buf(layer.predicted,11*nodes()),r,buf(live,cap*12),last),
     }
 }
@@ -550,11 +477,10 @@ pub def setBones(layer: Layer, slot: Int, stance: Stance): Void = writeBones(lay
 pub def uploadBones(host: GpuHost, layer: Layer, count: Int): Void =
     gpuWriteBufferF32(host,layer.bones,0,layer.packets,count*60)
 
-pub def solveLayer(host: GpuHost, layer: Layer, c: Coupling, t: Tick, active: Int): Void = {
+pub def solveLayer(host: GpuHost, layer: Layer, c: Coupling, t: Tick): Void = {
     dispatchKernel(host,layer.predict,t);
     if (t.top > 0.0) dispatchKernel(host,c.cuff,t);
     dispatchKernel(host,c.contact,t);
-    if (t.cotton > 0.5 && t.knit > 0.0) dispatchKernelCount(host,c.wale,(),active);
     dispatchKernel(host,layer.volume,())
 }
 

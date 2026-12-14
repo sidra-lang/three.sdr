@@ -103,6 +103,7 @@ data StockingGpu {
     femTriKernel: Kernel KnitStep,
     bendHingeKernel: Kernel KnitStep,
     stressPeaksKernel: Kernel StressPeakArgs,
+    renderContact: Kernel StockingPoseArgs,
     collideKernel: Kernel StockingPullParams,
     velSeamKernel: Kernel VelStepArgs,
 }
@@ -264,6 +265,8 @@ def buildStockingGpu(
         femTriKernel:      buildKnitElastaneKernel(femMaxBucket, wgTris, wgLive, wgRest, wgSnapshot, wgRings, spec),
         bendHingeKernel:   buildKnitBendKernel(femMaxBucket, wgHinges, wgLive, wgRest, wgSnapshot, spec),
         stressPeaksKernel: buildKnitStressPeaksKernel(stressPeakChunks(), wgIdx, wgLive, wgRest, wgSnapshot, wgPeaks, spec),
+        renderContact: stocking_kernels.buildRenderContact(count,gpuBufferAsWgBuf(surface.vertices,count*12),
+            gpuBufferAsWgBuf(surface.span,count),wgLegAxis,wgLegRad),
         collideKernel:     buildStockingCollideKernel(capVerts, wgRest, wgLive, wgSnapshot, wgBound, wgLegAxis, wgLegRad),
         velSeamKernel:     xpbdMeshVelSeamKernel(capVerts, wgLive, wgSnapshot, wgVel, wgSeam, 10.0),
     }
@@ -361,6 +364,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         vecPush(ret, gpu0.indexBuf);
         vecPush(ret, gpu0.world);
         vecPush(ret, gpu0.surface.vertices);
+        vecPush(ret, gpu0.surface.span);
         vecPush(ret, gpu0.surface.indices);
         vecPush(ret, gpu0.surface.rings);
         vecPush(ret, gpu0.surface.edges);
@@ -385,6 +389,8 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
         );
 
         // Rebind the existing kernels without recompiling.
+        rebindKernelBuf(gpu0.renderContact,gpu0.surface.vertices,newSurface.vertices);
+        rebindKernelBuf(gpu0.renderContact,gpu0.surface.span,newSurface.span);
 
         rebindKernelBuf(gpu0.interpMidKernel, gpu0.interpMidBuf, newInterpBuf);
         rebindKernelBuf(gpu0.interpMidKernel, gpu0.liveBuf, newLiveBuf);
@@ -480,6 +486,7 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             femTriKernel: gpu0.femTriKernel,
             bendHingeKernel: gpu0.bendHingeKernel,
             stressPeaksKernel: gpu0.stressPeaksKernel,
+            renderContact: gpu0.renderContact,
             collideKernel: gpu0.collideKernel,
             velSeamKernel: gpu0.velSeamKernel,
         };
@@ -829,7 +836,7 @@ def cutAngleSlitAtVert(
         let negPath = fractureWalkArcPath(fm, vCenter, -1.0 * dir, halfLen, 10, filt);
         let full = stitchBidirPath(posPath, negPath, vCenter);
         fractureSmoothPathRest(fm, full, 3);
-        let _ = fractureSplitCutPath(fm, full);
+        let _ = fractureSplitCutPath(fm, full, filt);
         (vecGetOr(full, 0, vCenter), vecGetOr(full, vecLen(full) - 1, vCenter))
     }
 }
@@ -1016,10 +1023,7 @@ pub def stockingSetPinch(host: GpuHost, sim: StockingSim, worldPt: Vec3, leg: In
         // moving handle or the global stress maximum, for this decision.
         sim.tearableGrip <- vertInTearableZone(sim,cpu.fm,seedV,leg);
         let pwTmp: MutArray Float32 = arrayNewZeroed(gpu.capVerts);
-        let cut = fabricParams(@(sim.style));
-        let welt = cut.x > 0.0 && meshVertUv(cpu.fm.mesh,seedV).y <= cut.y+0.003;
-        let radius = if (welt) 0.032 else 0.020;
-        let touched = fractureGeodesicWeights(cpu.fm, seedV, radius, if (welt) 0.014 else 0.011, pwTmp);
+        let touched = fractureGeodesicWeights(cpu.fm,seedV,0.020,0.011,pwTmp);
         let i = cell 0;
         while (@i < vecLen(touched)) {
             let v = vecGetOr(touched, @i, 0);
@@ -1239,7 +1243,7 @@ pub def stockingApplyReadyStressFracture(
                 let extPath = fractureWalkArcPath(fm, vTip, crackDir, 0.0065, 3, intactFilt);
                 let splits = if (vecLen(extPath) >= 2) {
                     fractureSmoothPathRest(fm, extPath, 2);
-                    fractureSplitCutPath(fm, extPath)
+                    fractureSplitCutPath(fm,extPath,v -> vertInTearableZone(sim,fm,v,grabLeg))
                 } else vecNew();
                 if (vecLen(splits) > 0) {
                     let newTip = vecGetOr(extPath, vecLen(extPath) - 1, vTip);
@@ -1266,7 +1270,7 @@ pub def stockingApplyReadyStressFracture(
                 let full = if (vecLen(pPos) >= 2 && vecLen(pNeg) >= 2) stitchBidirPath(pPos, pNeg, vc) else vecNew();
                 let splits = if (vecLen(full) >= 3) {
                     fractureSmoothPathRest(fm, full, 3);
-                    fractureSplitCutPath(fm, full)
+                    fractureSplitCutPath(fm,full,v -> vertInTearableZone(sim,fm,v,grabLeg))
                 } else vecNew();
                 if (vecLen(splits) > 0) {
                     stampTipRun(host, sim, vecGetOr(full, 0, vc), 0.055, 0.012);
@@ -1356,8 +1360,7 @@ pub def stockingStepPoseMorph(host: GpuHost, sim: StockingSim, pose: StockingPos
 pub def stockingLayer(sim: StockingSim): Layer = sim.fixed.layer
 
 pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams, tick: Tick): Void = {
-    let active = @((@(sim.cpu)).fm.activeVertCount);
-    let advance = () -> solveLayer(host,sim.fixed.layer,(@(sim.gpu)).coupling,tick,active);
+    let advance = () -> solveLayer(host,sim.fixed.layer,(@(sim.gpu)).coupling,tick);
     if (tick.knit > 0.0) {
         let fm = (@(sim.cpu)).fm;
         if (stockingIndexCount(sim) != @(fm.activeTriCount) * 12) {
@@ -1370,6 +1373,11 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
 pub def stockingFinish(host: GpuHost, sim: StockingSim, t: Tick, changed: Bool): Void = {
     let gpu = @(sim.gpu);
     let fm = (@(sim.cpu)).fm;
-    if (changed) updateKnitSurface(host,gpu.surface,@(fm.activeVertCount));
+    if (changed) {
+        updateKnitSurface(host,gpu.surface,@(fm.activeVertCount));
+        dispatchKernelCount(host,gpu.renderContact,StockingPoseArgs {
+            poseFrom: t.a, poseTo: t.b, step: t.step, stockCapVerts: gpu.capVerts,
+        },stockingDrawVerts(sim))
+    };
     finishLayer(host,sim.fixed.layer,gpu.coupling,t,stockingDrawVerts(sim))
 }

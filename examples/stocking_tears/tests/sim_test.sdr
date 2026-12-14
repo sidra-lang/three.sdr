@@ -131,7 +131,7 @@ def main(): Void = {
     vecPush(cutPath, 2 * 7 + 3);
     vecPush(cutPath, 3 * 7 + 3);
     vecPush(cutPath, 4 * 7 + 3);
-    let splits = fractureSplitCutPath(fm, cutPath);
+    let splits = fractureSplitCutPath(fm,cutPath,_ -> true);
     let (vMidParent, vMidChild) = match vecGet(splits, 0) { Some(p) -> p, None -> (0, 0) };
     let rimArr: MutArray Float32 = arrayNewZeroed(fm.capVerts);
     let tips = fractureComputeRim(fm, rimArr);
@@ -332,6 +332,28 @@ def main(): Void = {
         if (x.x < 0.0402999 || x.x > 0.0403001 || len3Sq(x - interp) > 1.0e-14) exact <- false
     };
     check("Off-centre blade hits preserve the material plane and interpolation weights", vecLen(hits) > 10 && @exact);
+
+    // Model a tensile crack growing past another lip on adjacent
+    // material rows. Both banks of the unsupported ribbon must be
+    // retired through the same path as the blade.
+    let fork = fractureMeshCreate(patch,sources,patch.vertexCount+512);
+    let splitRow = (r: Int) -> {
+        fractureBeginEdit(fork);
+        let path: Vec Int = vecNew();
+        let col = cell 10;
+        while (@col <= 38) { vecPush(path,r*49+ @col); col <- @col+1 };
+        let pairs = fractureSplitCutPath(fork,path,_ -> true);
+        vecLen(pairs)
+    };
+    let nA = splitRow(23);
+    let nB = splitRow(26);
+    let nC = splitRow(34);
+    let middle = (23*48+24)*2;
+    check("Stress cracks prune a narrow double lip and preserve its neighbours",
+        nA > 0 && nB > 0 && nC > 0 && arrayGet(fork.triGridCell,middle) < 0
+        && arrayGet(fork.triGridCell,middle+1) < 0
+        && arrayGet(fork.triGridCell,middle-96) >= 0 && arrayGet(fork.triGridCell,middle+288) >= 0
+        && arrayGet(fork.triGridCell,middle+672) >= 0);
 
     // A strip only one element wide can have two interior neighbours
     // throughout. Neither a component count nor the ear test detects it.

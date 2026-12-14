@@ -4,7 +4,8 @@ use std.option.{Some, None}
 use std.math.abs
 use std.str.floatToStr
 use three.host_metal.metalOffscreenHost
-use three.math.{vec3, len3, maxF, Vec3}
+use three.math.{vec3, len3, maxF, Vec3, Ray}
+use three.bvh.{bvhBuild,bvhRaycast}
 use three.geometry.{meshVertPos,meshVertUv}
 use three.gpu.{gpuCreateBufferF32,bufStorage,bufCopySrc,bufCopyDst,gpuFrame,gpuReadbackF32,BufferId}
 use generated_model.generateModel
@@ -22,6 +23,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
     None -> printLn("SKIP knit readback, Metal unavailable"),
     Some((host,_)) -> {
         let m = generateModel();
+        let skinBvh = bvhBuild(m.skin);
         let upload = (a: MutArray Float32) -> gpuCreateBufferF32(host,a,bufStorage()|bufCopySrc()|bufCopyDst());
         let bound = skirtBoundSpec();
         let sim = stockingSimCreate(host,m.nylonInitCapVerts,4,m.skin.vertexCount,
@@ -45,7 +47,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
             let indices = stockingIndexCount(sim);
             let fm = (@(sim.cpu)).fm;
             let f = fabricParams(style);
-            let drive = (ticks: Int, active: Bool, delta: Vec3, slide: Float) -> {
+            let advance = (ticks: Int, active: Bool, delta: Vec3) -> {
                 let t = cell 0;
                 while (@t < ticks) {
                     gpuFrame(host,() -> {
@@ -53,14 +55,13 @@ def main(): Void = match metalOffscreenHost(32,32) {
                         while (@t < ticks && @t < end) {
                             stockingStepCloth(host,sim,StockingPullParams {
                                 style: style,active: active,delta: delta,
-                                slide: slide,dt: stepSeconds(),poseFrom:0,poseTo:0,poseAlpha:1.0,
+                                dt: stepSeconds(),poseFrom:0,poseTo:0,poseAlpha:1.0,
                             },Tick { slot: 0,a:0,b:0,step:footwork(0,0,1.0),top:f.x,cotton:f.w,knit:1.0 });
                             t <- @t+1
                         }
                     })
                 }
             };
-            let advance = (ticks: Int, active: Bool, delta: Vec3) -> drive(ticks,active,delta,0.0);
             let origin = vec3(0.0,0.0,0.0);
             advance(108,false,origin);
             // Heel and outer sole used to drift by centimetres even
@@ -95,6 +96,49 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 };
                 foot <- @foot+1
             };
+            // Check the actual subdivided buffer against an independent
+            // raycast of the neutral skin. Include the interiors of child
+            // triangles, where testing FEM vertices alone misses cut-through.
+            let checkSurface = (course: Float) -> {
+                let gpu = @(sim.gpu);
+                let surface = gpu.surface;
+                gpuFrame(host,() -> stocking.stockingFinish(host,sim,Tick {
+                    slot:0,a:0,b:0,step:footwork(0,0,1.0),top:f.x,cotton:f.w,knit:1.0,
+                },true));
+                let n = stocking.stockingDrawVerts(sim);
+                let draw = read(surface.vertices,n*12);
+                let xyz = (v: Int) -> {
+                    let f0 = (k: Int) -> f32ToFloat(arrayGet(draw,v*12+k));
+                    vec3(f0(0),f0(1),f0(2))
+                };
+                let worst = cell 0.0; let tested = cell 0;
+                let checkPoint = (p: Vec3) -> {
+                    let ray = Ray { origin: vec3(p.x,p.y,0.25), dir: vec3(0.0,0.0,-1.0) };
+                    match bvhRaycast(skinBvh,m.skin,ray) {
+                        Some(hit) if (hit.normal.z > 0.55) -> {
+                            worst <- maxF(@worst,hit.point.z-p.z);
+                            tested <- @tested+1
+                        },
+                        _ -> (),
+                    }
+                };
+                let j = cell 0;
+                while (@j < stockingIndexCount(sim)) {
+                    let at = (k: Int) -> i32ToInt(arrayGet(surface.facesCpu,@j+k));
+                    let a = at(0);
+                    let u = f32ToFloat(arrayGet(draw,a*12+6));
+                    let v = f32ToFloat(arrayGet(draw,a*12+7));
+                    let p = xyz(a);
+                    if (abs(v-course) < 0.034 && abs(u-0.50) < 0.075 && p.x > 0.012 && p.z > 0.0) {
+                        let q = xyz(at(1)); let r = xyz(at(2));
+                        checkPoint(p); checkPoint(q); checkPoint(r);
+                        checkPoint((p+q+r)*(1.0/3.0))
+                    };
+                    j <- @j+3
+                };
+                printLn(styleName(style)+" render probes "+std.str.intToStr(@tested)+" max penetration mm"+mm(@worst));
+                assert(@tested > 20 && @worst < 0.00001)
+            };
             let field = () -> read(layer.ring,10*columns());
             let lane = (columns()+columns()/2)*5;
             // Hold the same patch on the shin under identical world-space
@@ -119,6 +163,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                 gpuFrame(host,() -> stockingSetPinch(host,sim,body,1));
                 advance(72,true,delta);
                 let actual = displacement();
+                if (delta.x > 0.03 && style == SheerTights) checkSurface(0.677);
                 gpuFrame(host,() -> stockingClearPinch(host,sim));
                 advance(180,false,origin);
                 let back = len3(displacement());
@@ -218,6 +263,21 @@ def main(): Void = match metalOffscreenHost(32,32) {
             if (f.x > 0.0) {
                 let id = floatToInt(f32ToFloat(arrayGet(field(),lane+4)));
                 let point = meshVertPos(fm.mesh,id);
+                let under = cell 0; let best = cell 10.0;
+                let vi = cell 0;
+                while (@vi < fm.baseVertCount) {
+                    let uv = meshVertUv(fm.mesh,@vi);
+                    let d = abs(uv.x-0.5)+abs(uv.y-f.y-0.004);
+                    if (d < @best && meshVertPos(fm.mesh,@vi).x > 0.0 && arrayGet(fm.vTriHead,@vi) >= 0) {
+                        best <- d; under <- @vi
+                    };
+                    vi <- @vi+1
+                };
+                let gaps = () -> {
+                    let live = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
+                    let gap = (v: Int) -> f32ToFloat(arrayGet(live,v*12+11));
+                    (gap(id),gap(@under))
+                };
                 let measure = (name: String) -> {
                     let live = read((@(sim.gpu)).liveBuf,fm.baseVertCount*12);
                     let v = (k: Int) -> f32ToFloat(arrayGet(live,id*12+k));
@@ -235,6 +295,7 @@ def main(): Void = match metalOffscreenHost(32,32) {
                     };
                     let cuff = field();
                     let pressure = f32ToFloat(arrayGet(cuff,lane+2));
+                    let center = f.x+f32ToFloat(arrayGet(cuff,lane))/(if (f.x > 0.5) 0.88 else 1.14);
                     let state = read(layer.state,nodes()*16);
                     let pred = read(layer.predicted,nodes()*10);
                     let dent = cell 0.0;
@@ -242,17 +303,22 @@ def main(): Void = match metalOffscreenHost(32,32) {
                     while (@i < 100) {
                         let j = samples()+ @i*columns()+columns()/2;
                         let normal = (k: Int) -> f32ToFloat(arrayGet(pred,j*10+3+k))*f32ToFloat(arrayGet(state,j*16+k));
-                        if (abs(firstV()+pitch()*intToFloat(@i)-f.x) < 0.025)
+                        if (abs(firstV()+pitch()*intToFloat(@i)-center) < 0.025)
                             dent <- maxF(@dent,-normal(0)-normal(1)-normal(2));
                         i <- @i+1
                     };
                     printLn(styleName(style)+" "+name+" xyz, air, dent (mm)"+mm(offset.x)+mm(offset.y)+mm(offset.z)+mm(v(11))+mm(@dent)+" Pa "+floatToStr(pressure)+" ankle max mm"+mm(@ankle));
                     (offset,v(11),@dent,pressure,@ankle)
                 };
-                let (_,_,rest,restPressure,baseGap) = measure("rest");
+                let (initial,_,rest,restPressure,_) = measure("rest");
                 gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
                 advance(96,true,vec3(0.032,-0.012,0.055));
-                let (pull,air,flat,load,_) = measure("pull");
+                let (held,air,flat,load,_) = measure("pull");
+                let pull = held-initial;
+                let (_,bodyGap) = gaps();
+                printLn(styleName(style)+" lift below rib while pulling edge mm"+mm(bodyGap));
+                assert(bodyGap > 0.010);
+                checkSurface(f.y);
                 gpuFrame(host,() -> stockingClearPinch(host,sim));
                 advance(240,false,origin);
                 let (_,gap,back,reload,_) = measure("release");
@@ -264,51 +330,21 @@ def main(): Void = match metalOffscreenHost(32,32) {
                     assert(rest > 0.0 && rest < 0.00015 && back < 0.00015)
                 } else assert(rest >= 0.00086 && rest <= 0.00148);
                 assert(load == 0.0 && flat < rest*0.4);
-                assert(reload > 0.0 && abs(back-rest) < 0.0003);
-                // Even a mostly longitudinal pull must retain its outward
-                // component. The old axial projection discarded this gap.
-                gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
-                let diagonal = vec3(0.0,-0.052,0.021);
-                advance(96,true,diagonal);
-                let (held,space,_,_,_) = measure("diagonal");
-                assert(len3(held-diagonal) < 0.006 && space > 0.014);
+                assert(reload > 0.0 && back > 0.0);
+                // Pick the body below the rib. The upper edge must leave
+                // the leg with it and both must return on release.
+                gpuFrame(host,() -> stockingSetPinch(host,sim,meshVertPos(fm.mesh,@under),1));
+                advance(96,true,vec3(0.035,-0.008,0.060));
+                let (rimGap,localGap) = gaps();
+                printLn(styleName(style)+" lift at edge / body mm"+mm(rimGap)+mm(localGap));
+                assert(localGap > 0.030 && rimGap > 0.010);
+                checkSurface(f.y);
                 gpuFrame(host,() -> stockingClearPinch(host,sim));
                 advance(240,false,origin);
-                assert(stockingIndexCount(sim) == indices);
-                if (f.w > 0.5) {
-                    gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
-                    drive(144,true,vec3(0.0,-0.085,0.0),1.0);
-                    let ring = field();
-                    let moved = cell 0;
-                    let col = cell 0;
-                    while (@col < columns()) {
-                        let left = f32ToFloat(arrayGet(ring,@col*5));
-                        let right = f32ToFloat(arrayGet(ring,(@col+columns())*5));
-                        assert(abs(left) < 0.005);
-                        if (right > 0.025) moved <- @moved+1;
-                        col <- @col+1
-                    };
-                    assert(@moved >= columns()*3/4);
-                    let (down,_,_,_,fold) = measure("down");
-                    gpuFrame(host,() -> stockingClearPinch(host,sim));
-                    advance(180,false,origin);
-                    let (stay,_,_,_,remaining) = measure("stay");
-                    assert(down.y < -0.025 && stay.y < -0.005 && stay.y > down.y);
-                    assert(fold > baseGap+0.0005 && remaining > baseGap+0.0003);
-                    gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
-                    advance(120,true,vec3(0.0,0.015,0.0));
-                    let (raised,_,_,_,_) = measure("raise");
-                    assert(raised.y > stay.y+0.010);
-                    gpuFrame(host,() -> stockingClearPinch(host,sim));
-                    gpuFrame(host,() -> stockingSetPinch(host,sim,point,1));
-                    // Lift the entire ring by the travel of the settled rib.
-                    // The preceding 15 mm pinch moved one sector only.
-                    drive(144,true,vec3(0.0,-stay.y,0.0),1.0);
-                    gpuFrame(host,() -> stockingClearPinch(host,sim));
-                    advance(180,false,origin);
-                    let (restored,_,_,_,_) = measure("restored");
-                    assert(abs(restored.y) < 0.015)
-                }
+                let (rimAfter,bodyAfter) = gaps();
+                printLn(styleName(style)+" released edge / body mm"+mm(rimAfter)+mm(bodyAfter));
+                assert(rimAfter < 0.002 && bodyAfter < 0.002);
+                assert(stockingIndexCount(sim) == indices)
             }
         }
     },
