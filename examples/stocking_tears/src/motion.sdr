@@ -1,0 +1,104 @@
+// Asynchronous kinetic-energy probe for an XPBD velocity field (m/s).
+// Read a small striped reduction, never the mesh. Identifying the load
+// epoch on the GPU prevents a late map from putting a new grab to sleep.
+use three.gpu.{GpuHost, BufferId, gpuBufferAsWgBuf, gpuCreateBufferF32, gpuReadbackF32, bufStorage, bufCopySrc}
+use three.compute.{Kernel, compileKernel, compileKernelUnit, dispatchKernel, dispatchKernelCount, useMeshVerts, kVertPos, useVec3Buf, kReadVec3, kWriteVec3, kParamI, kParamF, setParamI, setParamF}
+use kernel.edsl.{(==~), i32, threadId, kVar, val, (:=), kMaxF, kWrite, forRangeStep}
+use kernel.linalg.dot3
+use kernel.webgpu.{WgBuf, useWgBufF}
+
+pub data Motion {
+    reduce: Kernel (Int, Float),
+    settle: Kernel Void,
+    partials: BufferId, reference: BufferId, elapsed: Cell Float,
+    samples: MutArray Float32,
+    epoch: Cell Int,
+    quiet: Cell Int,
+}
+
+def stripes(): Int = 64
+
+pub def createMotion(host: GpuHost, velocities: WgBuf, live: WgBuf, offset: Int, capacity: Int): Motion = {
+    let n = stripes();
+    let samples: MutArray Float32 = arrayNewZeroed(3*n+1);
+    let buf = gpuCreateBufferF32(host,samples,bufStorage() | bufCopySrc());
+    let reference = gpuCreateBufferF32(host,arrayNewZeroed(capacity*3),bufStorage());
+    // Do not re-inject a residual velocity on the next grab.
+    let settle = compileKernelUnit("cloth_settle",capacity,() -> {
+        let v = useVec3Buf(velocities);
+        let z = kernel.edsl.f32(0.0);
+        kWriteVec3(v,threadId(),kernel.linalg.vec3(z,z,z))
+    });
+    let reduce = compileKernel("cloth_speed",n,() -> {
+        let previous = useVec3Buf(gpuBufferAsWgBuf(reference,capacity*3));
+        let points = useMeshVerts(live,offset);
+        let travel = kVar(0.0);
+        let field = useVec3Buf(velocities);
+        let out = useWgBufF(gpuBufferAsWgBuf(buf,3*n+1));
+        let (pc,count) = kParamI(0);
+        let (pe,epoch) = kParamF(0.0);
+        let i = threadId();
+        let sum = kVar(0.0); let peak = kVar(0.0);
+        forRangeStep(i,count,i32(n),j -> {
+            let point = kVertPos(points,j);
+            let d = point-kReadVec3(previous,j);
+            travel := kMaxF(val(travel),dot3(d,d));
+            kWriteVec3(previous,j,point);
+            let v = kReadVec3(field,j);
+            let v2 = dot3(v,v);
+            sum := val(sum)+v2;
+            peak := kMaxF(val(peak),v2)
+        });
+        kWrite(out,i,val(sum));
+        kWrite(out,i+i32(n),val(peak));
+        kWrite(out,i+i32(2*n),val(travel));
+        kernel.edsl.ifThen(i ==~ i32(0),() -> kWrite(out,i32(3*n),epoch));
+        (k,args: (Int,Float)) -> {
+            let (c,e) = args;
+            setParamI(k,pc,c); setParamF(k,pe,e)
+        }
+    });
+    Motion { settle: settle, reduce: reduce, partials: buf, reference: reference, elapsed: cell 0.0, samples: samples, epoch: cell 0, quiet: cell 0 }
+}
+
+pub def wake(m: Motion): Void = {
+    m.epoch <- (@(m.epoch)+1)%16777216;
+    m.elapsed <- 0.0;
+    m.quiet <- 0
+}
+
+pub def asleep(m: Motion): Bool = @(m.quiet) >= 4
+
+// Four independent observations reject turning points. A single fast
+// crack lip must not disappear in the much larger stationary leg.
+pub def quietSample(mean2: Float, peak2: Float): Bool =
+    mean2 < 0.003*0.003 && peak2 < 0.035*0.035
+
+// Compare net motion over a 100 ms baseline as well as the last
+// velocity. Periodic substep chatter cannot masquerade as sustained
+// travel and slow creep cannot hide beneath the speed threshold.
+pub def sampleMotion(host: GpuHost, m: Motion, count: Int, dt: Float): Void = {
+    m.elapsed <- @(m.elapsed)+dt;
+    if (@(m.elapsed) >= 0.099999) {
+        m.elapsed <- @(m.elapsed)-0.1;
+        observe(host,m,count)
+    }
+}
+
+def observe(host: GpuHost, m: Motion, count: Int): Void = {
+    let n = stripes();
+    let epoch = intToFloat(@(m.epoch));
+    dispatchKernel(host,m.reduce,(count,epoch));
+    let got = gpuReadbackF32(host,m.partials,0,m.samples,3*n+1,true);
+    if (got == 3*n+1 && f32ToFloat(arrayGet(m.samples,3*n)) == epoch && count > 0) {
+        let i = cell 0; let sum = cell 0.0; let peak = cell 0.0; let travel = cell 0.0;
+        while (@i < n) {
+            sum <- @sum+f32ToFloat(arrayGet(m.samples,@i));
+            peak <- three.math.maxF(@peak,f32ToFloat(arrayGet(m.samples,@i+n)));
+            travel <- three.math.maxF(@travel,f32ToFloat(arrayGet(m.samples,@i+2*n)));
+            i <- @i+1
+        };
+        m.quiet <- if (@travel < 0.00010*0.00010 && quietSample(@sum/intToFloat(count),@peak)) @(m.quiet)+1 else 0;
+        if (asleep(m)) dispatchKernelCount(host,m.settle,(),count)
+    }
+}

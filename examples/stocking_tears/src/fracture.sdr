@@ -1333,7 +1333,7 @@ def fSplitVerticesAcrossCutEdges(
 /// Topologically split all vertices along an ordered connected vertex path `[v_0, v_1, ..., v_k]`
 /// (`k >= 2`) by partitioning each vertex's incident triangle fan into connected components across
 /// the severed cut edges. Returns the list of `(parentVert, newChildVert)` pairs allocated.
-pub def fractureSplitCutPath(fm: FractureMesh, path: Vec Int): Vec (Int, Int) = {
+pub def fractureSplitCutPath(fm: FractureMesh, path: Vec Int, filterFn: (Int) -> Bool): Vec (Int, Int) = {
     let splits: Vec (Int, Int) = vecNew();
     let pLen = vecLen(path);
     if (pLen < 2) splits else {
@@ -1346,6 +1346,9 @@ pub def fractureSplitCutPath(fm: FractureMesh, path: Vec Int): Vec (Int, Int) = 
             ei <- @ei + 1
         };
         fSplitVerticesAcrossCutEdges(fm, path, cutEdges, splits);
+        // Stress growth, seeded slits and blade cuts all leave the same
+        // topology. A tip may meet the lip of an earlier cut.
+        if (vecLen(splits) > 0) fPruneDetachedIslands(fm,path,splits,filterFn);
         splits
     }
 }
@@ -1554,6 +1557,23 @@ def fAcrossCanonicalEdge(fm: FractureMesh, t: Int, a: Int, b: Int): Int = {
     @other
 }
 
+// An almost collinear triangle can have two neighbours yet offer
+// less than one loop of support normal to the open edge. Measure in
+// the undeformed material so that stretching a healthy triangle never
+// removes it. Do not erode the intact vertex at a single crack tip.
+def fLipSliver(fm: FractureMesh, t: Int, a: Int, b: Int, c: Int): Bool = {
+    let start = meshVertPos(fm.mesh,a);
+    let edge = meshVertPos(fm.mesh,b)-start;
+    let leg = meshVertPos(fm.mesh,c)-start;
+    let span2 = len3Sq(edge);
+    let along = dot3(leg,edge);
+    let twiceArea = arrayGet(fm.triArea3,t)*6.0;
+    let narrow = twiceArea*twiceArea < span2*0.00065*0.00065;
+    let aspect = twiceArea < 0.12*span2;
+    narrow && aspect && along > 0.0 && along < span2 &&
+        arrayGet(fm.isTornRim,a) > 0 && arrayGet(fm.isTornRim,b) > 0
+}
+
 // A one-face ear has only one supporting edge. A one-face-wide
 // ribbon can have two, but all three corners then lie on free lips.
 // Test actual canonical boundaries: a historical rim flag alone can
@@ -1594,7 +1614,11 @@ def fPruneUnanchoredEars(fm: FractureMesh, seedTris: Vec Int, filterFn: (Int) ->
                     let (torn, _) = fEvalVertRimTip(fm, v);
                     torn
                 };
-                if (deg <= 1 || (deg == 2 && free(a) && free(bI) && free(c))) {
+                let peel = deg == 2 && ((free(a) && free(bI) && free(c))
+                    || (u0 < 0 && fLipSliver(fm,t,a,bI,c))
+                    || (u1 < 0 && fLipSliver(fm,t,bI,c,a))
+                    || (u2 < 0 && fLipSliver(fm,t,c,a,bI)));
+                if (deg <= 1 || peel) {
                     fRemoveTri(fm, t);
                     // Removing a bridge may have closed two distinct boundaries.
                     let expose = (u: Int) -> if (u >= 0) { vecPush(seedTris, u); enqueue(u) };
@@ -1698,6 +1722,91 @@ def fRemoveComponent(fm: FractureMesh, seed: Int, low: Float, high: Float): Void
     if (@inside) { for t in q { fRemoveTri(fm, t) } }
 }
 
+// A fork left by two converging cuts may be several *refined* faces
+// wide. Walk the material cross-section from a torn half-edge through
+// adjacent triangles. Only peel it if the other end is a distinct,
+// opposing torn bank within the support width of a few loops. Measuring
+// through the mesh prevents jumping across a hole or between the legs.
+def fPruneNarrowForks(fm: FractureMesh, seeds: Vec Int, allowed: (Int) -> Bool): Void = {
+    let doomed: Vec Int = vecNew();
+    let stamp = fNextTriStamp(fm);
+    let torn = (v: Int) -> arrayGet(fm.isTornRim,v) > 0;
+    let pos = (v: Int) -> meshVertPos(fm.mesh,v);
+    // Roughly ten course pitches in the worn chart. Wider panels
+    // retain their own supported edge even if both cuts are parallel.
+    let width = 0.0082;
+    let trace = (start: Int, i: Int) -> {
+        let a = fBladeVertex(fm,start,i);
+        let b = fBladeVertex(fm,start,i+1);
+        let axis = normalize3(pos(b)-pos(a));
+        let mid = (pos(a)+pos(b))*0.5;
+        let path: Vec Int = vecNew();
+        let prev = cell (-1);
+        let face = cell start;
+        let length = cell 0.0;
+        let point = cell mid;
+        let visited = fNextTriStamp(fm);
+        while (@face >= 0 && arrayGet(fm.triStamp,@face) != visited) {
+            let t = @face;
+            arraySet(fm.triStamp,t,visited);
+            let v = (k: Int) -> fBladeVertex(fm,t,k);
+            if (!allowed(v(0)) || !allowed(v(1)) || !allowed(v(2))) break;
+            vecPush(path,t);
+            face <- -1;
+            let k = cell 0;
+            while (@k < 3) {
+                let x = v(@k); let y = v(@k+1);
+                let fx = dot3(pos(x)-mid,axis);
+                let fy = dot3(pos(y)-mid,axis);
+                if ((fx < 0.0) != (fy < 0.0) && !(t == start && @k == i)) {
+                    let across = fAcrossCanonicalEdge(fm,t,x,y);
+                    if (across != @prev || @prev < 0) {
+                        let next = pos(x)+(pos(y)-pos(x))*(fx/(fx-fy));
+                        length <- @length+len3(next- @point);
+                        if (@length > width) break;
+                        if (across < 0) {
+                            if ((torn(x) || torn(y)) && dot3(axis,normalize3(pos(y)-pos(x))) < -0.70) {
+                                for f in path { vecPush(doomed,f) }
+                            }
+                        } else {
+                            point <- next;
+                            prev <- t;
+                            face <- across
+                        };
+                        break
+                    }
+                };
+                k <- @k+1
+            }
+        }
+    };
+    // Stage the removals so a new lip cannot feed this search.
+    for t in seeds {
+        if (arrayGet(fm.triGridCell,t) >= 0) {
+            let k = cell 0;
+            while (@k < 3) {
+                let a = fBladeVertex(fm,t,@k); let b = fBladeVertex(fm,t,@k+1);
+                if ((torn(a) || torn(b)) && fAcrossCanonicalEdge(fm,t,a,b) < 0) trace(t,@k);
+                k <- @k+1
+            }
+        }
+    };
+    for t in doomed {
+        if (arrayGet(fm.triGridCell,t) >= 0) {
+            let k = cell 0;
+            while (@k < 3) {
+                let n = fAcrossCanonicalEdge(fm,t,fBladeVertex(fm,t,@k),fBladeVertex(fm,t,@k+1));
+                if (n >= 0 && arrayGet(fm.triStamp,n) != stamp) {
+                    arraySet(fm.triStamp,n,stamp);
+                    vecPush(seeds,n)
+                };
+                k <- @k+1
+            };
+            fRemoveTri(fm,t)
+        }
+    }
+}
+
 def fPruneDetachedIslands(fm: FractureMesh, seedVerts: Vec Int, splits: Vec (Int, Int), filterFn: (Int) -> Bool): Void = {
     let seedTris: Vec Int = vecNew();
     let collectGen = fNextTriStamp(fm);
@@ -1719,6 +1828,7 @@ def fPruneDetachedIslands(fm: FractureMesh, seedVerts: Vec Int, splits: Vec (Int
         pushVertTris(ch)
     };
 
+    fPruneNarrowForks(fm,seedTris,filterFn);
     fPruneUnanchoredEars(fm, seedTris, filterFn);
 
     let seen: Map Int Int = mapWithCapacity(128);
@@ -2273,7 +2383,7 @@ pub def fractureWriteAreaInvMassLocal(
             let a = arrayGet(fm.areaSum, v);
             let raw = if (a > 1.0e-9) refVertArea / a else 1.0;
             let clamped = if (raw < 0.5) 0.5 else if (raw > maxRatio) maxRatio else raw;
-            arraySet(pinchAreaOut, v * 2 + 1, floatToF32(clamped))
+            arraySet(pinchAreaOut, v * 2 + 1, if (arrayGet(fm.vTriHead,v) < 0) 0.0f32 else floatToF32(clamped))
         }
     }
 }

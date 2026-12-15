@@ -42,6 +42,7 @@ pub data KnitSurface {
     cap: Int,
     capTris: Int,
     vertices: BufferId,
+    span: BufferId,
     indices: BufferId,
     rings: BufferId,
     edges: BufferId,
@@ -414,7 +415,7 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let r = kVertPos(rest, i);
         let delta = p - r;
         let rn = kVertNormal(rest, i);
-        let lift = dot3(delta, rn);
+        let lift = kMaxF(dot3(delta,rn),kVertTangentW(live,i));
         let closed = kVar(1.0);
         // Integrate material mass and deformed area on the FEM mesh,
         // before lip and displacement smoothing change the render positions.
@@ -465,12 +466,12 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let avg = kVec3(val(dx), val(dy), val(dz)) * (interior / degree);
         let normal = rn * dot3(avg, rn);
         let shear = f32(0.65) * (f32(1.0) - w) * val(closed);
-        let dp = (avg - normal) * shear + avg * (beta * w);
+        let dp = (avg-normal)*shear+avg*(beta*w);
         kSetVertPos(draw, i + cap, p + dp);
         // The scratch normal is unused by the position stencil. Divide by
         // valence to distribute each measure equally to incident faces.
         let inv = f32(1.0)/kMaxF(val(mass),f32(1.0e-10));
-        kSetVertTangent(draw,i+cap,kVec3(val(pitch)*inv,val(skew)*inv,f32(0.0)),f32(1.0));
+        kSetVertTangent(draw,i+cap,kVec3(val(pitch)*inv,val(skew)*inv,lift),f32(1.0));
         kSetVertNormal(draw, i + cap, kVec3(val(area), val(mass), f32(0.0)) * (f32(1.0) / degree));
         ifThen(kind ==~ i32(2), () -> {
             let a = ring @ (base + i32(2));
@@ -483,12 +484,13 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         (k, c: Int) -> setParamI(k, pCap, c)
     })
 
-def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, liftBuf: WgBuf): Kernel Int =
+def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, liftBuf: WgBuf, spanBuf: WgBuf): Kernel Int =
     compileKernel("knit_control_surface", capInit, () -> {
         let rest = useMeshVerts(restBuf, 0);
         let ring = useWgBufI(ringBuf);
         let draw = useWgBufF(drawBuf);
         let optical = useWgBufF(liftBuf);
+        let span = useWgBufF(spanBuf);
         let (pCap, cap) = kParamI(capInit);
         let i = threadId();
         let base = i * i32(32);
@@ -510,16 +512,19 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
         let r = kVertPos(rest, i);
         let rn = kVertNormal(rest, i);
         let (u, v) = kVertUv(rest, i);
-        let lift = kMaxF(f32(0.0), dot3(p - r, rn));
+        let lift = kMaxF(f32(0.0),draw @ ((i+cap)*i32(12)+i32(10)));
         let nx = kVar(0.0); let ny = kVar(0.0); let nz = kVar(0.0);
         let tx = kVar(0.0); let ty = kVar(0.0); let tz = kVar(0.0);
         let area = kVar(0.0); let area0 = kVar(0.0);
+        let longest = kVar(0.0);
         forRangeStep(start, end, i32(2), j -> {
             let a = ring @ j;
             let b = ring @ (j + i32(1));
             let e = position(a) - p;
             let f = position(b) - p;
             let face = cross3(e, f);
+            let length2 = (d: KVec3) -> d.x*d.x+d.z*d.z;
+            longest := kMaxF(val(longest),kMaxF(length2(e),kMaxF(length2(f),length2(e-f))));
             nx := val(nx) + face.x; ny := val(ny) + face.y; nz := val(nz) + face.z;
             let sum = own + measures(a) + measures(b);
             area := val(area) + sum.x;
@@ -530,6 +535,7 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
             let t = (e * (vb - v) - f * (va - v)) * selectF(det <~ f32(0.0), f32(-1.0), f32(1.0));
             tx := val(tx) + t.x; ty := val(ty) + t.y; tz := val(tz) + t.z
         });
+        kWrite(span,i,val(longest));
         let lifted = kSmoothstep(f32(0.0008), f32(0.0045), lift);
         let faceSum = kVec3(val(nx), val(ny), val(nz));
         let nWeight = selectF(norm3(faceSum) >~ f32(1.0e-9), lifted, f32(0.0));
@@ -549,12 +555,13 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
         (k, c: Int) -> setParamI(k, pCap, c)
     })
 
-def buildMidpoints(capInit: Int, maxEdges: Int, edgeBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, liftBuf: WgBuf, rimBuf: WgBuf): Kernel MidpointArgs =
+def buildMidpoints(capInit: Int, maxEdges: Int, edgeBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, liftBuf: WgBuf, rimBuf: WgBuf, spanBuf: WgBuf): Kernel MidpointArgs =
     compileKernel("knit_edge_samples", maxEdges, () -> {
         let edges = useWgBufI(edgeBuf);
         let ring = useWgBufI(ringBuf);
         let draw = useWgBufF(drawBuf);
         let optical = useWgBufF(liftBuf);
+        let span = useWgBufF(spanBuf);
         let rim = useWgBufF(rimBuf);
         let (pCap, cap)     = kParamI(capInit);
         let (pCount, count) = kParamI(0);
@@ -585,6 +592,7 @@ def buildMidpoints(capInit: Int, maxEdges: Int, edgeBuf: WgBuf, ringBuf: WgBuf, 
                 kWrite(draw, m * i32(12) + i32(1), mid.y);
                 kWrite(draw, m * i32(12) + i32(2), mid.z)
             });
+            kWrite(span,m,kMaxF(span @ a,span @ b));
             kWrite(optical, m * i32(4), lift);
             forRangeStep(i32(1),i32(4),i32(1),j ->
                 kWrite(optical,m*i32(4)+j,((optical @ (a*i32(4)+j))+(optical @ (b*i32(4)+j)))*f32(0.5)));
@@ -606,21 +614,22 @@ pub def createKnitSurface(host: GpuHost, cap: Int, tris: Int, rest: BufferId, li
     let ringSize = cap * kRingStride();
     let rings = gpuCreateBuffer(host, ringSize * 4, bufStorage() | bufCopyDst());
     let edges = gpuCreateBuffer(host, maxEdges * 12, bufStorage() | bufCopyDst());
-    let vertices = gpuCreateBuffer(host, n * 48, bufVertex() | bufStorage());
+    let span = gpuCreateBuffer(host,n*4,bufStorage());
+    let vertices = gpuCreateBuffer(host, n * 48, bufVertex() | bufStorage() | three.gpu.bufCopySrc());
     let indices = gpuCreateBuffer(host, tris * 48, bufIndex() | bufStorage() | bufCopyDst());
     let draw = gpuBufferAsWgBuf(vertices, n * 12);
     let optical = gpuBufferAsWgBuf(lift, n * 4);
     KnitSurface {
         cap: cap,
         capTris: tris,
-        vertices: vertices, indices: indices, rings: rings, edges: edges,
+        span: span, vertices: vertices, indices: indices, rings: rings, edges: edges,
         indexCount: cell 0, edgeCount: cell 0,
         smooth: buildSmooth(cap, gpuBufferAsWgBuf(rest, cap * 12), gpuBufferAsWgBuf(live, cap * 12),
             gpuBufferAsWgBuf(rings, ringSize), draw, gpuBufferAsWgBuf(poses,cap*6), gpuBufferAsWgBuf(origins,cap)),
         controls: buildControls(cap, gpuBufferAsWgBuf(rest, cap * 12),
-            gpuBufferAsWgBuf(rings, ringSize), draw, optical),
+            gpuBufferAsWgBuf(rings, ringSize), draw, optical, gpuBufferAsWgBuf(span,n)),
         midpoints: buildMidpoints(cap, maxEdges, gpuBufferAsWgBuf(edges, maxEdges * 3),
-            gpuBufferAsWgBuf(rings, ringSize), draw, optical, gpuBufferAsWgBuf(rim, n)),
+            gpuBufferAsWgBuf(rings, ringSize), draw, optical, gpuBufferAsWgBuf(rim, n), gpuBufferAsWgBuf(span,n)),
         ringCpu: arrayNewZeroed(ringSize),
         edgesCpu: arrayNewZeroed(maxEdges * 3),
         facesCpu: arrayNewZeroed(tris * 12),
@@ -660,7 +669,8 @@ pub def growKnitSurface(
     let ringSize = newCap * kRingStride();
     let rings = gpuCreateBuffer(host, ringSize * 4, bufStorage() | bufCopyDst());
     let edges = gpuCreateBuffer(host, maxEdges * 12, bufStorage() | bufCopyDst());
-    let vertices = gpuCreateBuffer(host, n * 48, bufVertex() | bufStorage());
+    let span = gpuCreateBuffer(host,n*4,bufStorage());
+    let vertices = gpuCreateBuffer(host, n * 48, bufVertex() | bufStorage() | three.gpu.bufCopySrc());
     let indices = gpuCreateBuffer(host, newTris * 48, bufIndex() | bufStorage() | bufCopyDst());
 
     rebindKernelBuf(old.smooth, oldPoses, newPoses);
@@ -670,6 +680,8 @@ pub def growKnitSurface(
     rebindKernelBuf(old.smooth, old.rings, rings);
     rebindKernelBuf(old.smooth, old.vertices, vertices);
 
+    rebindKernelBuf(old.controls, old.span, span);
+    rebindKernelBuf(old.midpoints, old.span, span);
     rebindKernelBuf(old.controls, oldRest, newRest);
     rebindKernelBuf(old.controls, old.rings, rings);
     rebindKernelBuf(old.controls, old.vertices, vertices);
@@ -684,7 +696,7 @@ pub def growKnitSurface(
     KnitSurface {
         cap: newCap,
         capTris: newTris,
-        vertices: vertices,
+        span: span, vertices: vertices,
         indices: indices,
         rings: rings,
         edges: edges,

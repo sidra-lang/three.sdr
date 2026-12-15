@@ -103,8 +103,8 @@ def lightBasis(u: SUniform): (S3,S3,S3) = {
     (right,sCross3(axis,right),axis)
 }
 
-def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF,SF) -> SF): SF = {
-    let pixel = screenPixel(u,p);
+def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, perVertex: Bool, transmit: (S2,SF,SF) -> SF): SF = {
+    let pixel = if (perVertex) s2(0.0,0.0) else screenPixel(u,p);
     let size = x4(sField4(u,"optics"));
     let ray = keyRay(u,p);
     let cosine = sClampF(sDot3(n,sNorm3(ray)),-1.0,1.0);
@@ -134,7 +134,7 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF,SF) 
         // translation wraps entire rows across the emitter, changing
         // blocker depth abruptly at the skirt hem. Interleave the
         // neighbouring lanes with complementary sub-cell offsets.
-        let phase = latticeShift(pixel)-s2(0.5,0.5);
+        let phase = if (perVertex) s2(0.0,0.0) else latticeShift(pixel)-s2(0.5,0.5);
         let rot = phase*(1.0/12.0);
         let box = s2(halfWidth(),halfHeight());
         let search = box*(size*0.14);
@@ -201,22 +201,27 @@ def boxVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3, transmit: (S2,SF,SF) 
     // fragment lanes on this primitive. Leave discontinuities and the
     // separate near-sheet transmission untouched.
     let v = sGetF(result);
+    if (perVertex) sMix(v,sF(1.0),sSmoothstepF(0.485,0.5,border)) else {
     let parity = s2(1.0,1.0)-(pixel-sFloor2(pixel*0.5)*2.0)*2.0;
     let dx = sDpdx(v)*x2(parity);
     let dy = sDpdy(v)*y2(parity);
     let contribution = (d: SF) -> d*(1.0-sSmoothstepF(0.30,0.70,sAbs(d)));
     let filtered = v+0.30*(contribution(dx)+contribution(dy));
     sMix(sClampF(filtered,0.0,1.0),sF(1.0),sSmoothstepF(0.485,0.5,border))
+    }
 }
 
 pub def keyVisibility(u: SUniform, sm: SDepth2D, p: S3, n: S3): SF =
-    boxVisibility(u,sm,p,n,(_,_,open) -> open)
+    boxVisibility(u,sm,p,n,false,(_,_,open) -> open)
 
 // The other leg's nylon and opaque surface share each visibility test.
 // Integrating their product avoids double occlusion in the penumbra.
+// Evaluate the full blocker search and emitter integral on the smooth
+// receiver mesh. Hardware interpolation reconstructs a continuous field
+// across the upper thigh without a screen-space stochastic pattern.
 pub def knitVisibility(u: SUniform, sm: SDepth2D, layer: STex2D, sampler: SSampler2D,
                        p: S3, n: S3, leg: SF): SF =
-    boxVisibility(u,sm,p,n,(uv,z,open) -> {
+    boxVisibility(u,sm,p,n,true,(uv,z,open) -> {
         // A covered ray has no useful transmission lookup. The opaque
         // pipelines also bypass the veil atlas when no sheer is drawn.
         let result = sVarF(open);
@@ -276,7 +281,10 @@ pub def incoming(u: SUniform, layer: STex2D, sampler: SSampler2D, p: S3, n: S3, 
         };
         sSetF(result,sMix(contact,@sum/16.0,blend))
     });
-    1.0-sGetF(result)
+    // Empty centres belong to an opening. Do not let the contact
+    // filter smear neighbouring covered texels into exposed skin.
+    let coverage = sSmoothstepF(0.0,0.16,x4(t));
+    1.0-sGetF(result)*coverage
 }
 
 pub def diffuseSky(n: S3): S3 = {

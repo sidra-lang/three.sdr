@@ -1,0 +1,48 @@
+// Dropped courses propagate through the connected fabric at a crack tip.
+use std.vec.{Vec,vecPush}
+use three.math.{minF,maxF,len3}
+use three.geometry.meshVertPos
+use fracture.FractureMesh
+
+pub data Run {
+    root: Int, leg: Int, direction: Float,
+    courses: Cell Int, reserve: Cell Float, drive: Cell Float, credit: Cell Float,
+}
+
+// One loop releases a course pitch of yarn to the ladder. A front
+// spends a finite reserve and only advances under positive loading.
+// Repeated motion at a held extension supplies no additional work.
+pub def pitch(): Float = 0.00082
+pub def newRun(root: Int, leg: Int, direction: Float): Run =
+    Run { root: root, leg: leg, direction: direction, courses: cell 0, reserve: cell 0.145, drive: cell 0.0, credit: cell 0.0 }
+
+pub def advance(r: Run, extension: Float, limit: Float): Bool = {
+    let barrier = 0.004+0.000018*intToFloat(@(r.courses));
+    let load = maxF(0.0,extension-barrier);
+    let travel = maxF(0.0,load- @(r.drive));
+    r.drive <- load;
+    let available = minF(@(r.reserve),maxF(0.0,limit-intToFloat(@(r.courses))*pitch()));
+    // Retain sub-course work across frames. Discard it on unloading.
+    r.credit <- if (load <= 0.0) 0.0 else minF(available,@(r.credit)+travel*0.68);
+    let take = floatToInt(@(r.credit)/pitch());
+    if (take <= 0) false else {
+        r.credit <- @(r.credit)-intToFloat(take)*pitch();
+        r.courses <- @(r.courses)+take;
+        r.reserve <- @(r.reserve)-intToFloat(take)*pitch();
+        true
+    }
+}
+
+pub def seed(fronts: Cell (Vec Run), fm: FractureMesh, root: Int, leg: Int, sign: Float, length: Float): Void = {
+    let p = meshVertPos(fm.mesh,root);
+    let nearby = cell false;
+    for r in @fronts {
+        if (r.leg == leg && r.direction == sign && len3(p-meshVertPos(fm.mesh,r.root)) < 0.028) nearby <- true
+    };
+    if (!@nearby) {
+        let r = newRun(root,leg,sign);
+        let _ = advance(r,0.004+length/0.68,length);
+        r.drive <- 0.0;
+        vecPush(@fronts,r)
+    }
+}
