@@ -5,9 +5,23 @@ use model_coefficients.{
     bodyControls, bodyTriangles, bodyControlValues, bodyControlFaces,
     nylonControls, nylonTriangles, nylonControlValues, nylonControlFaces, poseLandmarks
 }
-use surface_model.{GeneratedSurface, generateSurface, modelIntegers, modelPoseCount}
-use cuff_mesh.{cuffMesh, knitPattern}
+use surface_model.{
+    GeneratedSurface, SurfaceGenerator, generateSurface, generateSurfacePose0, generateSurfacePose,
+    modelIntegers, modelPoseCount
+}
+use cuff_mesh.{CourseSplitPlan, cuffMesh, cuffMeshPose0, knitPattern, knitPatternPose0, expandPoseSlice}
 use studio_model.{StudioModel, buildStudio}
+
+pub data ModelPoseBuilder {
+    bodyGen: SurfaceGenerator,
+    bodySurf: GeneratedSurface,
+    skinPlan: CourseSplitPlan,
+    colliderSkin: MeshData,
+    clothGen: SurfaceGenerator,
+    clothSurf: GeneratedSurface,
+    clothPlan: CourseSplitPlan,
+    poseBuilt: MutArray Int,
+}
 
 pub data GeneratedModel {
     skin: MeshData,
@@ -25,12 +39,12 @@ pub data GeneratedModel {
     nylonProxyPoses: MutArray Float32,
 }
 
-def padPoses(surface: GeneratedSurface, capacity: Int): MutArray Float32 = {
+def padPoses(surface: GeneratedSurface, capacity: Int, filledPoses: Int): MutArray Float32 = {
     let count = surface.neutral.vertexCount;
     if (capacity == count) surface.posePositionsNormals else {
         let poses: MutArray Float32 = arrayNewZeroed(capacity * modelPoseCount() * 6);
         let pose = cell 0;
-        while (@pose < modelPoseCount()) {
+        while (@pose < filledPoses) {
             let i = cell 0;
             while (@i < count * 6) {
                 arraySet(poses, @pose * capacity * 6 + @i,
@@ -51,6 +65,66 @@ def stampLegSign(mesh: MeshData): MeshData = {
         i <- @i + 1
     };
     mesh
+}
+
+/// Build Pose 0 only at startup and return a lazy `ModelPoseBuilder` for poses 1..3.
+pub def generateModelPose0(): (GeneratedModel, ModelPoseBuilder) = {
+    let (body, bodyGen) = generateSurfacePose0(bodyControls(), bodyTriangles(), bodyControlValues(), bodyControlFaces(), false);
+    let (cloth, clothGen) = generateSurfacePose0(nylonControls(), nylonTriangles(), nylonControlValues(), nylonControlFaces(), true);
+    let (pattern, positions, seam, clothPlan) = knitPatternPose0(stampLegSign(cloth.neutral), cloth.posePositionsNormals, cloth.seamSources);
+    let nylonCap = pattern.vertexCount + 16000;
+    let fitted = GeneratedSurface { ..cloth, neutral: pattern, posePositionsNormals: positions, seamSources: seam };
+    let studio = buildStudio(body.neutral);
+    let raw = modelIntegers(poseLandmarks(), modelPoseCount() * 8);
+    let landmarks: MutArray Float32 = arrayNewZeroed(modelPoseCount() * 8);
+    let i = cell 0;
+    while (@i < arrayLen(raw)) {
+        arraySet(landmarks, @i, floatToF32(intToFloat(arrayGet(raw, @i)) * 0.00005));
+        i <- @i + 1
+    };
+    let baseSkin = stampLegSign(body.neutral);
+    let (skin, poses, skinPlan) = cuffMeshPose0(baseSkin, body.posePositionsNormals);
+    let built: MutArray Int = arrayNewZeroed(modelPoseCount());
+    arraySet(built, 0, 1);
+    let model = GeneratedModel {
+        skin: skin,
+        colliderSkin: baseSkin,
+        colliderPoses: body.posePositionsNormals,
+        nylonBase: pattern,
+        fullIndices: cloth.neutral.indices,
+        nylonBaseSeamSources: seam,
+        nylonInitCapVerts: nylonCap,
+        studio: studio,
+        skinPoses: poses,
+        nylonPoses: padPoses(fitted, nylonCap, 1),
+        poseMeta: landmarks,
+        nylonProxy: cloth.coarse,
+        nylonProxyPoses: cloth.coarsePoses,
+    };
+    let builder = ModelPoseBuilder {
+        bodyGen: bodyGen,
+        bodySurf: body,
+        skinPlan: skinPlan,
+        colliderSkin: baseSkin,
+        clothGen: clothGen,
+        clothSurf: cloth,
+        clothPlan: clothPlan,
+        poseBuilt: built,
+    };
+    (model, builder)
+}
+
+pub def modelPoseIsBuilt(b: ModelPoseBuilder, pose: Int): Bool =
+    pose >= 0 && pose < arrayLen(b.poseBuilt) && arrayGet(b.poseBuilt, pose) != 0
+
+/// Lazily materialize a single articulated pose (`1..3`) and return `(skinPoseSlice, nylonBasePoseSlice)`.
+pub def buildModelPose(b: ModelPoseBuilder, pose: Int): (MutArray Float32, MutArray Float32) = {
+    generateSurfacePose(b.bodyGen, b.bodySurf, pose);
+    generateSurfacePose(b.clothGen, b.clothSurf, pose);
+    arraySet(b.poseBuilt, pose, 1);
+    let skinSlice = expandPoseSlice(b.skinPlan, b.bodySurf.posePositionsNormals, pose, 6);
+    let nylonSlice = expandPoseSlice(b.clothPlan, b.clothSurf.posePositionsNormals, pose, 6);
+    (skinSlice, nylonSlice)
 }
 
 pub def generateModel(): GeneratedModel = {
@@ -81,7 +155,7 @@ pub def generateModel(): GeneratedModel = {
         nylonInitCapVerts: nylonCap,
         studio: studio,
         skinPoses: poses,
-        nylonPoses: padPoses(fitted, nylonCap),
+        nylonPoses: padPoses(fitted, nylonCap, modelPoseCount()),
         poseMeta: landmarks,
         nylonProxy: cloth.coarse,
         nylonProxyPoses: cloth.coarsePoses,

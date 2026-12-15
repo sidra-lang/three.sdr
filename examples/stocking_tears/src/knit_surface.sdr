@@ -4,11 +4,11 @@
 use std.option.{Option, None, Some}
 use std.vec.{Vec, vecNew }
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, threadId, kMaxF, kClampF, i2f,
-    kVar, val, (:=), forRangeStep, selectF, selectI, (==~), (<~), (>~), (@), kWrite, ifThen
+    ExprF, ExprI, f32, i32, threadId, kMaxF, kMinF, kClampF, i2f, f2i,
+    kVar, val, (:=), forRange, forRangeStep, selectF, selectI, (==~), (!=~), (<~), (>~), (>=~), (@), kWrite, ifThen
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3, cross3, norm3, normalize3}
-use kernel.webgpu.{WgBuf, WgHandleI, useWgBufF, useWgBufI}
+use kernel.webgpu.{WgBuf, WgHandleI, useWgBufF, useWgBufI, wgAtomicAddI}
 use three.scatter.{GpuScatter, uploadI32Range, scatterDirtyI32}
 use edge_pool.{EdgePool, edgePool, resetEdges, acquireEdge, freeEdge}
 use fracture.{FractureMesh, triVerts, markOnce}
@@ -26,6 +26,10 @@ use three.compute.{
 //   [2] = lipNbr0, [3] = lipNbr1, [4..31] = up to 14 CCW incident corner pairs `(a, b)`.
 def kRingMaxCorners(): Int = 14
 pub def kRingStride(): Int = 32
+// Per-edge record layout (6 Int32 = 24 bytes):
+//   [0] = a, [1] = b, [2] = kind (0=boundary, 1=interior/welded-seam, 2=tornLip),
+//   [3] = opp0 (or -1), [4] = opp1 (or -1), [5] = canonMid (cap + min(eid, twinEid)).
+pub def kEdgeStride(): Int = 6
 
 // Shared by the membrane pass. A lip has one incident triangle, so
 // summing its oriented edge energy over faces counts it exactly once.
@@ -48,15 +52,21 @@ pub data KnitSurface {
     indices: BufferId,
     rings: BufferId,
     edges: BufferId,
+    canonVerts: BufferId,
+    normAcc: BufferId,
     indexCount: Cell Int,
     pool: EdgePool,
     smooth: Kernel Int,
     controls: Kernel Int,
     midpoints: Kernel MidpointArgs,
+    zeroNormals: Kernel Int,
+    accumNormals: Kernel Int,
+    finishNormals: Kernel Int,
     // Persistent CPU incremental topology tables
     ringCpu: MutArray Int32,
     edgesCpu: MutArray Int32,
     facesCpu: MutArray Int32,
+    canonCpu: MutArray Int32,
     triEdgeIds: MutArray Int,
     edgeKind: MutArray Int,
     vDirtyMark: MutArray Int,
@@ -152,7 +162,9 @@ def buildSmooth(capInit: Int, restBuf: WgBuf, liveBuf: WgBuf, ringBuf: WgBuf, dr
         let avg = kVec3(val(dx), val(dy), val(dz)) * (interior / degree);
         let normal = rn * dot3(avg, rn);
         let shear = f32(0.65) * (f32(1.0) - w) * val(closed);
-        let dp = (avg-normal)*shear+avg*(beta*w);
+        // Smooth displacement (`live - rest`) so resting anatomy and skinny cuff
+        // slivers stay exact while lifted cloth receives Loop even-vertex fairing.
+        let dp = (avg - normal) * shear + avg * (beta * w);
         kSetVertPos(draw, i + cap, p + dp);
         // The scratch normal is unused by the position stencil. Divide by
         // valence to distribute each measure equally to incident faces.
@@ -212,7 +224,10 @@ def buildControls(capInit: Int, restBuf: WgBuf, ringBuf: WgBuf, drawBuf: WgBuf, 
             area0 := val(area0) + sum.y;
             let (ua, va) = kVertUv(rest, a);
             let (ub, vb) = kVertUv(rest, b);
-            let det = (ua - u) * (vb - v) - (ub - u) * (va - v);
+            let wrapU = (d: ExprF) -> selectF(d >~ f32(0.5), d - f32(1.0), selectF(d <~ f32(-0.5), d + f32(1.0), d));
+            let dua = wrapU(ua - u);
+            let dub = wrapU(ub - u);
+            let det = dua * (vb - v) - dub * (va - v);
             let t = (e * (vb - v) - f * (va - v)) * selectF(det <~ f32(0.0), f32(-1.0), f32(1.0));
             tx := val(tx) + t.x; ty := val(ty) + t.y; tz := val(tz) + t.z
         });
@@ -247,21 +262,38 @@ def buildMidpoints(capInit: Int, maxEdges: Int, edgeBuf: WgBuf, ringBuf: WgBuf, 
         let (pCount, count) = kParamI(0);
         let id = threadId();
         ifThen(id <~ count, () -> {
-            let a = edges @ (id * i32(3));
-            let b = edges @ (id * i32(3) + i32(1));
-            let kind = edges @ (id * i32(3) + i32(2));
-            let interior = selectF(kind ==~ i32(1), f32(1.0), f32(0.0));
+            let eb = id * i32(kEdgeStride());
+            let a = edges @ eb;
+            let b = edges @ (eb + i32(1));
+            let kind = edges @ (eb + i32(2));
+            let opp0 = edges @ (eb + i32(3));
+            let opp1 = edges @ (eb + i32(4));
+            let hasOpps = selectF(opp0 >=~ i32(0), selectF(opp1 >=~ i32(0), f32(1.0), f32(0.0)), f32(0.0));
+            let interior = selectF(kind ==~ i32(1), hasOpps, f32(0.0));
             let m = cap + id;
             let pa = kVertPos(draw,a); let pb = kVertPos(draw,b);
             let na = kVertNormal(draw,a); let nb = kVertNormal(draw,b);
             let (ua,va) = kVertUv(draw,a); let (ub,vb) = kVertUv(draw,b);
             let avg = (x: ExprF,y: ExprF) -> (x+y)*f32(0.5);
             let lift = ((optical @ (a * i32(4))) + (optical @ (b * i32(4)))) * f32(0.5);
-            let w = interior * kSmoothstep(f32(0.001), f32(0.005), lift);
-            let chord = pb - pa;
-            let bend = (nb * dot3(chord, nb) - na * dot3(chord, na)) * (f32(0.125) * w);
-            writeVertex(draw, m, (pa + pb) * f32(0.5) + bend, normalize3(na + nb),
-                avg(ua,ub), avg(va,vb), normalize3(kVertTangent(draw,a) + kVertTangent(draw,b)),
+            let w = interior * kSmoothstep(f32(0.0015), f32(0.0060), lift);
+            let o0 = selectI(opp0 >=~ i32(0), opp0, a);
+            let o1 = selectI(opp1 >=~ i32(0), opp1, b);
+            let pLinear = (pa + pb) * f32(0.5);
+            let nSum = na + nb;
+            let nMid = selectF(norm3(nSum) >~ f32(1.0e-5), f32(1.0), f32(0.0));
+            let n = normalize3(nSum * nMid + na * (f32(1.0) - nMid));
+            // Normal-projected C2 Loop odd-vertex mask: identical to exact Loop on
+            // regular triangles while preventing in-plane tangential foldover on
+            // high-aspect-ratio cuff/cut sliver triangles.
+            let dLoop = (kVertPos(draw, o0) + kVertPos(draw, o1)) * f32(0.125) - pLinear * f32(0.25);
+            let edgeLen = norm3(pb - pa);
+            let dNorm = kClampF(dot3(dLoop, n), edgeLen * f32(-0.22), edgeLen * f32(0.22));
+            let pos = pLinear + n * (dNorm * w);
+            let tSum = kVertTangent(draw,a) + kVertTangent(draw,b);
+            let tOk = selectF(norm3(tSum) >~ f32(1.0e-5), f32(1.0), f32(0.0));
+            let tan = normalize3(tSum * tOk + kVertTangent(draw,a) * (f32(1.0) - tOk));
+            writeVertex(draw, m, pos, n, avg(ua,ub), avg(va,vb), tan,
                 avg(kVertTangentW(draw,a),kVertTangentW(draw,b)));
             ifThen(kind ==~ i32(2), () -> {
                 let outer = (v: ExprI, exclude: ExprI) -> kVertPos(draw,nextLip(ring, v, exclude));
@@ -280,6 +312,105 @@ def buildMidpoints(capInit: Int, maxEdges: Int, edgeBuf: WgBuf, ringBuf: WgBuf, 
         }
     })
 
+def buildZeroNormals(maxVerts: Int, normAccBuf: WgBuf): Kernel Int =
+    compileKernel("knit_zero_normals", maxVerts, () -> {
+        let acc = useWgBufI(normAccBuf);
+        let (pCount, count) = kParamI(0);
+        let id = threadId();
+        ifThen(id <~ count, () -> {
+            let b = id * i32(3);
+            kWrite(acc, b, i32(0));
+            kWrite(acc, b + i32(1), i32(0));
+            kWrite(acc, b + i32(2), i32(0))
+        });
+        (k, c: Int) -> setParamI(k, pCount, c)
+    })
+
+def buildAccumNormals(maxTris: Int, indexBuf: WgBuf, drawBuf: WgBuf, canonBuf: WgBuf, normAccBuf: WgBuf): Kernel Int =
+    compileKernel("knit_accum_normals", maxTris, () -> {
+        let indices = useWgBufI(indexBuf);
+        let draw = useMeshVerts(drawBuf, 0);
+        let canon = useWgBufI(canonBuf);
+        let acc = useWgBufI(normAccBuf);
+        let (pCount, triCount) = kParamI(0);
+        let tid = threadId();
+        ifThen(tid <~ triCount, () -> {
+            let base = tid * i32(12);
+            let scale = f32(2.0e9);
+            forRange(0, 4, k -> {
+                let off = base + k * i32(3);
+                let v0 = indices @ off;
+                let v1 = indices @ (off + i32(1));
+                let v2 = indices @ (off + i32(2));
+                ifThen(v0 !=~ v1, () -> {
+                ifThen(v1 !=~ v2, () -> {
+                ifThen(v2 !=~ v0, () -> {
+                    let p0 = kVertPos(draw, v0);
+                    let p1 = kVertPos(draw, v1);
+                    let p2 = kVertPos(draw, v2);
+                    let cr = cross3(p1 - p0, p2 - p0);
+                    let lenCr = norm3(cr);
+                    ifThen(lenCr >~ f32(1.0e-12), () -> {
+                        // Area-weighted face normal (clamped for i32 safety): naturally
+                        // down-weights microscopic cuff/cut slivers so they never flip
+                        // smooth vertex normals while staying exact on full faces.
+                        let s = scale * (kMinF(lenCr, f32(2.0e-3)) / lenCr);
+                        let ix = f2i(cr.x * s);
+                        let iy = f2i(cr.y * s);
+                        let iz = f2i(cr.z * s);
+                        let add = (v: ExprI) -> {
+                            let cv = (canon @ v) * i32(3);
+                            wgAtomicAddI(acc, cv, ix);
+                            wgAtomicAddI(acc, cv + i32(1), iy);
+                            wgAtomicAddI(acc, cv + i32(2), iz)
+                        };
+                        add(v0);
+                        add(v1);
+                        add(v2)
+                    })
+                })
+                })
+                })
+            })
+        });
+        (k, c: Int) -> setParamI(k, pCount, c)
+    })
+
+def buildFinishNormals(maxVerts: Int, drawBuf: WgBuf, canonBuf: WgBuf, normAccBuf: WgBuf, liftBuf: WgBuf): Kernel Int =
+    compileKernel("knit_finish_normals", maxVerts, () -> {
+        let draw = useMeshVerts(drawBuf, 0);
+        let canon = useWgBufI(canonBuf);
+        let acc = useWgBufI(normAccBuf);
+        let optical = useWgBufF(liftBuf);
+        let (pCount, count) = kParamI(0);
+        let id = threadId();
+        ifThen(id <~ count, () -> {
+            let cid = canon @ id;
+            ifThen(cid !=~ id, () -> {
+                kSetVertPos(draw, id, kVertPos(draw, cid))
+            });
+            let cv = cid * i32(3);
+            let nRaw = kVec3(i2f(acc @ cv), i2f(acc @ (cv + i32(1))), i2f(acc @ (cv + i32(2))));
+            let nLen = norm3(nRaw);
+            ifThen(nLen >~ f32(1.0), () -> {
+                let nSub = nRaw * (f32(1.0) / nLen);
+                let nOld = kVertNormal(draw, id);
+                let lift = optical @ (cid * i32(4));
+                let w = kSmoothstep(f32(0.0012), f32(0.0055), lift);
+                let blended = nOld * (f32(1.0) - w) + nSub * w;
+                let ok = selectF(norm3(blended) >~ f32(1.0e-5), f32(1.0), f32(0.0));
+                let n = normalize3(blended * ok + nSub * (f32(1.0) - ok));
+                let tOld = kVertTangent(draw, id);
+                let tProj = tOld - n * dot3(n, tOld);
+                let tOk = selectF(norm3(tProj) >~ f32(1.0e-5), f32(1.0), f32(0.0));
+                let t = normalize3(tProj * tOk + tOld * (f32(1.0) - tOk));
+                kSetVertNormal(draw, id, n);
+                kSetVertTangent(draw, id, t, kVertTangentW(draw, id))
+            })
+        });
+        (k, c: Int) -> setParamI(k, pCount, c)
+    })
+
 pub def knitSurfaceCapacity(cap: Int, tris: Int): Int =
     cap + (if (tris * 3 > cap) tris * 3 else cap)
 
@@ -293,30 +424,43 @@ pub def allocateSurface(host: GpuHost, cap: Int, tris: Int, rest: BufferId, live
     let n = knitSurfaceCapacity(cap, tris);
     let ringSize = cap * kRingStride();
     let rings = gpuCreateBuffer(host, ringSize * 4, bufStorage() | bufCopyDst());
-    let edges = gpuCreateBuffer(host, maxEdges * 12, bufStorage() | bufCopyDst());
+    let edges = gpuCreateBuffer(host, maxEdges * kEdgeStride() * 4, bufStorage() | bufCopyDst());
+    let canonVerts = gpuCreateBuffer(host, n * 4, bufStorage() | bufCopyDst());
+    let normAcc = gpuCreateBuffer(host, n * 12, bufStorage());
     let span = gpuCreateBuffer(host,n*4,bufStorage());
     let vertices = gpuCreateBuffer(host, n * 48, bufVertex() | bufStorage() | three.gpu.bufCopySrc());
     let indices = gpuCreateBuffer(host, tris * 48, bufIndex() | bufStorage() | bufCopyDst());
-    let (smooth,controls,midpoints) = match previous {
-        Some(old) -> (old.smooth,old.controls,old.midpoints),
+    let (smooth,controls,midpoints,zeroNormals,accumNormals,finishNormals) = match previous {
+        Some(old) -> (old.smooth,old.controls,old.midpoints,old.zeroNormals,old.accumNormals,old.finishNormals),
         None -> {
             let draw = gpuBufferAsWgBuf(vertices,n*12);
             let optical = gpuBufferAsWgBuf(lift,n*4);
             let ring = gpuBufferAsWgBuf(rings,ringSize);
             let lengths = gpuBufferAsWgBuf(span,n);
             let ref = gpuBufferAsWgBuf(rest,cap*12);
+            let canon = gpuBufferAsWgBuf(canonVerts,n);
+            let nAcc = gpuBufferAsWgBuf(normAcc,n*3);
             (buildSmooth(cap,ref,gpuBufferAsWgBuf(live,cap*12),ring,draw,
                 gpuBufferAsWgBuf(poses,cap*6),gpuBufferAsWgBuf(origins,cap)),
              buildControls(cap,ref,ring,draw,optical,lengths),
-             buildMidpoints(cap,maxEdges,gpuBufferAsWgBuf(edges,maxEdges*3),ring,draw,optical,gpuBufferAsWgBuf(rim,n),lengths))
+             buildMidpoints(cap,maxEdges,gpuBufferAsWgBuf(edges,maxEdges*kEdgeStride()),ring,draw,optical,gpuBufferAsWgBuf(rim,n),lengths),
+             buildZeroNormals(n,nAcc),
+             buildAccumNormals(tris,gpuBufferAsWgBuf(indices,tris*12),draw,canon,nAcc),
+             buildFinishNormals(n,draw,canon,nAcc,optical))
         },
     };
+    let canonCpu: MutArray Int32 = arrayNewZeroed(n);
+    let ci = cell 0;
+    while (@ci < n) { arraySet(canonCpu, @ci, intToI32(@ci)); ci <- @ci + 1 };
     KnitSurface {
         cap: cap, span: span, vertices: vertices, indices: indices, rings: rings, edges: edges,
+        canonVerts: canonVerts, normAcc: normAcc,
         indexCount: cell 0, smooth: smooth, controls: controls, midpoints: midpoints,
+        zeroNormals: zeroNormals, accumNormals: accumNormals, finishNormals: finishNormals,
         ringCpu: arrayNewZeroed(ringSize),
-        edgesCpu: arrayNewZeroed(maxEdges * 3),
+        edgesCpu: arrayNewZeroed(maxEdges * kEdgeStride()),
         facesCpu: arrayNewZeroed(tris * 12),
+        canonCpu: canonCpu,
         triEdgeIds: arrayNew(tris * 3, -1),
         pool: edgePool(cap,maxEdges),
         edgeKind: arrayNew(maxEdges,-1),
@@ -337,6 +481,22 @@ def writeSubTri(faces: MutArray Int32, off: Int, a: Int, b: Int, c: Int): Void =
     arraySet(faces, off + 2, intToI32(c))
 }
 
+def findEdgeInPool(pool: EdgePool, u: Int, w: Int): Int = {
+    let lo = if (u < w) u else w;
+    let hi = if (u < w) w else u;
+    let cur = cell arrayGet(pool.outHead, lo);
+    let found = cell -1;
+    while (@cur >= 0) {
+        if (arrayGet(pool.edgeB, @cur) == hi) {
+            found <- @cur;
+            cur <- -1
+        } else {
+            cur <- arrayGet(pool.outNext, @cur)
+        }
+    };
+    @found
+}
+
 def ksAcquireEdge(s: KnitSurface, u: Int, w: Int): Int = {
     let eid = acquireEdge(s.pool,u,w);
     assert(eid >= 0);
@@ -351,28 +511,67 @@ def ksReleaseEdge(s: KnitSurface, eid: Int): Void = {
 
 def ksUpdateEdgeRecord(s: KnitSurface, fm: FractureMesh, eid: Int): Bool = {
     let cnt = arrayGet(s.pool.edgeCnt, eid);
-    let eb = eid * 3;
+    let eb = eid * kEdgeStride();
     if (cnt <= 0) {
-        arraySet(s.edgesCpu, eb + 0, 0i32);
-        arraySet(s.edgesCpu, eb + 1, 0i32);
-        arraySet(s.edgesCpu, eb + 2, 0i32);
+        let j = cell 0;
+        while (@j < kEdgeStride()) { arraySet(s.edgesCpu, eb + @j, 0i32); j <- @j + 1 };
+        arraySet(s.canonCpu, s.cap + eid, intToI32(s.cap + eid));
         true
     } else {
         let a = arrayGet(s.pool.edgeA, eid);
         let b = arrayGet(s.pool.edgeB, eid);
-        let boundary = cnt == 1;
+        let ca = arrayGet(fm.seamSources, a);
+        let cb = arrayGet(fm.seamSources, b);
+        let twA = arrayGet(fm.seamTwin, a);
+        let twB = arrayGet(fm.seamTwin, b);
+        let twinEid = if (twA >= 0 && twB >= 0) findEdgeInPool(s.pool, twA, twB) else -1;
+        let opp0 = cell -1;
+        let opp1 = cell -1;
+        let oppCnt = cell 0;
+        let visitVert = (vHead: Int) -> {
+            let c = cell arrayGet(fm.vTriHead, vHead);
+            while (@c >= 0) {
+                let t = @c / 3;
+                let (v0, v1, v2) = triVerts(fm, t);
+                let c0 = arrayGet(fm.seamSources, v0);
+                let c1 = arrayGet(fm.seamSources, v1);
+                let c2 = arrayGet(fm.seamSources, v2);
+                let opp = if ((c0 == ca && c1 == cb) || (c0 == cb && c1 == ca)) v2
+                    else if ((c1 == ca && c2 == cb) || (c1 == cb && c2 == ca)) v0
+                    else if ((c2 == ca && c0 == cb) || (c2 == cb && c0 == ca)) v1
+                    else -1;
+                if (opp >= 0) {
+                    let oc = @oppCnt;
+                    if (oc == 0) { opp0 <- opp; oppCnt <- 1 }
+                    else if (oc == 1 && opp != @opp0) { opp1 <- opp; oppCnt <- 2 }
+                };
+                c <- arrayGet(fm.cNext, @c)
+            }
+        };
+        if (twA >= 0) {
+            if (a < twA) { visitVert(a); visitVert(twA) }
+            else { visitVert(twA); visitVert(a) }
+        } else {
+            visitVert(a)
+        };
+        let boundary = cnt == 1 && twinEid < 0 && @oppCnt < 2;
         let torn = boundary && (arrayGet(fm.isTornRim, a) > 0 || arrayGet(fm.isTornRim, b) > 0);
         let k = if (torn) 2 else if (boundary) 0 else 1;
+        let canonMid = if (twinEid >= 0 && twinEid < eid) s.cap + twinEid else s.cap + eid;
         let changed = arrayGet(s.edgeKind, eid) != k;
         arraySet(s.edgeKind, eid, k);
         arraySet(s.edgesCpu, eb + 0, intToI32(a));
         arraySet(s.edgesCpu, eb + 1, intToI32(b));
         arraySet(s.edgesCpu, eb + 2, intToI32(k));
+        arraySet(s.edgesCpu, eb + 3, intToI32(@opp0));
+        arraySet(s.edgesCpu, eb + 4, intToI32(@opp1));
+        arraySet(s.edgesCpu, eb + 5, intToI32(canonMid));
+        arraySet(s.canonCpu, s.cap + eid, intToI32(canonMid));
         changed
     }
 }
 
-/// Rebuild the 32-i32 ring record for vertex `v` directly from `fm.vTriHead[v]` and `s.triEdgeIds`.
+/// Rebuild the 32-i32 ring record for vertex `v` (welding active periodic UV seam twins).
 def ksRebuildVertRing(s: KnitSurface, fm: FractureMesh, v: Int): Void = {
     let base = v * kRingStride();
     let maxC = kRingMaxCorners();
@@ -384,10 +583,10 @@ def ksRebuildVertRing(s: KnitSurface, fm: FractureMesh, v: Int): Void = {
 
     let checkEdge = (eid: Int, other: Int) -> {
         if (eid >= 0) {
-            let cnt = arrayGet(s.pool.edgeCnt, eid);
-            if (cnt == 1) {
+            let ek = arrayGet(s.edgeKind, eid);
+            if (ek != 1) {
                 hasBoundary <- true;
-                if (arrayGet(s.edgeKind, eid) == 2) {
+                if (ek == 2) {
                     let td = @tornDeg;
                     if (td == 0) { lip0 <- other }
                     else if (td == 1) { lip1 <- other };
@@ -397,29 +596,38 @@ def ksRebuildVertRing(s: KnitSurface, fm: FractureMesh, v: Int): Void = {
         }
     };
 
-    let c = cell arrayGet(fm.vTriHead, v);
-    while (@c >= 0) {
-        let t = @c / 3;
-        let k = @c - t * 3;
-        let tb = t * 3;
-        let (a, bI, cv) = triVerts(fm,t);
-        let (o1, o2, e1, e2) = if (k == 0) (bI, cv, arrayGet(s.triEdgeIds, tb + 0), arrayGet(s.triEdgeIds, tb + 2))
-            else if (k == 1) (cv, a, arrayGet(s.triEdgeIds, tb + 1), arrayGet(s.triEdgeIds, tb + 0))
-            else (a, bI, arrayGet(s.triEdgeIds, tb + 2), arrayGet(s.triEdgeIds, tb + 1));
-        if (@nC < maxC) {
-            arraySet(s.ringCpu, base + 4 + @nC * 2 + 0, intToI32(o1));
-            arraySet(s.ringCpu, base + 4 + @nC * 2 + 1, intToI32(o2));
-            nC <- @nC + 1
-        };
-        checkEdge(e1, o1);
-        checkEdge(e2, o2);
-        c <- arrayGet(fm.cNext, @c)
+    let visit = (u: Int) -> {
+        let c = cell arrayGet(fm.vTriHead, u);
+        while (@c >= 0) {
+            let t = @c / 3;
+            let k = @c - t * 3;
+            let tb = t * 3;
+            let (a, bI, cv) = triVerts(fm, t);
+            let (o1, o2, e1, e2) = if (k == 0) (bI, cv, arrayGet(s.triEdgeIds, tb + 0), arrayGet(s.triEdgeIds, tb + 2))
+                else if (k == 1) (cv, a, arrayGet(s.triEdgeIds, tb + 1), arrayGet(s.triEdgeIds, tb + 0))
+                else (a, bI, arrayGet(s.triEdgeIds, tb + 2), arrayGet(s.triEdgeIds, tb + 1));
+            if (@nC < maxC) {
+                arraySet(s.ringCpu, base + 4 + @nC * 2 + 0, intToI32(o1));
+                arraySet(s.ringCpu, base + 4 + @nC * 2 + 1, intToI32(o2));
+                nC <- @nC + 1
+            };
+            checkEdge(e1, o1);
+            checkEdge(e2, o2);
+            c <- arrayGet(fm.cNext, @c)
+        }
+    };
+    let tw = arrayGet(fm.seamTwin, v);
+    if (tw >= 0) {
+        if (v < tw) { visit(v); visit(tw) } else { visit(tw); visit(v) }
+    } else {
+        visit(v)
     };
     let kind = if (@tornDeg == 2) 2 else if (@hasBoundary) 0 else 1;
     arraySet(s.ringCpu, base + 0, intToI32(@nC));
     arraySet(s.ringCpu, base + 1, intToI32(kind));
     arraySet(s.ringCpu, base + 2, intToI32(@lip0));
-    arraySet(s.ringCpu, base + 3, intToI32(@lip1))
+    arraySet(s.ringCpu, base + 3, intToI32(@lip1));
+    arraySet(s.canonCpu, v, intToI32(arrayGet(fm.seamSources, v)))
 }
 
 def attachFace(s: KnitSurface, fm: FractureMesh, t: Int, markE: (Int) -> Void, markV: (Int) -> Void): Void = {
@@ -469,7 +677,7 @@ pub def syncKnitSurface(host: GpuHost, s: KnitSurface, fm: FractureMesh): Void =
         t <- @t + 1
     };
 
-    // 2. Classify all edges
+    // 2. Classify all edges (canonical seam welding + opposite vertices)
     let nEdges = @(s.pool.edgeCount);
     i <- 0;
     while (@i < nEdges) {
@@ -477,7 +685,7 @@ pub def syncKnitSurface(host: GpuHost, s: KnitSurface, fm: FractureMesh): Void =
         i <- @i + 1
     };
 
-    // 3. Build fixed-stride 32-i32 rings for all active vertices
+    // 3. Build fixed-stride 32-i32 welded rings for all active vertices
     i <- 0;
     while (@i < activeV) {
         ksRebuildVertRing(s, fm, @i);
@@ -486,8 +694,10 @@ pub def syncKnitSurface(host: GpuHost, s: KnitSurface, fm: FractureMesh): Void =
 
     // 4. Upload exact active slices (avoid marshaling full cap arrays in WasmGC)
     uploadI32Range(host, s.rings, s.ringCpu, 0, activeV * kRingStride());
-    uploadI32Range(host, s.edges, s.edgesCpu, 0, nEdges * 3);
+    uploadI32Range(host, s.edges, s.edgesCpu, 0, nEdges * kEdgeStride());
     uploadI32Range(host, s.indices, s.facesCpu, 0, activeT * 12);
+    uploadI32Range(host, s.canonVerts, s.canonCpu, 0, activeV);
+    uploadI32Range(host, s.canonVerts, s.canonCpu, s.cap, nEdges);
     s.indexCount <- activeT * 12
 }
 
@@ -504,7 +714,11 @@ pub def syncKnitSurfaceIncremental(
     let dEdges: Vec Int = vecNew();
     let dVerts: Vec Int = vecNew();
 
-    let markV = (v: Int) -> if (v < activeV) markOnce(s.vDirtyMark,g,dVerts,v);
+    let markV = (v: Int) -> if (v >= 0 && v < activeV) {
+        markOnce(s.vDirtyMark, g, dVerts, v);
+        let tw = arrayGet(fm.seamTwin, v);
+        if (tw >= 0 && tw < activeV) markOnce(s.vDirtyMark, g, dVerts, tw)
+    };
     let markE = (id: Int) -> markOnce(s.eDirtyMark,g,dEdges,id);
     for t in dirtyTris { if (t < activeT) markOnce(s.tDirtyMark,g,dTris,t) };
 
@@ -532,9 +746,8 @@ pub def syncKnitSurfaceIncremental(
         attachFace(s,fm,t,markE,markV)
     };
 
-    // 3. Any vertex whose `isTornRim` changed may reclassify its incident boundary edges
-    for v in dirtyVerts {
-        markV(v);
+    // 3. Any dirty vertex (or its seam twin) may reclassify incident edges & opposite vertices
+    let markIncidentEdges = (v: Int) -> {
         let c = cell arrayGet(fm.vTriHead, v);
         while (@c >= 0) {
             let tb = (@c / 3) * 3;
@@ -543,6 +756,17 @@ pub def syncKnitSurfaceIncremental(
             markE(arrayGet(s.triEdgeIds, tb + 2));
             c <- arrayGet(fm.cNext, @c)
         }
+    };
+    for v in dirtyVerts {
+        markV(v);
+        markIncidentEdges(v);
+        let tw = arrayGet(fm.seamTwin, v);
+        if (tw >= 0 && tw < activeV) markIncidentEdges(tw)
+    };
+    // Also mark incident edges of vertices touched by seam-twin propagation in step 1-2
+    for v in dVerts {
+        let tw = arrayGet(fm.seamTwin, v);
+        if (tw >= 0 && tw < activeV) markIncidentEdges(tw)
     };
 
     // 4. Reclassify dirty edges and propagate any kind change to both endpoints
@@ -559,10 +783,14 @@ pub def syncKnitSurfaceIncremental(
         ksRebuildVertRing(s, fm, v)
     };
 
-    // 6. Single-dispatch GPU scatter uploads (~15 KB total, 6 writeBuffer calls instead of 100+!)
+    // 6. Single-dispatch GPU scatter uploads
+    let dCanon: Vec Int = vecNew();
+    for v in dVerts { std.vec.vecPush(dCanon, v) };
+    for eid in dEdges { std.vec.vecPush(dCanon, s.cap + eid) };
     scatterDirtyI32(host, sc, s.rings, s.ringCpu, dVerts, kRingStride());
-    scatterDirtyI32(host, sc, s.edges, s.edgesCpu, dEdges, 3);
+    scatterDirtyI32(host, sc, s.edges, s.edgesCpu, dEdges, kEdgeStride());
     scatterDirtyI32(host, sc, s.indices, s.facesCpu, dTris, 12);
+    scatterDirtyI32(host, sc, s.canonVerts, s.canonCpu, dCanon, 1);
     s.indexCount <- activeT * 12
 }
 
@@ -572,4 +800,12 @@ pub def updateKnitSurface(host: GpuHost, surface: KnitSurface, activeVerts: Int)
     dispatchKernelCount(host, surface.smooth, cap, activeVerts);
     dispatchKernelCount(host, surface.controls, cap, activeVerts);
     dispatchKernelCount(host, surface.midpoints, MidpointArgs { cap: cap, count: edges }, edges)
+}
+
+pub def updateKnitNormals(host: GpuHost, surface: KnitSurface, activeTris: Int, drawVerts: Int): Void = {
+    if (activeTris > 0 && drawVerts > 0) {
+        dispatchKernelCount(host, surface.zeroNormals, drawVerts, drawVerts);
+        dispatchKernelCount(host, surface.accumNormals, activeTris, activeTris);
+        dispatchKernelCount(host, surface.finishNormals, drawVerts, drawVerts)
+    }
 }

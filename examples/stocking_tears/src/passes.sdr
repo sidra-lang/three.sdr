@@ -2,19 +2,18 @@
 // rebind the display view. Neither resizing nor edits specialize a pipeline.
 use std.option.{Some, None}
 use three.math.{vec4, Vec4}
-use three.geometry.meshPlane
 use three.gpu.{
     GpuHost, GpuMesh, SamplerId, TextureId, BindGroupId, RenderPipelineId, BufferId,
-    SamplerDesc, FilterLinear, WrapClamp, BindBuffer, BindSampler, BindTexture,
+    BindBuffer, BindSampler, BindTexture,
     RenderPipelineDesc, renderPipelineIr, HdrDepth, CanvasOnly, DepthOnly, CullNone,
     gpuPixelSize, gpuTarget, MsaaHdrTarget, gpuMsaaHdrTarget, gpuResizeMsaaHdrTarget, TexRgba16Float, TexDepth32Float, gpuReleaseGroup,
-    gpuCreateRenderPipeline, gpuCreateSamplerDesc, gpuBindGroup, gpuUploadMesh,
+    gpuCreateTextureRgba8Mips, gpuCreateRenderPipeline, gpuBindGroup,
     PassDesc, Attachment, clearedTexture
 }
-use three.texture.gpuUploadTexImage
+use three.texture.{TexBaker, texBakerCreate}
 use scene_config.{FrameUniforms, veilSize}
-use aperture.apertureAtlas
-use photometry.{studioOct, studioDfg, skinDiffusion}
+use aperture.{apertureSize, bakeApertureAtlas}
+use photometry.{bakeStudioOct, bakeStudioDfg, bakeSkinDiffusion}
 use shaders.{depthShader, veilShader, displayShader}
 
 pub data Film {
@@ -23,6 +22,7 @@ pub data Film {
 }
 
 pub data StudioPasses {
+    baker: TexBaker,
     film: Cell Film,
     screen: GpuMesh,
     tone: RenderPipelineId,
@@ -57,14 +57,19 @@ pub def ensureFilm(host: GpuHost, passes: StudioPasses, u: BufferId): Film = {
 pub def newStudio(host: GpuHost, frame: FrameUniforms, u: BufferId, lift: BufferId): StudioPasses = {
     let (w,h) = gpuPixelSize(host);
     let size = 2048;
-    let sampler = gpuCreateSamplerDesc(host,SamplerDesc { filter: FilterLinear, wrap: WrapClamp, anisotropy: 1 });
+    let baker = texBakerCreate(host);
+    let sampler = baker.clampSampler;
     let depth = (skirt: Bool) -> gpuCreateRenderPipeline(host,RenderPipelineDesc {
         ..renderPipelineIr(if (skirt) "pleat_depth" else "body_depth",depthShader(frame,skirt)),
         target: DepthOnly, depthBias: 1, slopeBias: 1.4, cull: CullNone,
     });
     let body = depth(false);
     let skirt = depth(true);
-    let atlas = gpuUploadTexImage(host,apertureAtlas(),false);
+    let apN = apertureSize();
+    let atlas = gpuCreateTextureRgba8Mips(host, apN, apN, 1);
+    let env = gpuCreateTextureRgba8Mips(host, 64, 64, 7);
+    let dfg = gpuCreateTextureRgba8Mips(host, 64, 64, 1);
+    let lut = gpuCreateTextureRgba8Mips(host, 128, 64, 1);
     let veil = gpuCreateRenderPipeline(host,RenderPipelineDesc {
         ..renderPipelineIr("veil",veilShader(frame)), target: HdrDepth, cull: CullNone,
     });
@@ -72,8 +77,9 @@ pub def newStudio(host: GpuHost, frame: FrameUniforms, u: BufferId, lift: Buffer
         ..renderPipelineIr("display",displayShader(frame)), target: CanvasOnly, depthTest: false, depthWrite: false, cull: CullNone,
     });
     StudioPasses {
+        baker: baker,
         film: cell createFilm(host,gpuMsaaHdrTarget(host,w,h),tone,sampler,u), tone: tone,
-        screen: gpuUploadMesh(host,meshPlane(2.0,2.0,1,1),false),
+        screen: baker.quad,
         clampSampler: sampler, size: size, shadow: gpuTarget(host,size,size,TexDepth32Float),
         layer: gpuTarget(host,2*veilSize(),veilSize(),TexRgba16Float),
         layerZ: gpuTarget(host,2*veilSize(),veilSize(),TexDepth32Float),
@@ -81,10 +87,18 @@ pub def newStudio(host: GpuHost, frame: FrameUniforms, u: BufferId, lift: Buffer
         skirt: skirt, skirtBg: gpuBindGroup(host,skirt,0,[BindBuffer(0,u)]),
         veil: veil, veilBg: cell gpuBindGroup(host,veil,0,[BindBuffer(0,u),BindBuffer(1,lift),BindTexture(2,atlas),BindSampler(3,sampler)]),
         aperture: atlas,
-        env: studioOct(host), dfg: gpuUploadTexImage(host,studioDfg(),false),
-        lut: gpuUploadTexImage(host,skinDiffusion(),false),
+        env: env, dfg: dfg, lut: lut,
         side: cell (-1.0), agx: cell 0.0,
     }
+}
+
+/// Bake all four studio LUTs (aperture, octahedral env mips, GGX DFG, skin diffusion) on GPU.
+/// Call once inside the first `gpuFrame`; returns temporary oct quad mesh to retire on next frame.
+pub def bakeStudioLuts(host: GpuHost, ps: StudioPasses): GpuMesh = {
+    bakeApertureAtlas(host, ps.baker, ps.aperture);
+    bakeStudioDfg(host, ps.baker, ps.dfg);
+    bakeSkinDiffusion(host, ps.baker, ps.lut);
+    bakeStudioOct(host, ps.env)
 }
 
 pub def shadowPass(studio: StudioPasses): PassDesc = PassDesc {

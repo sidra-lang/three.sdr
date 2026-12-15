@@ -205,10 +205,13 @@ pub def posePolarColliderCreate(
     }
 }
 
+pub def posePolarColliderBakePose(host: GpuHost, col: PosePolarCollider, pose: Int): Void =
+    dispatchKernel(host, col.bakeKernel, pose)
+
 pub def posePolarColliderBakeAll(host: GpuHost, col: PosePolarCollider): Void = {
     let p = cell 0;
     while (@p < col.poseCount) {
-        dispatchKernel(host, col.bakeKernel, @p);
+        posePolarColliderBakePose(host, col, @p);
         p <- @p + 1
     }
 }
@@ -273,34 +276,34 @@ pub def legColAzBins(): Int = 64
 pub def legColYMin(): Float = 0.055
 pub def legColYMax(): Float = 0.720
 
-pub def bakeLegPolarCollider(
+/// Bake one pose's dual-leg polar envelope into `(axisOut, radOut)` at `dstPose` (`0` for standalone slice).
+pub def bakeLegPolarColliderPose(
     skin: MeshData,
     skinPoses: MutArray Float32,
-    poseCount: Int
-): (MutArray Float32, MutArray Float32) = {
+    srcPose: Int,
+    dstPose: Int,
+    axisOut: MutArray Float32,
+    radOut: MutArray Float32
+): Void = {
     let yB = legColYBins();
     let aB = legColAzBins();
     let yMin = legColYMin();
     let yMax = legColYMax();
     let dy = (yMax - yMin) / intToFloat(yB - 1);
-    let axisOut: MutArray Float32 = arrayNewZeroed(poseCount * 2 * yB * 2);
-    let radOut: MutArray Float32  = arrayNewZeroed(poseCount * 2 * yB * aB);
     let nSkinV = skin.vertexCount;
     let stridePose = nSkinV * 6;
     let nTris = skin.indexCount / 3;
+    let pOff = srcPose * stridePose;
 
     let isLegVert = (v: Int, leg: Int) -> {
         let tw = f32ToFloat(arrayGet(skin.verts, v * 12 + 11));
         if (leg == 1) tw > 0.5 else tw < -0.5
     };
 
-    let pose = cell 0;
-    while (@pose < poseCount) {
-        let pOff = @pose * stridePose;
-        let leg = cell 0;
-        while (@leg < 2) {
-            let axBase = (@pose * 2 + @leg) * yB * 2;
-            let rdBase = (@pose * 2 + @leg) * yB * aB;
+    let leg = cell 0;
+    while (@leg < 2) {
+        let axBase = (dstPose * 2 + @leg) * yB * 2;
+        let rdBase = (dstPose * 2 + @leg) * yB * aB;
 
             // Pass 1: per-slice leg centerline (cx, cz) from skin vertices of `leg`
             let sumX: MutArray Float = arrayNewZeroed(yB);
@@ -486,7 +489,34 @@ pub def bakeLegPolarCollider(
                 gPass <- @gPass + 1
             };
             leg <- @leg + 1
-        };
+        }
+}
+
+pub def bakeLegPolarColliderPose0(
+    skin: MeshData,
+    skinPoses: MutArray Float32,
+    poseCount: Int
+): (MutArray Float32, MutArray Float32) = {
+    let yB = legColYBins();
+    let aB = legColAzBins();
+    let axisOut: MutArray Float32 = arrayNewZeroed(poseCount * 2 * yB * 2);
+    let radOut: MutArray Float32  = arrayNewZeroed(poseCount * 2 * yB * aB);
+    bakeLegPolarColliderPose(skin, skinPoses, 0, 0, axisOut, radOut);
+    (axisOut, radOut)
+}
+
+pub def bakeLegPolarCollider(
+    skin: MeshData,
+    skinPoses: MutArray Float32,
+    poseCount: Int
+): (MutArray Float32, MutArray Float32) = {
+    let yB = legColYBins();
+    let aB = legColAzBins();
+    let axisOut: MutArray Float32 = arrayNewZeroed(poseCount * 2 * yB * 2);
+    let radOut: MutArray Float32  = arrayNewZeroed(poseCount * 2 * yB * aB);
+    let pose = cell 0;
+    while (@pose < poseCount) {
+        bakeLegPolarColliderPose(skin, skinPoses, @pose, @pose, axisOut, radOut);
         pose <- @pose + 1
     };
     (axisOut, radOut)

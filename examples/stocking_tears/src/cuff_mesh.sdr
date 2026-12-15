@@ -8,7 +8,34 @@ use three.geometry.{MeshData, meshVertUv}
 use surface_model.modelPoseCount
 use hosiery.{thighV, calfV, weltEnd, CottonHigh, CottonCrew, fabricParams}
 
-pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray Float32) = {
+pub data CourseSplitPlan {
+    origCount: Int,
+    newCount: Int,
+    edges: Vec (Int, Int, Float),
+}
+
+pub def expandPoseSlice(plan: CourseSplitPlan, src: MutArray Float32, pose: Int, stride: Int): MutArray Float32 = {
+    let out: MutArray Float32 = arrayNewZeroed(plan.newCount * stride);
+    let srcBase = pose * plan.origCount * stride;
+    let j = cell 0;
+    while (@j < plan.origCount * stride) {
+        arraySet(out, @j, arrayGet(src, srcBase + @j));
+        j <- @j + 1
+    };
+    for (a, b, t) in plan.edges {
+        let k = cell 0;
+        while (@k < stride) {
+            let x = f32ToFloat(arrayGet(src, srcBase + a * stride + @k));
+            let y = f32ToFloat(arrayGet(src, srcBase + b * stride + @k));
+            arraySet(out, @j, floatToF32(x + (y - x) * t));
+            j <- @j + 1;
+            k <- @k + 1
+        }
+    };
+    out
+}
+
+def cuffCuts(): Vec Float = {
     let cuts: Vec Float = vecNew();
     for top in [thighV(), calfV()] {
         for delta in [-0.035, -0.028, -0.022, -0.017, -0.013, -0.010, -0.007,
@@ -22,23 +49,41 @@ pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray F
             vecPush(cuts, weltEnd()+0.003)
         }
     };
-    let (mesh, expanded, _) = splitCourses(skin,poses,cuts,arrayNewZeroed(0));
-    (mesh,expanded)
+    cuts
 }
+
+pub def cuffMeshPose0(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray Float32, CourseSplitPlan) = {
+    let (mesh, expanded, _, plan) = splitCourses(skin, poses, cuffCuts(), arrayNewZeroed(0), 1);
+    (mesh, expanded, plan)
+}
+
+pub def cuffMesh(skin: MeshData, poses: MutArray Float32): (MeshData, MutArray Float32) = {
+    let (mesh, expanded, _, _) = splitCourses(skin, poses, cuffCuts(), arrayNewZeroed(0), modelPoseCount());
+    (mesh, expanded)
+}
+
+def patternCuts(): Vec Float = {
+    let cuts: Vec Float = vecNew();
+    for v in [thighV(),weltEnd(),fabricParams(CottonHigh).y,calfV(),fabricParams(CottonCrew).y] {
+        vecPush(cuts,f32ToFloat(floatToF32(v)))
+    };
+    cuts
+}
+
+pub def knitPatternPose0(mesh: MeshData, poses: MutArray Float32, seam: MutArray Int):
+        (MeshData, MutArray Float32, MutArray Int, CourseSplitPlan) =
+    splitCourses(mesh, poses, patternCuts(), seam, 1)
 
 // Weld each periodic edge intersection to its other UV copy. Preserve
 // original vertex ids for pose transport and the tissue quadrature.
 pub def knitPattern(mesh: MeshData, poses: MutArray Float32, seam: MutArray Int):
         (MeshData, MutArray Float32, MutArray Int) = {
-    let cuts: Vec Float = vecNew();
-    for v in [thighV(),weltEnd(),fabricParams(CottonHigh).y,calfV(),fabricParams(CottonCrew).y] {
-        vecPush(cuts,f32ToFloat(floatToF32(v)))
-    };
-    splitCourses(mesh,poses,cuts,seam)
+    let (m, expanded, weld, _) = splitCourses(mesh, poses, patternCuts(), seam, modelPoseCount());
+    (m, expanded, weld)
 }
 
-def splitCourses(skin: MeshData, poses: MutArray Float32, cuts: Vec Float, seam: MutArray Int):
-        (MeshData, MutArray Float32, MutArray Int) = {
+def splitCourses(skin: MeshData, poses: MutArray Float32, cuts: Vec Float, seam: MutArray Int, filledPoses: Int):
+        (MeshData, MutArray Float32, MutArray Int, CourseSplitPlan) = {
     let edges: Vec (Int, Int, Float) = vecNew();
     let faces: Vec Int = vecNew();
     let atV = (i: Int) -> meshVertUv(skin, i).y;
@@ -110,10 +155,10 @@ def splitCourses(skin: MeshData, poses: MutArray Float32, cuts: Vec Float, seam:
     };
 
     let count = skin.vertexCount + vecLen(edges);
-    let expand = (src: MutArray Float32, slices: Int, stride: Int) -> {
-        let out: MutArray Float32 = arrayNewZeroed(slices * count * stride);
+    let expand = (src: MutArray Float32, allocSlices: Int, copySlices: Int, stride: Int) -> {
+        let out: MutArray Float32 = arrayNewZeroed(allocSlices * count * stride);
         let slice = cell 0;
-        while (@slice < slices) {
+        while (@slice < copySlices) {
             let srcBase = @slice * skin.vertexCount * stride;
             let dstBase = @slice * count * stride;
             let j = cell 0;
@@ -160,7 +205,8 @@ def splitCourses(skin: MeshData, poses: MutArray Float32, cuts: Vec Float, seam:
             i <- @i+1
         }
     };
-    (MeshData { verts: expand(skin.verts, 1, 12), indices: indices,
+    (MeshData { verts: expand(skin.verts, 1, 1, 12), indices: indices,
                 vertexCount: count, indexCount: vecLen(faces) },
-     expand(poses, modelPoseCount(), 6), weld)
+     expand(poses, modelPoseCount(), filledPoses, 6), weld,
+     CourseSplitPlan { origCount: skin.vertexCount, newCount: count, edges: edges })
 }

@@ -53,6 +53,11 @@ extern data MtlRegion {
     size: MtlSize,
 }
 
+extern data NsRange {
+    location: Int64,
+    length: Int64,
+}
+
 extern data MtlViewport {
     ox: Float,
     oy: Float,
@@ -74,6 +79,7 @@ extern "fclose" def c_fclose(fp: Ptr): Int32
 extern "objc_msgSend" def msg1_v_double(obj: Ptr, sel: Ptr, value: Float): Void
 extern "objc_msgSend" def msg3_v_bias(obj: Ptr, sel: Ptr, bias: Float32, slope: Float32, limit: Float32): Void
 extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
+extern "objc_msgSend" def msg0_i64(obj: Ptr, sel: Ptr): Int64
 extern "objc_msgSend" def msg0_opt(obj: Ptr, sel: Ptr): Option Ptr
 extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
 extern "objc_msgSend" def msg0_utf8(obj: Ptr, sel: Ptr): String
@@ -98,6 +104,7 @@ extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c
 extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg4_v_reg_i64_sp_i64(obj: Ptr, sel: Ptr, reg: MtlRegion, mip: Int64, bytes: ScopedPtr, bpr: Int64): Void
 extern "objc_msgSend" def msg4_v_sp_i64_reg_i64(obj: Ptr, sel: Ptr, dst: ScopedPtr, bpr: Int64, reg: MtlRegion, mip: Int64): Void
+extern "objc_msgSend" def msg4_tex_view(obj: Ptr, sel: Ptr, pixelFmt: Int64, texTy: Int64, levels: NsRange, slices: NsRange): Ptr
 extern "objc_msgSend" def msg5_v_blit(
     obj: Ptr, sel: Ptr,
     srcBuf: Ptr, srcOff: Int64, dstBuf: Ptr, dstOff: Int64, sz: Int64
@@ -442,6 +449,24 @@ def buildMetalHost(st: MetalState): GpuHost = {
             intToI32(vecLen(st.textures))
         },
 
+        createTextureView: (id, baseMip, mipCount) -> match getTex(id) {
+            None -> 0i32,
+            Some(tex) -> {
+                let fmt = msg0_i64(tex, c_sel("pixelFormat"));
+                let cnt = i32ToInt(mipCount);
+                let v = msg4_tex_view(
+                    tex,
+                    c_sel("newTextureViewWithPixelFormat:textureType:levels:slices:"),
+                    fmt,
+                    2,
+                    NsRange { location: i32ToInt(baseMip), length: if (cnt < 1) 1 else cnt },
+                    NsRange { location: 0, length: 1 }
+                );
+                vecPush(st.textures, Some(v));
+                intToI32(vecLen(st.textures))
+            },
+        },
+
         writeTextureRgba8: (id, mipLevel, w, h, pixels) -> match getTex(id) {
             None -> (),
             Some(tex) -> {
@@ -497,7 +522,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                             msg1_v_p(pd, c_sel("setVertexFunction:"), vsFn);
                             if (layout != 2i32) msg1_v_p(pd, c_sel("setFragmentFunction:"), fsFn);
                             msg1_v_i64(pd, c_sel("setRasterSampleCount:"), if (layout == 0i32 || layout == 4i32) 4 else 1);
-                            if (layout != 3i32 && layout != 5i32) msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
+                            if (layout != 3i32 && layout != 5i32 && layout != 7i32) msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
                             if (vertexLayout == 0i32) {
                                 msg1_v_p(pd, c_sel("setVertexDescriptor:"), makeStdVertexDesc())
                             };
@@ -523,7 +548,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                                     configure(@i / 2, if (arrayGet(targets, @i) == 0i32) 70 else 115, arrayGet(targets, @i + 1));
                                     i <- @i + 2
                                 }
-                            } else if (layout != 2i32) configure(0, if (layout == 0i32 || layout == 5i32) 80 else 115, blendMode);
+                            } else if (layout != 2i32) configure(0, if (layout == 7i32) 70 else if (layout == 0i32 || layout == 5i32) 80 else 115, blendMode);
 
                             let psoOpt = match msg2_po_opt(st.device, c_sel("newRenderPipelineStateWithDescriptor:error:"), pd, None) {
                                 None -> { printLn("[three.host_metal] Render PSO failed: " + label); None },
@@ -538,7 +563,7 @@ def buildMetalHost(st: MetalState): GpuHost = {
                                     vecPush(st.renderPipes, MetalRenderPipe {
                                         pso: pso, bias: floatToF32(intToFloat(i32ToInt(bias))), slope: slope,
                                         cull: i32ToInt(cullMode),
-                                        depthTest: layout != 3i32 && layout != 5i32 && depthTest != 0i32,
+                                        depthTest: layout != 3i32 && layout != 5i32 && layout != 7i32 && depthTest != 0i32,
                                         depthWrite: depthWrite != 0i32,
                                         topology: i32ToInt(topology),
                                     });

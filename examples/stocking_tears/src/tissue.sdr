@@ -366,6 +366,7 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
 
 pub data Layer {
     courses: MutArray Float32, sampleUntil: Cell Float,
+    ref: BufferId,
     state: BufferId, ring: BufferId, solved: BufferId, predicted: BufferId,
     bones: BufferId, packets: MutArray Float32,
     predict: Kernel Tick, volume: Kernel Void, skin: Kernel Tick,
@@ -380,7 +381,7 @@ pub def createLayer(host: GpuHost, data0: MutArray Float32, skin: BufferId,
     let init = (words: Int) -> gpuCreateBufferF32(host,arrayNewZeroed(words),bufStorage() | bufCopySrc());
     let packets: MutArray Float32 = arrayNewZeroed(18*60);
     let bones = gpuCreateBufferF32(host,packets,bufStorage() | bufCopyDst());
-    let ref = gpuCreateBufferF32(host,data0,bufStorage());
+    let ref = gpuCreateBufferF32(host,data0,bufStorage() | bufCopyDst());
     let state = init(16*nodes());
     // Contact reads the immutable needle map alongside the predictor.
     // The first ten words per site remain the dynamic readback prefix.
@@ -398,6 +399,7 @@ pub def createLayer(host: GpuHost, data0: MutArray Float32, skin: BufferId,
     let r = buf(ring,10*columns()); let b = buf(bones,18*60);
     Layer {
         courses: arrayNewZeroed(10*columns()), sampleUntil: cell 0.0,
+        ref: ref,
         state: state, predicted: predicted, solved: solved, ring: ring, bones: bones, packets: packets,
         predict: predictor(buf(ref,26*nodes()),b,s,p),
         volume: project(p,buf(solved,8*nodes()),s),
@@ -470,6 +472,9 @@ pub def bindCourse(host: GpuHost, layer: Layer, mesh: MeshData, count: Int, top:
 pub def setBones(layer: Layer, slot: Int, stance: Stance): Void = writeBones(layer.packets,slot,stance)
 pub def uploadBones(host: GpuHost, layer: Layer, count: Int): Void =
     gpuWriteBufferF32(host,layer.bones,0,layer.packets,count*60)
+
+pub def uploadLayerPose(host: GpuHost, layer: Layer, pose: Int, slice: MutArray Float32): Void =
+    gpuWriteBufferF32(host, layer.ref, pose * nodes() * 6 * 4, slice, nodes() * 6)
 
 pub def solveLayer(host: GpuHost, layer: Layer, c: Coupling, t: Tick): Void = {
     dispatchKernel(host,layer.predict,t);

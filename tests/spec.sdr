@@ -46,18 +46,19 @@ use three.geometry.{
 }
 use three.bvh.{PickCandidate, meshRaycast, bvhBuild, bvhRaycast, pickNearest}
 use three.gpu.{
-    RenderPipelineDesc, renderPipelineIr, BlendAlpha, CullBack, StandardMesh,
+    RenderPipelineDesc, renderPipelineIr, BlendAlpha, CullBack, StandardMesh, Rgba8Only,
     Std140Pack, gpuUniform, gpuWriteUniform, uniformBufId,
     BindBuffer, BindTexture, BindSampler, gpuBindGroup,
     FilterLinear, WrapRepeat, SamplerDesc,
     headlessGpuHost, TexDepth32Float, TexRgba16Float,
-    gpuTarget, gpuTargetMsaa, gpuResolvePass, PassDesc, Attachment, clearedTexture, gpuOffscreen, gpuDestroyTexture,
+    gpuTarget, gpuTargetMsaa, gpuResolvePass, PassDesc, Attachment, clearedTexture, gpuOffscreen,
+    gpuCreateTextureRgba8Mips, gpuTextureMipView, gpuDestroyTexture, gpuReleaseGroup,
     gpuUploadMesh, gpuCreateSamplerDesc,
     gpuCreateRenderPipeline, gpuBufferAsWgBuf, gpuFrame, gpuRenderPass, gpuDraw, gpuDrawRange,
     textureRawId, samplerRawId
 }
 use three.shader_ir.{
-    ShaderStruct, structMetaOf, compileShader,
+    ShaderStruct, structMetaOf, compileShader, sFullscreenQuadVs, sReadVary2, x2, y2,
     sUniform, sFieldM4, sField3, sFieldF, sStdVertIn, sVary3, sWriteVary3, sReadVary3,
     sF, s3, sVec4From3F, sNorm3, sDot3, sMax, sGtF, sLtF, sVarF, sGetF, sSetF,
     sDepth2D, sDepthLoad, sTex2D, sSampler2D, sSampleLevel, sI, s2, x4,
@@ -66,7 +67,10 @@ use three.shader_ir.{
 use three.codegen_wgsl.emitWgslShader
 use three.codegen_msl.emitMslShader
 use three.codegen_spirv.{emitSpirvVertex, emitSpirvFragment, spirvWordsToBytes}
-use three.texture.{packRgba8, texGenerate, texMipCount, texDownsample2x, tileValueNoise, tileFbm, gpuUploadTexImage}
+use three.texture.{
+    packRgba8, texGenerate, texMipCount, texDownsample2x, tileValueNoise, tileFbm, gpuUploadTexImage,
+    texBakerCreate, gpuCreateBakePipeline, gpuBakeRgba8, sTileValueNoise, sTileFbm
+}
 use three.compute.{
     compileKernel, dispatchKernel, dispatchKernelCount, kernelWgsl, kernelMsl, kernelSpirv, kParamF, kParamVec3, setParamF, setParamVec3,
     useMeshVerts, kVertPos, kSetVertPos, workgroupCount
@@ -296,8 +300,41 @@ def checkSparseUpdates(): Void = {
         pointSegmentDistSq(vec3(3.0,0.0,0.0),a,b) == 1.0 && pointSegmentDistSq(a,b,b) == 4.0)
 }
 
+def checkTexBaker(): Void = {
+    let (h, stats) = headlessGpuHost();
+    let baker = texBakerCreate(h);
+    let tex = gpuCreateTextureRgba8Mips(h, 16, 16, texMipCount(16, 16));
+    let noiseProg = compileShader("baker_noise", () -> {
+        let (vs, uvVar) = sFullscreenQuadVs();
+        (vs, () -> {
+            let uv = sReadVary2(uvVar);
+            let n = sTileValueNoise(x2(uv), y2(uv), 8, 8, 19);
+            let f = sTileFbm(x2(uv), y2(uv), 4, 4, 313);
+            sVec4(n, f, sF(0.0), sF(1.0))
+        })
+    });
+    let wg = emitWgslShader(noiseProg);
+    let ms = emitMslShader(noiseProg);
+    let vs = emitSpirvVertex(noiseProg);
+    let fs = emitSpirvFragment(noiseProg);
+    saveModule("baker_noise.vert", vs);
+    saveModule("baker_noise.frag", fs);
+    let pipe = gpuCreateBakePipeline(h, "bake_test", (uv) -> {
+        let n = sTileValueNoise(x2(uv), y2(uv), 8, 8, 19);
+        sVec4(n, n, n, sF(1.0))
+    });
+    let bg = gpuBindGroup(h, pipe, 0, []);
+    gpuFrame(h, () -> gpuBakeRgba8(h, baker, tex, 16, 16, pipe, bg, true));
+    gpuReleaseGroup(h, bg);
+    gpuDestroyTexture(h, tex);
+    check("GPU TexBaker, mip views & periodic noise lower cleanly across WGSL/MSL/SPIR-V",
+        @(stats.textures) == 0 && @(stats.offscreenPasses) == 5 && @(stats.drawCalls) == 5
+        && strContains(wg, "fract(") && strContains(ms, "fract(") && arrayLen(fs) > 40)
+}
+
 def main(): Void = {
     checkSparseUpdates();
+    checkTexBaker();
     checkFramework();
     checkTargets();
     printLn("=== three.sdr Pure-Sidra Test Suite ===");

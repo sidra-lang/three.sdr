@@ -4,7 +4,21 @@
 
 use std.math.{sqrt, sin, cos, exp, floor, abs}
 use three.math.{Vec4, vec4, clampF, pi}
-use three.texture.{TexImage, texGenerate, tileValueNoise, tileFbm}
+use three.gpu.{
+    GpuHost, TextureId, RenderPipelineDesc, renderPipelineIr, HdrOnly, Rgba8Only, CullNone,
+    TexRgba16Float, gpuTarget, gpuCreateRenderPipeline, gpuBindGroup, gpuReleaseGroup,
+    BindTexture, BindSampler
+}
+use three.shader_ir.{
+    SF, S2, S4, compileShader, sFullscreenQuadVs, sReadVary2, sTex2D, sSampler2D, sSampleLevel,
+    sF, sI, sVec2, sVec4, x2, y2, x4, sAbs, sSqrt, sExp, sSin, sCos, sFloor, sClampF,
+    sLt, sLtF, sGtF, sSelect, sSelectF, sI2F, sF2I, sModI, sBitAnd, sBitOr, sShl, sShr,
+    sVarF, sGetF, sSetF, sFor, sIf, sIfElse
+}
+use three.texture.{
+    TexImage, texGenerate, tileValueNoise, tileFbm,
+    TexBaker, gpuCreateBakePipeline, gpuBakePass, gpuBakeRgba8, sTileValueNoise, sTileFbm
+}
 
 pub def mapSize(): Int = 512
 
@@ -152,4 +166,203 @@ pub def texSpunKnit(size: Int): TexImage = {
         moments(clampF(0.16+0.70*height(x,y)+0.12*fleece+0.24*nep,0.0,1.0),
              0.65*dx+0.13*grain+0.2*nep,0.84*dy+0.06*twist)
     })
+}
+
+// ============================================================================
+// GPU-Native Procedural Texture Baking (Mathematically 1:1 with CPU Formulas)
+// ============================================================================
+
+def sMoments(r: SF, sx: SF, sy: SF): S4 = {
+    let x = sClampF(sx, -0.5, 0.5);
+    let y = sClampF(sy, -0.5, 0.5);
+    sVec4(sClampF(r, 0.0, 1.0), 0.5 + x, 0.5 + y, sClampF(2.0 * (x * x + y * y), 0.0, 1.0))
+}
+
+def sStitch(x: SF, y: SF): (SF, SF) = {
+    let u = sAbs(x - sFloor(x) - 0.5);
+    let v = y - sFloor(y);
+    let rise = 0.5 - 0.5 * sCos(pi() * v);
+    let leg = (u - (0.105 + 0.245 * rise)) / 0.115;
+    let strand = sExp(-(leg * leg));
+    let join = sSelect(sLtF(v, 0.5), v, 1.0 - v);
+    let crown = u / 0.185;
+    let hook = (0.5 - u) / 0.202;
+    let bridge = sExp(-(join * join) * 52.0) * (sExp(-(crown * crown)) + sExp(-(hook * hook)));
+    let cover = 1.0 - (1.0 - strand) * (1.0 - bridge);
+    let h = strand * (0.32 + 0.68 * sSin(pi() * v)) + bridge * 0.36;
+    (cover, h)
+}
+
+/// Bake 512^2 wool flannel + full mipmap chain directly on the GPU inside an active `gpuFrame`.
+pub def bakeWoolFlannel(host: GpuHost, baker: TexBaker, tex: TextureId, size: Int): Void = {
+    let tau = 2.0 * pi();
+    let stepPhase = 40.0 / intToFloat(size);
+    let pipe = gpuCreateBakePipeline(host, "bake_wool_flannel", (uv: S2) -> {
+        let u = x2(uv);
+        let v = y2(uv);
+        let yarnSlubV = sTileValueNoise(u, v, 10, 28, 19);
+        let yarnSlubU = sTileValueNoise(u, v, 28, 10, 43);
+        let fiberGrain = sTileValueNoise(u, v, 20, 20, 73);
+        let microDry = sTileValueNoise(u, v, 64, 64, 131);
+        let x = 40.0 * u + (yarnSlubV - 0.5) * 0.045;
+        let y = 40.0 * v + (yarnSlubU - 0.5) * 0.045;
+        let step = sFloor(x) - sFloor(y);
+        let weft = sSelectF(sLtF(step - 4.0 * sFloor(step / 4.0), 2.0), 0.0, 1.0);
+        let phase = sSelect(sGtF(weft, 0.5), y, x);
+        let twillWave = 0.5 - 0.5 * sCos(tau * phase);
+        let twill = twillWave * 0.85 + fiberGrain * 0.15;
+        let marl = sClampF(yarnSlubV * 0.42 + yarnSlubU * 0.38 + microDry * 0.20, 0.0, 1.0);
+        let height = sClampF(twill * 0.78 + yarnSlubV * 0.10 + microDry * 0.12, 0.0, 1.0);
+        let slope = 0.5 * 0.85 * 0.78 * (sCos(tau * phase) - sCos(tau * (phase + stepPhase)));
+        sVec4(marl, height, sClampF(slope * slope * 16.0, 0.0, 1.0), weft)
+    });
+    let bg = gpuBindGroup(host, pipe, 0, []);
+    gpuBakeRgba8(host, baker, tex, size, size, pipe, bg, true);
+    gpuReleaseGroup(host, bg)
+}
+
+/// Bake 512^2 nylon knit + full mipmap chain directly on the GPU inside an active `gpuFrame`.
+pub def bakeNylonKnit(host: GpuHost, baker: TexBaker, tex: TextureId, size: Int): Void = {
+    let eps = 0.055;
+    let pipe = gpuCreateBakePipeline(host, "bake_nylon_knit", (uv: S2) -> {
+        let u = x2(uv);
+        let v = y2(uv);
+        let x = u * 8.0 + 0.18 * (sTileValueNoise(u, v, 7, 4, 117) - 0.5);
+        let y = v * 10.0 + 0.22 * (sTileValueNoise(u, v, 3, 9, 91) - 0.5);
+        let (cover, _) = sStitch(x, y);
+        let (_, l) = sStitch(x - eps, y);
+        let (_, r) = sStitch(x + eps, y);
+        let (_, b) = sStitch(x, y - eps);
+        let (_, t) = sStitch(x, y + eps);
+        sMoments(1.0 - cover, (r - l) * 0.62, (t - b) * 0.84)
+    });
+    let bg = gpuBindGroup(host, pipe, 0, []);
+    gpuBakeRgba8(host, baker, tex, size, size, pipe, bg, true);
+    gpuReleaseGroup(host, bg)
+}
+
+/// Bake 512^2 spun double-jersey knit + full mipmap chain directly on the GPU (called lazily!).
+pub def bakeSpunKnit(host: GpuHost, baker: TexBaker, tex: TextureId, size: Int): Void = {
+    let eps = 0.055;
+    let sHeight = (x: SF, y: SF) -> {
+        let (cover, h) = sStitch(x, y);
+        let (_, backing) = sStitch(x + 0.5, 1.0 - y);
+        h + (1.0 - cover) * backing * 0.38
+    };
+    let pipe = gpuCreateBakePipeline(host, "bake_spun_knit", (uv: S2) -> {
+        let u = x2(uv);
+        let v = y2(uv);
+        let slub = sTileValueNoise(u, v, 15, 5, 137) - 0.5;
+        let x = u * 8.0 + 0.18 * slub;
+        let y = v * 10.0 + 0.23 * (sTileValueNoise(u, v, 5, 13, 67) - 0.5);
+        let twist = sSin(2.0 * pi() * (x * 3.0 + y * 2.0 + slub * 0.38));
+        let grain = sTileValueNoise(u, v, 104, 104, 211) - 0.5;
+        let fleece = 0.5 + 0.34 * slub + 0.12 * twist + 0.56 * grain;
+        let dx = sHeight(x + eps, y) - sHeight(x - eps, y);
+        let dy = sHeight(x, y + eps) - sHeight(x, y - eps);
+        let nep = sClampF((grain - 0.395) * 9.5, 0.0, 1.0);
+        sMoments(
+            sClampF(0.16 + 0.70 * sHeight(x, y) + 0.12 * fleece + 0.24 * nep, 0.0, 1.0),
+            0.65 * dx + 0.13 * grain + 0.2 * nep,
+            0.84 * dy + 0.06 * twist
+        )
+    });
+    let bg = gpuBindGroup(host, pipe, 0, []);
+    gpuBakeRgba8(host, baker, tex, size, size, pipe, bg, true);
+    gpuReleaseGroup(host, bg)
+}
+
+/// Bake 512^2 skin micro-grain + full mipmap chain directly on the GPU inside an active `gpuFrame`.
+/// Returns the temporary RGBA16F relief height map so the caller can destroy it on the next frame.
+pub def bakeSkinMicroGrain(host: GpuHost, baker: TexBaker, tex: TextureId, size: Int): TextureId = {
+    let heights = gpuTarget(host, size, size, TexRgba16Float);
+    let reliefProg = compileShader("bake_skin_relief", () -> {
+        let (vs, uvVar) = sFullscreenQuadVs();
+        (vs, () -> {
+            let uv = sReadVary2(uvVar);
+            let u = x2(uv);
+            let v = y2(uv);
+            let x = 46.0 * u + 0.56 * sTileValueNoise(u, v, 13, 19, 711);
+            let y = 31.0 * v + 0.64 * sTileValueNoise(u, v, 16, 9, 93);
+            let ix = sF2I(sFloor(x));
+            let iy = sF2I(sFloor(y));
+            let a = sVarF(sF(9.0));
+            let b = sVarF(sF(9.0));
+            let pore = sVarF(sF(0.0));
+            sFor(sI(0), sI(9), k -> {
+                let i = ix + sModI(k, sI(3)) - 1;
+                let j = iy + k / 3 - 1;
+                let seed = sModI(i + 46, sI(46)) + 46 * sModI(j + 31, sI(31));
+                let h0 = sModI(seed * 48271 + 57203, sI(65537));
+                // Overflow-free exact low 30 bits of (h0 * 2654435761) in signed 32-bit arithmetic.
+                let lo8 = sBitAnd(h0, sI(255));
+                let hi8 = sShr(h0, sI(8));
+                let t0 = lo8 * 31153;
+                let t1 = hi8 * 31153 + sShr(t0, sI(8));
+                let t2 = lo8 * 40503 + sShr(t1, sI(8));
+                let t3 = hi8 * 40503 + sShr(t2, sI(8));
+                let h = sBitOr(
+                    sBitAnd(t0, sI(255)),
+                    sBitOr(
+                        sShl(sBitAnd(t1, sI(255)), sI(8)),
+                        sBitOr(
+                            sShl(sBitAnd(t2, sI(255)), sI(16)),
+                            sShl(sBitAnd(t3, sI(63)), sI(24))
+                        )
+                    )
+                );
+                let noise = (shift: Int) -> sI2F(sBitAnd(sShr(h, sI(shift)), sI(1023))) / 1024.0;
+                let dx = x - sI2F(i) - 0.14 - 0.72 * noise(0);
+                let dy = y - sI2F(j) - 0.14 - 0.72 * noise(10);
+                let dist = dx * dx + dy * dy;
+                sIfElse(sLt(dist, sGetF(a)), () -> {
+                    sSetF(b, sGetF(a));
+                    sSetF(a, dist);
+                    sSetF(pore, sSelect(sGtF(noise(20), 0.68), sExp(-105.0 * (dx * dx + 1.35 * dy * dy)), sF(0.0)))
+                }, () -> {
+                    sIf(sLt(dist, sGetF(b)), () -> sSetF(b, dist))
+                })
+            });
+            let line = (sSqrt(sGetF(b)) - sSqrt(sGetF(a))) * 10.0;
+            let hVal = 0.055 * sTileValueNoise(u, v, 116, 89, 274) - 0.17 * sExp(-(line * line)) - 0.48 * sGetF(pore);
+            sVec4(hVal, sF(0.0), sF(0.0), sF(1.0))
+        })
+    });
+    let reliefPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineIr("bake_skin_relief", reliefProg),
+        target: HdrOnly, depthTest: false, depthWrite: false, cull: CullNone,
+    });
+    let reliefBg = gpuBindGroup(host, reliefPipe, 0, []);
+    gpuBakePass(host, baker, heights, reliefPipe, reliefBg);
+    gpuReleaseGroup(host, reliefBg);
+
+    let invN = 1.0 / intToFloat(size);
+    let skinProg = compileShader("bake_skin_grain", () -> {
+        let hTex = sTex2D(0, "heightsTex");
+        let hSmp = sSampler2D(1, "heightsSmp");
+        let (vs, uvVar) = sFullscreenQuadVs();
+        (vs, () -> {
+            let uv = sReadVary2(uvVar);
+            let u = x2(uv);
+            let v = y2(uv);
+            let hAt = (du: Float, dv: Float) -> x4(sSampleLevel(hTex, hSmp, sVec2(u + du, v + dv), sF(0.0)));
+            let sx = sClampF((hAt(invN, 0.0) - hAt(-invN, 0.0)) * 1.15, -0.5, 0.5);
+            let sy = sClampF((hAt(0.0, invN) - hAt(0.0, -invN)) * 1.15, -0.5, 0.5);
+            let pigment = sTileValueNoise(u, v, 5, 8, 277);
+            let blood = sTileFbm(u, v, 14, 11, 313);
+            let perfusion = (0.25 + 0.8 * blood) * sExp(-2.0 * 0.24 * pigment);
+            sVec4(0.5 + sx, 0.5 + sy, sClampF(perfusion, 0.0, 1.0), sClampF(2.0 * (sx * sx + sy * sy), 0.0, 1.0))
+        })
+    });
+    let skinPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineIr("bake_skin_grain", skinProg),
+        target: Rgba8Only, depthTest: false, depthWrite: false, cull: CullNone,
+    });
+    let skinBg = gpuBindGroup(host, skinPipe, 0, [
+        BindTexture(0, heights),
+        BindSampler(1, baker.repeatSampler),
+    ]);
+    gpuBakeRgba8(host, baker, tex, size, size, skinPipe, skinBg, true);
+    gpuReleaseGroup(host, skinBg);
+    heights
 }
