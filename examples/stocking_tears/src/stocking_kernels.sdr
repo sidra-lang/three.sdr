@@ -302,14 +302,15 @@ pub def buildKnitElastaneKernel(
                     let p1c = p1b + gS1 * (dLamS * w1);
                     let p2c = p2b + gS2 * (dLamS * w2);
 
-                    // 4. One-sided anti-inversion area barrier
+                    // 4. One-sided anti-inversion area barrier (thicker ribbed cotton resists severe in-plane crushing)
                     let d1c = p1c - p0c;
                     let d2c = p2c - p0c;
                     let f1c = d1c * b00 + d2c * b10;
                     let f2c = d1c * b01 + d2c * b11;
                     let crossF = kCross3(f1c, f2c);
                     let detF = kNorm3(crossF);
-                    let cA = kMaxF(f32(0.0), f32(detMinVal) - detF);
+                    let detFloor = f32(detMinVal) + material.z * f32(0.08);
+                    let cA = kMaxF(f32(0.0), detFloor - detF);
                     let nLive = crossF * (f32(1.0) / kMaxF(detF, f32(1.0e-5)));
                     let hasArea = kSmoothstep(f32(0.01), f32(0.06), detF);
                     let nEff = kNormVec3(nLive * hasArea + nR * (f32(1.0) - hasArea));
@@ -436,13 +437,14 @@ pub def buildKnitBendKernel(
                         // Stretched 50D nylon (areaJ >= 0.68) is an ultra-thin taut membrane that hugs
                         // knee/shin contours without bagging; only truly relaxed rims & slack flaps
                         // (areaJ < 0.68) thicken into 3D curled loops with spontaneous outward curvature.
+                        // Thick dense knits (velvet, ribbed cotton) have finite-thickness Koiter bending
+                        // rigidity (zero torque at rest) plus nonlinear yarn-jamming resistance to sharp
+                        // hairpin folds so creases distribute smoothly instead of folding through themselves.
                         let areaJ = (n1Len + n2Len) / sumTwoAR;
                         let dense = material.y;
+                        let cotton = material.z;
                         let relaxCurl = (f32(1.0)-dense)*(f32(1.0)-kSmoothstep(f32(0.49),f32(0.68),areaJ));
-                        let kEff = f32(kBendVal)*(f32(0.01)+relaxCurl*f32(0.006)
-                            +dense*f32(0.046))*geomFac;
-                        // A dense unworn knit has no preferred leg radius.
-                        let theta0 = thetaRest*(f32(1.0)-dense)*(f32(1.0)-relaxCurl)
+                        let theta0 = thetaRest*(f32(1.0)-relaxCurl)
                             - kMinF(f32(curlVal) * hDualU * relaxCurl, f32(maxAngVal));
 
                         let invE = f32(1.0) / eLen;
@@ -456,6 +458,9 @@ pub def buildKnitBendKernel(
                         let cosT = kDot3(n1Hat, n2Hat);
                         let theta = kAtan2(sinT, cosT);
                         let dTheta = kWrapPi(theta - theta0);
+                        let jam = f32(1.0) + (dense * f32(10.0) + cotton * f32(175.0)) * dTheta * dTheta;
+                        let kEff = f32(kBendVal)*(f32(0.01)+relaxCurl*f32(0.006)
+                            +(dense*f32(3.0)+cotton*f32(14.0))*jam)*geomFac;
 
                         // Exact rigid-body-invariant signed dihedral gradients
                         let g2 = n1Hat * (-(eLen * invN1));
@@ -999,9 +1004,9 @@ pub def buildRenderContact(count: Int, drawBuf: WgBuf, spanBuf: WgBuf,
         let i = threadId();
         let p = kVertPos(draw,i);
         let (_,v) = kVertUv(draw,i);
-        let active = kSmoothstep(f32(0.066),f32(0.105),p.y)
+        let active = kSmoothstep(f32(0.062),f32(0.095),p.y)
             *(f32(1.0)-kSmoothstep(f32(0.515),f32(0.575),p.y))
-            *(f32(1.0)-kSmoothstep(f32(0.775),f32(0.815),v));
+            *(f32(1.0)-kSmoothstep(f32(0.800),f32(0.840),v));
         ifThen(active >~ f32(0.0),() -> {
             let positive = kVertTangentW(draw,i) >~ f32(0.0);
             let leg = selectI(positive,i32(1),i32(0));
@@ -1094,10 +1099,15 @@ pub def buildStockingCollideKernel(
             let mu = f32(0.65)+mat.z*f32(0.18);
             let collision = kSurfaceFriction(pCol,pSkirt,pPrev,mu,mu);
             let (pSafe,air) = projectLeg(collision);
-            // The heel pocket resists tangential migration even on
-            // unloading. Leave normal separation free for a lifted patch.
+            // The heel pocket resists tangential migration even on unloading.
+            // For dense knits (`mat.y = 1`), use smooth rate-independent relaxation
+            // so the onset of `foot` never creates a step cliff on downward ankle pulls.
+            let onFoot = f32(1.0) - kSmoothstep(f32(0.0015), f32(0.008), air);
+            let heelHold = foot * foot * (f32(0.25) + f32(0.75) * onFoot);
+            let denseHold = f32(1.0) - kExp(f32(-65.0 / knitHz()) * heelHold);
+            let tangKeep = foot + mat.y * (denseHold - foot);
             let delta = pSafe-rp;
-            let projected = pSafe-(delta-rn*kDot3(delta,rn))*foot;
+            let projected = pSafe-(delta-rn*kDot3(delta,rn))*tangKeep;
             // A sliding sheet must keep its momentum. Only dissipate
             // the alternating mode of sub-stitch displacements, using
             // the prior displacement stored in the free tangent slot.

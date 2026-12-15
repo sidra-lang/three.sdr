@@ -5,8 +5,22 @@
 // `tileValueNoise` / `tileFbm`, and `gpuUploadTexImage`) with pure-Sidra mipmap generation.
 
 use std.math.{sin, floor}
-use three.math.{Vec4, clampF}
-use three.gpu.{GpuHost, TextureId, gpuCreateTextureRgba8Mips, gpuWriteTextureRgba8Level}
+use std.option.None
+use three.math.{Vec4, vec4, clampF, pi}
+use three.geometry.meshPlane
+use three.gpu.{
+    GpuHost, GpuMesh, TextureId, SamplerId, RenderPipelineId, BindGroupId,
+    SamplerDesc, FilterLinear, WrapClamp, WrapRepeat,
+    RenderPipelineDesc, renderPipelineIr, Rgba8Only, CullNone,
+    BindTexture, BindSampler, PassDesc, clearedTexture,
+    gpuCreateTextureRgba8Mips, gpuTextureMipView, gpuWriteTextureRgba8Level,
+    gpuCreateSamplerDesc, gpuCreateRenderPipeline, gpuBindGroup, gpuUploadMesh,
+    gpuOffscreen, gpuDraw, gpuReleaseGroup, gpuDestroyTexture
+}
+use three.shader_ir.{
+    SF, S2, S4, compileShader, sTex2D, sSampler2D, sSampleLevel, sReadVary2,
+    sFullscreenQuadVs, sF, sSin, sFloor, sFract, sSelect, sGeF
+}
 
 /// CPU RGBA8 image buffer (`0xAABBGGRR` packed little-endian per pixel).
 pub data TexImage {
@@ -157,5 +171,161 @@ pub def tileFbm(u: Float, v: Float, basePx: Int, basePy: Int, seed: Int): Float 
     let n1 = tileValueNoise(u, v, basePx * 2, basePy * 2, seed + 17);
     let n2 = tileValueNoise(u, v, basePx * 4, basePy * 4, seed + 53);
     let n3 = tileValueNoise(u, v, basePx * 8, basePy * 8, seed + 109);
+    n0 * 0.50 + n1 * 0.26 + n2 * 0.15 + n3 * 0.09
+}
+
+// ============================================================================
+// Pure-Sidra GPU Texture Baking & Hardware Mipmap Generation (`TexBaker`)
+// ============================================================================
+
+/// Reusable GPU procedural texture baker & hardware 2x2 box-filter mipmap generator.
+/// Compiles identically to WebGPU WGSL, Apple Metal MSL, and binary SPIR-V 1.3.
+pub data TexBaker {
+    quad: GpuMesh,
+    clampSampler: SamplerId,
+    repeatSampler: SamplerId,
+    mipPipe: RenderPipelineId,
+}
+
+def mipDownsampleShader(): three.shader_ir.ShaderProgram =
+    compileShader("three_mip_downsample", () -> {
+        let src = sTex2D(0, "srcTex");
+        let smp = sSampler2D(1, "srcSmp");
+        let (vs, uv) = sFullscreenQuadVs();
+        (vs, () -> sSampleLevel(src, smp, sReadVary2(uv), sF(0.0)))
+    })
+
+/// Create a reusable GPU procedural texture baker (1 fullscreen quad, 2 samplers, 1 mip shader).
+pub def texBakerCreate(host: GpuHost): TexBaker = {
+    let clampSampler = gpuCreateSamplerDesc(host, SamplerDesc {
+        filter: FilterLinear, wrap: WrapClamp, anisotropy: 1,
+    });
+    let repeatSampler = gpuCreateSamplerDesc(host, SamplerDesc {
+        filter: FilterLinear, wrap: WrapRepeat, anisotropy: 1,
+    });
+    let mipPipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineIr("three_mip_downsample", mipDownsampleShader()),
+        target: Rgba8Only, depthTest: false, depthWrite: false, cull: CullNone,
+    });
+    TexBaker {
+        quad: gpuUploadMesh(host, meshPlane(2.0, 2.0, 1, 1), false),
+        clampSampler: clampSampler,
+        repeatSampler: repeatSampler,
+        mipPipe: mipPipe,
+    }
+}
+
+/// Create a fullscreen RGBA8 baking pipeline from a pure `three.shader_ir` UV -> RGBA closure.
+pub def gpuCreateBakePipeline(host: GpuHost, label: String, eval: (S2) -> S4): RenderPipelineId = {
+    let prog = compileShader(label, () -> {
+        let (vs, uv) = sFullscreenQuadVs();
+        (vs, () -> eval(sReadVary2(uv)))
+    });
+    gpuCreateRenderPipeline(host, RenderPipelineDesc {
+        ..renderPipelineIr(label, prog),
+        target: Rgba8Only, depthTest: false, depthWrite: false, cull: CullNone,
+    })
+}
+
+/// Render a fullscreen baking pass into `targetView` (call inside an active `gpuFrame`).
+pub def gpuBakePass(host: GpuHost, baker: TexBaker, targetView: TextureId, pipe: RenderPipelineId, bg: BindGroupId): Void =
+    gpuOffscreen(host, PassDesc {
+        color: clearedTexture(targetView),
+        depth: None,
+        clearColor: vec4(0.0, 0.0, 0.0, 0.0),
+        clearDepth: 1.0,
+    }, () -> gpuDraw(host, pipe, bg, baker.quad))
+
+/// Generate full 2x2 box-filter mipmap chain (`1 .. levels-1`) on GPU inside an active `gpuFrame`.
+pub def gpuGenerateMips(host: GpuHost, baker: TexBaker, tex: TextureId, width: Int, height: Int): Void = {
+    let levels = texMipCount(width, height);
+    if (levels > 1) {
+        let prev = cell gpuTextureMipView(host, tex, 0);
+        let lv = cell 1;
+        while (@lv < levels) {
+            let cur = gpuTextureMipView(host, tex, @lv);
+            let bg = gpuBindGroup(host, baker.mipPipe, 0, [
+                BindTexture(0, @prev),
+                BindSampler(1, baker.clampSampler),
+            ]);
+            gpuBakePass(host, baker, cur, baker.mipPipe, bg);
+            gpuReleaseGroup(host, bg);
+            gpuDestroyTexture(host, @prev);
+            prev <- cur;
+            lv <- @lv + 1
+        };
+        gpuDestroyTexture(host, @prev)
+    }
+}
+
+/// Bake mip level 0 of `tex` (and optionally its full mip chain) inside an active `gpuFrame`.
+pub def gpuBakeRgba8(
+    host: GpuHost, baker: TexBaker, tex: TextureId, width: Int, height: Int,
+    pipe: RenderPipelineId, bg: BindGroupId, mipmapped: Bool
+): Void = {
+    let mip0 = gpuTextureMipView(host, tex, 0);
+    gpuBakePass(host, baker, mip0, pipe, bg);
+    gpuDestroyTexture(host, mip0);
+    if (mipmapped) gpuGenerateMips(host, baker, tex, width, height)
+}
+
+// ============================================================================
+// Seamless Integer-Periodic GPU Noise Combinators (Matches CPU `tileValueNoise`)
+// ============================================================================
+
+def phaseSplit(coeff: Float): (Float, Float) = {
+    let invTau = 1.0 / (2.0 * pi());
+    let raw = coeff * 0.000129898 * invTau;
+    let frac = raw - floor(raw);
+    let hi = floor(frac * 1024.0 + 0.5) / 1024.0;
+    (hi, frac - hi)
+}
+
+def sTileHash(wx: SF, wy: SF, seed: Int): SF = {
+    let (xHi, xLo) = phaseSplit(374761393.0);
+    let (yHi, yLo) = phaseSplit(668265263.0);
+    let invTau = 1.0 / (2.0 * pi());
+    let sRaw = intToFloat(seed) * 1442695041.0 * 0.000129898 * invTau;
+    let sFrac = sRaw - floor(sRaw);
+    let p = sFract(wx * xHi) + sFract(wy * yHi) + (wx * xLo + wy * yLo + sFrac);
+    let angle = sFract(p) * (2.0 * pi());
+    sFract(sSin(angle) * 43758.5453)
+}
+
+/// GPU shader-IR equivalent of `tileValueNoise`: exact integer period `(px, py)` over `[0, 1)^2`.
+pub def sTileValueNoise(u: SF, v: SF, px: Int, py: Int, seed: Int): SF = {
+    let pxf = intToFloat(px);
+    let pyf = intToFloat(py);
+    let fx = u * pxf;
+    let fy = v * pyf;
+    let ix = sFloor(fx);
+    let iy = sFloor(fy);
+    let tx = fx - ix;
+    let ty = fy - iy;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let wrap = (i: SF, period: Float) -> {
+        let m = i - sFloor(i / period) * period;
+        sSelect(sGeF(m, period), sF(0.0), m)
+    };
+    let wx0 = wrap(ix, pxf);
+    let wx1 = wrap(ix + 1.0, pxf);
+    let wy0 = wrap(iy, pyf);
+    let wy1 = wrap(iy + 1.0, pyf);
+    let a = sTileHash(wx0, wy0, seed);
+    let b = sTileHash(wx1, wy0, seed);
+    let c = sTileHash(wx0, wy1, seed);
+    let d = sTileHash(wx1, wy1, seed);
+    let ab = a + (b - a) * sx;
+    let cd = c + (d - c) * sx;
+    ab + (cd - ab) * sy
+}
+
+/// GPU shader-IR equivalent of `tileFbm`: 4-octave seamless periodic fBM at `(basePx, basePy)`.
+pub def sTileFbm(u: SF, v: SF, basePx: Int, basePy: Int, seed: Int): SF = {
+    let n0 = sTileValueNoise(u, v, basePx, basePy, seed);
+    let n1 = sTileValueNoise(u, v, basePx * 2, basePy * 2, seed + 17);
+    let n2 = sTileValueNoise(u, v, basePx * 4, basePy * 4, seed + 53);
+    let n3 = sTileValueNoise(u, v, basePx * 8, basePy * 8, seed + 109);
     n0 * 0.50 + n1 * 0.26 + n2 * 0.15 + n3 * 0.09
 }

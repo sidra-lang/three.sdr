@@ -73,11 +73,8 @@ pub def sculpt(mesh: MeshData, neutral: MutArray Float, sources: MutArray Int, p
     }
 }
 
-pub def atlas(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray Float32 = {
+def fillAtlasPoses(mesh: MeshData, poses: MutArray Float32, out: MutArray Float32, poseStart: Int, poseCount: Int, dstStrideBase: Int): Void = {
     let n = nodes();
-    let data0: MutArray Float32 = arrayNewZeroed(n*26);
-    let quality: MutArray Float32 = arrayNewZeroed(n);
-    let write = (i: Int,x: Float) -> arraySet(data0,i,floatToF32(x));
     let count = columns();
     let corner = (i: Int) -> i32ToInt(arrayGet(mesh.indices,i));
     let t = cell 0;
@@ -105,11 +102,21 @@ pub def atlas(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray
                     let s = (du.x*v-du.y*u)/det;
                     if (@j >= 0 && @j < rows() && min(r,min(s,1.0-r-s)) >= -0.00001) {
                         let i = leg+ @j*count+(@k+count)%count;
-                        let f = cell 0;
-                        while (@f < 24) {
-                            let read = (q: Int) -> f32ToFloat(arrayGet(poses,(@f/6*mesh.vertexCount+q)*6+ @f%6));
-                            write((@f/6*n+i)*6+ @f%6, (1.0-r-s)*read(a)+r*read(b)+s*read(c));
-                            f <- @f+1
+                        let w0 = 1.0-r-s;
+                        let p = cell 0;
+                        while (@p < poseCount) {
+                            let srcP = poseStart + @p;
+                            let dstBase = ((dstStrideBase + @p) * n + i) * 6;
+                            let srcBase = srcP * mesh.vertexCount * 6;
+                            let f = cell 0;
+                            while (@f < 6) {
+                                let va = f32ToFloat(arrayGet(poses, srcBase + a * 6 + @f));
+                                let vb = f32ToFloat(arrayGet(poses, srcBase + b * 6 + @f));
+                                let vc = f32ToFloat(arrayGet(poses, srcBase + c * 6 + @f));
+                                arraySet(out, dstBase + @f, floatToF32(w0 * va + r * vb + s * vc));
+                                f <- @f + 1
+                            };
+                            p <- @p + 1
                         }
                     };
                     k <- @k+1
@@ -118,7 +125,22 @@ pub def atlas(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray
             }
         };
         t <- @t+3
-    };
+    }
+}
+
+pub def atlasPoseSlice(mesh: MeshData, poses: MutArray Float32, pose: Int): MutArray Float32 = {
+    let slice: MutArray Float32 = arrayNewZeroed(nodes() * 6);
+    fillAtlasPoses(mesh, poses, slice, pose, 1, 0);
+    slice
+}
+
+def atlasWithPoseCount(mesh: MeshData, poses: MutArray Float32, knit: MeshData, filledPoses: Int): MutArray Float32 = {
+    let n = nodes();
+    let data0: MutArray Float32 = arrayNewZeroed(n*26);
+    let quality: MutArray Float32 = arrayNewZeroed(n);
+    let write = (i: Int,x: Float) -> arraySet(data0,i,floatToF32(x));
+    let count = columns();
+    fillAtlasPoses(mesh, poses, data0, 0, filledPoses, 0);
     let i = cell 0;
     while (@i < n) {
         let uv = intToFloat(@i%count)/intToFloat(count);
@@ -145,6 +167,12 @@ pub def atlas(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray
     };
     data0
 }
+
+pub def atlasPose0(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray Float32 =
+    atlasWithPoseCount(mesh, poses, knit, 1)
+
+pub def atlas(mesh: MeshData, poses: MutArray Float32, knit: MeshData): MutArray Float32 =
+    atlasWithPoseCount(mesh, poses, knit, 4)
 
 // One immutable transform packet per tick. Queue writes happen before
 // execution of an entire command buffer, never between its dispatches.

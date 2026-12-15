@@ -5,8 +5,8 @@
 // All GPU compute kernel definitions live in `stocking_kernels.sdr`.
 
 use motion.Motion
-use tissue.{Layer, Tick, Coupling, bindCourse, bindLayer, createLayer, solveLayer, finishLayer}
-use fascia.atlas
+use tissue.{Layer, Tick, Coupling, bindCourse, bindLayer, createLayer, solveLayer, finishLayer, uploadLayerPose}
+use fascia.{atlas, atlasPose0, atlasPoseSlice}
 use std.math.{sin, cos}
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr}
@@ -29,10 +29,10 @@ use three.gpu.{
 }
 use three.compute.{Kernel, dispatchKernel, dispatchKernelCount, rebindKernelBuf}
 use xpbd.{VelStepArgs, xpbdFixedSubsteps, xpbdMeshVelSeamKernel}
-use collider.{bakeLegPolarCollider, legColYBins, legColAzBins}
+use collider.{bakeLegPolarCollider, bakeLegPolarColliderPose0, bakeLegPolarColliderPose, legColYBins, legColAzBins}
 use knit_surface.{
     KnitSurface, kRingStride, knitSurfaceCapacity, allocateSurface,
-    syncKnitSurface, syncKnitSurfaceIncremental, updateKnitSurface
+    syncKnitSurface, syncKnitSurfaceIncremental, updateKnitSurface, updateKnitNormals
 }
 use three.scatter.{
     GpuScatter, createGpuScatter, resetGpuScatter, scatterDirtyI32, scatterDirtyF32,
@@ -145,6 +145,7 @@ pub data StockingSim {
     gripEpoch: Cell Int,
     fractureCooldownSec: Cell Float,
     stressPeaksCpu: MutArray Float32,
+    interpHistory: Cell (Vec (Int, Int, Int, Float)),
 }
 
 // The opaque band is a prefix of the SAME subdivided draw index buffer.
@@ -359,13 +360,17 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
             (gpu0.liftBuf,grown.liftBuf), (gpu0.rimBuf,grown.rimBuf), (gpu0.pinchAreaBuf,grown.pinchAreaBuf),
             (gpu0.motion.reference,grown.motion.reference), (gpu0.surface.vertices,grown.surface.vertices),
             (gpu0.surface.span,grown.surface.span), (gpu0.surface.indices,grown.surface.indices),
-            (gpu0.surface.rings,grown.surface.rings), (gpu0.surface.edges,grown.surface.edges)
+            (gpu0.surface.rings,grown.surface.rings), (gpu0.surface.edges,grown.surface.edges),
+            (gpu0.surface.canonVerts,grown.surface.canonVerts), (gpu0.surface.normAcc,grown.surface.normAcc)
         ];
         for (old,next) in replacements {
             vecPush(ret,old);
             rebindKernelBuf(grown.surface.smooth,old,next);
             rebindKernelBuf(grown.surface.controls,old,next);
             rebindKernelBuf(grown.surface.midpoints,old,next);
+            rebindKernelBuf(grown.surface.zeroNormals,old,next);
+            rebindKernelBuf(grown.surface.accumNormals,old,next);
+            rebindKernelBuf(grown.surface.finishNormals,old,next);
             rebindKernelBuf(gpu0.kernels.capture,old,next);
             rebindKernelBuf(gpu0.kernels.renderContact,old,next);
             rebindKernelBuf(gpu0.kernels.interpMidKernel,old,next);
@@ -482,6 +487,7 @@ def syncInterpVerts(host: GpuHost, sim: StockingSim, items: Vec (Int, Int, Int, 
             let w1 = t;
             let oa = i32ToInt(arrayGet(fm.originVert, a));
             let ob = i32ToInt(arrayGet(fm.originVert, b));
+            vecPush(@(sim.interpHistory), (m, oa, ob, t));
             if (m < @minV) { minV <- m };
             if (m + 1 > @maxV) { maxV <- m + 1 };
             let p = cell 0;
@@ -733,8 +739,7 @@ def cutAngleSlitAtVert(
 // Public Lifecycle & Interaction API
 // ============================================================================
 
-/// Allocate once. The first resetStocking selects a pattern, colors it and uploads it.
-pub def stockingSimCreate(
+def createStockingSim(
     host: GpuHost,
     capVerts: Int,
     poseCount: Int,
@@ -750,20 +755,28 @@ pub def stockingSimCreate(
     poseSkinBuf: BufferId,
     poseStockBuf: BufferId,
     hemBuf: BufferId,
-    skirtBoundBuf: BufferId
+    skirtBoundBuf: BufferId,
+    bakeAllPoses: Bool
 ): StockingSim = {
     let fm = fractureMeshCreate(nylonBase, nylonBaseSeams, capVerts);
-    let (legAxisCpu, legRadCpu) = bakeLegPolarCollider(skinMeshData, skinPoses, poseCount);
-    let legAxisBuf = gpuCreateBufferF32(host, legAxisCpu, bufStorage());
-    let legRadBuf  = gpuCreateBufferF32(host, legRadCpu,  bufStorage());
+    let (legAxisCpu, legRadCpu) = if (bakeAllPoses)
+        bakeLegPolarCollider(skinMeshData, skinPoses, poseCount)
+    else
+        bakeLegPolarColliderPose0(skinMeshData, skinPoses, poseCount);
+    let legAxisBuf = gpuCreateBufferF32(host, legAxisCpu, bufStorage() | bufCopyDst());
+    let legRadBuf  = gpuCreateBufferF32(host, legRadCpu,  bufStorage() | bufCopyDst());
 
     let seamI32: MutArray Int32 = arrayNewZeroed(capVerts);
     let runElems       = 2 * tearW() * tearH() * 2;
     let runBuf         = gpuCreateBuffer(host, runElems * 4, bufStorage() | bufCopyDst());
     let stressPeaksBuf = gpuCreateBufferF32(host, arrayNewZeroed(peakWords()), bufStorage() | bufCopySrc());
 
+    let atlasData = if (bakeAllPoses)
+        atlas(skinMeshData, skinPoses, nylonBase)
+    else
+        atlasPose0(skinMeshData, skinPoses, nylonBase);
     let fixed = StockingFixed {
-        layer: createLayer(host,atlas(skinMeshData,skinPoses,nylonBase),skinBuf,worldSkin,skinVertCount),
+        layer: createLayer(host, atlasData, skinBuf, worldSkin, skinVertCount),
         parity: cell 0,
         fullIndices: fullIndices, weltIndices: cell 0,
         skinVertCount: skinVertCount,
@@ -810,7 +823,121 @@ pub def stockingSimCreate(
         gripEpoch: cell 0,
         fractureCooldownSec: cell 0.0,
         stressPeaksCpu: arrayNewZeroed(peakWords()),
+        interpHistory: cell vecNew(),
     }
+}
+
+/// Allocate once with all poses baked (used by tests and offline paths).
+pub def stockingSimCreate(
+    host: GpuHost,
+    capVerts: Int,
+    poseCount: Int,
+    skinVertCount: Int,
+    skinMeshData: MeshData,
+    skinPoses: MutArray Float32,
+    nylonBase: MeshData,
+    fullIndices: MutArray Int32,
+    nylonBaseSeams: MutArray Int,
+    nylonPoses: MutArray Float32,
+    worldSkin: BufferId,
+    skinBuf: BufferId,
+    poseSkinBuf: BufferId,
+    poseStockBuf: BufferId,
+    hemBuf: BufferId,
+    skirtBoundBuf: BufferId
+): StockingSim = createStockingSim(
+    host, capVerts, poseCount, skinVertCount, skinMeshData, skinPoses,
+    nylonBase, fullIndices, nylonBaseSeams, nylonPoses,
+    worldSkin, skinBuf, poseSkinBuf, poseStockBuf, hemBuf, skirtBoundBuf, true
+)
+
+/// Fast-startup allocation: bakes Pose 0 only; call `stockingUploadPose` lazily on pose switch.
+pub def stockingSimCreatePose0(
+    host: GpuHost,
+    capVerts: Int,
+    poseCount: Int,
+    skinVertCount: Int,
+    skinMeshData: MeshData,
+    skinPoses: MutArray Float32,
+    nylonBase: MeshData,
+    fullIndices: MutArray Int32,
+    nylonBaseSeams: MutArray Int,
+    nylonPoses: MutArray Float32,
+    worldSkin: BufferId,
+    skinBuf: BufferId,
+    poseSkinBuf: BufferId,
+    poseStockBuf: BufferId,
+    hemBuf: BufferId,
+    skirtBoundBuf: BufferId
+): StockingSim = createStockingSim(
+    host, capVerts, poseCount, skinVertCount, skinMeshData, skinPoses,
+    nylonBase, fullIndices, nylonBaseSeams, nylonPoses,
+    worldSkin, skinBuf, poseSkinBuf, poseStockBuf, hemBuf, skirtBoundBuf, false
+)
+
+/// Upload a lazily materialized articulated pose (`1..3`) to GPU skin, stocking, leg collider and fascia buffers.
+pub def stockingUploadPose(
+    host: GpuHost,
+    sim: StockingSim,
+    pose: Int,
+    colliderSkin: MeshData,
+    colliderPoses: MutArray Float32,
+    skinPoseSlice: MutArray Float32,
+    nylonBasePoseSlice: MutArray Float32
+): Void = {
+    let cpu = @(sim.cpu);
+    let gpu = @(sim.gpu);
+    let skinWords = sim.fixed.skinVertCount * 6;
+    gpuWriteBufferF32(host, sim.fixed.poseSkinBuf, pose * skinWords * 4, skinPoseSlice, skinWords);
+
+    let stridePose = gpu.capVerts * 6;
+    let dstOff = pose * stridePose;
+    let baseWords = cpu.fm.baseVertCount * 6;
+    let i = cell 0;
+    while (@i < baseWords) {
+        arraySet(cpu.nylonPoses, dstOff + @i, arrayGet(nylonBasePoseSlice, @i));
+        i <- @i + 1
+    };
+    // Replay any prior refinement/cut interpolations onto this newly materialized pose.
+    for item in @(sim.interpHistory) {
+        let (m, oa, ob, t) = item;
+        if (m >= 0 && m < gpu.capVerts && oa >= 0 && oa < gpu.capVerts && ob >= 0 && ob < gpu.capVerts) {
+            let w0 = 1.0 - t;
+            let ba = dstOff + oa * 6;
+            let bb = dstOff + ob * 6;
+            let bm = dstOff + m * 6;
+            let k = cell 0;
+            while (@k < 3) {
+                let va = f32ToFloat(arrayGet(cpu.nylonPoses, ba + @k));
+                let vb = f32ToFloat(arrayGet(cpu.nylonPoses, bb + @k));
+                arraySet(cpu.nylonPoses, bm + @k, floatToF32(w0 * va + t * vb));
+                k <- @k + 1
+            };
+            let n = normalize3(vec3(
+                w0 * f32ToFloat(arrayGet(cpu.nylonPoses, ba + 3)) + t * f32ToFloat(arrayGet(cpu.nylonPoses, bb + 3)),
+                w0 * f32ToFloat(arrayGet(cpu.nylonPoses, ba + 4)) + t * f32ToFloat(arrayGet(cpu.nylonPoses, bb + 4)),
+                w0 * f32ToFloat(arrayGet(cpu.nylonPoses, ba + 5)) + t * f32ToFloat(arrayGet(cpu.nylonPoses, bb + 5))
+            ));
+            arraySet(cpu.nylonPoses, bm + 3, floatToF32(n.x));
+            arraySet(cpu.nylonPoses, bm + 4, floatToF32(n.y));
+            arraySet(cpu.nylonPoses, bm + 5, floatToF32(n.z))
+        }
+    };
+    let activeWords = @(cpu.fm.activeVertCount) * 6;
+    uploadF32Range(host, gpu.poseStockBuf, cpu.nylonPoses, dstOff, activeWords);
+
+    let yB = legColYBins();
+    let aB = legColAzBins();
+    let axisWords = 2 * yB * 2;
+    let radWords = 2 * yB * aB;
+    let axisSlice: MutArray Float32 = arrayNewZeroed(axisWords);
+    let radSlice: MutArray Float32 = arrayNewZeroed(radWords);
+    bakeLegPolarColliderPose(colliderSkin, colliderPoses, pose, 0, axisSlice, radSlice);
+    gpuWriteBufferF32(host, sim.fixed.legAxisBuf, pose * axisWords * 4, axisSlice, axisWords);
+    gpuWriteBufferF32(host, sim.fixed.legRadBuf, pose * radWords * 4, radSlice, radWords);
+
+    let fasciaSlice = atlasPoseSlice(colliderSkin, colliderPoses, pose);
+    uploadLayerPose(host, sim.fixed.layer, pose, fasciaSlice)
 }
 
 def copyPose(cpu: StockingCpu, capacity: Int, poseIdx: Int, activeV: Int): Void = {
@@ -969,6 +1096,7 @@ pub def resetStocking(host: GpuHost, sim: StockingSim, rich: Bool, poseIdx: Int)
     resetPattern(sim,cpu.fm);
     bindCourse(host,sim.fixed.layer,cpu.fm.mesh,cpu.fm.baseVertCount,fabricParams(@(sim.style)).x);
     sim.runs <- vecNew();
+    sim.interpHistory <- vecNew();
     sim.lastArrival <- 0.0;
     sim.fractureCooldownSec <- 0.0;
     copyPose(cpu,gpu.capVerts,poseIdx,cpu.fm.baseVertCount);
@@ -1254,11 +1382,13 @@ pub def stockingStepCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams
 pub def stockingFinish(host: GpuHost, sim: StockingSim, t: Tick, changed: Bool): Void = {
     let gpu = @(sim.gpu);
     let fm = (@(sim.cpu)).fm;
+    let nDraw = stockingDrawVerts(sim);
     if (changed) {
         updateKnitSurface(host,gpu.surface,@(fm.activeVertCount));
         dispatchKernelCount(host,gpu.kernels.renderContact,StockingPoseArgs {
             poseFrom: t.a, poseTo: t.b, step: t.step, stockCapVerts: gpu.capVerts,
-        },stockingDrawVerts(sim))
+        },nDraw);
+        updateKnitNormals(host,gpu.surface,@(fm.activeTriCount),nDraw)
     };
-    finishLayer(host,sim.fixed.layer,gpu.coupling,t,stockingDrawVerts(sim))
+    finishLayer(host,sim.fixed.layer,gpu.coupling,t,nDraw)
 }

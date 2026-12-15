@@ -4,11 +4,11 @@
 // `[x, y, z, cos(u), sin(u), v]` cylindrical UV-seam unwrapping.
 
 use fascia.sculpt
-use std.vec.{Vec,vecNew,vecPush}
-use std.math.{exp, sin, cos, atan2}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.math.{exp, sin, cos, atan2, sqrt}
 use three.math.{vec2, vec3, normalize3, pi, dot3, cross3, maxF, smoothstep}
 use three.geometry.{
-    MeshData, meshVertNormal, meshSetVert, meshRecomputeNormalsAndTangents,
+    MeshData, LoopPlan, meshVertNormal, meshSetVert, meshRecomputeNormalsAndTangents,
     loopPlanBuild, loopSubdivideChannels
 }
 
@@ -132,7 +132,61 @@ def seamUnwrapPlanBuild(corners: Int, triangles: MutArray Int32, values: MutArra
     SeamUnwrapPlan { sources: source, corners: corners, indices: indices, count: @next }
 }
 
-def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float, neutral: MutArray Float, pose: Int, normals: MutArray Float): MeshData = {
+def recomputeNormalsOnly(m: MeshData): Void = {
+    let nv = m.vertexCount;
+    let ni = m.indexCount;
+    let nx: MutArray Float = arrayNewZeroed(nv);
+    let ny: MutArray Float = arrayNewZeroed(nv);
+    let nz: MutArray Float = arrayNewZeroed(nv);
+    let verts = m.verts;
+    let indices = m.indices;
+    let i = cell 0;
+    while (@i + 2 < ni) {
+        let i0 = i32ToInt(arrayGet(indices, @i));
+        let i1 = i32ToInt(arrayGet(indices, @i + 1));
+        let i2 = i32ToInt(arrayGet(indices, @i + 2));
+        let b0 = i0 * 12;
+        let b1 = i1 * 12;
+        let b2 = i2 * 12;
+        let p0x = f32ToFloat(arrayGet(verts, b0));
+        let p0y = f32ToFloat(arrayGet(verts, b0 + 1));
+        let p0z = f32ToFloat(arrayGet(verts, b0 + 2));
+        let e1x = f32ToFloat(arrayGet(verts, b1)) - p0x;
+        let e1y = f32ToFloat(arrayGet(verts, b1 + 1)) - p0y;
+        let e1z = f32ToFloat(arrayGet(verts, b1 + 2)) - p0z;
+        let e2x = f32ToFloat(arrayGet(verts, b2)) - p0x;
+        let e2y = f32ToFloat(arrayGet(verts, b2 + 1)) - p0y;
+        let e2z = f32ToFloat(arrayGet(verts, b2 + 2)) - p0z;
+        let fx = e1y * e2z - e1z * e2y;
+        let fy = e1z * e2x - e1x * e2z;
+        let fz = e1x * e2y - e1y * e2x;
+        arraySet(nx, i0, arrayGet(nx, i0) + fx);
+        arraySet(ny, i0, arrayGet(ny, i0) + fy);
+        arraySet(nz, i0, arrayGet(nz, i0) + fz);
+        arraySet(nx, i1, arrayGet(nx, i1) + fx);
+        arraySet(ny, i1, arrayGet(ny, i1) + fy);
+        arraySet(nz, i1, arrayGet(nz, i1) + fz);
+        arraySet(nx, i2, arrayGet(nx, i2) + fx);
+        arraySet(ny, i2, arrayGet(ny, i2) + fy);
+        arraySet(nz, i2, arrayGet(nz, i2) + fz);
+        i <- @i + 3
+    };
+    i <- 0;
+    while (@i < nv) {
+        let x = arrayGet(nx, @i);
+        let y = arrayGet(ny, @i);
+        let z = arrayGet(nz, @i);
+        let l = sqrt(x * x + y * y + z * z);
+        let inv = if (l > 1.0e-12) 1.0 / l else 0.0;
+        let b = @i * 12 + 3;
+        arraySet(verts, b + 0, floatToF32(if (l > 1.0e-12) x * inv else 0.0));
+        arraySet(verts, b + 1, floatToF32(if (l > 1.0e-12) y * inv else 1.0));
+        arraySet(verts, b + 2, floatToF32(if (l > 1.0e-12) z * inv else 0.0));
+        i <- @i + 1
+    }
+}
+
+def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float, neutral: MutArray Float, pose: Int, normals: MutArray Float, needTangents: Bool): MeshData = {
     let verts: MutArray Float32 = arrayNewZeroed(plan.count * 12);
     let mesh = MeshData {
         verts: verts, indices: plan.indices, vertexCount: plan.count, indexCount: arrayLen(plan.indices),
@@ -146,9 +200,9 @@ def meshFromCircleUvSamples(plan: SeamUnwrapPlan, values: MutArray Float, neutra
         meshSetVert(mesh, @i, p, vec3(0.0, 1.0, 0.0), vec2(u, v), 1.0, 0.0, 0.0, 1.0);
         i <- @i + 1
     };
-    meshRecomputeNormalsAndTangents(mesh);
+    recomputeNormalsOnly(mesh);
     sculpt(mesh,neutral,plan.sources,pose);
-    meshRecomputeNormalsAndTangents(mesh);
+    if (needTangents) meshRecomputeNormalsAndTangents(mesh) else recomputeNormalsOnly(mesh);
     // Interpolate the fit derivatives with the same Loop stencil. Face
     // area weighting alone biases normals toward the sparsest courses.
     i <- 0;
@@ -192,72 +246,194 @@ pub data GeneratedSurface {
     seamSources: MutArray Int,
 }
 
-// Fair the ankle before subdivision, on both skin and last. Unevenly
-// spaced control courses otherwise imprint circumferential ridges. Fit
-// a locally tapered ellipse p = a + b cos(u) + c sin(u) + d v. Including
-// the circular coordinates preserves girth, unlike Laplacian smoothing.
-def fairAnkle(x: MutArray Float, rows: MutArray Int): MutArray Float = {
-    let normals: MutArray Float = arrayNewZeroed(arrayLen(x)/2);
-    let ids: Vec Int = vecNew();
+data FairAnklePlan {
+    activeA: MutArray Int,
+    activeBlend: MutArray Float,
+    activeScale: MutArray Float,
+    activeMeanTan: MutArray Float,
+    activeMeanAx: MutArray Float,
+    nbStart: MutArray Int,
+    nbCount: MutArray Int,
+    nbB: MutArray Int,
+    nbWDelta: MutArray Float,
+    nbWDu: MutArray Float,
+    nbWDv: MutArray Float,
+}
+
+pub data SurfaceGenerator {
+    pointCount: Int,
+    rows: MutArray Int,
+    triangles: MutArray Int,
+    loop: LoopPlan,
+    needProxy: Bool,
+    fairPlan: FairAnklePlan,
+    start: MutArray Float,
+    topology: SeamUnwrapPlan,
+    proxyPlan: SeamUnwrapPlan,
+}
+
+// Precompute pose-invariant UV regression weights for ankle fairing once per surface.
+def buildFairAnklePlan(x: MutArray Float, rows: MutArray Int): FairAnklePlan = {
+    let leftIds: Vec Int = vecNew();
+    let rightIds: Vec Int = vecNew();
     let at = (i: Int) -> vec3(arrayGet(x,i),arrayGet(x,i+1),arrayGet(x,i+2));
     let i = cell 0;
     while (@i < arrayLen(x)) {
         let v = arrayGet(x,@i+5);
-        if (v > 0.59 && v < 0.87) vecPush(ids,@i);
+        if (v > 0.59 && v < 0.87) {
+            if (arrayGet(rows,@i/6*14) < 0) vecPush(leftIds,@i) else vecPush(rightIds,@i)
+        };
         i <- @i+6
     };
     let zero = vec3(0.0,0.0,0.0);
-    let result = arrayNew(arrayLen(x)/6,zero);
-    let side = (k: Int) -> arrayGet(rows,k/6*14) < 0;
-    for a in ids {
-        let u = at(a+3);
-        let blend = smoothstep(0.65,0.735,u.z)*(1.0-smoothstep(0.795,0.84,u.z));
-        if (blend > 0.0) {
-            let weight = cell 0.0;
-            let mean = cell zero;
-            let xx = cell zero; let xy = cell zero; let xz = cell zero;
-            let neighbors: Vec (Int,three.math.Vec3,Float) = vecNew();
-            for b in ids {
-                let v = at(b+3);
-                let q = vec3(v.x-u.x,v.y-u.y,(v.z-u.z)*14.0);
-                let r = dot3(q,q);
-                if (side(a) == side(b) && r < 3.0) {
-                    let w = exp(-3.0*r);
-                    vecPush(neighbors,(b,q,w));
-                    weight <- @weight+w;
-                    mean <- @mean+q*w;
-                    xx <- @xx+q*(q.x*w);
-                    xy <- @xy+q*(q.y*w);
-                    xz <- @xz+q*(q.z*w)
+    let actA: Vec Int = vecNew();
+    let actBlend: Vec Float = vecNew();
+    let actScale: Vec Float = vecNew();
+    let actMT: Vec Float = vecNew();
+    let actMA: Vec Float = vecNew();
+    let nStart: Vec Int = vecNew();
+    let nCount: Vec Int = vecNew();
+    let nbB: Vec Int = vecNew();
+    let nbWD: Vec Float = vecNew();
+    let nbWDu: Vec Float = vecNew();
+    let nbWDv: Vec Float = vecNew();
+    for group in [leftIds, rightIds] {
+        for a in group {
+            let u = at(a+3);
+            let blend = smoothstep(0.65,0.735,u.z)*(1.0-smoothstep(0.795,0.84,u.z));
+            if (blend > 0.0) {
+                let weight = cell 0.0;
+                let mean = cell zero;
+                let xx = cell zero; let xy = cell zero; let xz = cell zero;
+                let neighbors: Vec (Int,three.math.Vec3,Float) = vecNew();
+                for b in group {
+                    let v = at(b+3);
+                    let q = vec3(v.x-u.x,v.y-u.y,(v.z-u.z)*14.0);
+                    let r = dot3(q,q);
+                    if (r < 3.0) {
+                        let w = exp(-3.0*r);
+                        vecPush(neighbors,(b,q,w));
+                        weight <- @weight+w;
+                        mean <- @mean+q*w;
+                        xx <- @xx+q*(q.x*w);
+                        xy <- @xy+q*(q.y*w);
+                        xz <- @xz+q*(q.z*w)
+                    }
+                };
+                let col = cross3(@xy,@xz);
+                let inverse = 1.0/maxF(dot3(@xx,col),1.0e-12);
+                let second = cross3(@xz,@xx);
+                let third = cross3(@xx,@xy);
+                let slope = (col*(@mean).x+second*(@mean).y+third*(@mean).z)*inverse;
+                let scale = 1.0/maxF(@weight-dot3(@mean,slope),1.0e-8);
+                let tangent = (second*u.x-col*u.y)*inverse;
+                let axial = third*inverse;
+                vecPush(actA, a);
+                vecPush(actBlend, blend);
+                vecPush(actScale, scale);
+                vecPush(actMT, dot3(tangent, @mean));
+                vecPush(actMA, dot3(axial, @mean));
+                vecPush(nStart, vecLen(nbB));
+                vecPush(nCount, vecLen(neighbors));
+                for (b, q, w) in neighbors {
+                    vecPush(nbB, b);
+                    vecPush(nbWD, w * (1.0 - dot3(q, slope)));
+                    vecPush(nbWDu, w * dot3(tangent, q));
+                    vecPush(nbWDv, w * dot3(axial, q))
                 }
-            };
-            // Eliminate the slope terms in the weighted normal equations.
-            let col = cross3(@xy,@xz);
-            let inverse = 1.0/maxF(dot3(@xx,col),1.0e-12);
-            let second = cross3(@xz,@xx);
-            let third = cross3(@xx,@xy);
-            let slope = (col*(@mean).x+second*(@mean).y+third*(@mean).z)*inverse;
-            let scale = 1.0/maxF(@weight-dot3(@mean,slope),1.0e-8);
-            let delta = cell zero;
-            let du = cell zero; let dv = cell zero;
-            // Evaluate both partial derivatives of the fitted surface.
-            let tangent = (second*u.x-col*u.y)*inverse;
-            let axial = third*inverse;
-            for (b,q,w) in neighbors {
-                let d = (at(b)-at(a))*w;
-                delta <- @delta+d*(1.0-dot3(q,slope));
-                du <- @du+d*dot3(tangent,q);
-                dv <- @dv+d*dot3(axial,q)
-            };
-            let offset = @delta*scale;
-            arraySet(result,a/6,offset*blend);
-            let n = normalize3(cross3(@du-offset*dot3(tangent,@mean),@dv-offset*dot3(axial,@mean)));
-            arraySet(normals,a/2,n.x); arraySet(normals,a/2+1,n.y); arraySet(normals,a/2+2,n.z)
+            }
         }
     };
-    for a in ids {
-        let p = at(a)+arrayGet(result,a/6);
-        arraySet(x,a,p.x); arraySet(x,a+1,p.y); arraySet(x,a+2,p.z)
+    let toIntArr = (v: Vec Int) -> {
+        let n = vecLen(v);
+        let out: MutArray Int = arrayNewZeroed(n);
+        let k = cell 0;
+        while (@k < n) { arraySet(out, @k, vecGetOr(v, @k, 0)); k <- @k + 1 };
+        out
+    };
+    let toFloatArr = (v: Vec Float) -> {
+        let n = vecLen(v);
+        let out: MutArray Float = arrayNewZeroed(n);
+        let k = cell 0;
+        while (@k < n) { arraySet(out, @k, vecGetOr(v, @k, 0.0)); k <- @k + 1 };
+        out
+    };
+    FairAnklePlan {
+        activeA: toIntArr(actA),
+        activeBlend: toFloatArr(actBlend),
+        activeScale: toFloatArr(actScale),
+        activeMeanTan: toFloatArr(actMT),
+        activeMeanAx: toFloatArr(actMA),
+        nbStart: toIntArr(nStart),
+        nbCount: toIntArr(nCount),
+        nbB: toIntArr(nbB),
+        nbWDelta: toFloatArr(nbWD),
+        nbWDu: toFloatArr(nbWDu),
+        nbWDv: toFloatArr(nbWDv),
+    }
+}
+
+def applyFairAnkle(plan: FairAnklePlan, x: MutArray Float): MutArray Float = {
+    let normals: MutArray Float = arrayNewZeroed(arrayLen(x)/2);
+    let nAct = arrayLen(plan.activeA);
+    let resX: MutArray Float = arrayNewZeroed(nAct);
+    let resY: MutArray Float = arrayNewZeroed(nAct);
+    let resZ: MutArray Float = arrayNewZeroed(nAct);
+    let idx = cell 0;
+    while (@idx < nAct) {
+        let a = arrayGet(plan.activeA, @idx);
+        let ax = arrayGet(x, a);
+        let ay = arrayGet(x, a + 1);
+        let az = arrayGet(x, a + 2);
+        let st = arrayGet(plan.nbStart, @idx);
+        let end = st + arrayGet(plan.nbCount, @idx);
+        let dX = cell 0.0; let dY = cell 0.0; let dZ = cell 0.0;
+        let duX = cell 0.0; let duY = cell 0.0; let duZ = cell 0.0;
+        let dvX = cell 0.0; let dvY = cell 0.0; let dvZ = cell 0.0;
+        let k = cell st;
+        while (@k < end) {
+            let b = arrayGet(plan.nbB, @k);
+            let qx = arrayGet(x, b) - ax;
+            let qy = arrayGet(x, b + 1) - ay;
+            let qz = arrayGet(x, b + 2) - az;
+            let wd = arrayGet(plan.nbWDelta, @k);
+            let wu = arrayGet(plan.nbWDu, @k);
+            let wv = arrayGet(plan.nbWDv, @k);
+            dX <- @dX + qx * wd; dY <- @dY + qy * wd; dZ <- @dZ + qz * wd;
+            duX <- @duX + qx * wu; duY <- @duY + qy * wu; duZ <- @duZ + qz * wu;
+            dvX <- @dvX + qx * wv; dvY <- @dvY + qy * wv; dvZ <- @dvZ + qz * wv;
+            k <- @k + 1
+        };
+        let scale = arrayGet(plan.activeScale, @idx);
+        let offX = @dX * scale;
+        let offY = @dY * scale;
+        let offZ = @dZ * scale;
+        let blend = arrayGet(plan.activeBlend, @idx);
+        arraySet(resX, @idx, offX * blend);
+        arraySet(resY, @idx, offY * blend);
+        arraySet(resZ, @idx, offZ * blend);
+        let mt = arrayGet(plan.activeMeanTan, @idx);
+        let ma = arrayGet(plan.activeMeanAx, @idx);
+        let tx = @duX - offX * mt; let ty = @duY - offY * mt; let tz = @duZ - offZ * mt;
+        let vx = @dvX - offX * ma; let vy = @dvY - offY * ma; let vz = @dvZ - offZ * ma;
+        let cx = ty * vz - tz * vy;
+        let cy = tz * vx - tx * vz;
+        let cz = tx * vy - ty * vx;
+        let l = sqrt(cx * cx + cy * cy + cz * cz);
+        let inv = if (l > 1.0e-12) 1.0 / l else 0.0;
+        let nb = a / 2;
+        arraySet(normals, nb, cx * inv);
+        arraySet(normals, nb + 1, cy * inv);
+        arraySet(normals, nb + 2, cz * inv);
+        idx <- @idx + 1
+    };
+    idx <- 0;
+    while (@idx < nAct) {
+        let a = arrayGet(plan.activeA, @idx);
+        arraySet(x, a, arrayGet(x, a) + arrayGet(resX, @idx));
+        arraySet(x, a + 1, arrayGet(x, a + 1) + arrayGet(resY, @idx));
+        arraySet(x, a + 2, arrayGet(x, a + 2) + arrayGet(resZ, @idx));
+        idx <- @idx + 1
     };
     normals
 }
@@ -268,88 +444,154 @@ def fairAnkle(x: MutArray Float, rows: MutArray Int): MutArray Float = {
 // course registered to the foot across all four articulated poses.
 def fitPocket(x: MutArray Float, faces: MutArray Int, paired: Bool): Void = {
     let count = arrayLen(x)/6;
-    let zero = vec3(0.0,0.0,0.0);
-    let normal = arrayNew(count,zero);
-    let shift = arrayNew(count,zero);
-    let sum = arrayNew(count,zero);
+    let nFaces = arrayLen(faces);
+    let nx: MutArray Float = arrayNewZeroed(count);
+    let ny: MutArray Float = arrayNewZeroed(count);
+    let nz: MutArray Float = arrayNewZeroed(count);
+    let sx: MutArray Float = arrayNewZeroed(count);
+    let sy: MutArray Float = arrayNewZeroed(count);
+    let sz: MutArray Float = arrayNewZeroed(count);
+    let sumX: MutArray Float = arrayNewZeroed(count);
+    let sumY: MutArray Float = arrayNewZeroed(count);
+    let sumZ: MutArray Float = arrayNewZeroed(count);
+    let lapX: MutArray Float = arrayNewZeroed(count);
+    let lapY: MutArray Float = arrayNewZeroed(count);
+    let lapZ: MutArray Float = arrayNewZeroed(count);
     let degree: MutArray Int = arrayNewZeroed(count);
-    let at = (i: Int) -> vec3(arrayGet(x,6*i),arrayGet(x,6*i+1),arrayGet(x,6*i+2));
-    let eachEdge = (visit: (Int,Int,Int) -> Void) -> {
-        let j = cell 0;
-        while (@j < arrayLen(faces)) {
-            let a = arrayGet(faces,@j); let b = arrayGet(faces,@j+1); let c = arrayGet(faces,@j+2);
-            visit(a,b,c); visit(b,c,a); visit(c,a,b);
-            j <- @j+3
-        }
+    let j = cell 0;
+    while (@j < nFaces) {
+        let a = arrayGet(faces,@j); let b = arrayGet(faces,@j+1); let c = arrayGet(faces,@j+2);
+        let ax = arrayGet(x,6*a); let ay = arrayGet(x,6*a+1); let az = arrayGet(x,6*a+2);
+        let bx = arrayGet(x,6*b); let by = arrayGet(x,6*b+1); let bz = arrayGet(x,6*b+2);
+        let cx = arrayGet(x,6*c); let cy = arrayGet(x,6*c+1); let cz = arrayGet(x,6*c+2);
+        let e1x = bx - ax; let e1y = by - ay; let e1z = bz - az;
+        let e2x = cx - ax; let e2y = cy - ay; let e2z = cz - az;
+        let fnx = e1y * e2z - e1z * e2y;
+        let fny = e1z * e2x - e1x * e2z;
+        let fnz = e1x * e2y - e1y * e2x;
+        arraySet(nx,a,arrayGet(nx,a)+fnx); arraySet(ny,a,arrayGet(ny,a)+fny); arraySet(nz,a,arrayGet(nz,a)+fnz);
+        arraySet(nx,b,arrayGet(nx,b)+fnx); arraySet(ny,b,arrayGet(ny,b)+fny); arraySet(nz,b,arrayGet(nz,b)+fnz);
+        arraySet(nx,c,arrayGet(nx,c)+fnx); arraySet(ny,c,arrayGet(ny,c)+fny); arraySet(nz,c,arrayGet(nz,c)+fnz);
+        arraySet(degree,a,arrayGet(degree,a)+1);
+        arraySet(degree,b,arrayGet(degree,b)+1);
+        arraySet(degree,c,arrayGet(degree,c)+1);
+        j <- @j+3
     };
-    eachEdge((i,j,k) -> {
-        arraySet(normal,i,arrayGet(normal,i)+cross3(at(j)-at(i),at(k)-at(i)));
-        arraySet(degree,i,arrayGet(degree,i)+1)
-    });
-    // A knit spans several stitch rows. Filter the support normals
-    // before projecting, particularly where toe creases converge.
-    eachEdge((i,j,_) -> arraySet(sum,i,arrayGet(sum,i)+arrayGet(normal,j)));
+    j <- 0;
+    while (@j < nFaces) {
+        let a = arrayGet(faces,@j); let b = arrayGet(faces,@j+1); let c = arrayGet(faces,@j+2);
+        arraySet(sumX,a,arrayGet(sumX,a)+arrayGet(nx,b)); arraySet(sumY,a,arrayGet(sumY,a)+arrayGet(ny,b)); arraySet(sumZ,a,arrayGet(sumZ,a)+arrayGet(nz,b));
+        arraySet(sumX,b,arrayGet(sumX,b)+arrayGet(nx,c)); arraySet(sumY,b,arrayGet(sumY,b)+arrayGet(ny,c)); arraySet(sumZ,b,arrayGet(sumZ,b)+arrayGet(nz,c));
+        arraySet(sumX,c,arrayGet(sumX,c)+arrayGet(nx,a)); arraySet(sumY,c,arrayGet(sumY,c)+arrayGet(ny,a)); arraySet(sumZ,c,arrayGet(sumZ,c)+arrayGet(nz,a));
+        j <- @j+3
+    };
+    let invDeg: MutArray Float = arrayNewZeroed(count);
+    let wArr: MutArray Float = arrayNewZeroed(count);
     let k = cell 0;
     while (@k < count) {
-        arraySet(normal,@k,normalize3(arrayGet(normal,@k)+arrayGet(sum,@k)));
-        arraySet(sum,@k,zero);
+        let vx = arrayGet(nx,@k)+arrayGet(sumX,@k);
+        let vy = arrayGet(ny,@k)+arrayGet(sumY,@k);
+        let vz = arrayGet(nz,@k)+arrayGet(sumZ,@k);
+        let l = sqrt(vx*vx+vy*vy+vz*vz);
+        let inv = if (l > 1.0e-12) 1.0/l else 0.0;
+        arraySet(nx,@k,vx*inv); arraySet(ny,@k,vy*inv); arraySet(nz,@k,vz*inv);
+        arraySet(sumX,@k,0.0); arraySet(sumY,@k,0.0); arraySet(sumZ,@k,0.0);
+        arraySet(invDeg,@k,1.0/maxF(1.0,intToFloat(arrayGet(degree,@k))));
+        arraySet(wArr,@k,smoothstep(0.80,0.86,arrayGet(x,6* @k+5)));
         k <- @k+1
     };
-    // Projected descent on tension plus squared discrete curvature.
-    // A first-order membrane alone kinks over isolated support points.
-    let lap = arrayNew(count,zero);
-    let average = (i: Int) -> arrayGet(sum,i)*(1.0/maxF(1.0,intToFloat(arrayGet(degree,i))));
     let pass = cell 0;
     while (@pass < 20) {
-        eachEdge((i,j,_) -> arraySet(sum,i,arrayGet(sum,i)+arrayGet(shift,j)+at(j)-at(i)));
+        j <- 0;
+        while (@j < nFaces) {
+            let a = arrayGet(faces,@j); let b = arrayGet(faces,@j+1); let c = arrayGet(faces,@j+2);
+            let ax = arrayGet(x,6*a); let ay = arrayGet(x,6*a+1); let az = arrayGet(x,6*a+2);
+            let bx = arrayGet(x,6*b); let by = arrayGet(x,6*b+1); let bz = arrayGet(x,6*b+2);
+            let cx = arrayGet(x,6*c); let cy = arrayGet(x,6*c+1); let cz = arrayGet(x,6*c+2);
+            arraySet(sumX,a,arrayGet(sumX,a)+arrayGet(sx,b)+bx-ax);
+            arraySet(sumY,a,arrayGet(sumY,a)+arrayGet(sy,b)+by-ay);
+            arraySet(sumZ,a,arrayGet(sumZ,a)+arrayGet(sz,b)+bz-az);
+            arraySet(sumX,b,arrayGet(sumX,b)+arrayGet(sx,c)+cx-bx);
+            arraySet(sumY,b,arrayGet(sumY,b)+arrayGet(sy,c)+cy-by);
+            arraySet(sumZ,b,arrayGet(sumZ,b)+arrayGet(sz,c)+cz-bz);
+            arraySet(sumX,c,arrayGet(sumX,c)+arrayGet(sx,a)+ax-cx);
+            arraySet(sumY,c,arrayGet(sumY,c)+arrayGet(sy,a)+ay-cy);
+            arraySet(sumZ,c,arrayGet(sumZ,c)+arrayGet(sz,a)+az-cz);
+            j <- @j+3
+        };
         let i = cell 0;
         while (@i < count) {
-            arraySet(lap,@i,average(@i)-arrayGet(shift,@i));
-            arraySet(sum,@i,zero);
+            let id = arrayGet(invDeg,@i);
+            arraySet(lapX,@i,arrayGet(sumX,@i)*id-arrayGet(sx,@i));
+            arraySet(lapY,@i,arrayGet(sumY,@i)*id-arrayGet(sy,@i));
+            arraySet(lapZ,@i,arrayGet(sumZ,@i)*id-arrayGet(sz,@i));
+            arraySet(sumX,@i,0.0); arraySet(sumY,@i,0.0); arraySet(sumZ,@i,0.0);
             i <- @i+1
         };
-        eachEdge((i,j,_) -> arraySet(sum,i,arrayGet(sum,i)+arrayGet(lap,j)));
+        j <- 0;
+        while (@j < nFaces) {
+            let a = arrayGet(faces,@j); let b = arrayGet(faces,@j+1); let c = arrayGet(faces,@j+2);
+            arraySet(sumX,a,arrayGet(sumX,a)+arrayGet(lapX,b));
+            arraySet(sumY,a,arrayGet(sumY,a)+arrayGet(lapY,b));
+            arraySet(sumZ,a,arrayGet(sumZ,a)+arrayGet(lapZ,b));
+            arraySet(sumX,b,arrayGet(sumX,b)+arrayGet(lapX,c));
+            arraySet(sumY,b,arrayGet(sumY,b)+arrayGet(lapY,c));
+            arraySet(sumZ,b,arrayGet(sumZ,b)+arrayGet(lapZ,c));
+            arraySet(sumX,c,arrayGet(sumX,c)+arrayGet(lapX,a));
+            arraySet(sumY,c,arrayGet(sumY,c)+arrayGet(lapY,a));
+            arraySet(sumZ,c,arrayGet(sumZ,c)+arrayGet(lapZ,a));
+            j <- @j+3
+        };
         i <- 0;
         while (@i < count) {
-            let n = arrayGet(normal,@i);
-            let w = smoothstep(0.80,0.86,arrayGet(x,6* @i+5));
-            let delta = arrayGet(shift,@i)+(arrayGet(lap,@i)*1.25-average(@i))*0.38;
-            let gap = dot3(n,delta);
-            let tangent = delta-n*gap;
-            let offset = (n*maxF(0.00050,gap)+tangent*0.90)*w;
-            // The opposite pocket is the reflected obstacle in the
-            // paired stance. Never change leg ownership during fitting.
-            let px = at(@i).x;
-            let side = if (px < 0.0) -1.0 else 1.0;
-            let dx = if (paired && w > 0.0) side*maxF(0.00015,(px+offset.x)*side)-px else offset.x;
-            arraySet(shift,@i,vec3(dx,offset.y,offset.z));
-            arraySet(sum,@i,zero);
+            let id = arrayGet(invDeg,@i);
+            let w = arrayGet(wArr,@i);
+            if (w > 0.0) {
+                let nxi = arrayGet(nx,@i); let nyi = arrayGet(ny,@i); let nzi = arrayGet(nz,@i);
+                let delX = arrayGet(sx,@i)+(arrayGet(lapX,@i)*1.25-arrayGet(sumX,@i)*id)*0.38;
+                let delY = arrayGet(sy,@i)+(arrayGet(lapY,@i)*1.25-arrayGet(sumY,@i)*id)*0.38;
+                let delZ = arrayGet(sz,@i)+(arrayGet(lapZ,@i)*1.25-arrayGet(sumZ,@i)*id)*0.38;
+                let gap = nxi*delX+nyi*delY+nzi*delZ;
+                let gClamped = maxF(0.00050,gap);
+                let offX = (nxi*gClamped+(delX-nxi*gap)*0.90)*w;
+                let offY = (nyi*gClamped+(delY-nyi*gap)*0.90)*w;
+                let offZ = (nzi*gClamped+(delZ-nzi*gap)*0.90)*w;
+                let px = arrayGet(x,6* @i);
+                let side = if (px < 0.0) -1.0 else 1.0;
+                let dx = if (paired) side*maxF(0.00015,(px+offX)*side)-px else offX;
+                arraySet(sx,@i,dx); arraySet(sy,@i,offY); arraySet(sz,@i,offZ)
+            } else {
+                arraySet(sx,@i,0.0); arraySet(sy,@i,0.0); arraySet(sz,@i,0.0)
+            };
+            arraySet(sumX,@i,0.0); arraySet(sumY,@i,0.0); arraySet(sumZ,@i,0.0);
             i <- @i+1
         };
         pass <- @pass+1
     };
     let i = cell 0;
     while (@i < count) {
-        let p = at(@i)+arrayGet(shift,@i);
-        arraySet(x,6* @i,p.x); arraySet(x,6* @i+1,p.y); arraySet(x,6* @i+2,p.z);
+        let base = 6 * @i;
+        arraySet(x,base,arrayGet(x,base)+arrayGet(sx,@i));
+        arraySet(x,base+1,arrayGet(x,base+1)+arrayGet(sy,@i));
+        arraySet(x,base+2,arrayGet(x,base+2)+arrayGet(sz,@i));
         i <- @i+1
     }
 }
 
-pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
-                        triangleText: String, needProxy: Bool): GeneratedSurface = {
+/// Generate Pose 0 immediately and retain a reusable `SurfaceGenerator` for lazy per-pose evaluation.
+pub def generateSurfacePose0(pointCount: Int, triangleCount: Int, pointText: String,
+                             triangleText: String, needProxy: Bool): (GeneratedSurface, SurfaceGenerator) = {
     let rows = modelIntegers(pointText, pointCount * 14);
     let triangles = modelIntegers(triangleText, triangleCount * 3);
     let loop = loopPlanBuild(pointCount, triangles);
-    let evaluate = (pose: Int) -> {
-        let x = evalPoseControls(rows,pointCount,pose);
-        let normals = fairAnkle(x,rows);
-        if (needProxy) fitPocket(x,triangles,pose == 0);
-        (loopSubdivideChannels(loop,x,6),loopSubdivideChannels(loop,normals,3))
-    };
-    let (start,n0) = evaluate(0);
+    let x0 = evalPoseControls(rows, pointCount, 0);
+    let fairPlan = buildFairAnklePlan(x0, rows);
+    let n0Ctrl = applyFairAnkle(fairPlan, x0);
+    if (needProxy) fitPocket(x0, triangles, true);
+    let start = loopSubdivideChannels(loop, x0, 6);
+    let n0 = loopSubdivideChannels(loop, n0Ctrl, 3);
     let topology = seamUnwrapPlanBuild(pointCount + loop.edgeCount, loop.faces, start);
-    let neutral = meshFromCircleUvSamples(topology, start, start, 0,n0);
+    let neutral = meshFromCircleUvSamples(topology, start, start, 0, n0, true);
     let posed: MutArray Float32 = arrayNewZeroed(modelPoseCount() * topology.count * 6);
     writePoseSlice(posed, neutral, 0, 6);
 
@@ -360,24 +602,51 @@ pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
         index <- @index + 1
     };
     let proxyPlan = seamUnwrapPlanBuild(if (needProxy) pointCount else 0, coarseIndices, start);
-    let proxy = meshFromCircleUvSamples(proxyPlan, start, start, 0,n0);
+    let proxy = meshFromCircleUvSamples(proxyPlan, start, start, 0, n0, true);
     let proxyPoses: MutArray Float32 = arrayNewZeroed(modelPoseCount() * proxyPlan.count * 3);
     writePoseSlice(proxyPoses, proxy, 0, 3);
 
-    let pose = cell 1;
-    while (@pose < modelPoseCount()) {
-        let (evaluated,n) = evaluate(@pose);
-        writePoseSlice(posed, meshFromCircleUvSamples(topology, evaluated, start, @pose,n), @pose, 6);
-        if (needProxy) {
-            writePoseSlice(proxyPoses, meshFromCircleUvSamples(proxyPlan, evaluated, start, @pose,n), @pose, 3)
-        };
-        pose <- @pose + 1
-    };
-    GeneratedSurface {
+    let surf = GeneratedSurface {
         neutral: neutral,
         posePositionsNormals: posed,
         coarse: proxy,
         coarsePoses: proxyPoses,
         seamSources: topology.sources,
+    };
+    let gen = SurfaceGenerator {
+        pointCount: pointCount,
+        rows: rows,
+        triangles: triangles,
+        loop: loop,
+        needProxy: needProxy,
+        fairPlan: fairPlan,
+        start: start,
+        topology: topology,
+        proxyPlan: proxyPlan,
+    };
+    (surf, gen)
+}
+
+/// Evaluate a single articulated pose (`1..modelPoseCount()-1`) into an existing `GeneratedSurface`.
+pub def generateSurfacePose(gen: SurfaceGenerator, surf: GeneratedSurface, pose: Int): Void = {
+    let x = evalPoseControls(gen.rows, gen.pointCount, pose);
+    let nCtrl = applyFairAnkle(gen.fairPlan, x);
+    if (gen.needProxy) fitPocket(x, gen.triangles, pose == 0);
+    let evaluated = loopSubdivideChannels(gen.loop, x, 6);
+    let n = loopSubdivideChannels(gen.loop, nCtrl, 3);
+    writePoseSlice(surf.posePositionsNormals, meshFromCircleUvSamples(gen.topology, evaluated, gen.start, pose, n, false), pose, 6);
+    if (gen.needProxy) {
+        writePoseSlice(surf.coarsePoses, meshFromCircleUvSamples(gen.proxyPlan, evaluated, gen.start, pose, n, false), pose, 3)
     }
+}
+
+pub def generateSurface(pointCount: Int, triangleCount: Int, pointText: String,
+                        triangleText: String, needProxy: Bool): GeneratedSurface = {
+    let (surf, gen) = generateSurfacePose0(pointCount, triangleCount, pointText, triangleText, needProxy);
+    let pose = cell 1;
+    while (@pose < modelPoseCount()) {
+        generateSurfacePose(gen, surf, @pose);
+        pose <- @pose + 1
+    };
+    surf
 }

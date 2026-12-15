@@ -139,6 +139,7 @@ pub data TargetLayout : Eq {
     HdrDepthMsaa,
     DepthOnly,
     HdrOnly,
+    Rgba8Only,
 }
 
 def targetCode(layout: TargetLayout): Int32 = match layout {
@@ -148,6 +149,7 @@ def targetCode(layout: TargetLayout): Int32 = match layout {
     HdrDepthMsaa -> 4i32,
     DepthOnly -> 2i32,
     HdrOnly -> 3i32,
+    Rgba8Only -> 7i32,
 }
 
 pub data Attachment {
@@ -325,6 +327,7 @@ pub data GpuHost {
     releaseGroup: (Int32) -> Void,
     beginOffscreen: (Int32, Int32, Int32, Int32, Float32, Float32, Float32, Float32, Float32) -> Void,
     createTexture2D: (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
+    createTextureView: (Int32, Int32, Int32) -> Int32,
     writeTextureRgba8: (Int32, Int32, Int32, Int32, MutArray Int32) -> Void,
     createSampler: (Int32, Int32) -> Int32,
     createRenderPipeline: (String, String, String, String, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Float32, MutArray Int32) -> Int32,
@@ -430,6 +433,11 @@ pub def gpuCreateTextureRgba8Mips(host: GpuHost, width: Int, height: Int, mipLev
         intToI32(width), intToI32(height), texFormatCode(TexRgba8Unorm),
         intToI32(if (mipLevels < 1) 1 else mipLevels), 0i32, 1i32
     ))
+
+/// Create a single-mip-level 2D texture view (for render-to-mip baking or GPU mipmap chains).
+/// Destroying a view with `gpuDestroyTexture` releases only the view, never its parent texture.
+pub def gpuTextureMipView(host: GpuHost, TextureId(id): TextureId, mipLevel: Int): TextureId =
+    TextureId(host.createTextureView(id, intToI32(mipLevel), 1i32))
 
 pub def gpuWriteTextureRgba8Level(host: GpuHost, TextureId(id): TextureId, mipLevel: Int, width: Int, height: Int, pixels: MutArray Int32): Void =
     host.writeTextureRgba8(id, intToI32(mipLevel), intToI32(width), intToI32(height), pixels)
@@ -741,6 +749,7 @@ pub def headlessGpuHost(): (GpuHost, HeadlessStats) = {
             stats.offscreenPasses <- @(stats.offscreenPasses) + 1
         },
         createTexture2D: (_w, _h, _fmt, _mips, _st, _samples) -> { stats.textures <- @(stats.textures) + 1; alloc() },
+        createTextureView: (_id, _base, _cnt) -> { stats.textures <- @(stats.textures) + 1; alloc() },
         writeTextureRgba8: (_id, _mip, _w, _h, _px) -> (),
         createSampler: (_lin, _rep) -> alloc(),
         createRenderPipeline: (_l, _w, _vs, _fs, _bl, _cu, _dt, _dw, _top, _vl, _layout, _bias, _slope, _targets) -> { stats.pipelines <- @(stats.pipelines) + 1; alloc() },

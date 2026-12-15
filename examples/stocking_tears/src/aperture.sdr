@@ -3,9 +3,10 @@
 // mean open fractions, never logarithmic density or display-encoded colour.
 use std.math.{sqrt, sin, cos, abs, exp}
 use three.math.{clampF, pi, vec4}
-use three.texture.{TexImage, texGenerate}
-use three.shader_ir.{SF, S3, STex2D, SSampler2D, sVec2, sSampleLevel, sF,
-    sClampF, sMax, sSqrt, sAbs, sDot3, sExp, x4, y4}
+use three.gpu.{GpuHost, TextureId, gpuBindGroup, gpuReleaseGroup}
+use three.texture.{TexImage, texGenerate, TexBaker, gpuCreateBakePipeline, gpuBakeRgba8}
+use three.shader_ir.{SF, S2, S3, STex2D, SSampler2D, sVec2, sVec4, sSampleLevel, sF, sI, x2, y2,
+    sClampF, sMax, sSqrt, sAbs, sDot3, sExp, sSin, sCos, sI2F, sVarF, sGetF, sSetF, sFor, x4, y4}
 
 pub def apertureSize(): Int = 64
 
@@ -77,4 +78,35 @@ pub def transmission(atlas: STex2D, sampler: SSampler2D, eye: S3, n: S3, t: S3, 
     // Dyed filament leakage through the covered part of the cell.
     let leak = (0.072+white*0.018)*sExp(-0.55/(nv*sSqrt(j)));
     sClampF(open+(1.0-open)*leak,0.0,1.0)
+}
+
+/// Bake the 64x64 directional loop aperture atlas directly on GPU inside an active `gpuFrame`.
+pub def bakeApertureAtlas(host: GpuHost, baker: TexBaker, tex: TextureId): Void = {
+    let n = apertureSize();
+    let nf = intToFloat(n);
+    let invNm1 = 1.0 / intToFloat(n - 1);
+    let tau = 2.0 * pi();
+    let pipe = gpuCreateBakePipeline(host, "bake_aperture_atlas", (uv: S2) -> {
+        let fx = (x2(uv) * nf - 0.5) * invNm1;
+        let fy = (y2(uv) * nf - 0.5) * invNm1;
+        let slope = fx * fx * 30.0;
+        let strain = 0.4 + fy * 2.1;
+        let sumC = sVarF(sF(0.0));
+        let sumW = sVarF(sF(0.0));
+        sFor(sI(0), sI(16), i -> {
+            let p = (sI2F(i) + 0.5) / 16.0;
+            let sp = sSin(p * tau);
+            let cp = 1.0 + 0.085 * sCos(p * (2.0 * tau));
+            let tc = 0.96 * slope + 0.34 * sp;
+            let tw = 0.96 * slope + 0.23 * sp;
+            let mc = 0.352 * cp * sSqrt(1.0 + tc * tc) / strain;
+            let mw = 0.273 * cp * sSqrt(1.0 + tw * tw) / strain;
+            sSetF(sumC, sGetF(sumC) + sClampF(sExp(-mc), 0.0, 1.0));
+            sSetF(sumW, sGetF(sumW) + sClampF(sExp(-mw), 0.0, 1.0))
+        });
+        sVec4(sGetF(sumC) / 16.0, sGetF(sumW) / 16.0, sF(0.0), sF(1.0))
+    });
+    let bg = gpuBindGroup(host, pipe, 0, []);
+    gpuBakeRgba8(host, baker, tex, n, n, pipe, bg, false);
+    gpuReleaseGroup(host, bg)
 }
