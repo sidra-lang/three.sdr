@@ -74,6 +74,14 @@ export class ThreeWebGpuHost {
     this.kernelSigToId = new Map();
     this.kernelMeta = new Map();
     this.dynOffsets = [0, 0];
+    this.asyncInit = false;
+    this.pendingPipelines = [];
+    this.pendingBindGroups = [];
+    this.inFlight = 0;
+
+    device.addEventListener?.("uncapturederror", (e) => {
+      console.error("[three.webgpu]", e?.error?.message || e?.error || e);
+    });
 
     this.msaaTex = null;
     this.msaaView = null;
@@ -179,6 +187,32 @@ export class ThreeWebGpuHost {
     this.retiredSlabs = [];
   }
 
+  retireGpuResource(res) {
+    if (!res) return;
+    if (this.encoder || this.inFlight > 0) {
+      this.retiredSlabs.push(res);
+    } else {
+      res.destroy();
+    }
+  }
+
+  async finishAsyncInit(onStep = null) {
+    this.asyncInit = false;
+    const total = this.pendingPipelines.length;
+    if (total > 0) {
+      let done = 0;
+      const list = this.pendingPipelines;
+      this.pendingPipelines = [];
+      await Promise.all(list.map((p) => p.then(() => {
+        done++;
+        onStep?.(done / total);
+      })));
+    }
+    const bgs = this.pendingBindGroups;
+    this.pendingBindGroups = [];
+    for (const build of bgs) build();
+  }
+
   allocId() { return this.nextId++; }
 
   makeEnvImports() {
@@ -228,7 +262,7 @@ export class ThreeWebGpuHost {
       three_host_destroy_buffer(id) {
         const bid = id | 0;
         const buf = self.buffers.get(bid);
-        if (buf) { buf.destroy(); self.buffers.delete(bid); }
+        if (buf) { self.retireGpuResource(buf); self.buffers.delete(bid); }
         const slot = self.readbacks.get(bid);
         if (slot) {
           slot.state = "destroyed";
@@ -303,10 +337,10 @@ export class ThreeWebGpuHost {
       three_host_pixel_size(axis) { return axis ? self.canvas.height : self.canvas.width; },
       three_host_destroy_texture(id) {
         const entry = self.textures.get(id);
-        if (entry && !entry.isView) entry.tex.destroy();
+        if (entry && !entry.isView) self.retireGpuResource(entry.tex);
         self.textures.delete(id);
       },
-      three_host_release_group(id) { self.bindGroups.delete(id); },
+      three_host_release_group(id) { if (id) self.bindGroups.delete(id | 0); },
       three_host_begin_offscreen(color, depth, resolve, ops, r, g, b, a, z) {
         self.endComputePass();
         self.pass = self.encoder.beginRenderPass({
@@ -343,7 +377,11 @@ export class ThreeWebGpuHost {
         const vid = self.allocId();
         self.textures.set(vid, {
           tex: entry.tex,
-          view: entry.tex.createView({ baseMipLevel: baseMip | 0, mipLevelCount: Math.max(1, mipCount | 0) }),
+          view: entry.tex.createView({
+            dimension: "2d",
+            baseMipLevel: baseMip | 0,
+            mipLevelCount: Math.max(1, mipCount | 0),
+          }),
           isView: true,
         });
         return vid;
@@ -388,7 +426,7 @@ export class ThreeWebGpuHost {
           }
         });
         const id = self.allocId();
-        self.renderPipelines.set(id, self.device.createRenderPipeline({
+        const desc = {
           label,
           layout: "auto",
           vertex: {
@@ -415,15 +453,27 @@ export class ThreeWebGpuHost {
             depthCompare: depthTest ? "less-equal" : "always",
           },
           multisample: { count: target === 4 ? 4 : target ? 1 : self.sampleCount },
-        }));
+        };
+        if (self.asyncInit && typeof self.device.createRenderPipelineAsync === "function") {
+          const p = self.device.createRenderPipelineAsync(desc).then((pipe) => {
+            self.renderPipelines.set(id, pipe);
+          });
+          self.pendingPipelines.push(p);
+        } else {
+          self.renderPipelines.set(id, self.device.createRenderPipeline(desc));
+        }
         return id;
       },
 
       three_host_create_bind_group(pipeId, groupIdx, packed, count) {
-        const pipe = self.renderPipelines.get(pipeId | 0);
-        if (!pipe) throw new Error(`[three.js] unknown pipeline ${pipeId}`);
+        const n = count | 0;
+        // WebGPU spec §10.4: pipelines with zero bindings have no group 0 layout;
+        // calling getBindGroupLayout(0) raises a validation error on Safari/WebKit.
+        if (n <= 0) return 0;
+        const pid = pipeId | 0;
+        const gIdx = groupIdx | 0;
         const entries = [];
-        for (let i = 0; i < (count | 0); i++) {
+        for (let i = 0; i < n; i++) {
           const binding = packed[i * 3] | 0;
           const kind = packed[i * 3 + 1] | 0;
           const handle = packed[i * 3 + 2] | 0;
@@ -432,9 +482,22 @@ export class ThreeWebGpuHost {
           else if (kind === 2) entries.push({ binding, resource: self.samplers.get(handle) });
         }
         const id = self.allocId();
-        self.bindGroups.set(id, self.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(groupIdx | 0), entries,
-        }));
+        const pipe = self.renderPipelines.get(pid);
+        if (pipe) {
+          self.bindGroups.set(id, self.device.createBindGroup({
+            layout: pipe.getBindGroupLayout(gIdx), entries,
+          }));
+        } else if (self.asyncInit) {
+          self.pendingBindGroups.push(() => {
+            const resolved = self.renderPipelines.get(pid);
+            if (!resolved) throw new Error(`[three.js] unknown pipeline ${pid}`);
+            self.bindGroups.set(id, self.device.createBindGroup({
+              layout: resolved.getBindGroupLayout(gIdx), entries,
+            }));
+          });
+        } else {
+          throw new Error(`[three.js] unknown pipeline ${pid}`);
+        }
         return id;
       },
 
@@ -608,6 +671,7 @@ export class ThreeWebGpuHost {
       },
 
       three_host_set_bind_group(groupIdx, bgId) {
+        if (!bgId) return;
         const bg = self.bindGroups.get(bgId | 0);
         if (self.pass && bg) self.pass.setBindGroup(groupIdx | 0, bg);
       },
@@ -642,15 +706,14 @@ export class ThreeWebGpuHost {
           self.flushSlabs();
           self.device.queue.submit([self.encoder.finish()]);
           self.encoder = null;
-          if (self.retiredSlabs.length > 0) {
-            const toDestroy = self.retiredSlabs;
-            self.retiredSlabs = [];
-            self.device.queue.onSubmittedWorkDone().then(() => {
-              for (const b of toDestroy) b.destroy();
-            }).catch(() => {
-              for (const b of toDestroy) b.destroy();
-            });
-          }
+          self.inFlight++;
+          const toDestroy = self.retiredSlabs.length > 0 ? self.retiredSlabs : null;
+          if (toDestroy) self.retiredSlabs = [];
+          const done = () => {
+            self.inFlight = Math.max(0, self.inFlight - 1);
+            if (toDestroy) { for (const r of toDestroy) r.destroy(); }
+          };
+          self.device.queue.onSubmittedWorkDone().then(done, done);
           if (self.pendingReadbacks.length > 0) {
             const queued = self.pendingReadbacks;
             self.pendingReadbacks = [];
@@ -679,35 +742,75 @@ export class ThreeWebGpuHost {
   }
 }
 
-async function loadCompiledWasm(wasmUrl) {
+async function loadCompiledWasm(wasmUrl, onRatio = null) {
   const res = await fetch(wasmUrl);
   if (!res.ok) throw new Error(`Failed to fetch ${wasmUrl}: ${res.status}`);
-  if (typeof WebAssembly.compileStreaming === "function") {
-    const ct = res.headers.get("content-type") || "";
-    if (ct.includes("application/wasm")) {
-      try { return await WebAssembly.compileStreaming(res); } catch (_) {}
+  const ct = res.headers.get("content-type") || "";
+  const total = Number(res.headers.get("content-length")) || 0;
+  const canStream = typeof WebAssembly.compileStreaming === "function" && ct.includes("application/wasm");
+  if (onRatio && res.body) {
+    const reader = res.body.getReader();
+    let loaded = 0;
+    const report = () => {
+      const ratio = total > 0 ? Math.min(1, loaded / total) : (1 - Math.exp(-loaded / 500000));
+      onRatio(ratio);
+    };
+    if (canStream && typeof ReadableStream === "function") {
+      const stream = new ReadableStream({
+        async pull(controller) {
+          const { done, value } = await reader.read();
+          if (done) { onRatio(1); controller.close(); return; }
+          loaded += value.byteLength;
+          report();
+          controller.enqueue(value);
+        },
+        cancel(reason) { return reader.cancel(reason); },
+      });
+      return WebAssembly.compileStreaming(new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/wasm" },
+      }));
     }
+    const chunks = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      report();
+    }
+    onRatio(1);
+    const bytes = new Uint8Array(loaded);
+    let off = 0;
+    for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
+    return WebAssembly.compile(bytes);
   }
+  if (canStream) return WebAssembly.compileStreaming(res);
   return WebAssembly.compile(await res.arrayBuffer());
 }
 
 export async function mountThreeWebGpu({ canvas, wasmModuleUrl, wasmUrl = null, onUiState = null, onProgress = null }) {
   if (!navigator.gpu) throw new Error("WebGPU is not available in this browser.");
-  onProgress?.(0.05);
+  const tStart = performance.now();
+  onProgress?.(0.05, "LOADING WEBGPU");
 
   const resolvedWasmUrl = wasmUrl
     ? new URL(wasmUrl, window.location.href).href
     : new URL(wasmModuleUrl.replace(/\.mjs(\?.*)?$/, ".wasm$1"), window.location.href).href;
 
+  let deviceMs = 0;
+  let wasmMs = 0;
   const [device, glue, wasmModule] = await Promise.all([
     navigator.gpu.requestAdapter({ powerPreference: "high-performance" }).then((a) => {
       if (!a) throw new Error("Failed to acquire a WebGPU adapter.");
       return a.requestDevice();
-    }),
+    }).then((d) => { deviceMs = performance.now() - tStart; return d; }),
     import(wasmModuleUrl),
-    loadCompiledWasm(resolvedWasmUrl),
+    loadCompiledWasm(resolvedWasmUrl, (r) => {
+      onProgress?.(0.06 + 0.58 * r, "LOADING WASM");
+    }).then((m) => { wasmMs = performance.now() - tStart; return m; }),
   ]);
-  onProgress?.(0.85);
+  onProgress?.(0.68, "COMPILING SHADERS");
 
   const syncCanvasDims = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -726,7 +829,9 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, wasmUrl = null, 
 
   const host = new ThreeWebGpuHost(device, context, format, canvas, onUiState);
   await glue.instantiate(wasmModule, { env: host.makeEnvImports() });
-  onProgress?.(0.96);
+  onProgress?.(0.74, "COMPILING SHADERS");
+  // Yield one paint frame so the browser updates the progress bar before synchronous Wasm init.
+  await new Promise((r) => requestAnimationFrame(r));
 
   // Always invoke companion `.mjs` wrappers so WasmGC strings marshal cleanly.
   const api = {
@@ -741,7 +846,13 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, wasmUrl = null, 
     three_action: glue.three_action,
   };
 
+  const tInit0 = performance.now();
+  host.asyncInit = true;
   api.three_init(initW, initH);
+  const initCpuMs = performance.now() - tInit0;
+  const tPipe0 = performance.now();
+  await host.finishAsyncInit((r) => onProgress?.(0.76 + 0.22 * r, "COMPILING SHADERS"));
+  const asyncPipeMs = performance.now() - tPipe0;
 
   const onResize = () => { const [w, h] = syncCanvasDims(); api.three_resize?.(w, h); };
   const prevent = (e) => e.preventDefault();
@@ -776,17 +887,13 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, wasmUrl = null, 
 
   let pending = 0;
   const complete = () => { pending--; };
-  // Submit the first frame immediately so GPU texture bakes and initial render start without waiting for rAF.
-  api.three_step?.(1 / 60);
-  pending++;
-  device.queue.onSubmittedWorkDone().then(complete, complete);
-
-  let lastTs = performance.now();
-  let lastRaf = lastTs;
+  let lastTs = -1;
+  let lastRaf = performance.now();
   let rafId = 0;
   const advance = ts => {
-    if (pending >= 2 || ts <= lastTs) return;
-    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    if (pending >= 2) return;
+    if (lastTs >= 0 && ts <= lastTs) return;
+    const dt = lastTs < 0 ? (1 / 60) : Math.min(0.05, (ts - lastTs) / 1000);
     lastTs = ts;
     api.three_step?.(dt);
     pending++;
@@ -801,9 +908,16 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, wasmUrl = null, 
   // the display clock in a top-level document, even on a slow GPU.
   const fallback = window.top === window ? null : setInterval(() => {
     const now = performance.now();
-    if (now - lastRaf >= 450 && now - lastTs >= 95) advance(now);
+    if (now - lastRaf >= 450 && (lastTs < 0 || now - lastTs >= 95)) advance(now);
   }, 100);
-  onProgress?.(1.0);
+  window.__threeStartupStats = {
+    deviceMs: +deviceMs.toFixed(1),
+    wasmMs: +wasmMs.toFixed(1),
+    initCpuMs: +initCpuMs.toFixed(1),
+    asyncPipeMs: +asyncPipeMs.toFixed(1),
+    totalMs: +(performance.now() - tStart).toFixed(1),
+  };
+  onProgress?.(1.0, "READY");
   rafId = requestAnimationFrame(tick);
 
   return {
