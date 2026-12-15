@@ -32,6 +32,7 @@ Rules specific to the **Stocking Tears & Pleated Skirt** procedural WebGPU & Met
 | `src/diffusion.sdr`, `src/closeup.sdr` | Desktop skin-only diffusion guide, separable passes and transient targets |
 | `src/xpbd.sdr` | Staged variational conservative cloth XPBD combinators (`GridTopo`, 2-color edges, 3-color dihedral, warp sweep, Coulomb friction, seam velocity) |
 | `src/fracture.sdr` | Dynamic `FractureMesh` topological vertex splitting, conformal Red-Green refinement, exact conformal plane splitting, geodesic weights, narrow fork and island removal, and rim marking |
+| `src/edge_pool.sdr`, `src/color_buckets.sdr` | Shared undirected edge pool and vertex-disjoint incremental color buckets for local topology edits |
 | `src/tri_coloring.sdr` | Incremental `O(k_local)` bitmask conflict-free triangle coloring for GPU FEM buckets |
 | `src/hinge_coloring.sdr` | Incremental `O(k_local)` canonical oriented hinge pool & bitmask conflict-free coloring for GPU thin-shell bending |
 | `src/collider.sdr` | GPU-baked cylindrical `PosePolarCollider` (skirt) and CPU-baked C2 dual-leg polar envelope collider (stocking) |
@@ -61,7 +62,7 @@ The skirt solver uses **variational conservative small-step XPBD** at fixed subs
 3. Symmetric pleat-layer thickness contact & radial inner bound (`buildSkirtInnerBoundKernel`, `buildSkirtHemProfileKernel`)
 4. Symmetric over-relaxed warp sweeps + unilateral root reach limit (`xpbdWarpSweepKernel`)
 5. Polar body collision + Coulomb friction (`collider.buildPolarCollideKernel` against `PosePolarCollider`)
-6. Synchronized 3D shell normal, lining, and rim updates (`buildSkirtNormalsShellKernel` using `meshVertSlice` to avoid storage buffer aliasing)
+6. Update the outer normal for aerodynamic drag every substep. Synchronize lining and rim once on the final substep (`buildSkirtNormalsShellKernel` using `meshVertSlice` to avoid storage buffer aliasing)
 
 **Forbidden Physics Hacks**:
 - Never add non-conservative normal "airbag" inflation forces.

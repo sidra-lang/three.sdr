@@ -6,7 +6,7 @@ use three.shader_ir.{
     ShaderProgram, SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
     SStructMeta, SbUniform, SbStorageF32, SbStorageU32, SbDepth2D, SbTexture2D, SbSampler2D
 }
-use three.codegen_text.{TextShaderTarget, textValTy, emitTextStmts, emitColorStruct, emitColorReturn}
+use three.codegen_text.{emitUniforms, emitVertexBody, TextShaderTarget, textValTy, emitTextStmts, emitColorStruct, emitColorReturn}
 
 def wgslTarget(): TextShaderTarget = TextShaderTarget {
     tyF32: "f32",
@@ -53,51 +53,25 @@ pub def emitWgslShader(prog: ShaderProgram): String = {
     let t = wgslTarget();
 
     // 1. Uniform structs
-    for bd in prog.bindings {
-        match bd.kind {
-            SbUniform(meta) -> emitWgslStruct(sb, meta),
-            _ -> (),
-        }
-    };
+    emitUniforms(sb,prog,emitWgslStruct);
 
     // 2. @group(0) @binding(N) declarations
     for bd in prog.bindings {
         bytesPushStr(sb, "@group(0) @binding(");
         bytesPushInt(sb, bd.binding);
-        match bd.kind {
-            SbUniform(meta) -> {
-                bytesPushStr(sb, ") var<uniform> ");
-                bytesPushStr(sb, bd.name);
-                bytesPushStr(sb, ": ");
-                bytesPushStr(sb, meta.name);
-                bytesPushStr(sb, ";\n")
-            },
-            SbStorageF32 -> {
-                bytesPushStr(sb, ") var<storage, read> ");
-                bytesPushStr(sb, bd.name);
-                bytesPushStr(sb, ": array<f32>;\n")
-            },
-            SbStorageU32 -> {
-                bytesPushStr(sb, ") var<storage, read> ");
-                bytesPushStr(sb, bd.name);
-                bytesPushStr(sb, ": array<u32>;\n")
-            },
-            SbDepth2D -> {
-                bytesPushStr(sb, ") var ");
-                bytesPushStr(sb, bd.name);
-                bytesPushStr(sb, ": texture_depth_2d;\n")
-            },
-            SbTexture2D -> {
-                bytesPushStr(sb, ") var ");
-                bytesPushStr(sb, bd.name);
-                bytesPushStr(sb, ": texture_2d<f32>;\n")
-            },
-            SbSampler2D -> {
-                bytesPushStr(sb, ") var ");
-                bytesPushStr(sb, bd.name);
-                bytesPushStr(sb, ": sampler;\n")
-            },
-        }
+        let (space,ty) = match bd.kind {
+            SbUniform(meta) -> (") var<uniform> ",meta.name),
+            SbStorageF32 -> (") var<storage, read> ","array<f32>"),
+            SbStorageU32 -> (") var<storage, read> ","array<u32>"),
+            SbDepth2D -> (") var ","texture_depth_2d"),
+            SbTexture2D -> (") var ","texture_2d<f32>"),
+            SbSampler2D -> (") var ","sampler"),
+        };
+        bytesPushStr(sb,space);
+        bytesPushStr(sb,bd.name);
+        bytesPushStr(sb,": ");
+        bytesPushStr(sb,ty);
+        bytesPushStr(sb,";\n")
     };
 
     // 3. VsIn struct
@@ -129,10 +103,7 @@ pub def emitWgslShader(prog: ShaderProgram): String = {
 
     // 5. Vertex entry point
     bytesPushStr(sb, "@vertex fn vs_main(inp: VsIn) -> VsOut {\n  var out: VsOut;\n");
-    emitTextStmts(sb, t, prog.bindings, prog.vsStmts, 1);
-    bytesPushStr(sb, "  out.clipPos = v");
-    bytesPushInt(sb, prog.vsClipId);
-    bytesPushStr(sb, ";\n  return out;\n}\n\n");
+    emitVertexBody(sb,t,prog);
 
     // 6. Fragment entry point
     let mrt = emitColorStruct(sb, t, prog.fsOutIds);

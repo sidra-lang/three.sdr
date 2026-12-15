@@ -7,8 +7,8 @@ use std.vec.Vec
 use std.bytes.{Bytes, bytesPushStr, bytesPushInt}
 use std.str.floatToStr
 use three.shader_ir.{
-    SValTy, StF32, StI32, StBool, StVec2, StVec3, StVec4, StMat4,
-    SFieldTy, SftVec3, SBindingDecl,
+    ShaderProgram, SStructMeta, SbUniform, SValTy, StF32, StI32, StBool, StVec2, StVec3, StVec4, StMat4,
+    SftVec3, SBindingDecl,
     SuNeg, SuNot, SuAbs, SuSqrt, SuExp, SuLog2, SuSin, SuCos, SuFloor, SuFract, SuLength, SuNormalize, SuFwidth, SuDpdx, SuDpdy, SuI2F, SuF2I, SuF32ToBits, SuBitsToF32,
     SbAdd, SbSub, SbMul, SbDiv, SbMod, SbMin, SbMax, SbPow, SbAtan2, SbDot, SbCross, SbLt, SbLe, SbGt, SbGe, SbEq, SbNe, SbAnd, SbOr, SbBitAnd, SbBitOr, SbBitXor, SbShl, SbShr,
     StClamp, StMix, StSmoothstep, StSelect,
@@ -105,6 +105,15 @@ def pushCall3(sb: Bytes, fnName: String, a: Int, b: Int, c: Int): Void = {
     bytesPushStr(sb, ")")
 }
 
+def pushLoad(sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, slot: Int, idx: Int): Void = {
+    pushBindingName(sb,bindings,slot);
+    bytesPushStr(sb,"[");
+    bytesPushStr(sb,t.tyU32);
+    bytesPushStr(sb,"(");
+    pushVar(sb,idx);
+    bytesPushStr(sb,")]")
+}
+
 def emitTextRVal(sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, rv: SRVal): Void = match rv {
     SrLitF(v) -> {
         bytesPushStr(sb, t.tyF32);
@@ -135,23 +144,12 @@ def emitTextRVal(sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, rv:
         bytesPushStr(sb, fname);
         if (wrap) bytesPushStr(sb, ")")
     },
-    SrStorageLoadF(slot, idxId) -> {
-        pushBindingName(sb, bindings, slot);
-        bytesPushStr(sb, "[");
-        bytesPushStr(sb, t.tyU32);
-        bytesPushStr(sb, "(");
-        pushVar(sb, idxId);
-        bytesPushStr(sb, ")]")
-    },
+    SrStorageLoadF(slot, idxId) -> pushLoad(sb,t,bindings,slot,idxId),
     SrStorageLoadU(slot, idxId) -> {
         bytesPushStr(sb, t.tyI32);
         bytesPushStr(sb, "(");
-        pushBindingName(sb, bindings, slot);
-        bytesPushStr(sb, "[");
-        bytesPushStr(sb, t.tyU32);
-        bytesPushStr(sb, "(");
-        pushVar(sb, idxId);
-        bytesPushStr(sb, ")])")
+        pushLoad(sb,t,bindings,slot,idxId);
+        bytesPushStr(sb, ")")
     },
     SrDepthLoad(tb, x, y) -> {
         if (!t.isMsl) bytesPushStr(sb, "textureLoad(");
@@ -285,6 +283,20 @@ def emitTextRVal(sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, rv:
     },
 }
 
+def declare(sb: Bytes, t: TextShaderTarget, ty: SValTy, id: Int, local: Bool): Void = {
+    if (t.isMsl) {
+        bytesPushStr(sb,textValTy(t,ty));
+        bytesPushStr(sb,if (local) " m" else " v");
+        bytesPushInt(sb,id)
+    } else {
+        bytesPushStr(sb,if (local) "var m" else "let v");
+        bytesPushInt(sb,id);
+        bytesPushStr(sb,": ");
+        bytesPushStr(sb,textValTy(t,ty))
+    };
+    bytesPushStr(sb," = ")
+}
+
 pub def emitTextStmts(
     sb: Bytes, t: TextShaderTarget, bindings: Vec SBindingDecl, stmts: Vec SStmt, depth: Int
 ): Void =
@@ -292,33 +304,13 @@ pub def emitTextStmts(
         match st {
             SsLet(id, ty, rv) -> {
                 pushIndent(sb, depth);
-                if (t.isMsl) {
-                    bytesPushStr(sb, textValTy(t, ty));
-                    bytesPushStr(sb, " v");
-                    bytesPushInt(sb, id)
-                } else {
-                    bytesPushStr(sb, "let v");
-                    bytesPushInt(sb, id);
-                    bytesPushStr(sb, ": ");
-                    bytesPushStr(sb, textValTy(t, ty))
-                };
-                bytesPushStr(sb, " = ");
+                declare(sb,t,ty,id,false);
                 emitTextRVal(sb, t, bindings, rv);
                 bytesPushStr(sb, ";\n")
             },
             SsVar(vid, ty, initId) -> {
                 pushIndent(sb, depth);
-                if (t.isMsl) {
-                    bytesPushStr(sb, textValTy(t, ty));
-                    bytesPushStr(sb, " m");
-                    bytesPushInt(sb, vid)
-                } else {
-                    bytesPushStr(sb, "var m");
-                    bytesPushInt(sb, vid);
-                    bytesPushStr(sb, ": ");
-                    bytesPushStr(sb, textValTy(t, ty))
-                };
-                bytesPushStr(sb, " = ");
+                declare(sb,t,ty,vid,true);
                 pushVar(sb, initId);
                 bytesPushStr(sb, ";\n")
             },
@@ -419,4 +411,19 @@ pub def emitColorReturn(sb: Bytes, t: TextShaderTarget, colors: Vec Int, mrt: Bo
     };
     if (mrt) bytesPushStr(sb, if (t.isMsl) "}" else ")");
     bytesPushStr(sb, ";\n}\n")
+}
+
+pub def emitUniforms(sb: Bytes, prog: ShaderProgram, emit: (Bytes, SStructMeta) -> Void): Void =
+    for bd in prog.bindings {
+        match bd.kind {
+            SbUniform(meta) -> emit(sb,meta),
+            _ -> (),
+        }
+    }
+
+pub def emitVertexBody(sb: Bytes, t: TextShaderTarget, prog: ShaderProgram): Void = {
+    emitTextStmts(sb,t,prog.bindings,prog.vsStmts,1);
+    bytesPushStr(sb,"  out.clipPos = v");
+    bytesPushInt(sb,prog.vsClipId);
+    bytesPushStr(sb,";\n  return out;\n}\n\n")
 }

@@ -1,0 +1,175 @@
+// Greedy vertex-disjoint coloring for the membrane and bending sweeps.
+// Item IDs survive topology edits. GPU rows are packed by color, with
+// proportional slack so most edits only swap-remove and append a few rows.
+use fracture.markOnce
+use std.vec.{Vec, vecNew }
+use three.gpu.{GpuHost, BufferId}
+use three.scatter.{GpuScatter, uploadI32Range, scatterDirtyI32}
+
+pub data ColorBucketTable {
+    width: Int, words: Int, masks: MutArray Int,
+    bucketOff: MutArray Int, bucketCap: MutArray Int, bucketCnt: MutArray Int,
+    usedColors: Cell Int,
+    color: MutArray Int, slot: MutArray Int, vertices: MutArray Int,
+    owner: MutArray Int, packed: MutArray Int32, marked: MutArray Int, generation: Cell Int,
+}
+
+pub def buckets(width: Int, colors: Int, vertices: Int, items: Int, slots: Int): ColorBucketTable = {
+    let words = (colors + 23) / 24;
+    ColorBucketTable {
+        width: width, words: words, masks: arrayNewZeroed(vertices*words),
+        bucketOff: arrayNewZeroed(colors), bucketCap: arrayNewZeroed(colors),
+        bucketCnt: arrayNewZeroed(colors), usedColors: cell 0,
+        color: arrayNew(items,-1), slot: arrayNew(items,-1), vertices: arrayNewZeroed(items*width),
+        owner: arrayNew(slots,-1), packed: arrayNewZeroed(slots*width),
+        marked: arrayNewZeroed(slots), generation: cell 0,
+    }
+}
+
+def setColor(t: ColorBucketTable, id: Int, col: Int, on: Bool): Void = {
+    let bit = 1 << (col % 24);
+    let i = cell 0;
+    while (@i < t.width) {
+        let v = arrayGet(t.vertices,id*t.width + @i);
+        let k = v*t.words + col/24;
+        let m = arrayGet(t.masks,k);
+        arraySet(t.masks,k,if (on) m | bit else m - (m & bit));
+        i <- @i + 1
+    };
+    arraySet(t.color,id,if (on) col else -1)
+}
+
+// A negative first vertex denotes an inactive constraint.
+def assign(t: ColorBucketTable, id: Int, verts: (Int, Int, Int, Int)): Int = {
+    let (a,b,c,d) = verts;
+    if (a < 0) -1 else {
+        let off = id*t.width;
+        arraySet(t.vertices,off,a);
+        arraySet(t.vertices,off+1,b);
+        arraySet(t.vertices,off+2,c);
+        if (t.width == 4) arraySet(t.vertices,off+3,d);
+        let col = cell 0;
+        let limit = arrayLen(t.bucketCnt);
+        let used = (v: Int, word: Int) -> arrayGet(t.masks,v*t.words+word);
+        let busy = cell true;
+        while (@busy && @col < limit) {
+            let w = @col / 24;
+            let mask = used(a,w) | used(b,w) | used(c,w) | (if (t.width == 4) used(d,w) else 0);
+            while (@col < limit && @col / 24 == w && (mask & (1 << (@col % 24))) != 0) {
+                col <- @col + 1
+            };
+            busy <- @col / 24 != w
+        };
+        assert(@col < limit);
+        setColor(t,id,@col,true);
+        if (@col >= @(t.usedColors)) t.usedColors <- @col + 1;
+        @col
+    }
+}
+
+def place(t: ColorBucketTable, id: Int, col: Int, pos: Int): Int = {
+    let row = arrayGet(t.bucketOff,col)+pos;
+    arraySet(t.owner,row,id);
+    arraySet(t.slot,id,pos);
+    let k = cell 0;
+    while (@k < t.width) {
+        arraySet(t.packed,row*t.width + @k,intToI32(arrayGet(t.vertices,id*t.width + @k)));
+        k <- @k + 1
+    };
+    row
+}
+
+pub def buildBuckets(host: GpuHost, buf: BufferId, t: ColorBucketTable, n: Int,
+                     reserve: (Int) -> Int, includeInactive: Bool,
+                     evaluate: (Int) -> (Int, Int, Int, Int)): Void = {
+    let i = cell 0;
+    while (@i < arrayLen(t.masks)) { arraySet(t.masks,@i,0); i <- @i + 1 };
+    i <- 0;
+    while (@i < arrayLen(t.color)) { arraySet(t.color,@i,-1); i <- @i + 1 };
+    t.usedColors <- 0;
+    let colors = arrayLen(t.bucketCnt);
+    let counts: MutArray Int = arrayNewZeroed(colors);
+    let total = cell 0;
+    i <- 0;
+    while (@i < n) {
+        let col = assign(t,@i,evaluate(@i));
+        if (col >= 0) {
+            arraySet(counts,col,arrayGet(counts,col)+1);
+            total <- @total + 1
+        };
+        i <- @i + 1
+    };
+    let slack = cell arrayLen(t.owner);
+    i <- 0;
+    while (@i < colors) {
+        let count = arrayGet(counts,@i);
+        let minRows = reserve(@i);
+        let cap = if (count > minRows) count else minRows;
+        arraySet(t.bucketCap,@i,cap);
+        slack <- @slack - cap;
+        i <- @i + 1
+    };
+    let denom = if (includeInactive) n else @total;
+    let off = cell 0;
+    i <- 0;
+    while (@i < colors) {
+        let extra = if (@slack > 0 && denom > 0) @slack * arrayGet(counts,@i) / denom else 0;
+        let need = arrayGet(t.bucketCap,@i)+extra;
+        let left = arrayLen(t.owner) - @off;
+        let cap = if (need > left) left else need;
+        arraySet(t.bucketOff,@i,@off);
+        arraySet(t.bucketCap,@i,cap);
+        arraySet(t.bucketCnt,@i,0);
+        off <- @off + cap;
+        i <- @i + 1
+    };
+    i <- 0;
+    while (@i < n) {
+        let col = arrayGet(t.color,@i);
+        if (col >= 0) {
+            let pos = arrayGet(t.bucketCnt,col);
+            let _ = place(t,@i,col,pos);
+            arraySet(t.bucketCnt,col,pos+1)
+        };
+        i <- @i + 1
+    };
+    i <- 0;
+    while (@i < @(t.usedColors)) {
+        uploadI32Range(host,buf,t.packed,arrayGet(t.bucketOff,@i)*t.width,arrayGet(t.bucketCnt,@i)*t.width);
+        i <- @i + 1
+    }
+}
+
+pub def updateBuckets(host: GpuHost, sc: GpuScatter, buf: BufferId, t: ColorBucketTable, ids: Vec Int,
+                      evaluate: (Int) -> (Int, Int, Int, Int), rebuild: () -> Void): Void = {
+    let rows = vecNew();
+    let gen = @(t.generation)+1;
+    t.generation <- gen;
+    for id in ids {
+        let col = arrayGet(t.color,id);
+        if (col >= 0) {
+            setColor(t,id,col,false);
+            let pos = arrayGet(t.slot,id);
+            let last = arrayGet(t.bucketCnt,col)-1;
+            if (pos != last) {
+                let moved = arrayGet(t.owner,arrayGet(t.bucketOff,col)+last);
+                markOnce(t.marked,gen,rows,place(t,moved,col,pos))
+            };
+            arraySet(t.bucketCnt,col,last)
+        }
+    };
+    let overflow = cell false;
+    for id in ids {
+        if (!@overflow) {
+            let col = assign(t,id,evaluate(id));
+            if (col >= 0) {
+                let pos = arrayGet(t.bucketCnt,col);
+                if (pos >= arrayGet(t.bucketCap,col)) overflow <- true else {
+                    markOnce(t.marked,gen,rows,place(t,id,col,pos));
+                    arraySet(t.bucketCnt,col,pos+1)
+                }
+            }
+        }
+    };
+    if (@overflow) rebuild() else scatterDirtyI32(host,sc,buf,t.packed,rows,t.width)
+}

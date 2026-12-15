@@ -9,16 +9,16 @@ use kernel.ir.{
     KernelIR, LaunchMode, LaunchElements, LaunchBlocks, irAtomicBufSlots, irWrittenBufSlots, slotFlag, builderNew, builderFinish, withActiveBuilder, activeBuilder, f32ToBits
 }
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, paramI32, kClampF,
+    ExprF, ExprI, f32, i32, paramI32, kMaxF, kClampF,
     selectF, selectI, (<~), (>~), (@), kWrite
 }
-use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, norm3 as kNorm3}
+use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, norm3 as kNorm3, cross3 as kCross3, dot3 as kDot3}
 use kernel.webgpu.{WgBuf, WgHandleF, WgHandleI, useWgBufF, wgReadF, wgReadI}
 use kernel.codegen_wgsl.emitWgslKernelNamed
 use kernel.codegen_msl.emitMslKernel
 use three.codegen_spirv.emitSpirvCompute
 use three.math.{Vec3, pi, tau}
-use three.gpu.{GpuHost, BufferId, bufferRawId, gpuStorageBufferLimit, BackendMetal, BackendWebGpu, BackendVulkan}
+use three.gpu.{GpuHost, BufferId, bufferRawId, gpuStorageBufferLimit, BackendWebGpu}
 
 // ============================================================================
 // Opaque Typed Kernel Parameter Handles & Zero-Alloc Typed `Kernel a`
@@ -201,11 +201,7 @@ def dispatch(host: GpuHost,
         let pid = if (@pipelineId < 0i32) {
             if (host.backend == BackendWebGpu && arrayLen(bufIds) + 1 > gpuStorageBufferLimit(host))
                 panic("storage binding count including scalar storage exceeds WebGPU device limit");
-            let compiled = match host.backend {
-                BackendMetal  -> host.kernelCompile(ir.signature, "k_main", emitMslKernel(ir)),
-                BackendVulkan -> host.kernelCompileSpirv(ir.signature, "k_main", emitSpirvCompute(ir)),
-                _             -> host.kernelCompile(ir.signature, "k_main", emitWgslKernelNamed(ir, "k_main")),
-            };
+            let compiled = host.compileKernelIr(ir);
             pipelineId <- compiled;
             compiled
         } else @pipelineId;
@@ -256,13 +252,17 @@ pub def rebindKernelBuf(
 ): Void = {
     let oldId = bufferRawId(oldBuf);
     let newId = bufferRawId(newBuf);
+    let changed = cell false;
     let n = arrayLen(bufIds);
     let i = cell 0;
     while (@i < n) {
-        if (arrayGet(bufIds, @i) == oldId) arraySet(bufIds, @i, newId);
+        if (arrayGet(bufIds, @i) == oldId) {
+            arraySet(bufIds,@i,newId);
+            changed <- true
+        };
         i <- @i + 1
     };
-    validateBindings(ir, bufIds)
+    if (@changed) validateBindings(ir, bufIds)
 }
 
 /// Bind typed arguments `args` and dispatch `kernel` for its full compiled `gridX` count.
@@ -332,6 +332,12 @@ pub def kVertNormal(MeshVertView { h, vertOffset }: MeshVertView, idx: ExprI): K
 pub def kVertUv(MeshVertView { h, vertOffset }: MeshVertView, idx: ExprI): (ExprF, ExprF) = {
     let b = (i32(vertOffset) + idx) * i32(12);
     (h @ (b + i32(6)), h @ (b + i32(7)))
+}
+
+pub def kSetVertUv(MeshVertView { h, vertOffset }: MeshVertView, idx: ExprI, u: ExprF, v: ExprF): Void = {
+    let b = (i32(vertOffset) + idx) * i32(12);
+    kWrite(h, b + i32(6), u);
+    kWrite(h, b + i32(7), v)
 }
 
 pub def kVertTangent(MeshVertView { h, vertOffset }: MeshVertView, idx: ExprI): KVec3 = {
@@ -408,4 +414,30 @@ pub def kClampStep(d: KVec3, maxStep: ExprF): KVec3 = {
     let over = selectF(l >~ maxStep, f32(1.0), f32(0.0));
     let s = f32(1.0) + over * ((maxStep / l) - f32(1.0));
     d * s
+}
+
+// Return the linear and quadratic terms separately so a caller can add
+// the displacement about a pivot without subtracting two large positions.
+def rotationTerms(src: KVec3, dst: KVec3, epsilon: Float): (KVec3) -> (KVec3,KVec3) = {
+    let axis = kCross3(src,dst);
+    let inv = f32(1.0) / kMaxF(f32(epsilon),f32(1.0) + kDot3(src,dst));
+    (v: KVec3) -> {
+        let turn = kCross3(axis,v);
+        (turn,kCross3(axis,turn) * inv)
+    }
+}
+
+/// Shortest-arc rotation of one or more vectors between unit directions.
+/// The denominator is bounded near antiparallel directions.
+pub def kRotateBetween(src: KVec3, dst: KVec3, epsilon: Float): (KVec3) -> KVec3 = {
+    let terms = rotationTerms(src,dst,epsilon);
+    (v: KVec3) -> {
+        let (turn,bend) = terms(v);
+        v + turn + bend
+    }
+}
+
+pub def kRotationDelta(src: KVec3, dst: KVec3, epsilon: Float, v: KVec3): KVec3 = {
+    let (turn,bend) = rotationTerms(src,dst,epsilon)(v);
+    turn + bend
 }

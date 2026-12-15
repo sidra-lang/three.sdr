@@ -10,6 +10,7 @@ use kernel.linalg.{Vec3 as V, vec3 as v3, dot3 as dot, cross3 as cross, norm3 as
 use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF}
 use three.math.vec3
 use three.compute.{
+    kRotateBetween, kSetVertUv, kSetVertNormal, kVertTangent, kSetVertTangent,
     Kernel, compileKernel, compileKernelUnit, dispatchKernel, dispatchKernelCount,
     kParamF, kParamI, kParamVec3, setParamF, setParamI, setParamVec3,
     useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kVertTangentW, kVertUv,
@@ -233,11 +234,7 @@ def contact(pred: WgBuf, state: WgBuf, solved: WgBuf,
                     let sep = dot(diff,normal);
                     // Parallel transport between material and world tangent
                     // frames. Reverse the rotation for the reaction on FEM.
-                    let rotate = (axis: V,vec: V) -> {
-                        let turn = cross(axis,vec);
-                        vec+turn+cross(axis,turn)*(f32(1.0)/kMaxF(f32(0.1),f32(1.0)+dot(n,normal)))
-                    };
-                    let tangent = rotate(cross(normal,n),diff-normal*sep);
+                    let tangent = kRotateBetween(normal,n,0.1)(diff-normal*sep);
                     // Per unit rest area. Positive air gaps immediately clear
                     // the traction history. No normal force from adhesion.
                     // Backward-Euler diagonal of the taut patch. Surface
@@ -257,7 +254,7 @@ def contact(pred: WgBuf, state: WgBuf, solved: WgBuf,
                     let limit = selectF(length(trial) >~ normalImpulse*f32(0.61),f32(0.38),f32(0.61));
                     let friction = kClampStep(trial,normalImpulse*limit);
                     let impulse = n*normalImpulse+friction;
-                    kSetVertPos(cloth,id,cp+rotate(cross(n,normal),impulse)*wc);
+                    kSetVertPos(cloth,id,cp+kRotateBetween(n,normal,0.1)(impulse)*wc);
                     store(out,k,correction-impulse*wt);
                     store(out,k+i32(3),relative+friction*w);
                     kWrite(out,k+i32(7),normalImpulse)
@@ -312,20 +309,18 @@ data Surface : Eq { Skin, Knit }
 def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
           lift: WgBuf, surface: Surface, count: Int): Kernel Tick =
     compileKernel(if (surface == Skin) "skin_world" else "knit_world",count,() -> {
-        let source = useWgBufF(src);
-        let output = useWgBufF(dst);
+        let source = useMeshVerts(src,0);
+        let output = useMeshVerts(dst,0);
         let d = useWgBufF(state);
         let m = useWgBufF(bones);
         let cuff = useWgBufF(ring);
         let (ps,slot) = kParamI(0);
         let (pt,top) = kParamF(-1.0);
         let i = threadId();
-        let b = i*i32(12);
-        let p = load(source,b);
-        let sign = source @ (b+i32(11));
+        let p = kVertPos(source,i);
+        let sign = kVertTangentW(source,i);
         let leg = selectI(sign >~ f32(0.0),i32(1),i32(0));
-        let u = source @ (b+i32(6));
-        let v = source @ (b+i32(7));
+        let (u,v) = kVertUv(source,i);
         let x = (u-kFloor(u))*f32(intToFloat(columns()));
         let x0 = kWrapInt(f2i(x),columns());
         let x1 = kWrapInt(x0+i32(1),columns());
@@ -347,8 +342,8 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         };
         let gain = w*kSmoothstep(f32(0.0),f32(2.0),y)*(f32(1.0)-kSmoothstep(f32(intToFloat(rows()-3)),f32(intToFloat(rows()-1)),y));
         let displacement = mix(mix(a,e,tx),mix(c,f,tx),ty)*gain;
-        let normal = unit(pose(m,slot,leg,load(source,b+i32(3)),p.y,0.0));
-        let tang = pose(m,slot,leg,load(source,b+i32(8)),p.y,0.0);
+        let normal = unit(pose(m,slot,leg,kVertNormal(source,i),p.y,0.0));
+        let tang = pose(m,slot,leg,kVertTangent(source,i),p.y,0.0);
         let axis = unit(tang-normal*dot(normal,tang));
         let down = cross(axis,normal);
         let target = (j: ExprI) -> load(d,(row+j)*i32(16)+i32(6));
@@ -361,19 +356,18 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         // positions already contain all cloth motion, including at the hem.
         let offset = if (surface == Skin) contactShift else f32(0.0);
         let loadScale = if (surface == Skin) f32(0.5)+f32(0.5)*saturate(interp(2)/f32(100.0)) else f32(1.0);
-        store(output,b,pose(m,slot,leg,p,p.y,1.0)+displacement);
-        store(output,b+i32(3),n);
-        kWrite(output,b+i32(6),u); kWrite(output,b+i32(7),v-offset);
-        store(output,b+i32(8),unit(tu-n*dot(n,tu))*loadScale);
+        kSetVertPos(output,i,pose(m,slot,leg,p,p.y,1.0)+displacement);
+        kSetVertNormal(output,i,n);
+        kSetVertUv(output,i,u,v-offset);
         let tag = if (surface == Skin) f32(1.0)+offset else f32(3.0);
-        kWrite(output,b+i32(11),sign*tag);
+        kSetVertTangent(output,i,unit(tu-n*dot(n,tu))*loadScale,sign*tag);
         (kernel,args: Tick) -> { setParamI(kernel,ps,args.slot); setParamF(kernel,pt,args.top) }
     })
 
 pub data Layer {
     courses: MutArray Float32, sampleUntil: Cell Float,
     state: BufferId, ring: BufferId, solved: BufferId, predicted: BufferId,
-    rest: BufferId, bones: BufferId, packets: MutArray Float32,
+    bones: BufferId, packets: MutArray Float32,
     predict: Kernel Tick, volume: Kernel Void, skin: Kernel Tick,
 }
 
@@ -404,7 +398,7 @@ pub def createLayer(host: GpuHost, data0: MutArray Float32, skin: BufferId,
     let r = buf(ring,10*columns()); let b = buf(bones,18*60);
     Layer {
         courses: arrayNewZeroed(10*columns()), sampleUntil: cell 0.0,
-        rest: ref, state: state, predicted: predicted, solved: solved, ring: ring, bones: bones, packets: packets,
+        state: state, predicted: predicted, solved: solved, ring: ring, bones: bones, packets: packets,
         predict: predictor(buf(ref,26*nodes()),b,s,p),
         volume: project(p,buf(solved,8*nodes()),s),
         skin: embed(buf(skin,count*12),buf(world,count*12),s,b,r,r,Skin,count),

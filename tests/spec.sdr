@@ -1,6 +1,10 @@
 // Pure-Sidra Verification Suite for `three.sdr`
 // (math, camera, geometry, BVH, gpu/Uniform/BindGroup, shader_ir + WGSL/MSL/SPIR-V, texture, compute, app).
 
+use std.vec.{vecNew, vecPush}
+use three.scatter.{createGpuScatter, resetGpuScatter, gpuScatterDestroy, scatterDirtyI32, scatterDirtyF32}
+use three.gpu.{gpuMsaaHdrTarget, gpuResizeMsaaHdrTarget, gpuDestroyMsaaHdrTarget, gpuDestroyBuffer, bufCopyDst}
+use three.math.pointSegmentDistSq
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
 use std.math.abs
@@ -259,7 +263,41 @@ def checkFramework(): Void = {
         @(stats.drawCalls) == 2 && @(stats.offscreenPasses) == 1)
 }
 
+def checkSparseUpdates(): Void = {
+    let (h,stats) = headlessGpuHost();
+    let target = gpuMsaaHdrTarget(h,32,32);
+    let same = gpuResizeMsaaHdrTarget(h,target,32,32);
+    check("Equal dimensions retain the resolve image",textureRawId(target.hdr) == textureRawId(same.hdr));
+    let next = gpuResizeMsaaHdrTarget(h,same,64,32);
+    check("Resize replaces all three attachments",@(stats.textures) == 3 &&
+        textureRawId(same.hdr) != textureRawId(next.hdr) && next.width == 64 && next.height == 32);
+    gpuDestroyMsaaHdrTarget(h,next);
+    check("Target destruction releases every attachment",@(stats.textures) == 0);
+
+    let rows = vecNew();
+    for i in [1,7,0,6,3] { vecPush(rows,i) };
+    let dst = gpuCreateBuffer(h,64,bufStorage() | bufCopyDst());
+    let sc = createGpuScatter(h,5,10);
+    gpuFrame(h,() -> {
+        scatterDirtyI32(h,sc,dst,arrayNew(16,12i32),rows,2);
+        scatterDirtyF32(h,sc,dst,arrayNew(16,0.5f32),rows,2)
+    });
+    check("Overflow falls back to coalesced writes",@(stats.kernelDispatches) == 1);
+    resetGpuScatter(sc);
+    gpuFrame(h,() -> scatterDirtyF32(h,sc,dst,arrayNew(16,1.0f32),rows,2));
+    check("Both word types reuse the scatter kernel",@(stats.kernelDispatches) == 2 && @(stats.pipelines) == 1);
+    gpuScatterDestroy(h,sc);
+    check("Destroy leaves the caller's buffer alive",@(stats.buffers) == 1);
+    gpuDestroyBuffer(h,dst);
+    let a = vec3(0.0,0.0,0.0);
+    let b = vec3(2.0,0.0,0.0);
+    check("Segment distance clamps the projection and handles zero length",
+        pointSegmentDistSq(vec3(1.0,3.0,0.0),a,b) == 9.0 &&
+        pointSegmentDistSq(vec3(3.0,0.0,0.0),a,b) == 1.0 && pointSegmentDistSq(a,b,b) == 4.0)
+}
+
 def main(): Void = {
+    checkSparseUpdates();
     checkFramework();
     checkTargets();
     printLn("=== three.sdr Pure-Sidra Test Suite ===");

@@ -4,272 +4,43 @@
 // pre-partitioned GPU `triVertsBuf` with per-bucket slack so local fracture edits
 // only recolor & upload the ~30-100 dirty triangles instead of recoloring the whole mesh.
 
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.vec.{Vec, vecNew, vecLen}
 use three.gpu.{GpuHost, BufferId}
-use fracture.FractureMesh
-use knit_surface.{GpuScatter, uploadI32Range, scatterDirtyI32}
+use fracture.{FractureMesh, canonicalTri, markOnce}
+use three.scatter.GpuScatter
+use color_buckets.{ColorBucketTable, buckets, buildBuckets, updateBuckets}
 
 pub def kMaxTriColors(): Int = 60
 
 pub def triColorTotalSlots(capTris: Int): Int = capTris * 2 + 8192
 
 pub data TriColorTable {
-    capVerts: Int,
-    capTris: Int,
-    totalSlots: Int,
-    bucketOff: MutArray Int,
-    bucketCap: MutArray Int,
-    bucketCnt: MutArray Int,
-    usedColors: Cell Int,
-    vertMask: MutArray Int,
-    triColor: MutArray Int,
-    triSlot: MutArray Int,
-    triCanonA: MutArray Int,
-    triCanonB: MutArray Int,
-    triCanonC: MutArray Int,
-    bucketTriId: MutArray Int,
-    triVertsCpu: MutArray Int32,
-    dirtyMark: MutArray Int,
-    dirtyGen: Cell Int,
+    table: ColorBucketTable, dirty: MutArray Int, generation: Cell Int,
 }
 
-pub def triColorCreate(capVerts: Int, capTris: Int): TriColorTable = {
-    let maxC = kMaxTriColors();
-    let totalSlots = triColorTotalSlots(capTris);
-    TriColorTable {
-        capVerts: capVerts,
-        capTris: capTris,
-        totalSlots: totalSlots,
-        bucketOff: arrayNewZeroed(maxC),
-        bucketCap: arrayNewZeroed(maxC),
-        bucketCnt: arrayNewZeroed(maxC),
-        usedColors: cell 0,
-        vertMask: arrayNewZeroed(capVerts),
-        triColor: arrayNew(capTris, -1),
-        triSlot: arrayNew(capTris, -1),
-        triCanonA: arrayNewZeroed(capTris),
-        triCanonB: arrayNewZeroed(capTris),
-        triCanonC: arrayNewZeroed(capTris),
-        bucketTriId: arrayNew(totalSlots, -1),
-        triVertsCpu: arrayNewZeroed(totalSlots * 3),
-        dirtyMark: arrayNewZeroed(capTris),
-        dirtyGen: cell 0,
+pub def triColorCreate(capVerts: Int, capTris: Int): TriColorTable = TriColorTable {
+    table: buckets(3,kMaxTriColors(),capVerts,capTris,triColorTotalSlots(capTris)),
+    dirty: arrayNewZeroed(capTris), generation: cell 0,
+}
+
+def triangle(fm: FractureMesh, t: Int): (Int, Int, Int, Int) = {
+    if (t >= @(fm.activeTriCount)) (-1,-1,-1,-1) else {
+        let (a,b,c) = canonicalTri(fm,t);
+        (a,b,c,-1)
     }
 }
 
-def clearBit(mask: Int, bit: Int): Int =
-    if ((mask & bit) != 0) mask - bit else mask
+pub def triColorBuildFull(host: GpuHost, buf: BufferId, tc: TriColorTable, fm: FractureMesh): Void =
+    buildBuckets(host,buf,tc.table,@(fm.activeTriCount),(c) -> if (c < 24) 256 else 48,
+        true,(id) -> triangle(fm,id))
 
-def pickLowestColor(usedMask: Int): Int = {
-    let maxC = kMaxTriColors();
-    let col = cell 0;
-    while (@col < maxC && ((usedMask & (1 << @col)) != 0)) {
-        col <- @col + 1
-    };
-    if (@col >= maxC) maxC - 1 else @col
-}
-
-/// Full O(V + T) conflict-free coloring & proportional slack layout (used on startup, reset, resize, or rare bucket overflow).
-pub def triColorBuildFull(host: GpuHost, triVertsBuf: BufferId, tc: TriColorTable, fm: FractureMesh): Void = {
-    let maxC = kMaxTriColors();
-    let activeV = @(fm.activeVertCount);
-    let activeT = @(fm.activeTriCount);
-
-    let i = cell 0;
-    while (@i < tc.capVerts) { arraySet(tc.vertMask, @i, 0); i <- @i + 1 };
-    i <- 0;
-    while (@i < tc.capTris) {
-        arraySet(tc.triColor, @i, -1);
-        arraySet(tc.triSlot, @i, -1);
-        i <- @i + 1
-    };
-    let counts: MutArray Int = arrayNewZeroed(maxC);
-    let maxUsed = cell 0;
-
-    // 1. Greedy single-pass bitmask coloring across active triangles
-    let t = cell 0;
-    while (@t < activeT) {
-        let b = @t * 3;
-        let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
-        let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
-        let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-        if (a < activeV && bI < activeV && c < activeV) {
-            let ca = arrayGet(fm.seamSources, a);
-            let cb = arrayGet(fm.seamSources, bI);
-            let cc = arrayGet(fm.seamSources, c);
-            if (ca != cb && cb != cc && cc != ca) {
-                let used = arrayGet(tc.vertMask, ca) | arrayGet(tc.vertMask, cb) | arrayGet(tc.vertMask, cc);
-                let col = pickLowestColor(used);
-                let bit = 1 << col;
-                arraySet(tc.vertMask, ca, arrayGet(tc.vertMask, ca) | bit);
-                arraySet(tc.vertMask, cb, arrayGet(tc.vertMask, cb) | bit);
-                arraySet(tc.vertMask, cc, arrayGet(tc.vertMask, cc) | bit);
-                arraySet(tc.triColor, @t, col);
-                arraySet(tc.triCanonA, @t, ca);
-                arraySet(tc.triCanonB, @t, cb);
-                arraySet(tc.triCanonC, @t, cc);
-                arraySet(counts, col, arrayGet(counts, col) + 1);
-                if (col + 1 > @maxUsed) maxUsed <- col + 1
-            }
-        };
-        t <- @t + 1
-    };
-
-    // 2. Partition `tc.totalSlots` across all `maxC` buckets with generous proportional slack
-    let minReserved = cell 0;
-    let c = cell 0;
-    while (@c < maxC) {
-        let baseMin = if (@c < 24) 256 else 48;
-        let cnt = arrayGet(counts, @c);
-        let need = if (cnt > baseMin) cnt else baseMin;
-        arraySet(tc.bucketCap, @c, need);
-        minReserved <- @minReserved + need;
-        c <- @c + 1
-    };
-    let remSlack = if (tc.totalSlots > @minReserved) tc.totalSlots - @minReserved else 0;
-    let denom = if (activeT > 0) activeT else 1;
-    let accOff = cell 0;
-    c <- 0;
-    while (@c < maxC) {
-        let cnt = arrayGet(counts, @c);
-        let extra = if (cnt > 0) (remSlack * cnt) / denom else 0;
-        let capC = arrayGet(tc.bucketCap, @c) + extra;
-        let avail = tc.totalSlots - @accOff;
-        let finalCap = if (capC <= avail) capC else if (avail > 0) avail else 0;
-        arraySet(tc.bucketOff, @c, @accOff);
-        arraySet(tc.bucketCap, @c, finalCap);
-        arraySet(tc.bucketCnt, @c, 0);
-        accOff <- @accOff + finalCap;
-        c <- @c + 1
-    };
-
-    // 3. Populate bucket arrays
-    t <- 0;
-    while (@t < activeT) {
-        let col = arrayGet(tc.triColor, @t);
-        if (col >= 0) {
-            let pos = arrayGet(tc.bucketCnt, col);
-            let slot = arrayGet(tc.bucketOff, col) + pos;
-            arraySet(tc.triVertsCpu, slot * 3 + 0, intToI32(arrayGet(tc.triCanonA, @t)));
-            arraySet(tc.triVertsCpu, slot * 3 + 1, intToI32(arrayGet(tc.triCanonB, @t)));
-            arraySet(tc.triVertsCpu, slot * 3 + 2, intToI32(arrayGet(tc.triCanonC, @t)));
-            arraySet(tc.bucketTriId, slot, @t);
-            arraySet(tc.triSlot, @t, pos);
-            arraySet(tc.bucketCnt, col, pos + 1)
-        };
-        t <- @t + 1
-    };
-    tc.usedColors <- @maxUsed;
-
-    // 4. Upload ONLY the populated slice of each active bucket
-    c <- 0;
-    while (@c < @maxUsed) {
-        let cnt = arrayGet(tc.bucketCnt, @c);
-        if (cnt > 0) {
-            uploadI32Range(host, triVertsBuf, tc.triVertsCpu, arrayGet(tc.bucketOff, @c) * 3, cnt * 3)
-        };
-        c <- @c + 1
-    }
-}
-
-/// Strictly O(k_local) incremental recolor & single-dispatch GPU scatter upload for `dirtyTris`.
-pub def triColorApplyDirty(
-    host: GpuHost, sc: GpuScatter, triVertsBuf: BufferId, tc: TriColorTable, fm: FractureMesh, dirtyTris: Vec Int
-): Void = {
-    let nRaw = vecLen(dirtyTris);
-    if (nRaw > 0) {
-        let activeV = @(fm.activeVertCount);
-        let activeT = @(fm.activeTriCount);
-        let g = @(tc.dirtyGen) + 1;
-        tc.dirtyGen <- g;
-        let unique: Vec Int = vecNew();
-        for t in dirtyTris {
-            if (t >= 0 && t < tc.capTris && arrayGet(tc.dirtyMark, t) != g) {
-                arraySet(tc.dirtyMark, t, g);
-                vecPush(unique, t)
-            }
-        };
-
-        let dirtySlots: Vec Int = vecNew();
-
-        // 1. Detach previously colored dirty triangles in O(1) via bucket swap-remove
-        for t in unique {
-            let oldCol = arrayGet(tc.triColor, t);
-            if (oldCol >= 0) {
-                let bit = 1 << oldCol;
-                let ca = arrayGet(tc.triCanonA, t);
-                let cb = arrayGet(tc.triCanonB, t);
-                let cc = arrayGet(tc.triCanonC, t);
-                arraySet(tc.vertMask, ca, clearBit(arrayGet(tc.vertMask, ca), bit));
-                arraySet(tc.vertMask, cb, clearBit(arrayGet(tc.vertMask, cb), bit));
-                arraySet(tc.vertMask, cc, clearBit(arrayGet(tc.vertMask, cc), bit));
-
-                let off = arrayGet(tc.bucketOff, oldCol);
-                let lastIdx = arrayGet(tc.bucketCnt, oldCol) - 1;
-                let pos = arrayGet(tc.triSlot, t);
-                if (pos != lastIdx && lastIdx >= 0) {
-                    let dstSlot = off + pos;
-                    let srcSlot = off + lastIdx;
-                    let movedTri = arrayGet(tc.bucketTriId, srcSlot);
-                    arraySet(tc.triVertsCpu, dstSlot * 3 + 0, arrayGet(tc.triVertsCpu, srcSlot * 3 + 0));
-                    arraySet(tc.triVertsCpu, dstSlot * 3 + 1, arrayGet(tc.triVertsCpu, srcSlot * 3 + 1));
-                    arraySet(tc.triVertsCpu, dstSlot * 3 + 2, arrayGet(tc.triVertsCpu, srcSlot * 3 + 2));
-                    arraySet(tc.bucketTriId, dstSlot, movedTri);
-                    if (movedTri >= 0) arraySet(tc.triSlot, movedTri, pos);
-                    vecPush(dirtySlots, dstSlot)
-                };
-                if (lastIdx >= 0) arraySet(tc.bucketCnt, oldCol, lastIdx);
-                arraySet(tc.triColor, t, -1);
-                arraySet(tc.triSlot, t, -1)
-            }
-        };
-
-        // 2. Re-color & append each active dirty triangle in O(1)
-        let overflow = cell false;
-        for t in unique {
-            if (!@overflow && t < activeT) {
-                let b = t * 3;
-                let a = i32ToInt(arrayGet(fm.mesh.indices, b + 0));
-                let bI = i32ToInt(arrayGet(fm.mesh.indices, b + 1));
-                let c = i32ToInt(arrayGet(fm.mesh.indices, b + 2));
-                if (a < activeV && bI < activeV && c < activeV) {
-                    let ca = arrayGet(fm.seamSources, a);
-                    let cb = arrayGet(fm.seamSources, bI);
-                    let cc = arrayGet(fm.seamSources, c);
-                    if (ca != cb && cb != cc && cc != ca) {
-                        let used = arrayGet(tc.vertMask, ca) | arrayGet(tc.vertMask, cb) | arrayGet(tc.vertMask, cc);
-                        let col = pickLowestColor(used);
-                        let pos = arrayGet(tc.bucketCnt, col);
-                        if (pos >= arrayGet(tc.bucketCap, col)) {
-                            overflow <- true
-                        } else {
-                            let bit = 1 << col;
-                            arraySet(tc.vertMask, ca, arrayGet(tc.vertMask, ca) | bit);
-                            arraySet(tc.vertMask, cb, arrayGet(tc.vertMask, cb) | bit);
-                            arraySet(tc.vertMask, cc, arrayGet(tc.vertMask, cc) | bit);
-                            let slot = arrayGet(tc.bucketOff, col) + pos;
-                            arraySet(tc.triVertsCpu, slot * 3 + 0, intToI32(ca));
-                            arraySet(tc.triVertsCpu, slot * 3 + 1, intToI32(cb));
-                            arraySet(tc.triVertsCpu, slot * 3 + 2, intToI32(cc));
-                            arraySet(tc.bucketTriId, slot, t);
-                            arraySet(tc.triColor, t, col);
-                            arraySet(tc.triSlot, t, pos);
-                            arraySet(tc.triCanonA, t, ca);
-                            arraySet(tc.triCanonB, t, cb);
-                            arraySet(tc.triCanonC, t, cc);
-                            arraySet(tc.bucketCnt, col, pos + 1);
-                            if (col + 1 > @(tc.usedColors)) tc.usedColors <- col + 1;
-                            vecPush(dirtySlots, slot)
-                        }
-                    }
-                }
-            }
-        };
-
-        if (@overflow) {
-            triColorBuildFull(host, triVertsBuf, tc, fm)
-        } else {
-            scatterDirtyI32(host, sc, triVertsBuf, tc.triVertsCpu, dirtySlots, 3)
-        }
+pub def triColorApplyDirty(host: GpuHost, sc: GpuScatter, buf: BufferId, tc: TriColorTable,
+                           fm: FractureMesh, dirty: Vec Int): Void = {
+    if (vecLen(dirty) > 0) {
+        tc.generation <- @(tc.generation)+1;
+        let ids = vecNew();
+        for id in dirty { markOnce(tc.dirty,@(tc.generation),ids,id) };
+        updateBuckets(host,sc,buf,tc.table,ids,(id) -> triangle(fm,id),
+            () -> triColorBuildFull(host,buf,tc,fm))
     }
 }

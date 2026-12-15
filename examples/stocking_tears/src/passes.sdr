@@ -7,7 +7,7 @@ use three.gpu.{
     GpuHost, GpuMesh, SamplerId, TextureId, BindGroupId, RenderPipelineId, BufferId,
     SamplerDesc, FilterLinear, WrapClamp, BindBuffer, BindSampler, BindTexture,
     RenderPipelineDesc, renderPipelineIr, HdrDepth, CanvasOnly, DepthOnly, CullNone,
-    gpuPixelSize, gpuTarget, gpuTargetMsaa, TexRgba16Float, TexDepth32Float, gpuDestroyTexture, gpuReleaseGroup,
+    gpuPixelSize, gpuTarget, MsaaHdrTarget, gpuMsaaHdrTarget, gpuResizeMsaaHdrTarget, TexRgba16Float, TexDepth32Float, gpuReleaseGroup,
     gpuCreateRenderPipeline, gpuCreateSamplerDesc, gpuBindGroup, gpuUploadMesh,
     PassDesc, Attachment, clearedTexture
 }
@@ -18,8 +18,7 @@ use photometry.{studioOct, studioDfg, skinDiffusion}
 use shaders.{depthShader, veilShader, displayShader}
 
 pub data Film {
-    width: Int, height: Int,
-    hdr: TextureId, ms: TextureId, z: TextureId,
+    target: MsaaHdrTarget,
     display: BindGroupId,
 }
 
@@ -37,24 +36,19 @@ pub data StudioPasses {
     side: Cell Float, agx: Cell Float,
 }
 
-def createFilm(host: GpuHost, w: Int, h: Int, tone: RenderPipelineId, sampler: SamplerId, u: BufferId): Film = {
-    let hdr = gpuTarget(host,w,h,TexRgba16Float);
+def createFilm(host: GpuHost, target: MsaaHdrTarget, tone: RenderPipelineId, sampler: SamplerId, u: BufferId): Film =
     Film {
-        width: w, height: h, hdr: hdr, ms: gpuTargetMsaa(host,w,h,TexRgba16Float),
-        z: gpuTargetMsaa(host,w,h,TexDepth32Float),
-        display: gpuBindGroup(host,tone,0,[BindBuffer(0,u),BindTexture(1,hdr),BindSampler(2,sampler)]),
+        target: target,
+        display: gpuBindGroup(host,tone,0,[BindBuffer(0,u),BindTexture(1,target.hdr),BindSampler(2,sampler)]),
     }
-}
 
 pub def ensureFilm(host: GpuHost, passes: StudioPasses, u: BufferId): Film = {
     let (w,h) = gpuPixelSize(host);
     let old = @(passes.film);
-    if (old.width == w && old.height == h) old else {
-        let next = createFilm(host,w,h,passes.tone,passes.clampSampler,u);
+    if (old.target.width == w && old.target.height == h) old else {
         gpuReleaseGroup(host,old.display);
-        gpuDestroyTexture(host,old.hdr);
-        gpuDestroyTexture(host,old.z);
-        gpuDestroyTexture(host,old.ms);
+        let target = gpuResizeMsaaHdrTarget(host,old.target,w,h);
+        let next = createFilm(host,target,passes.tone,passes.clampSampler,u);
         passes.film <- next;
         next
     }
@@ -78,7 +72,7 @@ pub def newStudio(host: GpuHost, frame: FrameUniforms, u: BufferId, lift: Buffer
         ..renderPipelineIr("display",displayShader(frame)), target: CanvasOnly, depthTest: false, depthWrite: false, cull: CullNone,
     });
     StudioPasses {
-        film: cell createFilm(host,w,h,tone,sampler,u), tone: tone,
+        film: cell createFilm(host,gpuMsaaHdrTarget(host,w,h),tone,sampler,u), tone: tone,
         screen: gpuUploadMesh(host,meshPlane(2.0,2.0,1,1),false),
         clampSampler: sampler, size: size, shadow: gpuTarget(host,size,size,TexDepth32Float),
         layer: gpuTarget(host,2*veilSize(),veilSize(),TexRgba16Float),

@@ -9,12 +9,13 @@ use std.math.sqrt
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kAtan2, kFloor, f2i,
     kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
-    selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRange, forRangeStep
+    selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRangeStep
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF, useWgBufI}
 use three.math.{Vec3, vec3, tau}
 use three.compute.{
+    kRotateBetween, kWrapPi,
     Kernel, compileKernel, compileKernelUnit,
     kParamF, kParamI, kParamBool, kParamVec3, setParamF, setParamI, setParamBool, setParamVec3,
     useMeshVerts, kVertPos, kSetVertPos, kVertNormal, kSetVertNormal, kVertUv, kVertTangentW, kVertTangent, kSetVertTangent,
@@ -90,6 +91,20 @@ pub data KnitStep { offset: Int, count: Int, invH2: Float, style: Hosiery }
 def knitMaterial(style: Hosiery): Vec3 = {
     let f = fabricParams(style);
     vec3(f.y,if (tearable(style)) 0.0 else 1.0,f.w)
+}
+
+def stepParams(): (ExprI, ExprI, ExprF, KVec3, (three.compute.KernelParams, KnitStep) -> Void) = {
+    let (pOff, offset)  = kParamI(0);
+    let (pCnt, count)   = kParamI(0);
+    let (pInvH2, invH2) = kParamF(129600.0);
+    let (pm,material) = kParamVec3(knitMaterial(SheerTights));
+    let bind = (k, args: KnitStep) -> {
+        setParamI(k, pOff, args.offset);
+        setParamI(k, pCnt, args.count);
+        setParamF(k, pInvH2, args.invH2);
+        setParamVec3(k,pm,knitMaterial(args.style))
+    };
+    (offset,count,invH2,material,bind)
 }
 
 def relativeMass(material: KVec3): ExprF =
@@ -181,10 +196,7 @@ pub def buildKnitElastaneKernel(
         let rest     = useMeshVerts(restBuf, 0);
         let snapshot = useWgBufF(snapshotBuf);
 
-        let (pOff, offset)  = kParamI(0);
-        let (pCnt, count)   = kParamI(0);
-        let (pInvH2, invH2) = kParamF(129600.0);
-        let (pm,material) = kParamVec3(knitMaterial(SheerTights));
+        let (offset,count,invH2,material,bind) = stepParams();
 
         let tid = threadId();
         ifThen(tid <~ count, () -> {
@@ -339,12 +351,7 @@ pub def buildKnitElastaneKernel(
                 })
             })
         });
-        (k, args: KnitStep) -> {
-            setParamI(k, pOff, args.offset);
-            setParamI(k, pCnt, args.count);
-            setParamF(k, pInvH2, args.invH2);
-            setParamVec3(k,pm,knitMaterial(args.style))
-        }
+        bind
     })
 }
 
@@ -374,10 +381,7 @@ pub def buildKnitBendKernel(
         let rest     = useMeshVerts(restBuf, 0);
         let snapshot = useWgBufF(snapshotBuf);
 
-        let (pOff, offset)  = kParamI(0);
-        let (pCnt, count)   = kParamI(0);
-        let (pInvH2, invH2) = kParamF(129600.0);
-        let (pm,material) = kParamVec3(knitMaterial(SheerTights));
+        let (offset,count,invH2,material,bind) = stepParams();
 
         let tid = threadId();
         ifThen(tid <~ count, () -> {
@@ -451,11 +455,7 @@ pub def buildKnitBendKernel(
                         let sinT = kDot3(kCross3(n1Hat, n2Hat), eHat);
                         let cosT = kDot3(n1Hat, n2Hat);
                         let theta = kAtan2(sinT, cosT);
-                        let rawD = theta - theta0;
-                        let piF = f32(3.14159265);
-                        let tauF = f32(6.28318530);
-                        let d1 = selectF(rawD >~ piF, rawD - tauF, rawD);
-                        let dTheta = selectF(d1 <~ -piF, d1 + tauF, d1);
+                        let dTheta = kWrapPi(theta - theta0);
 
                         // Exact rigid-body-invariant signed dihedral gradients
                         let g2 = n1Hat * (-(eLen * invN1));
@@ -491,12 +491,7 @@ pub def buildKnitBendKernel(
                 })
             })
         });
-        (k, args: KnitStep) -> {
-            setParamI(k, pOff, args.offset);
-            setParamI(k, pCnt, args.count);
-            setParamF(k, pInvH2, args.invH2);
-            setParamVec3(k,pm,knitMaterial(args.style))
-        }
+        bind
     })
 }
 
@@ -841,12 +836,7 @@ pub def buildPoseMorphKernel(
             let (tp, tn) = stepVertex(hPoseStock, tBaseA, tBaseB, origV * i32(6), leg, progress, left, right);
             // Transport the live gap and slip in the moving tangent plane.
             let oldN = kVertNormal(rest, tid);
-            let axis = kCross3(oldN, tn);
-            let inv = f32(1.0) / kMaxF(f32(0.0001), f32(1.0) + kDot3(oldN, tn));
-            let rotateFrame = (v: KVec3) -> {
-                let turn = kCross3(axis, v);
-                v + turn + kCross3(axis, turn) * inv
-            };
+            let rotateFrame = kRotateBetween(oldN,tn,0.0001);
             kSetVertTangent(live,tid,rotateFrame(kVertTangent(live,tid)),kVertTangentW(live,tid));
             let offset = rotateFrame(kVertPos(live, tid) - kVertPos(rest, tid));
             let next = tp + offset + tn * kMaxF(f32(0.0), -kDot3(offset, tn));
