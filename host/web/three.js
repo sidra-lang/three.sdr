@@ -789,6 +789,52 @@ async function loadCompiledWasm(wasmUrl, onRatio = null) {
   return WebAssembly.compile(await res.arrayBuffer());
 }
 
+const ADAPTER_STRATEGIES = [
+  { label: '{ powerPreference: "high-performance" }', options: { powerPreference: "high-performance" } },
+  { label: "{}", options: {} },
+  { label: '{ powerPreference: "low-power" }', options: { powerPreference: "low-power" } },
+  { label: "{ forceFallbackAdapter: true }", options: { forceFallbackAdapter: true } },
+];
+
+async function acquireWebGpuDevice(gpu) {
+  const attempts = [];
+  let sawAdapter = false;
+  for (const { label, options } of ADAPTER_STRATEGIES) {
+    let adapter = null;
+    try {
+      adapter = await gpu.requestAdapter(options);
+    } catch (err) {
+      attempts.push(`${label}: requestAdapter failed (${err?.message || err})`);
+      continue;
+    }
+    if (!adapter) {
+      attempts.push(`${label}: returned null`);
+      continue;
+    }
+    sawAdapter = true;
+    try {
+      // Request default WebGPU limits and no extra features for broad compatibility.
+      const device = await adapter.requestDevice();
+      const isFallback = Boolean(adapter.info?.isFallbackAdapter ?? adapter.isFallbackAdapter);
+      if (label !== ADAPTER_STRATEGIES[0].label || isFallback) {
+        console.warn(
+          `three.sdr: acquired WebGPU adapter via ${label}${isFallback ? " (software fallback)" : ""}.`
+        );
+      }
+      return device;
+    } catch (err) {
+      attempts.push(`${label}: requestDevice failed (${err?.message || err})`);
+    }
+  }
+  const headline = sawAdapter
+    ? "Failed to acquire a WebGPU device from any available adapter."
+    : "Failed to acquire a WebGPU adapter.";
+  throw new Error(
+    `${headline} Please verify that hardware acceleration is enabled and that your browser's WebGPU backend is supported and active (check chrome://gpu or edge://gpu). `
+    + `Tried: ${attempts.join("; ")}.`
+  );
+}
+
 export async function mountThreeWebGpu({ canvas, wasmModuleUrl, wasmUrl = null, onUiState = null, onProgress = null }) {
   if (!navigator.gpu) throw new Error("WebGPU is not available in this browser.");
   const tStart = performance.now();
@@ -801,10 +847,8 @@ export async function mountThreeWebGpu({ canvas, wasmModuleUrl, wasmUrl = null, 
   let deviceMs = 0;
   let wasmMs = 0;
   const [device, glue, wasmModule] = await Promise.all([
-    navigator.gpu.requestAdapter({ powerPreference: "high-performance" }).then((a) => {
-      if (!a) throw new Error("Failed to acquire a WebGPU adapter.");
-      return a.requestDevice();
-    }).then((d) => { deviceMs = performance.now() - tStart; return d; }),
+    acquireWebGpuDevice(navigator.gpu)
+      .then((d) => { deviceMs = performance.now() - tStart; return d; }),
     import(wasmModuleUrl),
     loadCompiledWasm(resolvedWasmUrl, (r) => {
       onProgress?.(0.06 + 0.58 * r, "LOADING WASM");
