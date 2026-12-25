@@ -9,7 +9,7 @@ use std.math.sqrt
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kAtan2, kFloor, f2i,
     kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
-    selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRangeStep
+    selectF, selectI, (<~), (>~), (>=~), (==~), (@@), kWrite, ifThen, forRangeStep
 }
 use kernel.linalg.{Vec3 as KVec3, vec3 as kVec3, dot3 as kDot3, cross3 as kCross3, norm3 as kNorm3, normalize3 as kNormVec3}
 use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF, useWgBufI}
@@ -24,6 +24,7 @@ use three.compute.{
 }
 use knit_surface.kIsLipEdge
 use xpbd.{kSurfaceFriction, stepPosition, stepInvMass, writeStep}
+use garment
 use hosiery.{Hosiery, SheerTights, fabricParams, tearable}
 use collider.{
     kAzimuthU, kSampleGridBilinear, kSampleRingPair0, kSamplePolarField,
@@ -201,9 +202,9 @@ pub def buildKnitElastaneKernel(
         let tid = threadId();
         ifThen(tid <~ count, () -> {
             let tBase = (offset + tid) * i32(3);
-            let i0 = hTris @ (tBase + i32(0));
-            let i1 = hTris @ (tBase + i32(1));
-            let i2 = hTris @ (tBase + i32(2));
+            let i0 = hTris @@ (tBase + i32(0));
+            let i1 = hTris @@ (tBase + i32(1));
+            let i2 = hTris @@ (tBase + i32(2));
             let w0 = stepInvMass(snapshot,i0);
             let w1 = stepInvMass(snapshot,i1);
             let w2 = stepInvMass(snapshot,i2);
@@ -392,10 +393,10 @@ pub def buildKnitBendKernel(
         let tid = threadId();
         ifThen(tid <~ count, () -> {
             let hBase = (offset + tid) * i32(4);
-            let i0 = hHinges @ (hBase + i32(0));
-            let i1 = hHinges @ (hBase + i32(1));
-            let i2 = hHinges @ (hBase + i32(2));
-            let i3 = hHinges @ (hBase + i32(3));
+            let i0 = hHinges @@ (hBase + i32(0));
+            let i1 = hHinges @@ (hBase + i32(1));
+            let i2 = hHinges @@ (hBase + i32(2));
+            let i3 = hHinges @@ (hBase + i32(3));
             let w0 = stepInvMass(snapshot,i0);
             let w1 = stepInvMass(snapshot,i1);
             let w2 = stepInvMass(snapshot,i2);
@@ -547,9 +548,9 @@ pub def buildKnitStressPeaksKernel(
 
         forRangeStep(tid, triCount, i32(numChunks), (t) -> {
             let tBase = t * i32(3);
-                let i0 = hIdx @ (tBase + i32(0));
-                let i1 = hIdx @ (tBase + i32(1));
-                let i2 = hIdx @ (tBase + i32(2));
+                let i0 = hIdx @@ (tBase + i32(0));
+                let i1 = hIdx @@ (tBase + i32(1));
+                let i2 = hIdx @@ (tBase + i32(2));
                 let w0 = stepInvMass(snapshot,i0);
                 let w1 = stepInvMass(snapshot,i1);
                 let w2 = stepInvMass(snapshot,i2);
@@ -662,7 +663,7 @@ pub def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let ty = rem / i32(tw);
         let tx = rem - ty * i32(tw);
         let slot = index * i32(2);
-        let curR = (hRun @ slot) * (f32(1.0) - clearAll);
+        let curR = (hRun @@ slot) * (f32(1.0) - clearAll);
         let legOk = selectF(kAbs(i2f(leg) - tLeg) <~ f32(0.5), f32(1.0), f32(0.0));
         let u = (i2f(tx) + f32(0.5)) / f32(intToFloat(tw));
         let v = (i2f(ty) + f32(0.5)) / f32(intToFloat(th));
@@ -678,7 +679,7 @@ pub def buildRunStampKernel(runBuf: WgBuf): Kernel RunStampArgs = {
         let track = kExp(-(rx*rx)*(rx*rx))*env*legOk*(f32(1.0)-clearAll);
         // Store optical arrival time beside coverage so runs unravel from the split tip.
         let arrival = startTime + kAbs(along) / f32(0.55);
-        let oldTime = hRun @ (slot + i32(1));
+        let oldTime = hRun @@ (slot + i32(1));
         let onset = selectF(curR >~ f32(0.001), kMinF(oldTime, arrival), arrival);
         let stampTime = selectF(track >~ f32(0.001), onset, oldTime);
         kWrite(hRun, slot, kClampF(kMaxF(curR, track), f32(0.0), f32(1.0)));
@@ -718,9 +719,9 @@ pub def buildInterpMidKernel(capVerts: Int, liveBuf: WgBuf, velBuf: WgBuf, inter
         ifThen(tid <~ count, () -> {
             let dst = tid + off;
             let base = dst * i32(3);
-            let pA  = hMids @ base;
-            let pB  = hMids @ (base + i32(1));
-            let w1  = kClampF(i2f(hMids @ (base + i32(2))) * f32(1.0 / 65536.0), f32(0.0), f32(1.0));
+            let pA  = hMids @@ base;
+            let pB  = hMids @@ (base + i32(1));
+            let w1  = kClampF(i2f(hMids @@ (base + i32(2))) * f32(1.0 / 65536.0), f32(0.0), f32(1.0));
             let w0  = f32(1.0) - w1;
             let pos = kVertPos(live, pA) * w0 + kVertPos(live, pB) * w1;
             let grasp = kVertNormal(live,pA)*w0+kVertNormal(live,pB)*w1;
@@ -786,8 +787,8 @@ pub def stepVertex(
     poses: WgHandleF, a: ExprI, b: ExprI, neutral: ExprI, leg: ExprI,
     progress: KVec3, left: KVec3, right: KVec3
 ): (KVec3, KVec3) = {
-    let read = (i: ExprI) -> kVec3(poses @ i, poses @ (i + i32(1)), poses @ (i + i32(2)));
-    let y = poses @ (neutral + i32(1));
+    let read = (i: ExprI) -> kVec3(poses @@ i, poses @@ (i + i32(1)), poses @@ (i + i32(2)));
+    let y = poses @@ (neutral + i32(1));
     let (t,shift,dt,ds) = legSwing(y,leg,progress,left,right);
     let aPos = read(a);
     let bPos = read(b);
@@ -839,7 +840,7 @@ pub def buildPoseMorphKernel(
             let hPoseStock = useWgBufF(poseStockBuf);
             let hOrigin = useWgBufI(originVertBuf);
             let stockStride = stockCap * i32(6);
-            let origV = hOrigin @ tid;
+            let origV = hOrigin @@ tid;
             let tBaseA = poseA * stockStride + origV * i32(6);
             let tBaseB = poseB * stockStride + origV * i32(6);
             let leg = selectI(kVertTangentW(rest, tid) >~ f32(0.0), i32(1), i32(0));
@@ -916,7 +917,7 @@ pub def buildStockingPredictKernel(
         // Pattern clipping removes triangles above the cuff. No wale
         // is pinned at the open end. Disconnected chart points have zero mass.
         let paBase = tid * i32(2);
-        let area = hPinchArea @ (paBase+i32(1));
+        let area = hPinchArea @@ (paBase+i32(1));
         let connected = selectF(area >~ f32(0.0),hasNorm,f32(0.0));
         let baseW = (f32(1.0)-underSkirt)*(f32(1.0)-footAnchor)*(f32(1.0)-topAnchor)*connected;
         let grasp = kVertNormal(live, tid);
@@ -928,7 +929,7 @@ pub def buildStockingPredictKernel(
         // rigidly push cloth ahead of the fingertip into mid-air.
         let ahead = kMaxF(f32(0.0), kDot3(grasp - seedGrasp, pullDir)) * pullBlend;
         let leadFade = kExp(-ahead / f32(0.006));
-        let pinchW = active * baseW * (hPinchArea @ paBase) * leadFade;
+        let pinchW = active * baseW * (hPinchArea @@ paBase) * leadFade;
         let mass = relativeMass(material);
         let effInvMass = baseW*(area*(f32(1.0)-pinchW)+f32(0.012)*pinchW)/mass;
         writeStep(snapshot,tid,cp,effInvMass);
@@ -977,10 +978,10 @@ def projectLegPoint(hLegAxis: WgHandleF, hLegRad: WgHandleF, poseA: ExprI, poseB
         let y0 = selectI(y0Raw <~ i32(yB - 1), y0Raw, i32(yB - 1));
         let y1 = selectI(y0 + i32(1) <~ i32(yB), y0 + i32(1), i32(yB - 1));
         let ty = kClampF(fy - i2f(y0), f32(0.0), f32(1.0));
-        let cx0 = hLegAxis @ (base + y0 * i32(2) + i32(0));
-        let cz0 = hLegAxis @ (base + y0 * i32(2) + i32(1));
-        let cx1 = hLegAxis @ (base + y1 * i32(2) + i32(0));
-        let cz1 = hLegAxis @ (base + y1 * i32(2) + i32(1));
+        let cx0 = hLegAxis @@ (base + y0 * i32(2) + i32(0));
+        let cz0 = hLegAxis @@ (base + y0 * i32(2) + i32(1));
+        let cx1 = hLegAxis @@ (base + y1 * i32(2) + i32(0));
+        let cz1 = hLegAxis @@ (base + y1 * i32(2) + i32(1));
         (cx0 + (cx1 - cx0) * ty, cz0 + (cz1 - cz0) * ty)
     };
     let (cxA, czA) = sampleAxis(poseA, lg, pt.y);
@@ -1028,7 +1029,7 @@ pub def buildRenderContact(count: Int, drawBuf: WgBuf, spanBuf: WgBuf,
             let positive = kVertTangentW(draw,i) >~ f32(0.0);
             let leg = selectI(positive,i32(1),i32(0));
             let (t,shift,_,_) = legSwing(p.y,leg,progress,left,right);
-            let sag = kMinF(f32(0.0035),(span @ i)*f32(1.0/(32.0*0.026)));
+            let sag = kMinF(f32(0.0035),(span @@ i)*f32(1.0/(32.0*0.026)));
             let (outside,_) = projectLegPoint(axis,radii,a,b,t,p-shift,leg,f32(0.00145)+sag);
             kSetVertPos(draw,i,p+(outside+shift-p)*active)
         });

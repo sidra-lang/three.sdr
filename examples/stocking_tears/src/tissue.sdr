@@ -4,7 +4,7 @@
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, threadId, kSqrt, kExp, kFloor, f2i,
     kMaxF, kMinF, kClampF, kAbs, i2f, kVar, val, (:=),
-    selectF, selectI, (<~), (>~), (>=~), (==~), (@), kWrite, ifThen, forRange
+    selectF, selectI, (<~), (>~), (>=~), (==~), (@@), kWrite, ifThen, forRange
 }
 use kernel.linalg.{Vec3 as V, vec3 as v3, dot3 as dot, cross3 as cross, norm3 as length, normalize3 as unit}
 use kernel.webgpu.{WgBuf, WgHandleF, useWgBufF}
@@ -19,6 +19,8 @@ use three.compute.{
 use three.gpu.{GpuHost, BufferId, gpuBufferAsWgBuf, gpuCreateBufferF32, gpuWriteBufferF32,
     gpuReadbackF32, bufStorage, bufCopyDst, bufCopySrc}
 use three.geometry.{MeshData, meshVertUv}
+use std.math
+use garment
 use fascia.{columns, rows, nodes, samples, firstV, pitch, stepSeconds, writeBones}
 use stocking_kernels.stepVertex
 use xpbd.stepInvMass
@@ -29,7 +31,7 @@ pub data Tick {
     top: Float, cotton: Float, knit: Float,
 }
 
-def load(h: WgHandleF, i: ExprI): V = v3(h @ i,h @ (i+i32(1)),h @ (i+i32(2)))
+def load(h: WgHandleF, i: ExprI): V = v3(h @@ i,h @@ (i+i32(1)),h @@ (i+i32(2)))
 def store(h: WgHandleF, i: ExprI, p: V): Void = {
     kWrite(h,i,p.x); kWrite(h,i+i32(1),p.y); kWrite(h,i+i32(2),p.z)
 }
@@ -46,7 +48,7 @@ def arealMass(): Float = 1000.0*depth()
 def pose(h: WgHandleF, slot: ExprI, leg: ExprI, p: V, y: ExprF, w: Float): V = {
     let apply = (id: ExprI) -> {
         let a = slot*i32(60)+id*i32(12);
-        let row = (k: Int) -> dot(load(h,a+i32(k)),p)+f32(w)*(h @ (a+i32(k+3)));
+        let row = (k: Int) -> dot(load(h,a+i32(k)),p)+f32(w)*(h @@ (a+i32(k+3)));
         v3(row(0),row(4),row(8))
     };
     let lower = mix(p,apply(leg),kSmoothstep(f32(0.043),f32(0.106),y));
@@ -76,13 +78,13 @@ def predictor(rest: WgBuf, bones: WgBuf, state: WgBuf, predicted: WgBuf): Kernel
         let (p,n) = stepVertex(ref,a*stride+o,b*stride+o,o,leg,t,l,r);
         let target = pose(bones0,slot,leg,p,p.y,1.0);
         let normal = unit(pose(bones0,slot,leg,n,p.y,0.0));
-        let valid = src @ (base+i32(15));
+        let valid = src @@ (base+i32(15));
         let delta = (target-load(src,base+i32(6)))*valid;
         let inertia = kClampStep(load(src,base+i32(9))-delta,f32(0.000085));
         let v = vAt(i);
         let activation = (q: ExprI) -> selectF(q ==~ leg+i32(2),f32(1.0),f32(0.0));
         let flex = (activation(a)+(activation(b)-activation(a))*t.z)*kExp(f32(-1.0)*sq((v-f32(0.60))/f32(0.065)));
-        let soft = (ref @ (i+i32(24*nodes())))/(f32(1.0)+f32(0.48)*flex);
+        let soft = (ref @@ (i+i32(24*nodes())))/(f32(1.0)+f32(0.48)*flex);
         let u = load(src,base);
         let du = load(src,base+i32(3));
         let x = kWrapInt(i,columns());
@@ -127,7 +129,7 @@ def cuffContact(pred: WgBuf, ring: WgBuf, live: WgBuf, rest: WgBuf): Kernel Tick
         let b = lane*i32(5);
         let leg = lane/i32(columns());
         let col = kWrapInt(lane,columns());
-        let vertex = (dc: Int) -> f2i(h @ ((leg*i32(columns())+kWrapInt(col+i32(dc),columns()))*i32(5)+i32(4)));
+        let vertex = (dc: Int) -> f2i(h @@ ((leg*i32(columns())+kWrapInt(col+i32(dc),columns()))*i32(5)+i32(4)));
         let id = vertex(0);
         let a = vertex(columns()-1); let c = vertex(1);
         let offset = kVertPos(cloth,id)-kVertPos(pattern,id);
@@ -214,7 +216,7 @@ def contact(pred: WgBuf, state: WgBuf, solved: WgBuf,
                 let other = load(p,id*i32(10)+i32(3));
                 let gap = dot(a-position(id),other);
                 let opposed = saturate(f32(-2.5)*dot(n,other)-f32(1.25));
-                let share = (p @ (j+i32(9)))/((p @ (j+i32(9)))+(p @ (id*i32(10)+i32(9))));
+                let share = (p @@ (j+i32(9)))/((p @@ (j+i32(9)))+(p @@ (id*i32(10)+i32(9))));
                 penetration := kMinF(f32(0.003),kMaxF(f32(0.0),f32(-1.0)*gap)*opposed*share*f32(1.45))
             })
         });
@@ -223,7 +225,7 @@ def contact(pred: WgBuf, state: WgBuf, solved: WgBuf,
         store(out,k+i32(3),zero());
         kWrite(out,k+i32(6),val(penetration));
         kWrite(out,k+i32(7),f32(0.0));
-        let id = f2i(p @ (i+i32(10*nodes())));
+        let id = f2i(p @@ (i+i32(10*nodes())));
         ifThen(knit >~ f32(0.0),() -> {
             ifThen(id >=~ i32(0),() -> {
                 let free = stepInvMass(snapshot,id);
@@ -276,8 +278,8 @@ def project(pred: WgBuf, solved: WgBuf, state: WgBuf): Kernel Void =
         let start = lane/i32(columns())*i32(columns()*10)+col;
         let sum = kVar(0.0);
         let norm = kVar(0.0);
-        let weight = (i: ExprI) -> (p @ (i*i32(10)+i32(9)))*
-            selectF((q @ (i*i32(8)+i32(6))) >~ f32(0.0),f32(0.01),f32(1.0));
+        let weight = (i: ExprI) -> (p @@ (i*i32(10)+i32(9)))*
+            selectF((q @@ (i*i32(8)+i32(6))) >~ f32(0.0),f32(0.01),f32(1.0));
         forRange(0,10,k -> {
             let i = start+k*i32(columns());
             sum := val(sum)+dot(load(q,i*i32(8)),load(p,i*i32(10)+i32(3)));
@@ -291,7 +293,7 @@ def project(pred: WgBuf, solved: WgBuf, state: WgBuf): Kernel Void =
             let a = load(p,j);
             let n = load(p,j+i32(3));
             let old = load(dst,b);
-            let delta = (a-load(dst,b+i32(6)))*(dst @ (b+i32(15)));
+            let delta = (a-load(dst,b+i32(6)))*(dst @@ (b+i32(15)));
             let corrected = load(q,i*i32(8))-n*(lambda*weight(i));
             let d = kClampStep(corrected,f32(0.009));
             let velocity = kClampStep(d-old,f32(0.001));
@@ -304,7 +306,7 @@ def project(pred: WgBuf, solved: WgBuf, state: WgBuf): Kernel Void =
 
 // Bilinear embedding of the *displacement*, preserving the full detail
 // residual of each mesh. Differentiate it in the deformed tangent frame.
-data Surface : Eq { Skin, Knit }
+data Surface { Skin, Knit } : Eq
 
 def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
           lift: WgBuf, surface: Surface, count: Int): Kernel Tick =
@@ -325,7 +327,7 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let x0 = kWrapInt(f2i(x),columns());
         let x1 = kWrapInt(x0+i32(1),columns());
         let tx = x-kFloor(x);
-        let sampleRing = (col: ExprI,word: Int) -> cuff @ ((leg*i32(columns())+col)*i32(5)+i32(word));
+        let sampleRing = (col: ExprI,word: Int) -> cuff @@ ((leg*i32(columns())+col)*i32(5)+i32(word));
         let interp = (word: Int) -> sampleRing(x0,word)+(sampleRing(x1,word)-sampleRing(x0,word))*tx;
         let contactShift = interp(0)/selectF(top >~ f32(0.5),f32(0.88),f32(1.14));
         let y = kClampF((v-f32(firstV()))/f32(pitch()),f32(0.0),f32(intToFloat(rows()-1)-0.0001));
@@ -338,7 +340,7 @@ def embed(src: WgBuf, dst: WgBuf, state: WgBuf, bones: WgBuf, ring: WgBuf,
         let dv = mix(c-a,f-e,tx);
         let w = if (surface != Knit) f32(1.0) else {
             let height = useWgBufF(lift);
-            f32(1.0)-kSmoothstep(f32(0.001),f32(0.008),height @ (i*i32(4)))
+            f32(1.0)-kSmoothstep(f32(0.001),f32(0.008),height @@ (i*i32(4)))
         };
         let gain = w*kSmoothstep(f32(0.0),f32(2.0),y)*(f32(1.0)-kSmoothstep(f32(intToFloat(rows()-3)),f32(intToFloat(rows()-1)),y));
         let displacement = mix(mix(a,e,tx),mix(c,f,tx),ty)*gain;
