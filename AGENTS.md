@@ -107,3 +107,8 @@ make site
 - `make site` compiles both `examples/stocking_tears` and `examples/shader_lab` to `wasm-gc` and assembles `dist/`. Do not rely on `make showcase` alone — CI runs `make site`.
 - **Browser WebGPU Validation Required**: Whenever you edit `shader_ir`/codegen, `src/gpu.sdr`, `src/compute.sdr`, or `host/web/three.js`, run the built demo(s) in a real WebGPU browser (e.g., Chrome with Metal/Dawn) and confirm **zero** console errors, WGSL compilation errors, or WebGPU validation errors. Headless `sidra test` only mocks GPU calls.
 - Never commit generated build outputs or `sidra.lock` files.
+
+## 纯 Sidra 工程铁律
+
+- **纯 Sidra 铁律**：本仓库业务逻辑一律用纯 Sidra（`.sdr`）编写，只允许最小平台宿主胶水（如系统/Web/Metal/Audio API 桥接）；严禁绕道用 TS/JS/Swift/Python 等写业务逻辑。若 Sidra 语言或标准库对目标平台支持不足，优先补齐 Sidra 自身能力而非在下游绕道。
+- **Verify 规范**：可判定不变量优先用 `sidra verify`（`verified def`）覆盖并接入热路径单一事实来源；严禁手写脱离生产迁移函数的独立纸面 `*_protocol.sdr` 模型。
