@@ -67,10 +67,10 @@ use three.shader_ir.{
     sVary3, sWriteVary3, sReadVary3, sNorm3, s3, sVec4From3F, sAcesToneMap
 }
 
-data FrameUniforms : ShaderStruct, Std140Pack {
+data FrameUniforms {
     vp: Mat4,
     eye: Vec4,
-}
+} : ShaderStruct, Std140Pack
 
 // 1. Upload mesh + typed uniform buffer
 let mesh = gpuUploadMesh(host, meshSphere(0.8, 48, 24), false);

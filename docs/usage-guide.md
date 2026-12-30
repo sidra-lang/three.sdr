@@ -161,12 +161,12 @@ use three.math.{Mat4, Vec3, Vec4}
 use three.shader_ir.ShaderStruct
 use three.gpu.{Std140Pack, gpuUniform, gpuWriteUniform}
 
-data FrameUniforms : ShaderStruct, Std140Pack {
+data FrameUniforms {
     viewProj: Mat4,
     eyeTime: Vec4,
     tint: Vec3,
     roughness: Float,
-}
+} : ShaderStruct, Std140Pack
 
 let initU = FrameUniforms { ... };
 let uBuf = gpuUniform(host, initU);      // allocates uniform buffer + writes initial value
