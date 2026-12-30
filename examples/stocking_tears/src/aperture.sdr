@@ -6,7 +6,7 @@ use three.math.{clampF, pi, vec4}
 use three.gpu.{GpuHost, TextureId, gpuBindGroup, gpuReleaseGroup}
 use three.texture.{TexImage, texGenerate, TexBaker, gpuCreateBakePipeline, gpuBakeRgba8}
 use three.shader_ir.{SF, S2, S3, STex2D, SSampler2D, sVec2, sVec4, sSampleLevel, sF, sI, x2, y2,
-    sClampF, sMax, sSqrt, sAbs, sDot3, sExp, sSin, sCos, sI2F, sVarF, sGetF, sSetF, sFor, x4, y4}
+  sClampF, sMax, sSqrt, sAbs, sDot3, sExp, sSin, sCos, sI2F, sVarF, sGetF, sSetF, sFor, x4, y4}
 
 pub def apertureSize(): Int = 64
 
@@ -15,98 +15,98 @@ pub def reflectionLimit(): Float = 0.91
 pub def forwardLimit(): Float = 0.075
 
 def width(p: Float, strain: Float, slope: Float, course: Bool): Float = {
-    let tilt = (if (course) 0.34 else 0.23)*sin(p*2.0*pi());
-    let t = 0.96*slope+tilt;
-    let gauge = if (course) 0.352 else 0.273;
-    // Unresolved filaments overlap in projection. A Poisson line
-    // process with mean projected count m leaves exp(-m) clear,
-    // including where the projected bundle exceeds one pitch.
-    let m = gauge*(1.0+0.085*cos(p*4.0*pi()))*sqrt(1.0+t*t)/strain;
-    1.0-exp(-m)
+  let tilt = (if (course) 0.34 else 0.23) * sin(p * 2.0 * pi());
+  let t = 0.96 * slope + tilt;
+  let gauge = if (course) 0.352 else 0.273;
+  // Unresolved filaments overlap in projection. A Poisson line
+  // process with mean projected count m leaves exp(-m) clear,
+  // including where the projected bundle exceeds one pitch.
+  let m = gauge * (1.0 + 0.085 * cos(p * 4.0 * pi())) * sqrt(1.0 + t * t) / strain;
+  1.0 - exp(-m)
 }
 
 // Midpoint angular integration. Reference additionally traces the finite
 // number of uniformly spaced rays over the projected cell.
 pub def openness(strain: Float, slope: Float, course: Bool, samples: Int, rays: Int): Float = {
-    let sum = cell 0.0;
-    let i = cell 0;
-    while (@i < samples) {
-        let w = width((intToFloat(@i)+0.5)/intToFloat(samples),strain,slope,course);
-        if (rays == 0) sum <- @sum+clampF(1.0-w,0.0,1.0)
-        else {
-            let r = cell 0;
-            while (@r < rays) {
-                let x = (intToFloat(@r)+0.5)/intToFloat(rays);
-                if (2.0*abs(x-0.5) > w) sum <- @sum+1.0/intToFloat(rays);
-                r <- @r+1
-            }
-        };
-        i <- @i+1
+  let sum = cell 0.0;
+  let i = cell 0;
+  while (@i < samples) {
+    let w = width((intToFloat(@i) + 0.5) / intToFloat(samples), strain, slope, course);
+    if (rays == 0) sum <- @sum + clampF(1.0 - w, 0.0, 1.0)
+    else {
+      let r = cell 0;
+      while (@r < rays) {
+        let x = (intToFloat(@r) + 0.5) / intToFloat(rays);
+        if (2.0 * abs(x - 0.5) > w) sum <- @sum + 1.0 / intToFloat(rays);
+        r <- @r + 1
+      }
     };
-    @sum/intToFloat(samples)
+    i <- @i + 1
+  };
+  @sum / intToFloat(samples)
 }
 
 pub def apertureAtlas(): TexImage = {
-    let n = apertureSize();
-    let f = (x: Float) -> (x*intToFloat(n)-0.5)/intToFloat(n-1);
-    texGenerate(n,n,(x,y) -> {
-        // Quadratic spacing resolves normal incidence and reaches
-        // the grazing slope at the shader cosine floor (1/0.035).
-        let slope = f(x)*f(x)*30.0;
-        let strain = 0.4+f(y)*2.1;
-        vec4(openness(strain,slope,true,16,0),openness(strain,slope,false,16,0),0.0,1.0)
-    })
+  let n = apertureSize();
+  let f = (x: Float) -> (x * intToFloat(n) - 0.5) / intToFloat(n - 1);
+  texGenerate(n, n, (x, y) -> {
+    // Quadratic spacing resolves normal incidence and reaches
+    // the grazing slope at the shader cosine floor (1/0.035).
+    let slope = f(x) * f(x) * 30.0;
+    let strain = 0.4 + f(y) * 2.1;
+    vec4(openness(strain, slope, true, 16, 0), openness(strain, slope, false, 16, 0), 0.0, 1.0)
+  })
 }
 
 // C = F' F in the reference course/wale frame. Reconstruct the
 // perpendicular pitches from the Jacobian and the shear cosine.
 pub def transmission(atlas: STex2D, sampler: SSampler2D, eye: S3, n: S3, t: S3, b: S3,
-                     j: SF, lu0: SF, shear: SF, white: SF): SF = {
-    let lu = sClampF(lu0,0.25,4.0);
-    let c = sClampF(shear,-0.88,0.88);
-    let sn = sSqrt(1.0-c*c);
-    let nv = sMax(sAbs(sDot3(n,eye)),sF(0.035));
-    let x = sDot3(eye,t);
-    let y = sDot3(eye,b);
-    let fetch = (slope: SF, pitch: SF) -> {
-        let u = sSqrt(sClampF(sAbs(slope)/(nv*30.0),0.0,1.0));
-        let v = sClampF((pitch-0.4)/2.1,0.0,1.0);
-        let size = intToFloat(apertureSize());
-        sSampleLevel(atlas,sampler,sVec2((u*(size-1.0)+0.5)/size,(v*(size-1.0)+0.5)/size),sF(0.0))
-    };
-    let open = x4(fetch(x*sn-y*c,lu*sn))*y4(fetch(y,j/lu));
-    // Dyed filament leakage through the covered part of the cell.
-    let leak = (0.072+white*0.018)*sExp(-0.55/(nv*sSqrt(j)));
-    sClampF(open+(1.0-open)*leak,0.0,1.0)
+  j: SF, lu0: SF, shear: SF, white: SF): SF = {
+  let lu = sClampF(lu0, 0.25, 4.0);
+  let c = sClampF(shear, -0.88, 0.88);
+  let sn = sSqrt(1.0 - c * c);
+  let nv = sMax(sAbs(sDot3(n, eye)), sF(0.035));
+  let x = sDot3(eye, t);
+  let y = sDot3(eye, b);
+  let fetch = (slope: SF, pitch: SF) -> {
+    let u = sSqrt(sClampF(sAbs(slope) / (nv * 30.0), 0.0, 1.0));
+    let v = sClampF((pitch - 0.4) / 2.1, 0.0, 1.0);
+    let size = intToFloat(apertureSize());
+    sSampleLevel(atlas, sampler, sVec2((u * (size - 1.0) + 0.5) / size, (v * (size - 1.0) + 0.5) / size), sF(0.0))
+  };
+  let open = x4(fetch(x * sn - y * c, lu * sn)) * y4(fetch(y, j / lu));
+  // Dyed filament leakage through the covered part of the cell.
+  let leak = (0.072 + white * 0.018) * sExp(-0.55 / (nv * sSqrt(j)));
+  sClampF(open + (1.0 - open) * leak, 0.0, 1.0)
 }
 
 /// Bake the 64x64 directional loop aperture atlas directly on GPU inside an active `gpuFrame`.
 pub def bakeApertureAtlas(host: GpuHost, baker: TexBaker, tex: TextureId): Void = {
-    let n = apertureSize();
-    let nf = intToFloat(n);
-    let invNm1 = 1.0 / intToFloat(n - 1);
-    let tau = 2.0 * pi();
-    let pipe = gpuCreateBakePipeline(host, "bake_aperture_atlas", (uv: S2) -> {
-        let fx = (x2(uv) * nf - 0.5) * invNm1;
-        let fy = (y2(uv) * nf - 0.5) * invNm1;
-        let slope = fx * fx * 30.0;
-        let strain = 0.4 + fy * 2.1;
-        let sumC = sVarF(sF(0.0));
-        let sumW = sVarF(sF(0.0));
-        sFor(sI(0), sI(16), i -> {
-            let p = (sI2F(i) + 0.5) / 16.0;
-            let sp = sSin(p * tau);
-            let cp = 1.0 + 0.085 * sCos(p * (2.0 * tau));
-            let tc = 0.96 * slope + 0.34 * sp;
-            let tw = 0.96 * slope + 0.23 * sp;
-            let mc = 0.352 * cp * sSqrt(1.0 + tc * tc) / strain;
-            let mw = 0.273 * cp * sSqrt(1.0 + tw * tw) / strain;
-            sSetF(sumC, sGetF(sumC) + sClampF(sExp(-mc), 0.0, 1.0));
-            sSetF(sumW, sGetF(sumW) + sClampF(sExp(-mw), 0.0, 1.0))
-        });
-        sVec4(sGetF(sumC) / 16.0, sGetF(sumW) / 16.0, sF(0.0), sF(1.0))
+  let n = apertureSize();
+  let nf = intToFloat(n);
+  let invNm1 = 1.0 / intToFloat(n - 1);
+  let tau = 2.0 * pi();
+  let pipe = gpuCreateBakePipeline(host, "bake_aperture_atlas", (uv: S2) -> {
+    let fx = (x2(uv) * nf - 0.5) * invNm1;
+    let fy = (y2(uv) * nf - 0.5) * invNm1;
+    let slope = fx * fx * 30.0;
+    let strain = 0.4 + fy * 2.1;
+    let sumC = sVarF(sF(0.0));
+    let sumW = sVarF(sF(0.0));
+    sFor(sI(0), sI(16), i -> {
+      let p = (sI2F(i) + 0.5) / 16.0;
+      let sp = sSin(p * tau);
+      let cp = 1.0 + 0.085 * sCos(p * (2.0 * tau));
+      let tc = 0.96 * slope + 0.34 * sp;
+      let tw = 0.96 * slope + 0.23 * sp;
+      let mc = 0.352 * cp * sSqrt(1.0 + tc * tc) / strain;
+      let mw = 0.273 * cp * sSqrt(1.0 + tw * tw) / strain;
+      sSetF(sumC, sGetF(sumC) + sClampF(sExp(-mc), 0.0, 1.0));
+      sSetF(sumW, sGetF(sumW) + sClampF(sExp(-mw), 0.0, 1.0))
     });
-    let bg = gpuBindGroup(host, pipe, 0, []);
-    gpuBakeRgba8(host, baker, tex, n, n, pipe, bg, false);
-    gpuReleaseGroup(host, bg)
+    sVec4(sGetF(sumC) / 16.0, sGetF(sumW) / 16.0, sF(0.0), sF(1.0))
+  });
+  let bg = gpuBindGroup(host, pipe, 0, []);
+  gpuBakeRgba8(host, baker, tex, n, n, pipe, bg, false);
+  gpuReleaseGroup(host, bg)
 }

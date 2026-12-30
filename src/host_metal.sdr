@@ -17,8 +17,8 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
 use std.str.intToStr
 use sys.ffi.{
-    withStack, withForeign, foreignAlloc, foreignBorrowed,
-    readI64Le, readI32Le, writeI64Le, writeI32Le, byteAt, setByte
+  withStack, withForeign, foreignAlloc, foreignBorrowed,
+  readI64Le, readI32Le, writeI64Le, writeI32Le, byteAt, setByte
 }
 use three.codegen_msl.emitMslShader
 use kernel.ir.KernelIR
@@ -30,41 +30,41 @@ use three.gpu.{GpuHost, ShaderText, BackendMetal}
 // ============================================================================
 
 extern data MtlClearColor {
-    r: Float,
-    g: Float,
-    b: Float,
-    a: Float,
+  r: Float,
+  g: Float,
+  b: Float,
+  a: Float,
 }
 
 extern data MtlOrigin {
-    x: Int64,
-    y: Int64,
-    z: Int64,
+  x: Int64,
+  y: Int64,
+  z: Int64,
 }
 
 extern data MtlSize {
-    w: Int64,
-    h: Int64,
-    d: Int64,
+  w: Int64,
+  h: Int64,
+  d: Int64,
 }
 
 extern data MtlRegion {
-    origin: MtlOrigin,
-    size: MtlSize,
+  origin: MtlOrigin,
+  size: MtlSize,
 }
 
 extern data NsRange {
-    location: Int64,
-    length: Int64,
+  location: Int64,
+  length: Int64,
 }
 
 extern data MtlViewport {
-    ox: Float,
-    oy: Float,
-    w: Float,
-    h: Float,
-    znear: Float,
-    zfar: Float,
+  ox: Float,
+  oy: Float,
+  w: Float,
+  h: Float,
+  znear: Float,
+  zfar: Float,
 }
 
 extern "MTLCreateSystemDefaultDevice" def c_mtl_default_device(): Option Ptr
@@ -97,7 +97,7 @@ extern "objc_msgSend" def msg2_po_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr)
 extern "objc_msgSend" def msg2_v_pi64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64): Void
 extern "objc_msgSend" def msgDispatchIndirect(obj: Ptr, sel: Ptr, buf: Ptr, offset: Int64, group: MtlSize): Void
 extern "objc_msgSend" def msgDrawIndirect(obj: Ptr, sel: Ptr, prim: Int64, indexTy: Int64,
-    ib: Ptr, indexOffset: Int64, buf: Ptr, offset: Int64): Void
+  ib: Ptr, indexOffset: Int64, buf: Ptr, offset: Int64): Void
 extern "objc_msgSend" def msg2_v_szsz(obj: Ptr, sel: Ptr, a: MtlSize, b: MtlSize): Void
 extern "objc_msgSend" def msg3_pop_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr, c: local Ptr): Option Ptr
 extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Int64): Void
@@ -106,30 +106,30 @@ extern "objc_msgSend" def msg4_v_reg_i64_sp_i64(obj: Ptr, sel: Ptr, reg: MtlRegi
 extern "objc_msgSend" def msg4_v_sp_i64_reg_i64(obj: Ptr, sel: Ptr, dst: local Ptr, bpr: Int64, reg: MtlRegion, mip: Int64): Void
 extern "objc_msgSend" def msg4_tex_view(obj: Ptr, sel: Ptr, pixelFmt: Int64, texTy: Int64, levels: NsRange, slices: NsRange): Ptr
 extern "objc_msgSend" def msg5_v_blit(
-    obj: Ptr, sel: Ptr,
-    srcBuf: Ptr, srcOff: Int64, dstBuf: Ptr, dstOff: Int64, sz: Int64
+  obj: Ptr, sel: Ptr,
+  srcBuf: Ptr, srcOff: Int64, dstBuf: Ptr, dstOff: Int64, sz: Int64
 ): Void
 extern "objc_msgSend" def msg6_v_draw_idx(
-    obj: Ptr, sel: Ptr,
-    prim: Int64, idxCount: Int64, idxType: Int64, idxBuf: Ptr, idxBufOff: Int64, instCount: Int64
+  obj: Ptr, sel: Ptr,
+  prim: Int64, idxCount: Int64, idxType: Int64, idxBuf: Ptr, idxBufOff: Int64, instCount: Int64
 ): Void
 
 def nsStr(s: String): Ptr =
-    msg1_str(c_objc_class("NSString"), c_sel("stringWithUTF8String:"), s)
+  msg1_str(c_objc_class("NSString"), c_sel("stringWithUTF8String:"), s)
 
 def mtlNew(clsName: String): Ptr =
-    msg0(msg0(c_objc_class(clsName), c_sel("alloc")), c_sel("init"))
+  msg0(msg0(c_objc_class(clsName), c_sel("alloc")), c_sel("init"))
 
 def printNsError(prefix: String, errSp: local Ptr): Void = {
-    let raw = readI64Le(errSp, 0);
-    match sys.ffi.ptrFromInt(raw) {
-        Some(errPtr) -> {
-            let desc = msg0(errPtr, c_sel("localizedDescription"));
-            let text = msg0_utf8(desc, c_sel("UTF8String"));
-            printLn("[three.host_metal] " + prefix + ": " + text)
-        },
-        None -> (),
-    }
+  let raw = readI64Le(errSp, 0);
+  match sys.ffi.ptrFromInt(raw) {
+    Some(errPtr) -> {
+      let desc = msg0(errPtr, c_sel("localizedDescription"));
+      let text = msg0_utf8(desc, c_sel("UTF8String"));
+      printLn("[three.host_metal] " + prefix + ": " + text)
+    },
+    None -> (),
+  }
 }
 
 // ============================================================================
@@ -137,960 +137,959 @@ def printNsError(prefix: String, errSp: local Ptr): Void = {
 // ============================================================================
 
 data MetalRenderPipe {
-    pso: Ptr,
-    bias: Float32,
-    slope: Float32,
-    cull: Int,
-    depthTest: Bool,
-    depthWrite: Bool,
-    topology: Int,
+  pso: Ptr,
+  bias: Float32,
+  slope: Float32,
+  cull: Int,
+  depthTest: Bool,
+  depthWrite: Bool,
+  topology: Int,
 }
 
 data MetalBindEntry {
-    slot: Int,
-    kind: Int,   // 0=buffer, 1=texture, 2=sampler
-    resId: Int,
+  slot: Int,
+  kind: Int, // 0=buffer, 1=texture, 2=sampler
+  resId: Int,
 }
 
 data MetalBindGroup {
-    entries: Vec MetalBindEntry,
+  entries: Vec MetalBindEntry,
 }
 
 data MetalReadbackSlot {
-    pending: Cell Bool,
-    vals: Cell (MutArray Int32),
-    count: Cell Int,
+  pending: Cell Bool,
+  vals: Cell (MutArray Int32),
+  count: Cell Int,
 }
 
 pub data MetalState {
-    device: Ptr,
-    queue: Ptr,
-    layer: Option Ptr,
-    width: Cell Int,
-    height: Cell Int,
-    msaaColorTex: Cell (Option Ptr),
-    resolveColorTex: Cell (Option Ptr),
-    depthTex: Cell (Option Ptr),
-    dsTestWrite: Ptr,
-    dsTestNoWrite: Ptr,
-    dsNone: Ptr,
-    buffers: Vec (Option Ptr),
-    textures: Vec (Option Ptr),
-    samplers: Vec Ptr,
-    renderPipes: Vec MetalRenderPipe,
-    computePipes: Vec Ptr,
-    kernelSigMap: Map String Int32,
-    bindGroups: Vec MetalBindGroup,
-    readbacks: Map Int MetalReadbackSlot,
-    framePool: Cell (Option Ptr),
-    cmdBuf: Cell (Option Ptr),
-    computeEnc: Cell (Option Ptr),
-    renderEnc: Cell (Option Ptr),
-    drawable: Cell (Option Ptr),
-    curPipe: Cell (Option MetalRenderPipe),
-    curIdxBuf: Cell (Option Ptr),
-    uiCb: Cell ((String) -> Void),
+  device: Ptr,
+  queue: Ptr,
+  layer: Option Ptr,
+  width: Cell Int,
+  height: Cell Int,
+  msaaColorTex: Cell (Option Ptr),
+  resolveColorTex: Cell (Option Ptr),
+  depthTex: Cell (Option Ptr),
+  dsTestWrite: Ptr,
+  dsTestNoWrite: Ptr,
+  dsNone: Ptr,
+  buffers: Vec (Option Ptr),
+  textures: Vec (Option Ptr),
+  samplers: Vec Ptr,
+  renderPipes: Vec MetalRenderPipe,
+  computePipes: Vec Ptr,
+  kernelSigMap: Map String Int32,
+  bindGroups: Vec MetalBindGroup,
+  readbacks: Map Int MetalReadbackSlot,
+  framePool: Cell (Option Ptr),
+  cmdBuf: Cell (Option Ptr),
+  computeEnc: Cell (Option Ptr),
+  renderEnc: Cell (Option Ptr),
+  drawable: Cell (Option Ptr),
+  curPipe: Cell (Option MetalRenderPipe),
+  curIdxBuf: Cell (Option Ptr),
+  uiCb: Cell ((String) -> Void),
 }
 
 def makeDepthState(dev: Ptr, testOn: Bool, writeOn: Bool): Ptr = {
-    let d = mtlNew("MTLDepthStencilDescriptor");
-    // MTLCompareFunctionLessEqual = 3, MTLCompareFunctionAlways = 7
-    msg1_v_i64(d, c_sel("setDepthCompareFunction:"), if (testOn) 3 else 7);
-    msg1_v_b(d, c_sel("setDepthWriteEnabled:"), writeOn);
-    let st = msg1_p(dev, c_sel("newDepthStencilStateWithDescriptor:"), d);
-    msg0_v(d, c_sel("release"));
-    st
+  let d = mtlNew("MTLDepthStencilDescriptor");
+  // MTLCompareFunctionLessEqual = 3, MTLCompareFunctionAlways = 7
+  msg1_v_i64(d, c_sel("setDepthCompareFunction:"), if (testOn) 3 else 7);
+  msg1_v_b(d, c_sel("setDepthWriteEnabled:"), writeOn);
+  let st = msg1_p(dev, c_sel("newDepthStencilStateWithDescriptor:"), d);
+  msg0_v(d, c_sel("release"));
+  st
 }
 
 def allocTexture(dev: Ptr, w: Int, h: Int, pixelFmt: Int, samples: Int, storageMode: Int, usage: Int, levels: Int): Ptr = {
-    let td = mtlNew("MTLTextureDescriptor");
-    // MTLTextureType2D = 2, MTLTextureType2DMultisample = 4
-    msg1_v_i64(td, c_sel("setTextureType:"), if (samples > 1) 4 else 2);
-    msg1_v_i64(td, c_sel("setPixelFormat:"), pixelFmt);
-    msg1_v_i64(td, c_sel("setWidth:"), w);
-    msg1_v_i64(td, c_sel("setHeight:"), h);
-    msg1_v_i64(td, c_sel("setSampleCount:"), samples);
-    msg1_v_i64(td, c_sel("setMipmapLevelCount:"), if (levels < 1) 1 else levels);
-    msg1_v_i64(td, c_sel("setStorageMode:"), storageMode);
-    msg1_v_i64(td, c_sel("setUsage:"), usage);
-    let tex = msg1_p(dev, c_sel("newTextureWithDescriptor:"), td);
-    msg0_v(td, c_sel("release"));
-    tex
+  let td = mtlNew("MTLTextureDescriptor");
+  // MTLTextureType2D = 2, MTLTextureType2DMultisample = 4
+  msg1_v_i64(td, c_sel("setTextureType:"), if (samples > 1) 4 else 2);
+  msg1_v_i64(td, c_sel("setPixelFormat:"), pixelFmt);
+  msg1_v_i64(td, c_sel("setWidth:"), w);
+  msg1_v_i64(td, c_sel("setHeight:"), h);
+  msg1_v_i64(td, c_sel("setSampleCount:"), samples);
+  msg1_v_i64(td, c_sel("setMipmapLevelCount:"), if (levels < 1) 1 else levels);
+  msg1_v_i64(td, c_sel("setStorageMode:"), storageMode);
+  msg1_v_i64(td, c_sel("setUsage:"), usage);
+  let tex = msg1_p(dev, c_sel("newTextureWithDescriptor:"), td);
+  msg0_v(td, c_sel("release"));
+  tex
 }
 
 def rebuildTargets(st: MetalState, w: Int, h: Int): Void = {
-    let cw = if (w < 1) 1 else w;
-    let ch = if (h < 1) 1 else h;
-    st.width <- cw;
-    st.height <- ch;
-    match @(st.msaaColorTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
-    match @(st.resolveColorTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
-    match @(st.depthTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
-    // BGRA8Unorm = 80, Depth32Float = 252, RenderTarget = 4, ShaderRead = 1, Shared = 0, Private = 2
-    // Allocate canvas MSAA lazily. Offscreen renderers that use
-    // gpuPresent need only the drawable or offscreen readback texture.
-    st.msaaColorTex <- None;
-    st.depthTex <- None;
-    match st.layer {
-        None -> st.resolveColorTex <- Some(allocTexture(st.device, cw, ch, 80, 1, 0, 5, 1)),
-        Some(_) -> st.resolveColorTex <- None,
-    }
+  let cw = if (w < 1) 1 else w;
+  let ch = if (h < 1) 1 else h;
+  st.width <- cw;
+  st.height <- ch;
+  match @(st.msaaColorTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
+  match @(st.resolveColorTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
+  match @(st.depthTex) { Some(t) -> msg0_v(t, c_sel("release")), None -> () };
+  // BGRA8Unorm = 80, Depth32Float = 252, RenderTarget = 4, ShaderRead = 1, Shared = 0, Private = 2
+  // Allocate canvas MSAA lazily. Offscreen renderers that use
+  // gpuPresent need only the drawable or offscreen readback texture.
+  st.msaaColorTex <- None;
+  st.depthTex <- None;
+  match st.layer {
+    None -> st.resolveColorTex <- Some(allocTexture(st.device, cw, ch, 80, 1, 0, 5, 1)),
+    Some(_) -> st.resolveColorTex <- None,
+  }
 }
 
 /// Resize the Metal MSAA + depth (and offscreen resolve) attachments.
 pub def metalResize(st: MetalState, width: Int, height: Int): Void =
-    rebuildTargets(st, width, height)
+  rebuildTargets(st, width, height)
 
 def makeStdVertexDesc(): Ptr = {
-    let vd = msg0(c_objc_class("MTLVertexDescriptor"), c_sel("vertexDescriptor"));
-    let attrs = msg0(vd, c_sel("attributes"));
-    let layouts = msg0(vd, c_sel("layouts"));
-    let setAttr = (idx: Int, fmt: Int, off: Int) -> {
-        let a = msg1_i64(attrs, c_sel("objectAtIndexedSubscript:"), idx);
-        msg1_v_i64(a, c_sel("setFormat:"), fmt);
-        msg1_v_i64(a, c_sel("setOffset:"), off);
-        msg1_v_i64(a, c_sel("setBufferIndex:"), 0)
-    };
-    // Float3 = 30, Float2 = 29, Float4 = 31
-    setAttr(0, 30, 0);
-    setAttr(1, 30, 12);
-    setAttr(2, 29, 24);
-    setAttr(3, 31, 32);
-    let l0 = msg1_i64(layouts, c_sel("objectAtIndexedSubscript:"), 0);
-    msg1_v_i64(l0, c_sel("setStride:"), 48);
-    // MTLVertexStepFunctionPerVertex = 1
-    msg1_v_i64(l0, c_sel("setStepFunction:"), 1);
-    vd
+  let vd = msg0(c_objc_class("MTLVertexDescriptor"), c_sel("vertexDescriptor"));
+  let attrs = msg0(vd, c_sel("attributes"));
+  let layouts = msg0(vd, c_sel("layouts"));
+  let setAttr = (idx: Int, fmt: Int, off: Int) -> {
+    let a = msg1_i64(attrs, c_sel("objectAtIndexedSubscript:"), idx);
+    msg1_v_i64(a, c_sel("setFormat:"), fmt);
+    msg1_v_i64(a, c_sel("setOffset:"), off);
+    msg1_v_i64(a, c_sel("setBufferIndex:"), 0)
+  };
+  // Float3 = 30, Float2 = 29, Float4 = 31
+  setAttr(0, 30, 0);
+  setAttr(1, 30, 12);
+  setAttr(2, 29, 24);
+  setAttr(3, 31, 32);
+  let l0 = msg1_i64(layouts, c_sel("objectAtIndexedSubscript:"), 0);
+  msg1_v_i64(l0, c_sel("setStride:"), 48);
+  // MTLVertexStepFunctionPerVertex = 1
+  msg1_v_i64(l0, c_sel("setStepFunction:"), 1);
+  vd
 }
 
 def compileMslLibrary(dev: Ptr, src: String, label: String): Option Ptr =
-    withStack(8, (errSp) -> {
-        writeI64Le(errSp, 0, 0);
-        match msg3_pop_opt(dev, c_sel("newLibraryWithSource:options:error:"), nsStr(src), None, errSp) {
-            None -> {
-                printNsError("MSL compile failed for `" + label + "`", errSp);
-                None
-            },
-            Some(lib) -> Some(lib),
-        }
-    })
+  withStack(8, (errSp) -> {
+    writeI64Le(errSp, 0, 0);
+    match msg3_pop_opt(dev, c_sel("newLibraryWithSource:options:error:"), nsStr(src), None, errSp) {
+      None -> {
+        printNsError("MSL compile failed for `" + label + "`", errSp);
+        None
+      },
+      Some(lib) -> Some(lib),
+    }
+  })
 
 def writeBufferBytes(buffer: Option Ptr, offset: Int32, count: Int32, word: (Int) -> Int): Void =
-    match buffer {
-        None -> (),
-        Some(buf) -> {
-            let base = i32ToInt(offset);
-            let n = i32ToInt(count);
-            withForeign(foreignBorrowed(msg0(buf,c_sel("contents"))), sp -> {
-                let i = cell 0;
-                while (@i < n) {
-                    writeI32Le(sp,base + @i * 4,word(@i));
-                    i <- @i + 1
-                }
-            })
-        },
-    }
+  match buffer {
+    None -> (),
+    Some(buf) -> {
+      let base = i32ToInt(offset);
+      let n = i32ToInt(count);
+      withForeign(foreignBorrowed(msg0(buf, c_sel("contents"))), sp -> {
+        let i = cell 0;
+        while (@i < n) {
+          writeI32Le(sp, base + @i * 4, word(@i));
+          i <- @i + 1
+        }
+      })
+    },
+  }
 
 def buildMetalHost(st: MetalState): GpuHost = {
-    let getBuf = (id: Int32) -> match vecGet(st.buffers, i32ToInt(id) - 1) {
-        Some(optPtr) -> optPtr,
-        None -> None,
-    };
-    let getTex = (id: Int32) -> match vecGet(st.textures, i32ToInt(id) - 1) {
-        Some(opt) -> opt,
-        None -> None,
-    };
-    let getSmp = (id: Int32) -> vecGet(st.samplers, i32ToInt(id) - 1);
+  let getBuf = (id: Int32) -> match vecGet(st.buffers, i32ToInt(id) - 1) {
+    Some(optPtr) -> optPtr,
+    None -> None,
+  };
+  let getTex = (id: Int32) -> match vecGet(st.textures, i32ToInt(id) - 1) {
+    Some(opt) -> opt,
+    None -> None,
+  };
+  let getSmp = (id: Int32) -> vecGet(st.samplers, i32ToInt(id) - 1);
 
-    // Resolve hot selectors once for the lifetime of this host.
-    let selColorAttachments = c_sel("colorAttachments");
-    let selComputeCommandEncoder = c_sel("computeCommandEncoder");
-    let selDepthAttachment = c_sel("depthAttachment");
-    let selDispatchThreadgroups = c_sel("dispatchThreadgroups:threadsPerThreadgroup:");
-    let selDispatchThreadgroupsWithIndirectBuffer = c_sel("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:");
-    let selEndEncoding = c_sel("endEncoding");
-    let selObjectAtIndexedSubscript = c_sel("objectAtIndexedSubscript:");
-    let selRenderCommandEncoderWithDescriptor = c_sel("renderCommandEncoderWithDescriptor:");
-    let selRenderPassDescriptor = c_sel("renderPassDescriptor");
-    let selSetBuffer = c_sel("setBuffer:offset:atIndex:");
-    let selSetBytes = c_sel("setBytes:length:atIndex:");
-    let selSetClearColor = c_sel("setClearColor:");
-    let selSetClearDepth = c_sel("setClearDepth:");
-    let selSetComputePipelineState = c_sel("setComputePipelineState:");
-    let selSetFragmentBuffer = c_sel("setFragmentBuffer:offset:atIndex:");
-    let selSetFragmentSamplerState = c_sel("setFragmentSamplerState:atIndex:");
-    let selSetFragmentTexture = c_sel("setFragmentTexture:atIndex:");
-    let selSetFrontFacingWinding = c_sel("setFrontFacingWinding:");
-    let selSetLoadAction = c_sel("setLoadAction:");
-    let selSetRenderPipelineState = c_sel("setRenderPipelineState:");
-    let selSetResolveTexture = c_sel("setResolveTexture:");
-    let selSetStoreAction = c_sel("setStoreAction:");
-    let selSetTexture = c_sel("setTexture:");
-    let selSetVertexBuffer = c_sel("setVertexBuffer:offset:atIndex:");
-    let endComputeEnc = () -> match @(st.computeEnc) {
-        Some(ce) -> { msg0_v(ce,selEndEncoding); st.computeEnc <- None },
-        None -> (),
-    };
+  // Resolve hot selectors once for the lifetime of this host.
+  let selColorAttachments = c_sel("colorAttachments");
+  let selComputeCommandEncoder = c_sel("computeCommandEncoder");
+  let selDepthAttachment = c_sel("depthAttachment");
+  let selDispatchThreadgroups = c_sel("dispatchThreadgroups:threadsPerThreadgroup:");
+  let selDispatchThreadgroupsWithIndirectBuffer = c_sel("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:");
+  let selEndEncoding = c_sel("endEncoding");
+  let selObjectAtIndexedSubscript = c_sel("objectAtIndexedSubscript:");
+  let selRenderCommandEncoderWithDescriptor = c_sel("renderCommandEncoderWithDescriptor:");
+  let selRenderPassDescriptor = c_sel("renderPassDescriptor");
+  let selSetBuffer = c_sel("setBuffer:offset:atIndex:");
+  let selSetBytes = c_sel("setBytes:length:atIndex:");
+  let selSetClearColor = c_sel("setClearColor:");
+  let selSetClearDepth = c_sel("setClearDepth:");
+  let selSetComputePipelineState = c_sel("setComputePipelineState:");
+  let selSetFragmentBuffer = c_sel("setFragmentBuffer:offset:atIndex:");
+  let selSetFragmentSamplerState = c_sel("setFragmentSamplerState:atIndex:");
+  let selSetFragmentTexture = c_sel("setFragmentTexture:atIndex:");
+  let selSetFrontFacingWinding = c_sel("setFrontFacingWinding:");
+  let selSetLoadAction = c_sel("setLoadAction:");
+  let selSetRenderPipelineState = c_sel("setRenderPipelineState:");
+  let selSetResolveTexture = c_sel("setResolveTexture:");
+  let selSetStoreAction = c_sel("setStoreAction:");
+  let selSetTexture = c_sel("setTexture:");
+  let selSetVertexBuffer = c_sel("setVertexBuffer:offset:atIndex:");
+  let endComputeEnc = () -> match @(st.computeEnc) {
+    Some(ce) -> { msg0_v(ce, selEndEncoding); st.computeEnc <- None },
+    None -> (),
+  };
 
-    GpuHost {
-        backend: BackendMetal,
-        compileShaderIr: (ir) -> ShaderText(emitMslShader(ir)),
+  GpuHost {
+    backend: BackendMetal,
+    compileShaderIr: (ir) -> ShaderText(emitMslShader(ir)),
 
-        createBuffer: (byteSize, _usage) -> {
-            let sz = i32ToInt(byteSize);
-            let aligned = if (sz < 16) 16 else ((sz + 15) / 16) * 16;
-            // MTLResourceStorageModeShared = 0
-            let buf = msg2_i64(st.device, c_sel("newBufferWithLength:options:"), aligned, 0);
-            vecPush(st.buffers, Some(buf));
-            intToI32(vecLen(st.buffers))
-        },
+    createBuffer: (byteSize, _usage) -> {
+      let sz = i32ToInt(byteSize);
+      let aligned = if (sz < 16) 16 else ((sz + 15) / 16) * 16;
+      // MTLResourceStorageModeShared = 0
+      let buf = msg2_i64(st.device, c_sel("newBufferWithLength:options:"), aligned, 0);
+      vecPush(st.buffers, Some(buf));
+      intToI32(vecLen(st.buffers))
+    },
 
-        writeBufferF32: (id,off,vals,n) -> writeBufferBytes(getBuf(id),off,n,(i) -> f32ToBits32(arrayGet(vals,i))),
-        writeBufferI32: (id,off,vals,n) -> writeBufferBytes(getBuf(id),off,n,(i) -> i32ToInt(arrayGet(vals,i))),
+    writeBufferF32: (id, off, vals, n) -> writeBufferBytes(getBuf(id), off, n, (i) -> f32ToBits32(arrayGet(vals, i))),
+    writeBufferI32: (id, off, vals, n) -> writeBufferBytes(getBuf(id), off, n, (i) -> i32ToInt(arrayGet(vals, i))),
 
-        copyBuffer: (srcId, srcOff, dstId, dstOff, byteSize) -> match (@(st.cmdBuf), getBuf(srcId), getBuf(dstId)) {
-            (Some(cb), Some(src), Some(dst)) if (i32ToInt(byteSize) > 0) -> {
-                endComputeEnc();
-                let blit = msg0(cb, c_sel("blitCommandEncoder"));
-                msg5_v_blit(
-                    blit, c_sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
-                    src, i32ToInt(srcOff), dst, i32ToInt(dstOff), i32ToInt(byteSize)
-                );
-                msg0_v(blit, selEndEncoding)
-            },
-            _ -> (),
-        },
+    copyBuffer: (srcId, srcOff, dstId, dstOff, byteSize) -> match (@(st.cmdBuf), getBuf(srcId), getBuf(dstId)) {
+      (Some(cb), Some(src), Some(dst)) if (i32ToInt(byteSize) > 0) -> {
+        endComputeEnc();
+        let blit = msg0(cb, c_sel("blitCommandEncoder"));
+        msg5_v_blit(
+          blit, c_sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+          src, i32ToInt(srcOff), dst, i32ToInt(dstOff), i32ToInt(byteSize)
+        );
+        msg0_v(blit, selEndEncoding)
+      },
+      _ -> (),
+    },
 
-        destroyBuffer: (id) -> {
-            let _ = mapRemove(st.readbacks, i32ToInt(id));
-            let idx = i32ToInt(id) - 1;
-            if (idx >= 0 && idx < vecLen(st.buffers)) {
-                match vecGet(st.buffers, idx) {
-                    Some(Some(buf)) -> {
-                        msg0_v(buf, c_sel("release"));
-                        vecSet(st.buffers, idx, None)
-                    },
-                    _ -> (),
-                }
-            }
-        },
+    destroyBuffer: (id) -> {
+      let _ = mapRemove(st.readbacks, i32ToInt(id));
+      let idx = i32ToInt(id) - 1;
+      if (idx >= 0 && idx < vecLen(st.buffers)) {
+        match vecGet(st.buffers, idx) {
+          Some(Some(buf)) -> {
+            msg0_v(buf, c_sel("release"));
+            vecSet(st.buffers, idx, None)
+          },
+          _ -> (),
+        }
+      }
+    },
 
-        readbackPollF32: (id, byteOffset, count, requestNow) -> {
-            let bid = i32ToInt(id);
-            let n = i32ToInt(count);
-            let base = i32ToInt(byteOffset);
-            match getBuf(id) {
-                None -> 0i32,
-                Some(buf) if (n > 0) -> {
-                    let slot = match mapGet(st.readbacks, bid) {
-                        Some(s) -> s,
-                        None -> {
-                            let s = MetalReadbackSlot {
-                                pending: cell false,
-                                vals: cell arrayNewZeroed(n),
-                                count: cell 0,
-                            };
-                            mapInsert(st.readbacks, bid, s);
-                            s
-                        },
-                    };
-                    let ready = if (@(slot.pending)) {
-                        if (arrayLen(@(slot.vals)) < n) slot.vals <- arrayNewZeroed(n);
-                        let arr = @(slot.vals);
-                        let raw = msg0(buf, c_sel("contents"));
-                        withForeign(foreignBorrowed(raw), (sp) -> {
-                            let i = cell 0;
-                            while (@i < n) {
-                                arraySet(arr, @i, intToI32(readI32Le(sp, base + @i * 4)));
-                                i <- @i + 1
-                            }
-                        });
-                        slot.count <- n;
-                        slot.pending <- false;
-                        n
-                    } else 0;
-                    if (requestNow != 0i32) slot.pending <- true;
-                    intToI32(ready)
-                },
-                _ -> 0i32,
-            }
-        },
-
-        readbackElemF32: (id, idx) -> match mapGet(st.readbacks, i32ToInt(id)) {
-            Some(slot) -> {
-                let i = i32ToInt(idx);
-                let arr = @(slot.vals);
-                if (i >= 0 && i < @(slot.count) && i < arrayLen(arr)) bits32ToF32(i32ToInt(arrayGet(arr, i))) else 0.0f32
-            },
-            None -> 0.0f32,
-        },
-
-        readbackElemI32: (id, idx) -> match mapGet(st.readbacks, i32ToInt(id)) {
-            Some(slot) -> arrayGet(@(slot.vals), i32ToInt(idx)),
-            None -> 0i32,
-        },
-        storageBufferLimit: () -> 31i32,
-        pixelSize: (axis) -> intToI32(if (axis == 0i32) @(st.width) else @(st.height)),
-        destroyTexture: (id) -> match getTex(id) {
-            None -> (),
-            Some(t) -> {
-                msg0_v(t, c_sel("release"));
-                vecSet(st.textures, i32ToInt(id) - 1, None)
-            },
-        },
-        releaseGroup: (id) -> vecSet(st.bindGroups, i32ToInt(id) - 1, MetalBindGroup { entries: vecNew() }),
-        createTexture2D: (w, h, fmt, mips, storage, samples) -> {
-            let transient = samples == 4i32;
-            let pixelFmt = if (fmt == 1i32) 115 else if (fmt == 2i32) 252 else 70;
-            let mode = if (transient) 3 else if (fmt == 0i32) 0 else 2;
-            let usage = if (transient) 4 else if (storage != 0i32) 3 else 5;
-            let tex = allocTexture(st.device,i32ToInt(w),i32ToInt(h),pixelFmt,i32ToInt(samples),mode,usage,i32ToInt(mips));
-            vecPush(st.textures, Some(tex));
-            intToI32(vecLen(st.textures))
-        },
-
-        createTextureView: (id, baseMip, mipCount) -> match getTex(id) {
-            None -> 0i32,
-            Some(tex) -> {
-                let fmt = msg0_i64(tex, c_sel("pixelFormat"));
-                let cnt = i32ToInt(mipCount);
-                let v = msg4_tex_view(
-                    tex,
-                    c_sel("newTextureViewWithPixelFormat:textureType:levels:slices:"),
-                    fmt,
-                    2,
-                    NsRange { location: i32ToInt(baseMip), length: if (cnt < 1) 1 else cnt },
-                    NsRange { location: 0, length: 1 }
-                );
-                vecPush(st.textures, Some(v));
-                intToI32(vecLen(st.textures))
-            },
-        },
-
-        writeTextureRgba8: (id, mipLevel, w, h, pixels) -> match getTex(id) {
-            None -> (),
-            Some(tex) -> {
-                let wi = i32ToInt(w);
-                let hi = i32ToInt(h);
-                let n = wi * hi;
-                let tmp = foreignAlloc(n * 4);
-                withForeign(tmp, (sp) -> {
-                    let i = cell 0;
-                    while (@i < n) {
-                        writeI32Le(sp, @i * 4, i32ToInt(arrayGet(pixels, @i)));
-                        i <- @i + 1
-                    };
-                    let reg = MtlRegion {
-                        origin: MtlOrigin { x: 0, y: 0, z: 0 },
-                        size: MtlSize { w: wi, h: hi, d: 1 },
-                    };
-                    msg4_v_reg_i64_sp_i64(
-                        tex, c_sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
-                        reg, i32ToInt(mipLevel), sp, wi * 4
-                    )
-                })
-            },
-        },
-
-        createSampler: (linear, repeat) -> {
-            let sd = mtlNew("MTLSamplerDescriptor");
-            let isLin = linear != 0i32;
-            msg1_v_i64(sd, c_sel("setMinFilter:"), if (isLin) 1 else 0);
-            msg1_v_i64(sd, c_sel("setMagFilter:"), if (isLin) 1 else 0);
-            msg1_v_i64(sd, c_sel("setMipFilter:"), if (isLin) 2 else 1);
-            let addr = if (repeat != 0i32) 2 else 0;
-            msg1_v_i64(sd, c_sel("setSAddressMode:"), addr);
-            msg1_v_i64(sd, c_sel("setTAddressMode:"), addr);
-            let aniso = if (isLin) i32ToInt(linear) else 1;
-            msg1_v_i64(sd, c_sel("setMaxAnisotropy:"), if (aniso < 1) 1 else if (aniso > 16) 16 else aniso);
-            let smp = msg1_p(st.device, c_sel("newSamplerStateWithDescriptor:"), sd);
-            msg0_v(sd, c_sel("release"));
-            vecPush(st.samplers, smp);
-            intToI32(vecLen(st.samplers))
-        },
-
-        createRenderPipeline: (label, mslSrc, vsEntry, fsEntry, blendMode, cullMode, depthTest, depthWrite, topology, vertexLayout, layout, bias, slope, targets) -> {
-            let pool = c_pool_push();
-            let resId = match compileMslLibrary(st.device, mslSrc, label) {
-                None -> 0i32,
-                Some(lib) -> {
-                    let vsOpt = msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(vsEntry));
-                    let fsOpt = msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(fsEntry));
-                    let out = match (vsOpt, fsOpt) {
-                        (Some(vsFn), Some(fsFn)) -> {
-                            let pd = mtlNew("MTLRenderPipelineDescriptor");
-                            msg1_v_p(pd, c_sel("setVertexFunction:"), vsFn);
-                            if (layout != 2i32) msg1_v_p(pd, c_sel("setFragmentFunction:"), fsFn);
-                            msg1_v_i64(pd, c_sel("setRasterSampleCount:"), if (layout == 0i32 || layout == 4i32) 4 else 1);
-                            if (layout != 3i32 && layout != 5i32 && layout != 7i32) msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
-                            if (vertexLayout == 0i32) {
-                                msg1_v_p(pd, c_sel("setVertexDescriptor:"), makeStdVertexDesc())
-                            };
-
-                            let cas = msg0(pd, selColorAttachments);
-                            let configure = (idx: Int, format: Int, mode: Int32) -> {
-                                let item = msg1_i64(cas, selObjectAtIndexedSubscript, idx);
-                                msg1_v_i64(item, c_sel("setPixelFormat:"), format);
-                                if (mode != 0i32) {
-                                    msg1_v_b(item, c_sel("setBlendingEnabled:"), true);
-                                    let srcRgb = if (mode == 2i32) 1 else 4;
-                                    let dstRgb = if (mode == 3i32) 1 else 5;
-                                    let dstAlpha = if (mode == 3i32) 1 else 5;
-                                    msg1_v_i64(item, c_sel("setSourceRGBBlendFactor:"), srcRgb);
-                                    msg1_v_i64(item, c_sel("setDestinationRGBBlendFactor:"), dstRgb);
-                                    msg1_v_i64(item, c_sel("setSourceAlphaBlendFactor:"), 1);
-                                    msg1_v_i64(item, c_sel("setDestinationAlphaBlendFactor:"), dstAlpha)
-                                }
-                            };
-                            if (layout == 6i32) {
-                                let i = cell 0;
-                                while (@i < arrayLen(targets)) {
-                                    configure(@i / 2, if (arrayGet(targets, @i) == 0i32) 70 else 115, arrayGet(targets, @i + 1));
-                                    i <- @i + 2
-                                }
-                            } else if (layout != 2i32) configure(0, if (layout == 7i32) 70 else if (layout == 0i32 || layout == 5i32) 80 else 115, blendMode);
-
-                            let psoOpt = match msg2_po_opt(st.device, c_sel("newRenderPipelineStateWithDescriptor:error:"), pd, None) {
-                                None -> { printLn("[three.host_metal] Render PSO failed: " + label); None },
-                                Some(p) -> Some(p),
-                            };
-                            msg0_v(pd, c_sel("release"));
-                            msg0_v(vsFn, c_sel("release"));
-                            msg0_v(fsFn, c_sel("release"));
-                            match psoOpt {
-                                None -> 0i32,
-                                Some(pso) -> {
-                                    vecPush(st.renderPipes, MetalRenderPipe {
-                                        pso: pso, bias: floatToF32(intToFloat(i32ToInt(bias))), slope: slope,
-                                        cull: i32ToInt(cullMode),
-                                        depthTest: layout != 3i32 && layout != 5i32 && layout != 7i32 && depthTest != 0i32,
-                                        depthWrite: depthWrite != 0i32,
-                                        topology: i32ToInt(topology),
-                                    });
-                                    intToI32(vecLen(st.renderPipes))
-                                },
-                            }
-                        },
-                        (Some(vsFn), None) -> { msg0_v(vsFn, c_sel("release")); 0i32 },
-                        (None, Some(fsFn)) -> { msg0_v(fsFn, c_sel("release")); 0i32 },
-                        (None, None) -> 0i32,
-                    };
-                    msg0_v(lib, c_sel("release"));
-                    out
-                },
-            };
-            c_pool_pop(pool);
-            resId
-        },
-
-        createRenderPipelineSpirv: (_l, _v, _f, _ve, _fe, _bl, _cu, _dt, _dw, _tp, _vl, _target, _bias, _slope, _targets) -> 0i32,
-
-        createBindGroup: (_pid, _gi, entriesArr, entryCount) -> {
-            let ents: Vec MetalBindEntry = vecNew();
-            let n = i32ToInt(entryCount);
-            let i = cell 0;
-            while (@i < n) {
-                let b = @i * 3;
-                vecPush(ents, MetalBindEntry {
-                    slot: i32ToInt(arrayGet(entriesArr, b + 0)),
-                    kind: i32ToInt(arrayGet(entriesArr, b + 1)),
-                    resId: i32ToInt(arrayGet(entriesArr, b + 2)),
-                });
-                i <- @i + 1
-            };
-            vecPush(st.bindGroups, MetalBindGroup { entries: ents });
-            intToI32(vecLen(st.bindGroups))
-        },
-
-        beginFrame: () -> {
-            st.framePool <- Some(c_pool_push());
-            let cb = msg0(st.queue, c_sel("commandBuffer"));
-            let _ = msg0(cb, c_sel("retain"));
-            st.cmdBuf <- Some(cb);
-            st.computeEnc <- None
-        },
-
-        compileKernelIr: (ir: KernelIR) -> match mapGet(st.kernelSigMap, ir.signature) {
-            Some(cached) -> cached,
+    readbackPollF32: (id, byteOffset, count, requestNow) -> {
+      let bid = i32ToInt(id);
+      let n = i32ToInt(count);
+      let base = i32ToInt(byteOffset);
+      match getBuf(id) {
+        None -> 0i32,
+        Some(buf) if (n > 0) -> {
+          let slot = match mapGet(st.readbacks, bid) {
+            Some(s) -> s,
             None -> {
-                let pool = c_pool_push();
-                let resId = match compileMslLibrary(st.device, emitMslKernel(ir), ir.signature) {
-                    None -> 0i32,
-                    Some(lib) -> {
-                        let out = match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr("k_main")) {
-                            None -> 0i32,
-                            Some(fnObj) -> {
-                                let psoOpt = msg2_po_opt(st.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
-                                msg0_v(fnObj, c_sel("release"));
-                                match psoOpt {
-                                    None -> 0i32,
-                                    Some(pso) -> {
-                                        vecPush(st.computePipes, pso);
-                                        let id = intToI32(vecLen(st.computePipes));
-                                        mapInsert(st.kernelSigMap, ir.signature, id);
-                                        id
-                                    },
-                                }
-                            },
-                        };
-                        msg0_v(lib, c_sel("release"));
-                        out
-                    },
-                };
-                c_pool_pop(pool);
-                resId
+              let s = MetalReadbackSlot {
+                pending: cell false,
+                vals: cell arrayNewZeroed(n),
+                count: cell 0,
+              };
+              mapInsert(st.readbacks, bid, s);
+              s
             },
+          };
+          let ready = if (@(slot.pending)) {
+            if (arrayLen(@(slot.vals)) < n) slot.vals <- arrayNewZeroed(n);
+            let arr = @(slot.vals);
+            let raw = msg0(buf, c_sel("contents"));
+            withForeign(foreignBorrowed(raw), (sp) -> {
+              let i = cell 0;
+              while (@i < n) {
+                arraySet(arr, @i, intToI32(readI32Le(sp, base + @i * 4)));
+                i <- @i + 1
+              }
+            });
+            slot.count <- n;
+            slot.pending <- false;
+            n
+          } else 0;
+          if (requestNow != 0i32) slot.pending <- true;
+          intToI32(ready)
         },
+        _ -> 0i32,
+      }
+    },
 
+    readbackElemF32: (id, idx) -> match mapGet(st.readbacks, i32ToInt(id)) {
+      Some(slot) -> {
+        let i = i32ToInt(idx);
+        let arr = @(slot.vals);
+        if (i >= 0 && i < @(slot.count) && i < arrayLen(arr)) bits32ToF32(i32ToInt(arrayGet(arr, i))) else 0.0f32
+      },
+      None -> 0.0f32,
+    },
 
-        kernelDispatch: (pid, bufIds, scalarBits, gridX, gridY, blockSize, wgX, indirect, offset) -> match (@(st.cmdBuf), vecGet(st.computePipes, i32ToInt(pid) - 1)) {
-            (Some(cb), Some(pso)) -> {
-                let enc = match @(st.computeEnc) {
-                    Some(existing) -> existing,
-                    None -> {
-                        let e = msg0(cb, selComputeCommandEncoder);
-                        st.computeEnc <- Some(e);
-                        e
-                    },
-                };
-                msg1_v_p(enc, selSetComputePipelineState, pso);
-                let nb = arrayLen(bufIds);
-                let i = cell 0;
-                while (@i < nb) {
-                    let bid = arrayGet(bufIds, @i);
-                    match getBuf(bid) {
-                        Some(bPtr) -> msg3_v_pi64i64(enc, selSetBuffer, bPtr, 0, @i),
-                        None -> (),
-                    };
-                    i <- @i + 1
-                };
-                let ns = arrayLen(scalarBits);
-                let scBytes = if (ns < 1) 4 else ns * 4;
-                let fillScalars = (sp: local Ptr) -> {
-                    if (ns == 0) writeI32Le(sp, 0, 0);
-                    let j = cell 0;
-                    while (@j < ns) {
-                        writeI32Le(sp, @j * 4, i32ToInt(arrayGet(scalarBits, @j)));
-                        j <- @j + 1
-                    };
-                    msg3_v_spi64i64(enc, selSetBytes, sp, scBytes, nb)
-                };
-                if (scBytes <= 256) {
-                    withStack(256, fillScalars)
-                } else {
-                    let scFp = foreignAlloc(scBytes);
-                    withForeign(scFp, fillScalars)
-                };
-                withStack(16, (dsp) -> {
-                    writeI32Le(dsp, 0, i32ToInt(gridX));
-                    writeI32Le(dsp, 4, i32ToInt(blockSize));
-                    writeI32Le(dsp, 8, i32ToInt(gridY));
-                    writeI32Le(dsp, 12, 0);
-                    msg3_v_spi64i64(enc, selSetBytes, dsp, 16, nb + 1)
-                });
-                let gy = i32ToInt(gridY);
-                let tgCount = MtlSize { w: i32ToInt(wgX), h: if (gy > 1) gy else 1, d: 1 };
-                let tgSize  = MtlSize { w: i32ToInt(blockSize), h: 1, d: 1 };
-                if (indirect != 0i32) {
-                    match getBuf(indirect) {
-                        Some(buf) -> msgDispatchIndirect(enc, selDispatchThreadgroupsWithIndirectBuffer,
-                            buf, i32ToInt(offset), tgSize),
-                        None -> panic("missing indirect buffer"),
-                    }
-                } else msg2_v_szsz(enc, selDispatchThreadgroups, tgCount, tgSize)
-            },
-            _ -> (),
-        },
+    readbackElemI32: (id, idx) -> match mapGet(st.readbacks, i32ToInt(id)) {
+      Some(slot) -> arrayGet(@(slot.vals), i32ToInt(idx)),
+      None -> 0i32,
+    },
+    storageBufferLimit: () -> 31i32,
+    pixelSize: (axis) -> intToI32(if (axis == 0i32) @(st.width) else @(st.height)),
+    destroyTexture: (id) -> match getTex(id) {
+      None -> (),
+      Some(t) -> {
+        msg0_v(t, c_sel("release"));
+        vecSet(st.textures, i32ToInt(id) - 1, None)
+      },
+    },
+    releaseGroup: (id) -> vecSet(st.bindGroups, i32ToInt(id) - 1, MetalBindGroup { entries: vecNew() }),
+    createTexture2D: (w, h, fmt, mips, storage, samples) -> {
+      let transient = samples == 4i32;
+      let pixelFmt = if (fmt == 1i32) 115 else if (fmt == 2i32) 252 else 70;
+      let mode = if (transient) 3 else if (fmt == 0i32) 0 else 2;
+      let usage = if (transient) 4 else if (storage != 0i32) 3 else 5;
+      let tex = allocTexture(st.device, i32ToInt(w), i32ToInt(h), pixelFmt, i32ToInt(samples), mode, usage, i32ToInt(mips));
+      vecPush(st.textures, Some(tex));
+      intToI32(vecLen(st.textures))
+    },
 
-        // The default Metal viewport covers the actual attachment, including
-        // shadow maps whose size is independent of the screen's content scale.
-        beginMrt: (ids, clears, depth, z) -> match @(st.cmdBuf) {
-            None -> panic("MRT outside frame"),
-            Some(cb) -> {
-                endComputeEnc();
-                let pass = msg0(c_objc_class("MTLRenderPassDescriptor"), selRenderPassDescriptor);
-                let attach = (item: Ptr, id: Int32) -> {
-                    let tex = match getTex(id) { Some(t) -> t, None -> panic("missing MRT attachment") };
-                    msg1_v_p(item, selSetTexture, tex);
-                    msg1_v_i64(item, selSetLoadAction, 2);
-                    msg1_v_i64(item, selSetStoreAction, 1)
-                };
-                let colors = msg0(pass, selColorAttachments);
-                let i = cell 0;
-                while (@i < arrayLen(ids)) {
-                    let item = msg1_i64(colors, selObjectAtIndexedSubscript, @i);
-                    attach(item, arrayGet(ids, @i));
-                    let value = (j) -> f32ToFloat(arrayGet(clears, @i * 4 + j));
-                    msg1_v_clr(item, selSetClearColor, MtlClearColor {
-                        r: value(0), g: value(1), b: value(2), a: value(3),
-                    });
-                    i <- @i + 1
-                };
-                let d = msg0(pass, selDepthAttachment);
-                attach(d, depth);
-                msg1_v_double(d, selSetClearDepth, f32ToFloat(z));
-                let enc = msg1_p(cb, selRenderCommandEncoderWithDescriptor, pass);
-                msg1_v_i64(enc, selSetFrontFacingWinding, 1);
-                st.renderEnc <- Some(enc)
-            },
-        },
-        beginOffscreen: (color, depth, resolve, flags, r, g, b, a, z) -> match @(st.cmdBuf) {
-            None -> (),
-            Some(cb) -> {
-                endComputeEnc();
-                let ops = i32ToInt(flags);
-                let pass = msg0(c_objc_class("MTLRenderPassDescriptor"), selRenderPassDescriptor);
-                let attach = (item: Ptr, texture: Ptr, bits: Int) -> {
-                    msg1_v_p(item, selSetTexture, texture);
-                    msg1_v_i64(item, selSetLoadAction, if ((bits & 1) == 1) 1 else 2);
-                    msg1_v_i64(item, selSetStoreAction, if ((bits & 2) == 2) 1 else 0)
-                };
-                if (color != 0i32) {
-                    match getTex(color) {
-                        Some(t) -> {
-                            let colors = msg0(pass, selColorAttachments);
-                            let item = msg1_i64(colors, selObjectAtIndexedSubscript, 0);
-                            attach(item, t, ops);
-                            if (resolve != 0i32) {
-                                match getTex(resolve) {
-                                    Some(dst) -> {
-                                        msg1_v_p(item,selSetResolveTexture,dst);
-                                        msg1_v_i64(item,selSetStoreAction,2)
-                                    },
-                                    None -> panic("missing resolve attachment"),
-                                }
-                            };
-                            msg1_v_clr(item, selSetClearColor, MtlClearColor {
-                                r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
-                            })
-                        },
-                        None -> panic("missing color attachment"),
-                    }
-                };
-                if (depth != 0i32) {
-                    match getTex(depth) {
-                        Some(t) -> {
-                            let item = msg0(pass, selDepthAttachment);
-                            attach(item, t, ops >> 2);
-                            msg1_v_double(item, selSetClearDepth, f32ToFloat(z))
-                        },
-                        None -> panic("missing depth attachment"),
-                    }
-                };
-                let enc = msg1_p(cb, selRenderCommandEncoderWithDescriptor, pass);
-                msg1_v_i64(enc, selSetFrontFacingWinding, 1);
-                st.renderEnc <- Some(enc)
-            },
-        },
+    createTextureView: (id, baseMip, mipCount) -> match getTex(id) {
+      None -> 0i32,
+      Some(tex) -> {
+        let fmt = msg0_i64(tex, c_sel("pixelFormat"));
+        let cnt = i32ToInt(mipCount);
+        let v = msg4_tex_view(
+          tex,
+          c_sel("newTextureViewWithPixelFormat:textureType:levels:slices:"),
+          fmt,
+          2,
+          NsRange { location: i32ToInt(baseMip), length: if (cnt < 1) 1 else cnt },
+          NsRange { location: 0, length: 1 }
+        );
+        vecPush(st.textures, Some(v));
+        intToI32(vecLen(st.textures))
+      },
+    },
 
-        beginRenderPass: (clearColor, r, g, b, a, clearDepth) -> match @(st.cmdBuf) {
-            None -> (),
-            Some(cb) -> {
-                endComputeEnc();
-                let resolveTexOpt = match st.layer {
-                    Some(layerPtr) -> match msg0_opt(layerPtr, c_sel("nextDrawable")) {
-                        None -> None,
-                        Some(dr) -> {
-                            st.drawable <- Some(dr);
-                            Some(msg0(dr, c_sel("texture")))
-                        },
-                    },
-                    None -> @(st.resolveColorTex),
-                };
-                match resolveTexOpt {
-                    Some(resT) -> {
-                        let rpd = msg0(c_objc_class("MTLRenderPassDescriptor"), selRenderPassDescriptor);
-                        let cas = msg0(rpd, selColorAttachments);
-                        let ca0 = msg1_i64(cas, selObjectAtIndexedSubscript, 0);
-                        msg1_v_i64(ca0, selSetLoadAction, if (clearColor != 0i32) 2 else 1);
-                        msg1_v_clr(ca0, selSetClearColor, MtlClearColor {
-                            r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
-                        });
-                        if (clearDepth < 0i32) {
-                            msg1_v_p(ca0,selSetTexture,resT);
-                            msg1_v_i64(ca0,selSetStoreAction,1)
-                        } else {
-                            let attachment = (slot: Cell (Option Ptr), fmt: Int) -> match @slot {
-                                Some(t) -> t,
-                                None -> {
-                                    let t = allocTexture(st.device,@(st.width),@(st.height),fmt,4,2,4,1);
-                                    slot <- Some(t);
-                                    t
-                                },
-                            };
-                            msg1_v_p(ca0,selSetTexture,attachment(st.msaaColorTex,80));
-                            msg1_v_p(ca0,selSetResolveTexture,resT);
-                            msg1_v_i64(ca0,selSetStoreAction,2);
-                            let da = msg0(rpd,selDepthAttachment);
-                            msg1_v_p(da,selSetTexture,attachment(st.depthTex,252));
-                            msg1_v_i64(da,selSetLoadAction,if (clearDepth != 0i32) 2 else 1);
-                            msg1_v_i64(da,selSetStoreAction,1)
-                        };
-                        let enc = msg1_p(cb, selRenderCommandEncoderWithDescriptor, rpd);
-                        // WebGPU default: CCW front face = 1
-                        msg1_v_i64(enc, selSetFrontFacingWinding, 1);
-                        msg1_v_vp(enc, c_sel("setViewport:"), MtlViewport {
-                            ox: 0.0, oy: 0.0,
-                            w: intToFloat(@(st.width)), h: intToFloat(@(st.height)),
-                            znear: 0.0, zfar: 1.0,
-                        });
-                        st.renderEnc <- Some(enc)
-                    },
-                    _ -> (),
+    writeTextureRgba8: (id, mipLevel, w, h, pixels) -> match getTex(id) {
+      None -> (),
+      Some(tex) -> {
+        let wi = i32ToInt(w);
+        let hi = i32ToInt(h);
+        let n = wi * hi;
+        let tmp = foreignAlloc(n * 4);
+        withForeign(tmp, (sp) -> {
+          let i = cell 0;
+          while (@i < n) {
+            writeI32Le(sp, @i * 4, i32ToInt(arrayGet(pixels, @i)));
+            i <- @i + 1
+          };
+          let reg = MtlRegion {
+            origin: MtlOrigin { x: 0, y: 0, z: 0 },
+            size: MtlSize { w: wi, h: hi, d: 1 },
+          };
+          msg4_v_reg_i64_sp_i64(
+            tex, c_sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+            reg, i32ToInt(mipLevel), sp, wi * 4
+          )
+        })
+      },
+    },
+
+    createSampler: (linear, repeat) -> {
+      let sd = mtlNew("MTLSamplerDescriptor");
+      let isLin = linear != 0i32;
+      msg1_v_i64(sd, c_sel("setMinFilter:"), if (isLin) 1 else 0);
+      msg1_v_i64(sd, c_sel("setMagFilter:"), if (isLin) 1 else 0);
+      msg1_v_i64(sd, c_sel("setMipFilter:"), if (isLin) 2 else 1);
+      let addr = if (repeat != 0i32) 2 else 0;
+      msg1_v_i64(sd, c_sel("setSAddressMode:"), addr);
+      msg1_v_i64(sd, c_sel("setTAddressMode:"), addr);
+      let aniso = if (isLin) i32ToInt(linear) else 1;
+      msg1_v_i64(sd, c_sel("setMaxAnisotropy:"), if (aniso < 1) 1 else if (aniso > 16) 16 else aniso);
+      let smp = msg1_p(st.device, c_sel("newSamplerStateWithDescriptor:"), sd);
+      msg0_v(sd, c_sel("release"));
+      vecPush(st.samplers, smp);
+      intToI32(vecLen(st.samplers))
+    },
+
+    createRenderPipeline: (label, mslSrc, vsEntry, fsEntry, blendMode, cullMode, depthTest, depthWrite, topology, vertexLayout, layout, bias, slope, targets) -> {
+      let pool = c_pool_push();
+      let resId = match compileMslLibrary(st.device, mslSrc, label) {
+        None -> 0i32,
+        Some(lib) -> {
+          let vsOpt = msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(vsEntry));
+          let fsOpt = msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr(fsEntry));
+          let out = match (vsOpt, fsOpt) {
+            (Some(vsFn), Some(fsFn)) -> {
+              let pd = mtlNew("MTLRenderPipelineDescriptor");
+              msg1_v_p(pd, c_sel("setVertexFunction:"), vsFn);
+              if (layout != 2i32) msg1_v_p(pd, c_sel("setFragmentFunction:"), fsFn);
+              msg1_v_i64(pd, c_sel("setRasterSampleCount:"), if (layout == 0i32 || layout == 4i32) 4 else 1);
+              if (layout != 3i32 && layout != 5i32 && layout != 7i32) msg1_v_i64(pd, c_sel("setDepthAttachmentPixelFormat:"), 252);
+              if (vertexLayout == 0i32) {
+                msg1_v_p(pd, c_sel("setVertexDescriptor:"), makeStdVertexDesc())
+              };
+
+              let cas = msg0(pd, selColorAttachments);
+              let configure = (idx: Int, format: Int, mode: Int32) -> {
+                let item = msg1_i64(cas, selObjectAtIndexedSubscript, idx);
+                msg1_v_i64(item, c_sel("setPixelFormat:"), format);
+                if (mode != 0i32) {
+                  msg1_v_b(item, c_sel("setBlendingEnabled:"), true);
+                  let srcRgb = if (mode == 2i32) 1 else 4;
+                  let dstRgb = if (mode == 3i32) 1 else 5;
+                  let dstAlpha = if (mode == 3i32) 1 else 5;
+                  msg1_v_i64(item, c_sel("setSourceRGBBlendFactor:"), srcRgb);
+                  msg1_v_i64(item, c_sel("setDestinationRGBBlendFactor:"), dstRgb);
+                  msg1_v_i64(item, c_sel("setSourceAlphaBlendFactor:"), 1);
+                  msg1_v_i64(item, c_sel("setDestinationAlphaBlendFactor:"), dstAlpha)
                 }
-            },
-        },
-
-        setPipeline: (pid) -> match (@(st.renderEnc), vecGet(st.renderPipes, i32ToInt(pid) - 1)) {
-            (Some(enc), Some(rp)) -> {
-                msg1_v_p(enc, selSetRenderPipelineState, rp.pso);
-                msg3_v_bias(enc, c_sel("setDepthBias:slopeScale:clamp:"), rp.bias, rp.slope, 0.0f32);
-                let mtlCull = if (rp.cull == 1) 2 else if (rp.cull == 2) 1 else 0;
-                msg1_v_i64(enc, c_sel("setCullMode:"), mtlCull);
-                let ds = if (!rp.depthTest) st.dsNone
-                    else if (rp.depthWrite) st.dsTestWrite
-                    else st.dsTestNoWrite;
-                msg1_v_p(enc, c_sel("setDepthStencilState:"), ds);
-                st.curPipe <- Some(rp)
-            },
-            _ -> (),
-        },
-
-        setBindGroup: (_gi, bgId) -> match (@(st.renderEnc), vecGet(st.bindGroups, i32ToInt(bgId) - 1)) {
-            (Some(enc), Some(bg)) -> {
-                for ent in bg.entries {
-                    if (ent.kind == 0) {
-                        match getBuf(intToI32(ent.resId)) {
-                            Some(bp) -> {
-                                let mtlSlot = ent.slot + 1;
-                                msg3_v_pi64i64(enc, selSetVertexBuffer, bp, 0, mtlSlot);
-                                msg3_v_pi64i64(enc, selSetFragmentBuffer, bp, 0, mtlSlot)
-                            },
-                            None -> (),
-                        }
-                    } else if (ent.kind == 1) {
-                        match getTex(intToI32(ent.resId)) {
-                            Some(tp) -> msg2_v_pi64(enc, selSetFragmentTexture, tp, ent.slot),
-                            None -> (),
-                        }
-                    } else {
-                        match getSmp(intToI32(ent.resId)) {
-                            Some(sp) -> msg2_v_pi64(enc, selSetFragmentSamplerState, sp, ent.slot),
-                            None -> (),
-                        }
-                    }
+              };
+              if (layout == 6i32) {
+                let i = cell 0;
+                while (@i < arrayLen(targets)) {
+                  configure(@i / 2, if (arrayGet(targets, @i) == 0i32) 70 else 115, arrayGet(targets, @i + 1));
+                  i <- @i + 2
                 }
-            },
-            _ -> (),
-        },
+              } else if (layout != 2i32) configure(0, if (layout == 7i32) 70 else if (layout == 0i32 || layout == 5i32) 80 else 115, blendMode);
 
-        setVertexBuffer: (slot, bid) -> match (@(st.renderEnc), getBuf(bid)) {
-            (Some(enc), Some(bp)) ->
-                msg3_v_pi64i64(enc, selSetVertexBuffer, bp, 0, i32ToInt(slot)),
-            _ -> (),
-        },
-
-        setIndexBuffer: (bid) -> {
-            st.curIdxBuf <- getBuf(bid)
-        },
-
-        drawIndexedIndirect: (bid, offset) -> match (@(st.renderEnc), @(st.curIdxBuf), getBuf(bid)) {
-            (Some(enc), Some(ib), Some(args)) -> {
-                let prim = match @(st.curPipe) { Some(rp) -> if (rp.topology == 1) 1 else 3, None -> 3 };
-                msgDrawIndirect(enc, c_sel("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"),
-                    prim, 1, ib, 0, args, i32ToInt(offset))
-            },
-            _ -> panic("missing indirect draw resources"),
-        },
-
-        drawIndexed: (indexCount, firstIndex, instanceCount) -> match (@(st.renderEnc), @(st.curIdxBuf)) {
-            (Some(enc), Some(ib)) -> {
-                let prim = match @(st.curPipe) {
-                    Some(rp) -> if (rp.topology == 1) 1 else 3,
-                    None -> 3,
-                };
-                msg6_v_draw_idx(
-                    enc, c_sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"),
-                    prim,
-                    i32ToInt(indexCount),
-                    1,
-                    ib,
-                    i32ToInt(firstIndex) * 4,
-                    i32ToInt(instanceCount)
-                )
-            },
-            _ -> (),
-        },
-
-        endRenderPass: () -> match @(st.renderEnc) {
-            Some(enc) -> {
-                msg0_v(enc, selEndEncoding);
-                st.renderEnc <- None
-            },
-            None -> (),
-        },
-
-        submitFrame: () -> {
-            endComputeEnc();
-            match @(st.cmdBuf) {
-                None -> (),
-                Some(cb) -> {
-                    match @(st.drawable) {
-                        Some(dr) -> {
-                            msg1_v_p(cb, c_sel("presentDrawable:"), dr);
-                            st.drawable <- None
-                        },
-                        None -> (),
-                    };
-                    msg0_v(cb, c_sel("commit"));
-                    match st.layer {
-                        None -> msg0_v(cb, c_sel("waitUntilCompleted")),
-                        Some(_) -> (),
-                    };
-                    msg0_v(cb, c_sel("release"));
-                    st.cmdBuf <- None
+              let psoOpt = match msg2_po_opt(st.device, c_sel("newRenderPipelineStateWithDescriptor:error:"), pd, None) {
+                None -> { printLn("[three.host_metal] Render PSO failed: " + label); None },
+                Some(p) -> Some(p),
+              };
+              msg0_v(pd, c_sel("release"));
+              msg0_v(vsFn, c_sel("release"));
+              msg0_v(fsFn, c_sel("release"));
+              match psoOpt {
+                None -> 0i32,
+                Some(pso) -> {
+                  vecPush(st.renderPipes, MetalRenderPipe {
+                    pso: pso, bias: floatToF32(intToFloat(i32ToInt(bias))), slope: slope,
+                    cull: i32ToInt(cullMode),
+                    depthTest: layout != 3i32 && layout != 5i32 && layout != 7i32 && depthTest != 0i32,
+                    depthWrite: depthWrite != 0i32,
+                    topology: i32ToInt(topology),
+                  });
+                  intToI32(vecLen(st.renderPipes))
                 },
-            };
-            match @(st.framePool) {
-                Some(p) -> { c_pool_pop(p); st.framePool <- None },
-                None -> (),
-            }
+              }
+            },
+            (Some(vsFn), None) -> { msg0_v(vsFn, c_sel("release")); 0i32 },
+            (None, Some(fsFn)) -> { msg0_v(fsFn, c_sel("release")); 0i32 },
+            (None, None) -> 0i32,
+          };
+          msg0_v(lib, c_sel("release"));
+          out
         },
+      };
+      c_pool_pop(pool);
+      resId
+    },
 
-        setUiState: (json) -> {
-            let cb = @(st.uiCb);
-            cb(json)
+    createRenderPipelineSpirv: (_l, _v, _f, _ve, _fe, _bl, _cu, _dt, _dw, _tp, _vl, _target, _bias, _slope, _targets) -> 0i32,
+
+    createBindGroup: (_pid, _gi, entriesArr, entryCount) -> {
+      let ents: Vec MetalBindEntry = vecNew();
+      let n = i32ToInt(entryCount);
+      let i = cell 0;
+      while (@i < n) {
+        let b = @i * 3;
+        vecPush(ents, MetalBindEntry {
+          slot: i32ToInt(arrayGet(entriesArr, b + 0)),
+          kind: i32ToInt(arrayGet(entriesArr, b + 1)),
+          resId: i32ToInt(arrayGet(entriesArr, b + 2)),
+        });
+        i <- @i + 1
+      };
+      vecPush(st.bindGroups, MetalBindGroup { entries: ents });
+      intToI32(vecLen(st.bindGroups))
+    },
+
+    beginFrame: () -> {
+      st.framePool <- Some(c_pool_push());
+      let cb = msg0(st.queue, c_sel("commandBuffer"));
+      let _ = msg0(cb, c_sel("retain"));
+      st.cmdBuf <- Some(cb);
+      st.computeEnc <- None
+    },
+
+    compileKernelIr: (ir: KernelIR) -> match mapGet(st.kernelSigMap, ir.signature) {
+      Some(cached) -> cached,
+      None -> {
+        let pool = c_pool_push();
+        let resId = match compileMslLibrary(st.device, emitMslKernel(ir), ir.signature) {
+          None -> 0i32,
+          Some(lib) -> {
+            let out = match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsStr("k_main")) {
+              None -> 0i32,
+              Some(fnObj) -> {
+                let psoOpt = msg2_po_opt(st.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+                msg0_v(fnObj, c_sel("release"));
+                match psoOpt {
+                  None -> 0i32,
+                  Some(pso) -> {
+                    vecPush(st.computePipes, pso);
+                    let id = intToI32(vecLen(st.computePipes));
+                    mapInsert(st.kernelSigMap, ir.signature, id);
+                    id
+                  },
+                }
+              },
+            };
+            msg0_v(lib, c_sel("release"));
+            out
+          },
+        };
+        c_pool_pop(pool);
+        resId
+      },
+    },
+
+    kernelDispatch: (pid, bufIds, scalarBits, gridX, gridY, blockSize, wgX, indirect, offset) -> match (@(st.cmdBuf), vecGet(st.computePipes, i32ToInt(pid) - 1)) {
+      (Some(cb), Some(pso)) -> {
+        let enc = match @(st.computeEnc) {
+          Some(existing) -> existing,
+          None -> {
+            let e = msg0(cb, selComputeCommandEncoder);
+            st.computeEnc <- Some(e);
+            e
+          },
+        };
+        msg1_v_p(enc, selSetComputePipelineState, pso);
+        let nb = arrayLen(bufIds);
+        let i = cell 0;
+        while (@i < nb) {
+          let bid = arrayGet(bufIds, @i);
+          match getBuf(bid) {
+            Some(bPtr) -> msg3_v_pi64i64(enc, selSetBuffer, bPtr, 0, @i),
+            None -> (),
+          };
+          i <- @i + 1
+        };
+        let ns = arrayLen(scalarBits);
+        let scBytes = if (ns < 1) 4 else ns * 4;
+        let fillScalars = (sp: local Ptr) -> {
+          if (ns == 0) writeI32Le(sp, 0, 0);
+          let j = cell 0;
+          while (@j < ns) {
+            writeI32Le(sp, @j * 4, i32ToInt(arrayGet(scalarBits, @j)));
+            j <- @j + 1
+          };
+          msg3_v_spi64i64(enc, selSetBytes, sp, scBytes, nb)
+        };
+        if (scBytes <= 256) {
+          withStack(256, fillScalars)
+        } else {
+          let scFp = foreignAlloc(scBytes);
+          withForeign(scFp, fillScalars)
+        };
+        withStack(16, (dsp) -> {
+          writeI32Le(dsp, 0, i32ToInt(gridX));
+          writeI32Le(dsp, 4, i32ToInt(blockSize));
+          writeI32Le(dsp, 8, i32ToInt(gridY));
+          writeI32Le(dsp, 12, 0);
+          msg3_v_spi64i64(enc, selSetBytes, dsp, 16, nb + 1)
+        });
+        let gy = i32ToInt(gridY);
+        let tgCount = MtlSize { w: i32ToInt(wgX), h: if (gy > 1) gy else 1, d: 1 };
+        let tgSize = MtlSize { w: i32ToInt(blockSize), h: 1, d: 1 };
+        if (indirect != 0i32) {
+          match getBuf(indirect) {
+            Some(buf) -> msgDispatchIndirect(enc, selDispatchThreadgroupsWithIndirectBuffer,
+              buf, i32ToInt(offset), tgSize),
+            None -> panic("missing indirect buffer"),
+          }
+        } else msg2_v_szsz(enc, selDispatchThreadgroups, tgCount, tgSize)
+      },
+      _ -> (),
+    },
+
+    // The default Metal viewport covers the actual attachment, including
+    // shadow maps whose size is independent of the screen's content scale.
+    beginMrt: (ids, clears, depth, z) -> match @(st.cmdBuf) {
+      None -> panic("MRT outside frame"),
+      Some(cb) -> {
+        endComputeEnc();
+        let pass = msg0(c_objc_class("MTLRenderPassDescriptor"), selRenderPassDescriptor);
+        let attach = (item: Ptr, id: Int32) -> {
+          let tex = match getTex(id) { Some(t) -> t, None -> panic("missing MRT attachment") };
+          msg1_v_p(item, selSetTexture, tex);
+          msg1_v_i64(item, selSetLoadAction, 2);
+          msg1_v_i64(item, selSetStoreAction, 1)
+        };
+        let colors = msg0(pass, selColorAttachments);
+        let i = cell 0;
+        while (@i < arrayLen(ids)) {
+          let item = msg1_i64(colors, selObjectAtIndexedSubscript, @i);
+          attach(item, arrayGet(ids, @i));
+          let value = (j) -> f32ToFloat(arrayGet(clears, @i * 4 + j));
+          msg1_v_clr(item, selSetClearColor, MtlClearColor {
+            r: value(0), g: value(1), b: value(2), a: value(3),
+          });
+          i <- @i + 1
+        };
+        let d = msg0(pass, selDepthAttachment);
+        attach(d, depth);
+        msg1_v_double(d, selSetClearDepth, f32ToFloat(z));
+        let enc = msg1_p(cb, selRenderCommandEncoderWithDescriptor, pass);
+        msg1_v_i64(enc, selSetFrontFacingWinding, 1);
+        st.renderEnc <- Some(enc)
+      },
+    },
+    beginOffscreen: (color, depth, resolve, flags, r, g, b, a, z) -> match @(st.cmdBuf) {
+      None -> (),
+      Some(cb) -> {
+        endComputeEnc();
+        let ops = i32ToInt(flags);
+        let pass = msg0(c_objc_class("MTLRenderPassDescriptor"), selRenderPassDescriptor);
+        let attach = (item: Ptr, texture: Ptr, bits: Int) -> {
+          msg1_v_p(item, selSetTexture, texture);
+          msg1_v_i64(item, selSetLoadAction, if ((bits & 1) == 1) 1 else 2);
+          msg1_v_i64(item, selSetStoreAction, if ((bits & 2) == 2) 1 else 0)
+        };
+        if (color != 0i32) {
+          match getTex(color) {
+            Some(t) -> {
+              let colors = msg0(pass, selColorAttachments);
+              let item = msg1_i64(colors, selObjectAtIndexedSubscript, 0);
+              attach(item, t, ops);
+              if (resolve != 0i32) {
+                match getTex(resolve) {
+                  Some(dst) -> {
+                    msg1_v_p(item, selSetResolveTexture, dst);
+                    msg1_v_i64(item, selSetStoreAction, 2)
+                  },
+                  None -> panic("missing resolve attachment"),
+                }
+              };
+              msg1_v_clr(item, selSetClearColor, MtlClearColor {
+                r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
+              })
+            },
+            None -> panic("missing color attachment"),
+          }
+        };
+        if (depth != 0i32) {
+          match getTex(depth) {
+            Some(t) -> {
+              let item = msg0(pass, selDepthAttachment);
+              attach(item, t, ops >> 2);
+              msg1_v_double(item, selSetClearDepth, f32ToFloat(z))
+            },
+            None -> panic("missing depth attachment"),
+          }
+        };
+        let enc = msg1_p(cb, selRenderCommandEncoderWithDescriptor, pass);
+        msg1_v_i64(enc, selSetFrontFacingWinding, 1);
+        st.renderEnc <- Some(enc)
+      },
+    },
+
+    beginRenderPass: (clearColor, r, g, b, a, clearDepth) -> match @(st.cmdBuf) {
+      None -> (),
+      Some(cb) -> {
+        endComputeEnc();
+        let resolveTexOpt = match st.layer {
+          Some(layerPtr) -> match msg0_opt(layerPtr, c_sel("nextDrawable")) {
+            None -> None,
+            Some(dr) -> {
+              st.drawable <- Some(dr);
+              Some(msg0(dr, c_sel("texture")))
+            },
+          },
+          None -> @(st.resolveColorTex),
+        };
+        match resolveTexOpt {
+          Some(resT) -> {
+            let rpd = msg0(c_objc_class("MTLRenderPassDescriptor"), selRenderPassDescriptor);
+            let cas = msg0(rpd, selColorAttachments);
+            let ca0 = msg1_i64(cas, selObjectAtIndexedSubscript, 0);
+            msg1_v_i64(ca0, selSetLoadAction, if (clearColor != 0i32) 2 else 1);
+            msg1_v_clr(ca0, selSetClearColor, MtlClearColor {
+              r: f32ToFloat(r), g: f32ToFloat(g), b: f32ToFloat(b), a: f32ToFloat(a),
+            });
+            if (clearDepth < 0i32) {
+              msg1_v_p(ca0, selSetTexture, resT);
+              msg1_v_i64(ca0, selSetStoreAction, 1)
+            } else {
+              let attachment = (slot: Cell (Option Ptr), fmt: Int) -> match @slot {
+                Some(t) -> t,
+                None -> {
+                  let t = allocTexture(st.device, @(st.width), @(st.height), fmt, 4, 2, 4, 1);
+                  slot <- Some(t);
+                  t
+                },
+              };
+              msg1_v_p(ca0, selSetTexture, attachment(st.msaaColorTex, 80));
+              msg1_v_p(ca0, selSetResolveTexture, resT);
+              msg1_v_i64(ca0, selSetStoreAction, 2);
+              let da = msg0(rpd, selDepthAttachment);
+              msg1_v_p(da, selSetTexture, attachment(st.depthTex, 252));
+              msg1_v_i64(da, selSetLoadAction, if (clearDepth != 0i32) 2 else 1);
+              msg1_v_i64(da, selSetStoreAction, 1)
+            };
+            let enc = msg1_p(cb, selRenderCommandEncoderWithDescriptor, rpd);
+            // WebGPU default: CCW front face = 1
+            msg1_v_i64(enc, selSetFrontFacingWinding, 1);
+            msg1_v_vp(enc, c_sel("setViewport:"), MtlViewport {
+              ox: 0.0, oy: 0.0,
+              w: intToFloat(@(st.width)), h: intToFloat(@(st.height)),
+              znear: 0.0, zfar: 1.0,
+            });
+            st.renderEnc <- Some(enc)
+          },
+          _ -> (),
+        }
+      },
+    },
+
+    setPipeline: (pid) -> match (@(st.renderEnc), vecGet(st.renderPipes, i32ToInt(pid) - 1)) {
+      (Some(enc), Some(rp)) -> {
+        msg1_v_p(enc, selSetRenderPipelineState, rp.pso);
+        msg3_v_bias(enc, c_sel("setDepthBias:slopeScale:clamp:"), rp.bias, rp.slope, 0.0f32);
+        let mtlCull = if (rp.cull == 1) 2 else if (rp.cull == 2) 1 else 0;
+        msg1_v_i64(enc, c_sel("setCullMode:"), mtlCull);
+        let ds = if (!rp.depthTest) st.dsNone
+          else if (rp.depthWrite) st.dsTestWrite
+          else st.dsTestNoWrite;
+        msg1_v_p(enc, c_sel("setDepthStencilState:"), ds);
+        st.curPipe <- Some(rp)
+      },
+      _ -> (),
+    },
+
+    setBindGroup: (_gi, bgId) -> match (@(st.renderEnc), vecGet(st.bindGroups, i32ToInt(bgId) - 1)) {
+      (Some(enc), Some(bg)) -> {
+        for ent in bg.entries {
+          if (ent.kind == 0) {
+            match getBuf(intToI32(ent.resId)) {
+              Some(bp) -> {
+                let mtlSlot = ent.slot + 1;
+                msg3_v_pi64i64(enc, selSetVertexBuffer, bp, 0, mtlSlot);
+                msg3_v_pi64i64(enc, selSetFragmentBuffer, bp, 0, mtlSlot)
+              },
+              None -> (),
+            }
+          } else if (ent.kind == 1) {
+            match getTex(intToI32(ent.resId)) {
+              Some(tp) -> msg2_v_pi64(enc, selSetFragmentTexture, tp, ent.slot),
+              None -> (),
+            }
+          } else {
+            match getSmp(intToI32(ent.resId)) {
+              Some(sp) -> msg2_v_pi64(enc, selSetFragmentSamplerState, sp, ent.slot),
+              None -> (),
+            }
+          }
+        }
+      },
+      _ -> (),
+    },
+
+    setVertexBuffer: (slot, bid) -> match (@(st.renderEnc), getBuf(bid)) {
+      (Some(enc), Some(bp)) ->
+        msg3_v_pi64i64(enc, selSetVertexBuffer, bp, 0, i32ToInt(slot)),
+      _ -> (),
+    },
+
+    setIndexBuffer: (bid) -> {
+      st.curIdxBuf <- getBuf(bid)
+    },
+
+    drawIndexedIndirect: (bid, offset) -> match (@(st.renderEnc), @(st.curIdxBuf), getBuf(bid)) {
+      (Some(enc), Some(ib), Some(args)) -> {
+        let prim = match @(st.curPipe) { Some(rp) -> if (rp.topology == 1) 1 else 3, None -> 3 };
+        msgDrawIndirect(enc, c_sel("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"),
+          prim, 1, ib, 0, args, i32ToInt(offset))
+      },
+      _ -> panic("missing indirect draw resources"),
+    },
+
+    drawIndexed: (indexCount, firstIndex, instanceCount) -> match (@(st.renderEnc), @(st.curIdxBuf)) {
+      (Some(enc), Some(ib)) -> {
+        let prim = match @(st.curPipe) {
+          Some(rp) -> if (rp.topology == 1) 1 else 3,
+          None -> 3,
+        };
+        msg6_v_draw_idx(
+          enc, c_sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"),
+          prim,
+          i32ToInt(indexCount),
+          1,
+          ib,
+          i32ToInt(firstIndex) * 4,
+          i32ToInt(instanceCount)
+        )
+      },
+      _ -> (),
+    },
+
+    endRenderPass: () -> match @(st.renderEnc) {
+      Some(enc) -> {
+        msg0_v(enc, selEndEncoding);
+        st.renderEnc <- None
+      },
+      None -> (),
+    },
+
+    submitFrame: () -> {
+      endComputeEnc();
+      match @(st.cmdBuf) {
+        None -> (),
+        Some(cb) -> {
+          match @(st.drawable) {
+            Some(dr) -> {
+              msg1_v_p(cb, c_sel("presentDrawable:"), dr);
+              st.drawable <- None
+            },
+            None -> (),
+          };
+          msg0_v(cb, c_sel("commit"));
+          match st.layer {
+            None -> msg0_v(cb, c_sel("waitUntilCompleted")),
+            Some(_) -> (),
+          };
+          msg0_v(cb, c_sel("release"));
+          st.cmdBuf <- None
         },
-    }
+      };
+      match @(st.framePool) {
+        Some(p) -> { c_pool_pop(p); st.framePool <- None },
+        None -> (),
+      }
+    },
+
+    setUiState: (json) -> {
+      let cb = @(st.uiCb);
+      cb(json)
+    },
+  }
 }
 
 def initMetalState(layer: Option Ptr, width: Int, height: Int): Option MetalState =
-    match c_mtl_default_device() {
-        None -> None,
-        Some(dev) -> {
-            let queue = msg0(dev, c_sel("newCommandQueue"));
-            match layer {
-                Some(lp) -> {
-                    msg1_v_p(lp, c_sel("setDevice:"), dev);
-                    msg1_v_i64(lp, c_sel("setPixelFormat:"), 80); // BGRA8Unorm
-                    msg1_v_b(lp, c_sel("setFramebufferOnly:"), true)
-                },
-                None -> (),
-            };
-            let st = MetalState {
-                device: dev,
-                queue: queue,
-                layer: layer,
-                width: cell width,
-                height: cell height,
-                msaaColorTex: cell None,
-                resolveColorTex: cell None,
-                depthTex: cell None,
-                dsTestWrite: makeDepthState(dev, true, true),
-                dsTestNoWrite: makeDepthState(dev, true, false),
-                dsNone: makeDepthState(dev, false, false),
-                buffers: vecNew(),
-                textures: vecNew(),
-                samplers: vecNew(),
-                renderPipes: vecNew(),
-                computePipes: vecNew(),
-                kernelSigMap: mapNew(),
-                bindGroups: vecNew(),
-                readbacks: mapNew(),
-                framePool: cell None,
-                cmdBuf: cell None,
-                computeEnc: cell None,
-                renderEnc: cell None,
-                drawable: cell None,
-                curPipe: cell None,
-                curIdxBuf: cell None,
-                uiCb: cell (_s -> ()),
-            };
-            rebuildTargets(st, width, height);
-            Some(st)
+  match c_mtl_default_device() {
+    None -> None,
+    Some(dev) -> {
+      let queue = msg0(dev, c_sel("newCommandQueue"));
+      match layer {
+        Some(lp) -> {
+          msg1_v_p(lp, c_sel("setDevice:"), dev);
+          msg1_v_i64(lp, c_sel("setPixelFormat:"), 80); // BGRA8Unorm
+          msg1_v_b(lp, c_sel("setFramebufferOnly:"), true)
         },
-    }
+        None -> (),
+      };
+      let st = MetalState {
+        device: dev,
+        queue: queue,
+        layer: layer,
+        width: cell width,
+        height: cell height,
+        msaaColorTex: cell None,
+        resolveColorTex: cell None,
+        depthTex: cell None,
+        dsTestWrite: makeDepthState(dev, true, true),
+        dsTestNoWrite: makeDepthState(dev, true, false),
+        dsNone: makeDepthState(dev, false, false),
+        buffers: vecNew(),
+        textures: vecNew(),
+        samplers: vecNew(),
+        renderPipes: vecNew(),
+        computePipes: vecNew(),
+        kernelSigMap: mapNew(),
+        bindGroups: vecNew(),
+        readbacks: mapNew(),
+        framePool: cell None,
+        cmdBuf: cell None,
+        computeEnc: cell None,
+        renderEnc: cell None,
+        drawable: cell None,
+        curPipe: cell None,
+        curIdxBuf: cell None,
+        uiCb: cell (_s -> ()),
+      };
+      rebuildTargets(st, width, height);
+      Some(st)
+    },
+  }
 
 /// Create an offscreen zero-C Apple Metal `GpuHost` (works on macOS & iOS; supports PPM readback).
 pub def metalOffscreenHost(width: Int, height: Int): Option (GpuHost, MetalState) =
-    match initMetalState(None, width, height) {
-        None -> None,
-        Some(st) -> Some((buildMetalHost(st), st)),
-    }
+  match initMetalState(None, width, height) {
+    None -> None,
+    Some(st) -> Some((buildMetalHost(st), st)),
+  }
 
 /// Create an interactive `CAMetalLayer`-backed zero-C Apple Metal `GpuHost` (shared by macOS & iOS).
 pub def metalLayerHost(caMetalLayer: Ptr, width: Int, height: Int): Option (GpuHost, MetalState) =
-    match initMetalState(Some(caMetalLayer), width, height) {
-        None -> None,
-        Some(st) -> Some((buildMetalHost(st), st)),
-    }
+  match initMetalState(Some(caMetalLayer), width, height) {
+    None -> None,
+    Some(st) -> Some((buildMetalHost(st), st)),
+  }
 
 /// Read one resolved BGRA8 offscreen pixel in RGBA order after submission.
 /// Synchronous diagnostic path only. A layer-backed host has no resolve texture.
-pub def metalReadPixel(st: MetalState, x: Int, y: Int): Option (Int,Int,Int,Int) =
-    match @(st.resolveColorTex) {
-        Some(tex) if (x >= 0 && y >= 0 && x < @(st.width) && y < @(st.height)) -> {
-            let region = MtlRegion {
-                origin: MtlOrigin { x: x, y: y, z: 0 },
-                size: MtlSize { w: 1, h: 1, d: 1 },
-            };
-            Some(withStack(4, sp -> {
-                msg4_v_sp_i64_reg_i64(tex, c_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), sp, 4, region, 0);
-                (byteAt(sp,2),byteAt(sp,1),byteAt(sp,0),byteAt(sp,3))
-            }))
-        },
-        _ -> None,
-    }
+pub def metalReadPixel(st: MetalState, x: Int, y: Int): Option (Int, Int, Int, Int) =
+  match @(st.resolveColorTex) {
+    Some(tex) if (x >= 0 && y >= 0 && x < @(st.width) && y < @(st.height)) -> {
+      let region = MtlRegion {
+        origin: MtlOrigin { x: x, y: y, z: 0 },
+        size: MtlSize { w: 1, h: 1, d: 1 },
+      };
+      Some(withStack(4, sp -> {
+        msg4_v_sp_i64_reg_i64(tex, c_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), sp, 4, region, 0);
+        (byteAt(sp, 2), byteAt(sp, 1), byteAt(sp, 0), byteAt(sp, 3))
+      }))
+    },
+    _ -> None,
+  }
 
 /// Export the last offscreen rendered frame from `MetalState` directly to a binary P6 `.ppm` image.
 pub def metalSavePpm(st: MetalState, path: String): Bool = match @(st.resolveColorTex) {
-    None -> false,
-    Some(tex) -> {
-        let w = @(st.width);
-        let h = @(st.height);
-        let bgraFp = foreignAlloc(w * h * 4);
-        let reg = MtlRegion {
-            origin: MtlOrigin { x: 0, y: 0, z: 0 },
-            size: MtlSize { w: w, h: h, d: 1 },
-        };
-        withForeign(bgraFp, (sp) ->
-            msg4_v_sp_i64_reg_i64(tex, c_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), sp, w * 4, reg, 0)
+  None -> false,
+  Some(tex) -> {
+    let w = @(st.width);
+    let h = @(st.height);
+    let bgraFp = foreignAlloc(w * h * 4);
+    let reg = MtlRegion {
+      origin: MtlOrigin { x: 0, y: 0, z: 0 },
+      size: MtlSize { w: w, h: h, d: 1 },
+    };
+    withForeign(bgraFp, (sp) ->
+      msg4_v_sp_i64_reg_i64(tex, c_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), sp, w * 4, reg, 0)
+    );
+    match c_fopen(path, "wb") {
+      None -> false,
+      Some(fp) -> {
+        let hdr = "P6\n" + intToStr(w) + " " + intToStr(h) + "\n255\n";
+        let hdrLen = strLen(hdr);
+        withStack(64, (hsp) -> {
+          let i = cell 0;
+          while (@i < hdrLen) {
+            setByte(hsp, @i, strByteAt(hdr, @i));
+            i <- @i + 1
+          };
+          let _ = c_fwrite(hsp, 1, hdrLen, fp);
+          ()
+        });
+        let rgbFp = foreignAlloc(w * h * 3);
+        withForeign(bgraFp, (src) ->
+          withForeign(rgbFp, (dst) -> {
+            let n = w * h;
+            let i = cell 0;
+            while (@i < n) {
+              let b = byteAt(src, @i * 4 + 0);
+              let g = byteAt(src, @i * 4 + 1);
+              let r = byteAt(src, @i * 4 + 2);
+              setByte(dst, @i * 3 + 0, r);
+              setByte(dst, @i * 3 + 1, g);
+              setByte(dst, @i * 3 + 2, b);
+              i <- @i + 1
+            };
+            let _ = c_fwrite(dst, 1, n * 3, fp);
+            ()
+          })
         );
-        match c_fopen(path, "wb") {
-            None -> false,
-            Some(fp) -> {
-                let hdr = "P6\n" + intToStr(w) + " " + intToStr(h) + "\n255\n";
-                let hdrLen = strLen(hdr);
-                withStack(64, (hsp) -> {
-                    let i = cell 0;
-                    while (@i < hdrLen) {
-                        setByte(hsp, @i, strByteAt(hdr, @i));
-                        i <- @i + 1
-                    };
-                    let _ = c_fwrite(hsp, 1, hdrLen, fp);
-                    ()
-                });
-                let rgbFp = foreignAlloc(w * h * 3);
-                withForeign(bgraFp, (src) ->
-                    withForeign(rgbFp, (dst) -> {
-                        let n = w * h;
-                        let i = cell 0;
-                        while (@i < n) {
-                            let b = byteAt(src, @i * 4 + 0);
-                            let g = byteAt(src, @i * 4 + 1);
-                            let r = byteAt(src, @i * 4 + 2);
-                            setByte(dst, @i * 3 + 0, r);
-                            setByte(dst, @i * 3 + 1, g);
-                            setByte(dst, @i * 3 + 2, b);
-                            i <- @i + 1
-                        };
-                        let _ = c_fwrite(dst, 1, n * 3, fp);
-                        ()
-                    })
-                );
-                let _ = c_fclose(fp);
-                true
-            },
-        }
-    },
+        let _ = c_fclose(fp);
+        true
+      },
+    }
+  },
 }

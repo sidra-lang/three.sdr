@@ -4,13 +4,13 @@ use motion
 use yarn
 use scene.knitDelta
 use fracture.FractureMesh
-use std.vec.{Vec,vecLen,vecNew,vecGetOr,vecPush}
+use std.vec.{Vec, vecLen, vecNew, vecGetOr, vecPush}
 use std.math.abs
 use std.option.{None, Some}
 use std.result.{Ok, Err}
 use sys.env.getEnv
 use sys.fs.writeFileBytes
-use std.str.{intToStr,strContains}
+use std.str.{intToStr, strContains}
 use three.math.{vec3, mat4Identity, vec4}
 use three.geometry.{meshVertUv, meshVertPos}
 use three.gpu.{headlessGpuHost, gpuCreateBuffer, gpuFrame, bufStorage}
@@ -25,336 +25,336 @@ use surface_model.modelPoseCount
 use scene_config.FrameUniforms
 use diffusion.{guideShader, diffuseShader}
 use shaders.{coverShader, skinShader, skinProgram, DiffuseSkin, ResolveSkin, stockingShader, displayShader, veilShader, depthShader,
-    floorShader, waistCapShader, skirtShader, gizmoShader}
+  floorShader, waistCapShader, skirtShader, gizmoShader}
 use stocking.{stockingFlushRetiredBuffers, stockingSimCreate, stockingIndexCount, stockingCutSegment, stockingSeedTears,
-    stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingOpaqueCount, stockingSetPinch, stockingClearPinch, stockingPinchSeed}
+  stockingSampleStressPeaks, stockingApplyReadyStressFracture, stockingOpaqueCount, stockingSetPinch, stockingClearPinch, stockingPinchSeed}
 use hosiery.{SheerTights, SheerHigh, VelvetTights, CottonHigh, CottonCrew, fabricParams,
-    canTearAt, tearable, thighV, calfV, weltEnd, releaseV}
+  canTearAt, tearable, thighV, calfV, weltEnd, releaseV}
 
 // Test-only global audit. The edit itself must touch just the local patch.
 def components(fm: FractureMesh): Int = {
-    let n = @(fm.activeTriCount);
-    let seen = arrayNew(n,false);
-    let count = cell 0;
-    let t = cell 0;
-    while (@t < n) {
-        if (arrayGet(fm.triGridCell,@t) >= 0 && !arrayGet(seen,@t)) {
-            let q: Vec Int = vecNew();
-            let i = cell 0;
-            count <- @count+1;
-            vecPush(q,@t);
-            arraySet(seen,@t,true);
-            while (@i < vecLen(q)) {
-                let f = vecGetOr(q,@i,0);
-                for k in [0,1,2] {
-                    let v = i32ToInt(arrayGet(fm.mesh.indices,3*f+k));
-                    let c = cell arrayGet(fm.vTriHead,v);
-                    while (@c >= 0) {
-                        let j = @c/3;
-                        if (!arrayGet(seen,j)) { arraySet(seen,j,true); vecPush(q,j) };
-                        c <- arrayGet(fm.cNext,@c)
-                    }
-                };
-                i <- @i+1
-            }
+  let n = @(fm.activeTriCount);
+  let seen = arrayNew(n, false);
+  let count = cell 0;
+  let t = cell 0;
+  while (@t < n) {
+    if (arrayGet(fm.triGridCell, @t) >= 0 && !arrayGet(seen, @t)) {
+      let q: Vec Int = vecNew();
+      let i = cell 0;
+      count <- @count + 1;
+      vecPush(q, @t);
+      arraySet(seen, @t, true);
+      while (@i < vecLen(q)) {
+        let f = vecGetOr(q, @i, 0);
+        for k in [0, 1, 2] {
+          let v = i32ToInt(arrayGet(fm.mesh.indices, 3 * f + k));
+          let c = cell arrayGet(fm.vTriHead, v);
+          while (@c >= 0) {
+            let j = @c / 3;
+            if (!arrayGet(seen, j)) { arraySet(seen, j, true); vecPush(q, j) };
+            c <- arrayGet(fm.cNext, @c)
+          }
         };
-        t <- @t+1
+        i <- @i + 1
+      }
     };
-    @count
+    t <- @t + 1
+  };
+  @count
 }
 
 def main(): Void = {
-    // Peak stress alone cannot separate a knee tug and a full side pull.
-    let (daily,propagate) = stocking.fractureSensitivity(0.065);
-    let (limit,_) = stocking.fractureSensitivity(0.089);
-    let (_,touch) = stocking.fractureSensitivity(0.002);
-    assert(daily*1470000.0 < 1.0 && limit*760000.0 > 1.0);
-    assert(propagate*1470000.0 > 1.0 && touch*1200000.0 < 1.0);
-    let down = vec3(0.0,-0.12,0.0);
-    let front = vec3(0.0,0.0,1.0);
-    let pinch = knitDelta(down,front,SheerTights);
-    let up = knitDelta(vec3(0.0,0.12,0.0),front,SheerTights);
-    assert(pinch.y < -0.04 && pinch.z > 0.0 && pinch.z < 0.012);
-    assert(abs(pinch.y+up.y) < 0.000001 && abs(pinch.z-up.z) < 0.000001);
-    let far = vec3(0.0,0.0,0.4);
-    let reach = (style: hosiery.Hosiery) -> knitDelta(far,front,style).z;
-    assert(abs(reach(SheerTights)-0.091) < 0.0001 && reach(SheerHigh) == reach(SheerTights));
-    assert(reach(CottonHigh) == reach(CottonCrew) && reach(CottonCrew) < reach(VelvetTights));
-    assert(reach(VelvetTights) < reach(SheerTights));
-    // Dense ribbed knits lock tangentially along wales sooner than sheer filament.
-    let shearOf = (style: hosiery.Hosiery) -> abs(knitDelta(down,front,style).y);
-    assert(shearOf(CottonCrew) < shearOf(VelvetTights) && shearOf(VelvetTights) < shearOf(SheerTights));
-    assert(motion.quietSample(0.0,0.0));
-    assert(!motion.quietSample(0.00002,0.00004));
-    assert(!motion.quietSample(0.0000001,0.01));
-    let run = yarn.newRun(0,1,1.0);
-    let advance = (x: Float) -> yarn.advance(run,x,0.095);
-    assert(!advance(0.002));
-    let load = cell 0;
-    while (@load < 120) {
-        let _ = advance(intToFloat(@load)*0.00015);
-        load <- @load+1
+  // Peak stress alone cannot separate a knee tug and a full side pull.
+  let (daily, propagate) = stocking.fractureSensitivity(0.065);
+  let (limit, _) = stocking.fractureSensitivity(0.089);
+  let (_, touch) = stocking.fractureSensitivity(0.002);
+  assert(daily * 1470000.0 < 1.0 && limit * 760000.0 > 1.0);
+  assert(propagate * 1470000.0 > 1.0 && touch * 1200000.0 < 1.0);
+  let down = vec3(0.0, -0.12, 0.0);
+  let front = vec3(0.0, 0.0, 1.0);
+  let pinch = knitDelta(down, front, SheerTights);
+  let up = knitDelta(vec3(0.0, 0.12, 0.0), front, SheerTights);
+  assert(pinch.y < -0.04 && pinch.z > 0.0 && pinch.z < 0.012);
+  assert(abs(pinch.y + up.y) < 0.000001 && abs(pinch.z - up.z) < 0.000001);
+  let far = vec3(0.0, 0.0, 0.4);
+  let reach = (style: hosiery.Hosiery) -> knitDelta(far, front, style).z;
+  assert(abs(reach(SheerTights) - 0.091) < 0.0001 && reach(SheerHigh) == reach(SheerTights));
+  assert(reach(CottonHigh) == reach(CottonCrew) && reach(CottonCrew) < reach(VelvetTights));
+  assert(reach(VelvetTights) < reach(SheerTights));
+  // Dense ribbed knits lock tangentially along wales sooner than sheer filament.
+  let shearOf = (style: hosiery.Hosiery) -> abs(knitDelta(down, front, style).y);
+  assert(shearOf(CottonCrew) < shearOf(VelvetTights) && shearOf(VelvetTights) < shearOf(SheerTights));
+  assert(motion.quietSample(0.0, 0.0));
+  assert(!motion.quietSample(0.00002, 0.00004));
+  assert(!motion.quietSample(0.0000001, 0.01));
+  let run = yarn.newRun(0, 1, 1.0);
+  let advance = (x: Float) -> yarn.advance(run, x, 0.095);
+  assert(!advance(0.002));
+  let load = cell 0;
+  while (@load < 120) {
+    let _ = advance(intToFloat(@load) * 0.00015);
+    load <- @load + 1
+  };
+  let first = @(run.courses);
+  assert(first > 5 && !advance(0.0) && !advance(0.0) && @(run.courses) == first);
+  assert(advance(0.025) && @(run.courses) > first);
+  let _ = advance(1.0);
+  assert(intToFloat(@(run.courses)) * yarn.pitch() <= 0.095);
+  assert(abs(@(run.reserve) + intToFloat(@(run.courses)) * yarn.pitch() - 0.145) < 0.000001);
+  let silk = fabricParams(SheerHigh);
+  let high = fabricParams(CottonHigh);
+  let crew = fabricParams(CottonCrew);
+  assert(silk.x == high.x && high.x < 0.48 && crew.x > 0.55);
+  assert((silk.y - silk.x) * 1.14 >= 0.025 && (silk.y - silk.x) * 1.14 <= 0.040);
+  assert(high.z >= 0.0012 && high.z <= 0.0022 && high.z == crew.z);
+  assert(high.w == 1.0 && crew.w == 1.0 && high.z > silk.z);
+  assert(fabricParams(VelvetTights).x < 0.0 && fabricParams(VelvetTights).z > 0.0);
+  assert(fabricParams(SheerTights).z == 0.0);
+  assert(canTearAt(SheerTights, 0.46, thighV()));
+  assert(!canTearAt(SheerHigh, 0.46, thighV()));
+  assert(!canTearAt(SheerHigh, 0.43, weltEnd()));
+  assert(releaseV(SheerHigh) > weltEnd() && canTearAt(SheerHigh, 0.38, 0.48));
+  assert(!canTearAt(SheerHigh, 0.06, 0.86));
+  let m = mat4Identity();
+  let z = vec4(0.0, 0.0, 0.0, 0.0);
+  let frame = FrameUniforms {
+    viewProj: m, screen: z, lightVP: m, optics: z, pelvis: m,
+    hemMotion: z, camPos: z, lightKey: z, pullInfo: z, footPos: z, fabric: high,
+  };
+  // Optional export to a temporary directory for the official Vulkan validator.
+  let stage = cell 0;
+  for shader in [shaders.returnShader(frame), coverShader(frame), skinShader(frame), skinProgram(frame, DiffuseSkin), skinProgram(frame, ResolveSkin),
+    guideShader(frame), diffuseShader(frame, true), diffuseShader(frame, false), stockingShader(frame), displayShader(frame),
+    veilShader(frame), depthShader(frame, false), depthShader(frame, true),
+    floorShader(frame), waistCapShader(frame), skirtShader(frame), gizmoShader(frame)] {
+    assert(strLen(emitWgslShader(shader)) > 0 && strLen(emitMslShader(shader)) > 0);
+    let save = (words: MutArray Int32, suffix: String) -> {
+      assert(arrayGet(words, 0) == 119734787i32);
+      match getEnv("THREE_SPIRV_TEST_DIR") {
+        None -> (),
+        Some(dir) -> match writeFileBytes(dir + "/" + intToStr(@stage) + suffix, spirvWordsToBytes(words)) {
+          Ok(_) -> (),
+          Err(message) -> panic(message),
+        },
+      }
     };
-    let first = @(run.courses);
-    assert(first > 5 && !advance(0.0) && !advance(0.0) && @(run.courses) == first);
-    assert(advance(0.025) && @(run.courses) > first);
-    let _ = advance(1.0);
-    assert(intToFloat(@(run.courses))*yarn.pitch() <= 0.095);
-    assert(abs(@(run.reserve)+intToFloat(@(run.courses))*yarn.pitch()-0.145) < 0.000001);
-    let silk = fabricParams(SheerHigh);
-    let high = fabricParams(CottonHigh);
-    let crew = fabricParams(CottonCrew);
-    assert(silk.x == high.x && high.x < 0.48 && crew.x > 0.55);
-    assert((silk.y - silk.x) * 1.14 >= 0.025 && (silk.y - silk.x) * 1.14 <= 0.040);
-    assert(high.z >= 0.0012 && high.z <= 0.0022 && high.z == crew.z);
-    assert(high.w == 1.0 && crew.w == 1.0 && high.z > silk.z);
-    assert(fabricParams(VelvetTights).x < 0.0 && fabricParams(VelvetTights).z > 0.0);
-    assert(fabricParams(SheerTights).z == 0.0);
-    assert(canTearAt(SheerTights, 0.46, thighV()));
-    assert(!canTearAt(SheerHigh, 0.46, thighV()));
-    assert(!canTearAt(SheerHigh, 0.43, weltEnd()));
-    assert(releaseV(SheerHigh) > weltEnd() && canTearAt(SheerHigh, 0.38, 0.48));
-    assert(!canTearAt(SheerHigh, 0.06, 0.86));
-    let m = mat4Identity();
-    let z = vec4(0.0, 0.0, 0.0, 0.0);
-    let frame = FrameUniforms {
-        viewProj: m, screen: z, lightVP: m, optics: z, pelvis: m,
-        hemMotion: z, camPos: z, lightKey: z, pullInfo: z, footPos: z, fabric: high,
-    };
-    // Optional export to a temporary directory for the official Vulkan validator.
-    let stage = cell 0;
-    for shader in [shaders.returnShader(frame), coverShader(frame), skinShader(frame), skinProgram(frame,DiffuseSkin), skinProgram(frame,ResolveSkin),
-            guideShader(frame), diffuseShader(frame,true), diffuseShader(frame,false), stockingShader(frame), displayShader(frame),
-            veilShader(frame), depthShader(frame,false), depthShader(frame,true),
-            floorShader(frame), waistCapShader(frame), skirtShader(frame), gizmoShader(frame)] {
-        assert(strLen(emitWgslShader(shader)) > 0 && strLen(emitMslShader(shader)) > 0);
-        let save = (words: MutArray Int32, suffix: String) -> {
-            assert(arrayGet(words,0) == 119734787i32);
-            match getEnv("THREE_SPIRV_TEST_DIR") {
-                None -> (),
-                Some(dir) -> match writeFileBytes(dir+"/"+intToStr(@stage)+suffix,spirvWordsToBytes(words)) {
-                    Ok(_) -> (),
-                    Err(message) -> panic(message),
-                },
-            }
-        };
-        save(emitSpirvVertex(shader),".vert");
-        save(emitSpirvFragment(shader),".frag");
-        stage <- @stage+1
-    };
+    save(emitSpirvVertex(shader), ".vert");
+    save(emitSpirvFragment(shader), ".frag");
+    stage <- @stage + 1
+  };
 
-    let model = generateModel();
-    // One triangle spanning both leg IDs stretches across the entire
-    // light atlas. Check both carrier meshes below the bifurcation.
-    for mesh in [model.skin,model.nylonBase] {
-        let j = cell 0;
-        while (@j < mesh.indexCount) {
-            let id = (k: Int) -> i32ToInt(arrayGet(mesh.indices,@j+k));
-            let side = (k: Int) -> arrayGet(mesh.verts,id(k)*12+11);
-            if (meshVertUv(mesh,id(0)).y > 0.35) assert(side(0) == side(1) && side(1) == side(2));
-            j <- @j+3
-        }
+  let model = generateModel();
+  // One triangle spanning both leg IDs stretches across the entire
+  // light atlas. Check both carrier meshes below the bifurcation.
+  for mesh in [model.skin, model.nylonBase] {
+    let j = cell 0;
+    while (@j < mesh.indexCount) {
+      let id = (k: Int) -> i32ToInt(arrayGet(mesh.indices, @j + k));
+      let side = (k: Int) -> arrayGet(mesh.verts, id(k) * 12 + 11);
+      if (meshVertUv(mesh, id(0)).y > 0.35) assert(side(0) == side(1) && side(1) == side(2));
+      j <- @j + 3
+    }
+  };
+  let skin = model.skin;
+  assert(arrayLen(model.skinPoses) == skin.vertexCount * 6 * modelPoseCount());
+  for course in [thighV(), calfV()] {
+    let left = cell 0;
+    let right = cell 0;
+    let v = cell 0;
+    while (@v < skin.vertexCount) {
+      if (abs(meshVertUv(skin, @v).y - course) < 0.000001) {
+        let p = meshVertPos(skin, @v);
+        assert(abs(p.y - (if (course == thighV()) 0.463 else 0.260)) < 0.012);
+        if (p.x < 0.0) { left <- @left + 1 } else { right <- @right + 1 }
+      };
+      v <- @v + 1
     };
-    let skin = model.skin;
-    assert(arrayLen(model.skinPoses) == skin.vertexCount * 6 * modelPoseCount());
-    for course in [thighV(), calfV()] {
-        let left = cell 0;
-        let right = cell 0;
-        let v = cell 0;
-        while (@v < skin.vertexCount) {
-            if (abs(meshVertUv(skin, @v).y - course) < 0.000001) {
-                let p = meshVertPos(skin, @v);
-                assert(abs(p.y - (if (course == thighV()) 0.463 else 0.260)) < 0.012);
-                if (p.x < 0.0) { left <- @left + 1 } else { right <- @right + 1 }
-            };
-            v <- @v + 1
-        };
-        assert(@left > 16 && @right > 16)
+    assert(@left > 16 && @right > 16)
+  };
+  let (host, stats) = headlessGpuHost();
+  let stub = () -> gpuCreateBuffer(host, 16, bufStorage());
+  // The remainder must work for non-divisors and sub-tick frame times.
+  for fps in [30, 59, 60, 90, 120, 144, 500] {
+    let frameNo = cell 0;
+    let carry = cell 0.0; let steps = cell 0;
+    while (@frameNo < fps) {
+      let (n, r) = ticks(1.0 / intToFloat(fps), @carry);
+      carry <- r; steps <- @steps + n; frameNo <- @frameNo + 1
     };
-    let (host, stats) = headlessGpuHost();
-    let stub = () -> gpuCreateBuffer(host, 16, bufStorage());
-    // The remainder must work for non-divisors and sub-tick frame times.
-    for fps in [30,59,60,90,120,144,500] {
-        let frameNo = cell 0;
-        let carry = cell 0.0; let steps = cell 0;
-        while (@frameNo < fps) {
-            let (n,r) = ticks(1.0/intToFloat(fps),@carry);
-            carry <- r; steps <- @steps+n; frameNo <- @frameNo+1
-        };
-        assert(@steps == 360 && abs(@carry) < 0.000001)
+    assert(@steps == 360 && abs(@carry) < 0.000001)
+  };
+  assert(softness(0.40, 0.25, 1.0) > 1.3 && softness(0.48, 0.50, 1.0) < 0.2);
+  let data0 = atlas(model.colliderSkin, model.colliderPoses, model.nylonBase);
+  let owner: MutArray Int = arrayNew(model.nylonBase.vertexCount, -1);
+  let idx = cell 0;
+  while (@idx < nodes()) {
+    let v = floatToInt(f32ToFloat(arrayGet(data0, 25 * nodes() + @idx)));
+    if (v >= 0) {
+      assert(arrayGet(owner, v) < 0);
+      arraySet(owner, v, @idx)
     };
-    assert(softness(0.40,0.25,1.0) > 1.3 && softness(0.48,0.50,1.0) < 0.2);
-    let data0 = atlas(model.colliderSkin,model.colliderPoses,model.nylonBase);
-    let owner: MutArray Int = arrayNew(model.nylonBase.vertexCount,-1);
-    let idx = cell 0;
-    while (@idx < nodes()) {
-        let v = floatToInt(f32ToFloat(arrayGet(data0,25*nodes()+ @idx)));
-        if (v >= 0) {
-            assert(arrayGet(owner,v) < 0);
-            arraySet(owner,v,@idx)
-        };
-        for pose in [0,1,2,3] {
-            let k = (pose*nodes()+ @idx)*6;
-            let n = (j: Int) -> f32ToFloat(arrayGet(data0,k+j+3));
-            assert(n(0)*n(0)+n(1)*n(1)+n(2)*n(2) > 0.6)
-        };
-        idx <- @idx+1
+    for pose in [0, 1, 2, 3] {
+      let k = (pose * nodes() + @idx) * 6;
+      let n = (j: Int) -> f32ToFloat(arrayGet(data0, k + j + 3));
+      assert(n(0) * n(0) + n(1) * n(1) + n(2) * n(2) > 0.6)
     };
-    let layer = createLayer(host,data0,stub(),stub(),1);
-    let pair = bindLayer(layer,stub(),stub(),stub(),1,stub(),stub(),stub(),1);
-    let exportCompute = (name: String,words: MutArray Int32) -> {
-        assert(arrayLen(words) > 256);
-        match getEnv("THREE_SPIRV_TEST_DIR") {
-            None -> (),
-            Some(dir) -> match writeFileBytes(dir+"/"+name+".comp",spirvWordsToBytes(words)) {
-                Ok(_) -> (),
-                Err(message) -> panic(message),
-            },
-        }
-    };
-    for k in [layer.predict,pair.cuff,pair.contact,layer.skin,pair.knit] {
-        assert(strLen(kernelMsl(k)) > 500 && strLen(kernelWgsl(k)) > 500);
-        exportCompute("layer"+intToStr(@stage),kernelSpirv(k));
-        stage <- @stage+1
-    };
-    exportCompute("volume",kernelSpirv(layer.volume));
-    let sim = stockingSimCreate(host, model.nylonInitCapVerts, modelPoseCount(), skin.vertexCount,
-        model.colliderSkin, model.colliderPoses, model.nylonBase, model.fullIndices, model.nylonBaseSeamSources,
-        model.nylonPoses, stub(), stub(), stub(), stub(), stub(), stub());
-    let surface = (@(sim.gpu)).surface;
-    exportCompute("knit_smooth",kernelSpirv(surface.smooth));
-    exportCompute("knit_controls",kernelSpirv(surface.controls));
-    exportCompute("knit_midpoints",kernelSpirv(surface.midpoints));
-    exportCompute("knit_zero_normals",kernelSpirv(surface.zeroNormals));
-    exportCompute("knit_accum_normals",kernelSpirv(surface.accumNormals));
-    exportCompute("knit_finish_normals",kernelSpirv(surface.finishNormals));
-    let gpu = @(sim.gpu);
-    // Binding 0 holds the dispatch dimensions, 1 the compiler scalar
-    // block. The remaining six slots are for application storage.
-    for source in [kernelWgsl(gpu.kernels.predictKernel),kernelWgsl(gpu.kernels.collideKernel),kernelWgsl(gpu.kernels.renderContact),
-            kernelWgsl(gpu.kernels.femTriKernel),kernelWgsl(gpu.kernels.bendHingeKernel),
-            kernelWgsl(gpu.kernels.stressPeaksKernel),kernelWgsl(gpu.kernels.velSeamKernel),
-            kernelWgsl(gpu.kernels.poseKernel),kernelWgsl(gpu.kernels.skinPoseKernel),
-            kernelWgsl(pair.contact),kernelWgsl(pair.knit),kernelWgsl(pair.cuff),
-            kernelWgsl(surface.smooth),kernelWgsl(surface.controls),kernelWgsl(surface.midpoints),
-            kernelWgsl(surface.zeroNormals),kernelWgsl(surface.accumNormals),kernelWgsl(surface.finishNormals)] {
-        assert(strContains(source,"@binding(1)") && !strContains(source,"@binding(8)"))
-    };
-    exportCompute("pose_skin",kernelSpirv(gpu.kernels.skinPoseKernel));
-    exportCompute("pose_knit",kernelSpirv(gpu.kernels.poseKernel));
-    exportCompute("motion",kernelSpirv(gpu.motion.reduce));
-    exportCompute("capture",kernelSpirv(gpu.kernels.capture));
-    exportCompute("predict",kernelSpirv(gpu.kernels.predictKernel));
-    exportCompute("render_contact",kernelSpirv(gpu.kernels.renderContact));
-    exportCompute("collide",kernelSpirv(gpu.kernels.collideKernel));
-    exportCompute("fem",kernelSpirv(gpu.kernels.femTriKernel));
-    exportCompute("bend",kernelSpirv(gpu.kernels.bendHingeKernel));
-    let before = @(stats.kernelDispatches);
+    idx <- @idx + 1
+  };
+  let layer = createLayer(host, data0, stub(), stub(), 1);
+  let pair = bindLayer(layer, stub(), stub(), stub(), 1, stub(), stub(), stub(), 1);
+  let exportCompute = (name: String, words: MutArray Int32) -> {
+    assert(arrayLen(words) > 256);
+    match getEnv("THREE_SPIRV_TEST_DIR") {
+      None -> (),
+      Some(dir) -> match writeFileBytes(dir + "/" + name + ".comp", spirvWordsToBytes(words)) {
+        Ok(_) -> (),
+        Err(message) -> panic(message),
+      },
+    }
+  };
+  for k in [layer.predict, pair.cuff, pair.contact, layer.skin, pair.knit] {
+    assert(strLen(kernelMsl(k)) > 500 && strLen(kernelWgsl(k)) > 500);
+    exportCompute("layer" + intToStr(@stage), kernelSpirv(k));
+    stage <- @stage + 1
+  };
+  exportCompute("volume", kernelSpirv(layer.volume));
+  let sim = stockingSimCreate(host, model.nylonInitCapVerts, modelPoseCount(), skin.vertexCount,
+    model.colliderSkin, model.colliderPoses, model.nylonBase, model.fullIndices, model.nylonBaseSeamSources,
+    model.nylonPoses, stub(), stub(), stub(), stub(), stub(), stub());
+  let surface = (@(sim.gpu)).surface;
+  exportCompute("knit_smooth", kernelSpirv(surface.smooth));
+  exportCompute("knit_controls", kernelSpirv(surface.controls));
+  exportCompute("knit_midpoints", kernelSpirv(surface.midpoints));
+  exportCompute("knit_zero_normals", kernelSpirv(surface.zeroNormals));
+  exportCompute("knit_accum_normals", kernelSpirv(surface.accumNormals));
+  exportCompute("knit_finish_normals", kernelSpirv(surface.finishNormals));
+  let gpu = @(sim.gpu);
+  // Binding 0 holds the dispatch dimensions, 1 the compiler scalar
+  // block. The remaining six slots are for application storage.
+  for source in [kernelWgsl(gpu.kernels.predictKernel), kernelWgsl(gpu.kernels.collideKernel), kernelWgsl(gpu.kernels.renderContact),
+    kernelWgsl(gpu.kernels.femTriKernel), kernelWgsl(gpu.kernels.bendHingeKernel),
+    kernelWgsl(gpu.kernels.stressPeaksKernel), kernelWgsl(gpu.kernels.velSeamKernel),
+    kernelWgsl(gpu.kernels.poseKernel), kernelWgsl(gpu.kernels.skinPoseKernel),
+    kernelWgsl(pair.contact), kernelWgsl(pair.knit), kernelWgsl(pair.cuff),
+    kernelWgsl(surface.smooth), kernelWgsl(surface.controls), kernelWgsl(surface.midpoints),
+    kernelWgsl(surface.zeroNormals), kernelWgsl(surface.accumNormals), kernelWgsl(surface.finishNormals)] {
+    assert(strContains(source, "@binding(1)") && !strContains(source, "@binding(8)"))
+  };
+  exportCompute("pose_skin", kernelSpirv(gpu.kernels.skinPoseKernel));
+  exportCompute("pose_knit", kernelSpirv(gpu.kernels.poseKernel));
+  exportCompute("motion", kernelSpirv(gpu.motion.reduce));
+  exportCompute("capture", kernelSpirv(gpu.kernels.capture));
+  exportCompute("predict", kernelSpirv(gpu.kernels.predictKernel));
+  exportCompute("render_contact", kernelSpirv(gpu.kernels.renderContact));
+  exportCompute("collide", kernelSpirv(gpu.kernels.collideKernel));
+  exportCompute("fem", kernelSpirv(gpu.kernels.femTriKernel));
+  exportCompute("bend", kernelSpirv(gpu.kernels.bendHingeKernel));
+  let before = @(stats.kernelDispatches);
 
-    let a = vec3(0.045, 0.38, 0.048);
-    let b = vec3(0.059, 0.36, 0.046);
-    for style in [VelvetTights, CottonHigh, CottonCrew] {
-        sim.style <- style;
-        assert(!tearable(style) && !canTearAt(style, 0.38, 0.48));
-        stockingSeedTears(host, sim, true, 0);
-        let intact = stockingIndexCount(sim);
-        assert(intact > 0 && intact == stockingOpaqueCount(sim));
-        let dispatched = @(stats.kernelDispatches);
-        assert(stockingCutSegment(host, sim, 10, a, b, 1) == -1);
-        stockingSampleStressPeaks(host, sim, 1, true);
-        assert(!stockingApplyReadyStressFracture(host, sim, a, 1, true, 0.016));
-        assert(stockingIndexCount(sim) == intact && @(stats.kernelDispatches) == dispatched)
-    };
-    sim.style <- SheerHigh;
+  let a = vec3(0.045, 0.38, 0.048);
+  let b = vec3(0.059, 0.36, 0.046);
+  for style in [VelvetTights, CottonHigh, CottonCrew] {
+    sim.style <- style;
+    assert(!tearable(style) && !canTearAt(style, 0.38, 0.48));
+    stockingSeedTears(host, sim, true, 0);
+    let intact = stockingIndexCount(sim);
+    assert(intact > 0 && intact == stockingOpaqueCount(sim));
+    let dispatched = @(stats.kernelDispatches);
+    assert(stockingCutSegment(host, sim, 10, a, b, 1) == -1);
+    stockingSampleStressPeaks(host, sim, 1, true);
+    assert(!stockingApplyReadyStressFracture(host, sim, a, 1, true, 0.016));
+    assert(stockingIndexCount(sim) == intact && @(stats.kernelDispatches) == dispatched)
+  };
+  sim.style <- SheerHigh;
+  stockingSeedTears(host, sim, false, 0);
+  let clean = stockingIndexCount(sim);
+  stockingSeedTears(host, sim, true, 0);
+  assert(stockingIndexCount(sim) > clean && vecLen(@(sim.runs)) > 0);
+  stockingSeedTears(host, sim, false, 0);
+  let seeded = stockingIndexCount(sim);
+  assert(vecLen(@(sim.runs)) == 0);
+  assert(seeded == clean && @((@(sim.cpu)).tipCount) == 0);
+  assert(stockingOpaqueCount(sim) > 0 && stockingOpaqueCount(sim) < seeded);
+  assert(@(stats.kernelDispatches) > before && seeded == 12 * @((@(sim.cpu)).fm.activeTriCount));
+  gpuFrame(host, () -> {
+    let tip = stockingCutSegment(host, sim, -1, vec3(0.03, 0.46, 0.044), vec3(0.06, 0.46, 0.044), 1);
+    assert(tip == -1 && stockingIndexCount(sim) == seeded)
+  });
+  // Free courses are exact material cuts, also on the periodic seam.
+  // A pinch may land on the protected band even though a blade cannot.
+  for style in [SheerHigh, CottonHigh, CottonCrew, VelvetTights, SheerTights] {
+    sim.style <- style;
     stockingSeedTears(host, sim, false, 0);
-    let clean = stockingIndexCount(sim);
-    stockingSeedTears(host,sim,true,0);
-    assert(stockingIndexCount(sim) > clean && vecLen(@(sim.runs)) > 0);
-    stockingSeedTears(host,sim,false,0);
-    let seeded = stockingIndexCount(sim);
-    assert(vecLen(@(sim.runs)) == 0);
-    assert(seeded == clean && @((@(sim.cpu)).tipCount) == 0);
-    assert(stockingOpaqueCount(sim) > 0 && stockingOpaqueCount(sim) < seeded);
-    assert(@(stats.kernelDispatches) > before && seeded == 12* @((@(sim.cpu)).fm.activeTriCount));
+    let fm = (@(sim.cpu)).fm;
+    let f = fabricParams(style);
+    let v = cell 0; let found = cell (-1); let edge = cell 0;
+    while (@v < @(fm.activeVertCount)) {
+      if (arrayGet(fm.vTriHead, @v) >= 0) {
+        let uv = meshVertUv(fm.mesh, @v);
+        assert(uv.y >= f.x - 0.000001);
+        let target = if (f.x > 0.0) f.x else 0.50;
+        if (abs(uv.y - target) < (if (f.x > 0.0) 0.000001 else 0.01)) {
+          edge <- @edge + 1;
+          if (meshVertPos(fm.mesh, @v).x > 0.0 && abs(uv.x - 0.5) < 0.03) found <- @v
+        }
+      };
+      v <- @v + 1
+    };
+    assert(@edge > 24 && @found >= 0);
     gpuFrame(host, () -> {
-        let tip = stockingCutSegment(host, sim, -1, vec3(0.03, 0.46, 0.044), vec3(0.06, 0.46, 0.044), 1);
-        assert(tip == -1 && stockingIndexCount(sim) == seeded)
-    });
-    // Free courses are exact material cuts, also on the periodic seam.
-    // A pinch may land on the protected band even though a blade cannot.
-    for style in [SheerHigh,CottonHigh,CottonCrew,VelvetTights,SheerTights] {
-        sim.style <- style;
-        stockingSeedTears(host,sim,false,0);
-        let fm = (@(sim.cpu)).fm;
-        let f = fabricParams(style);
-        let v = cell 0; let found = cell (-1); let edge = cell 0;
-        while (@v < @(fm.activeVertCount)) {
-            if (arrayGet(fm.vTriHead,@v) >= 0) {
-                let uv = meshVertUv(fm.mesh,@v);
-                assert(uv.y >= f.x-0.000001);
-                let target = if (f.x > 0.0) f.x else 0.50;
-                if (abs(uv.y-target) < (if (f.x > 0.0) 0.000001 else 0.01)) {
-                    edge <- @edge+1;
-                    if (meshVertPos(fm.mesh,@v).x > 0.0 && abs(uv.x-0.5) < 0.03) found <- @v
-                }
-            };
-            v <- @v+1
+      stockingSetPinch(host, sim, meshVertPos(fm.mesh, @found), 1);
+      assert(f32ToFloat(arrayGet((@(sim.cpu)).pinchAreaCpu, @found * 2)) > 0.9);
+      assert(@(sim.tearableGrip) == (style == SheerTights));
+      assert(stockingPinchSeed(sim) == @found);
+      stockingClearPinch(host, sim);
+      assert(stockingPinchSeed(sim) == -1)
+    })
+  };
+  // Nine crossing pairs on an intact pattern.
+  for style in [SheerTights, SheerHigh] {
+    sim.style <- style;
+    stockingSeedTears(host, sim, false, 0);
+    let base = (@(sim.cpu)).fm;
+    let intact = components(base);
+    let opaque = stockingOpaqueCount(sim);
+    let point = (u: Float, v: Float) -> {
+      let hit = cell 0; let best = cell 1.0;
+      let i = cell 0;
+      while (@i < base.baseVertCount) {
+        let uv = meshVertUv(base.mesh, @i);
+        let d = abs(uv.x - u) + abs(uv.y - v);
+        if (meshVertPos(base.mesh, @i).x < 0.0 && d < @best) {
+          hit <- @i; best <- d
         };
-        assert(@edge > 24 && @found >= 0);
-        gpuFrame(host,() -> {
-            stockingSetPinch(host,sim,meshVertPos(fm.mesh,@found),1);
-            assert(f32ToFloat(arrayGet((@(sim.cpu)).pinchAreaCpu,@found*2)) > 0.9);
-            assert(@(sim.tearableGrip) == (style == SheerTights));
-            assert(stockingPinchSeed(sim) == @found);
-            stockingClearPinch(host,sim);
-            assert(stockingPinchSeed(sim) == -1)
-        })
+        i <- @i + 1
+      };
+      meshVertPos(base.mesh, @hit)
     };
-    // Nine crossing pairs on an intact pattern.
-    for style in [SheerTights,SheerHigh] {
-        sim.style <- style;
-        stockingSeedTears(host,sim,false,0);
-        let base = (@(sim.cpu)).fm;
-        let intact = components(base);
-        let opaque = stockingOpaqueCount(sim);
-        let point = (u: Float, v: Float) -> {
-            let hit = cell 0; let best = cell 1.0;
-            let i = cell 0;
-            while (@i < base.baseVertCount) {
-                let uv = meshVertUv(base.mesh,@i);
-                let d = abs(uv.x-u)+abs(uv.y-v);
-                if (meshVertPos(base.mesh,@i).x < 0.0 && d < @best) {
-                    hit <- @i; best <- d
-                };
-                i <- @i+1
-            };
-            meshVertPos(base.mesh,@hit)
-        };
-        let peak = cell 0; let hits = cell 0;
-        let i = cell 0;
-        while (@i < 18) {
-            let y = 0.470+intToFloat(@i/2)*0.034;
-            let dy = if (@i%2 == 0) 0.011 else -0.011;
-            let a0 = point(0.447,y+dy);
-            let b0 = point(0.553,y-dy);
-            gpuFrame(host,() -> {
-                let tip = stockingCutSegment(host,sim,-1,a0,b0,0);
-                if (tip >= 0) hits <- @hits+1
-            });
-            stockingFlushRetiredBuffers(host,sim);
-            let fm = (@(sim.cpu)).fm;
-            let dirty = vecLen(@(fm.dirtyTris));
-            if (dirty > @peak) peak <- dirty;
-            assert(stockingOpaqueCount(sim) == opaque);
-            if (@i == 0) {
-                assert(@hits == 1 && components(fm) == intact);
-                assert(vecLen(@(sim.runs)) >= 2)
-            };
-            i <- @i+1
-        };
-        let fm = (@(sim.cpu)).fm;
-        printLn("18 blade strokes, hits "+intToStr(@hits)+", peak dirty faces "+intToStr(@peak)+"/"+intToStr(@(fm.activeTriCount))+", components "+intToStr(intact)+" -> "+intToStr(components(fm)));
-        assert(@hits == 18 && @peak > 0 && @peak*4 < @(fm.activeTriCount) && components(fm) == intact)
+    let peak = cell 0; let hits = cell 0;
+    let i = cell 0;
+    while (@i < 18) {
+      let y = 0.470 + intToFloat(@i / 2) * 0.034;
+      let dy = if (@i % 2 == 0) 0.011 else -0.011;
+      let a0 = point(0.447, y + dy);
+      let b0 = point(0.553, y - dy);
+      gpuFrame(host, () -> {
+        let tip = stockingCutSegment(host, sim, -1, a0, b0, 0);
+        if (tip >= 0) hits <- @hits + 1
+      });
+      stockingFlushRetiredBuffers(host, sim);
+      let fm = (@(sim.cpu)).fm;
+      let dirty = vecLen(@(fm.dirtyTris));
+      if (dirty > @peak) peak <- dirty;
+      assert(stockingOpaqueCount(sim) == opaque);
+      if (@i == 0) {
+        assert(@hits == 1 && components(fm) == intact);
+        assert(vecLen(@(sim.runs)) >= 2)
+      };
+      i <- @i + 1
     };
-    printLn("Hosiery geometry, shader backends, intact guards and protected welt passed")
+    let fm = (@(sim.cpu)).fm;
+    printLn("18 blade strokes, hits " + intToStr(@hits) + ", peak dirty faces " + intToStr(@peak) + "/" + intToStr(@(fm.activeTriCount)) + ", components " + intToStr(intact) + " -> " + intToStr(components(fm)));
+    assert(@hits == 18 && @peak > 0 && @peak * 4 < @(fm.activeTriCount) && components(fm) == intact)
+  };
+  printLn("Hosiery geometry, shader backends, intact guards and protected welt passed")
 }

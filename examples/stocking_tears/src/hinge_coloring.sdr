@@ -18,115 +18,115 @@ pub def kMaxHingeColors(): Int = 96
 pub def hingeColorTotalSlots(capTris: Int): Int = capTris * 4 + 16384
 
 pub data HingeColorTable {
-    table: ColorBucketTable, pool: EdgePool,
-    edgeTri0: MutArray Int, edgeTri1: MutArray Int, triEdges: MutArray Int,
-    dirtyTriMark: MutArray Int, dirtyEdgeMark: MutArray Int, dirtyGen: Cell Int,
+  table: ColorBucketTable, pool: EdgePool,
+  edgeTri0: MutArray Int, edgeTri1: MutArray Int, triEdges: MutArray Int,
+  dirtyTriMark: MutArray Int, dirtyEdgeMark: MutArray Int, dirtyGen: Cell Int,
 }
 
 pub def hingeColorCreate(capVerts: Int, capTris: Int): HingeColorTable = {
-    let n = capTris*2+2048;
-    HingeColorTable {
-        table: buckets(4,kMaxHingeColors(),capVerts,n,hingeColorTotalSlots(capTris)),
-        pool: edgePool(capVerts,n), edgeTri0: arrayNew(n,-1), edgeTri1: arrayNew(n,-1),
-        triEdges: arrayNew(capTris*3,-1), dirtyTriMark: arrayNewZeroed(capTris),
-        dirtyEdgeMark: arrayNewZeroed(n), dirtyGen: cell 0,
-    }
+  let n = capTris * 2 + 2048;
+  HingeColorTable {
+    table: buckets(4, kMaxHingeColors(), capVerts, n, hingeColorTotalSlots(capTris)),
+    pool: edgePool(capVerts, n), edgeTri0: arrayNew(n, -1), edgeTri1: arrayNew(n, -1),
+    triEdges: arrayNew(capTris * 3, -1), dirtyTriMark: arrayNewZeroed(capTris),
+    dirtyEdgeMark: arrayNewZeroed(n), dirtyGen: cell 0,
+  }
 }
 
 def attach(hc: HingeColorTable, fm: FractureMesh, t: Int, mark: (Int) -> Void): Void = {
-    let (a,b,c) = canonicalTri(fm,t);
-    let add = (k: Int,u: Int,v: Int) -> {
-        let id = if (a < 0) -1 else acquireEdge(hc.pool,u,v);
-        arraySet(hc.triEdges,t*3+k,id);
-        if (id >= 0) {
-            if (arrayGet(hc.pool.edgeCnt,id) == 1) {
-                arraySet(hc.edgeTri0,id,t);
-                arraySet(hc.edgeTri1,id,-1)
-            } else if (arrayGet(hc.edgeTri0,id) < 0) arraySet(hc.edgeTri0,id,t)
-            else if (arrayGet(hc.edgeTri1,id) < 0) arraySet(hc.edgeTri1,id,t)
-        };
-        if (a >= 0) mark(id)
+  let (a, b, c) = canonicalTri(fm, t);
+  let add = (k: Int, u: Int, v: Int) -> {
+    let id = if (a < 0) -1 else acquireEdge(hc.pool, u, v);
+    arraySet(hc.triEdges, t * 3 + k, id);
+    if (id >= 0) {
+      if (arrayGet(hc.pool.edgeCnt, id) == 1) {
+        arraySet(hc.edgeTri0, id, t);
+        arraySet(hc.edgeTri1, id, -1)
+      } else if (arrayGet(hc.edgeTri0, id) < 0) arraySet(hc.edgeTri0, id, t)
+      else if (arrayGet(hc.edgeTri1, id) < 0) arraySet(hc.edgeTri1, id, t)
     };
-    add(0,a,b); add(1,b,c); add(2,c,a)
+    if (a >= 0) mark(id)
+  };
+  add(0, a, b); add(1, b, c); add(2, c, a)
 }
 
 // Check how triangle `t` traverses canonical edge `(eA, eB)`:
 // returns `(dir, oppVert)` where `dir = +1` if CCW edge is `eA -> eB`,
 // `dir = -1` if `eB -> eA`, or `0` if invalid.
 def hcTriEdgeDirOpp(fm: FractureMesh, t: Int, eA: Int, eB: Int): (Int, Int) = {
-    let (ca,cb,cc) = canonicalTri(fm,t);
-    if (ca == eA && cb == eB) (1, cc)
-    else if (cb == eA && cc == eB) (1, ca)
-    else if (cc == eA && ca == eB) (1, cb)
-    else if (cb == eA && ca == eB) (-1, cc)
-    else if (cc == eA && cb == eB) (-1, ca)
-    else if (ca == eA && cc == eB) (-1, cb)
-    else (0, -1)
+  let (ca, cb, cc) = canonicalTri(fm, t);
+  if (ca == eA && cb == eB) (1, cc)
+  else if (cb == eA && cc == eB) (1, ca)
+  else if (cc == eA && ca == eB) (1, cb)
+  else if (cb == eA && ca == eB) (-1, cc)
+  else if (cc == eA && cb == eB) (-1, ca)
+  else if (ca == eA && cc == eB) (-1, cb)
+  else (0, -1)
 }
 
 // Extract oriented canonical hinge `(i0, i1, i2, i3)` where `(i0, i1, i2)` and `(i1, i0, i3)` are CCW.
 // Returns `(-1, -1, -1, -1)` if edge is not a valid manifold interior hinge.
 def hcEvalOrientedHinge(hc: HingeColorTable, fm: FractureMesh, eid: Int): (Int, Int, Int, Int) = {
-    if (arrayGet(hc.pool.edgeCnt, eid) != 2) (-1, -1, -1, -1)
+  if (arrayGet(hc.pool.edgeCnt, eid) != 2) (-1, -1, -1, -1)
+  else {
+    let t0 = arrayGet(hc.edgeTri0, eid);
+    let t1 = arrayGet(hc.edgeTri1, eid);
+    let activeT = @(fm.activeTriCount);
+    if (t0 < 0 || t1 < 0 || t0 >= activeT || t1 >= activeT || t0 == t1) (-1, -1, -1, -1)
     else {
-        let t0 = arrayGet(hc.edgeTri0, eid);
-        let t1 = arrayGet(hc.edgeTri1, eid);
-        let activeT = @(fm.activeTriCount);
-        if (t0 < 0 || t1 < 0 || t0 >= activeT || t1 >= activeT || t0 == t1) (-1, -1, -1, -1)
-        else {
-            let eA = arrayGet(hc.pool.edgeA, eid);
-            let eB = arrayGet(hc.pool.edgeB, eid);
-            let (d0, o0) = hcTriEdgeDirOpp(fm, t0, eA, eB);
-            let (d1, o1) = hcTriEdgeDirOpp(fm, t1, eA, eB);
-            if (d0 == 1 && d1 == -1 && o0 >= 0 && o1 >= 0 && o0 != o1) (eA, eB, o0, o1)
-            else if (d0 == -1 && d1 == 1 && o0 >= 0 && o1 >= 0 && o0 != o1) (eA, eB, o1, o0)
-            else (-1, -1, -1, -1)
-        }
+      let eA = arrayGet(hc.pool.edgeA, eid);
+      let eB = arrayGet(hc.pool.edgeB, eid);
+      let (d0, o0) = hcTriEdgeDirOpp(fm, t0, eA, eB);
+      let (d1, o1) = hcTriEdgeDirOpp(fm, t1, eA, eB);
+      if (d0 == 1 && d1 == -1 && o0 >= 0 && o1 >= 0 && o0 != o1) (eA, eB, o0, o1)
+      else if (d0 == -1 && d1 == 1 && o0 >= 0 && o1 >= 0 && o0 != o1) (eA, eB, o1, o0)
+      else (-1, -1, -1, -1)
     }
+  }
 }
 
 pub def hingeColorBuildFull(host: GpuHost, buf: BufferId, hc: HingeColorTable, fm: FractureMesh): Void = {
-    resetEdges(hc.pool);
-    let i = cell 0;
-    while (@i < arrayLen(hc.triEdges)) { arraySet(hc.triEdges,@i,-1); i <- @i + 1 };
-    i <- 0;
-    while (@i < @(fm.activeTriCount)) {
-        attach(hc,fm,@i,(id) -> assert(id >= 0));
-        i <- @i + 1
-    };
-    buildBuckets(host,buf,hc.table,@(hc.pool.edgeCount),(c) -> if (c < 48) 256 else 96,
-        false,(id) -> hcEvalOrientedHinge(hc,fm,id))
+  resetEdges(hc.pool);
+  let i = cell 0;
+  while (@i < arrayLen(hc.triEdges)) { arraySet(hc.triEdges, @i, -1); i <- @i + 1 };
+  i <- 0;
+  while (@i < @(fm.activeTriCount)) {
+    attach(hc, fm, @i, (id) -> assert(id >= 0));
+    i <- @i + 1
+  };
+  buildBuckets(host, buf, hc.table, @(hc.pool.edgeCount), (c) -> if (c < 48) 256 else 96,
+    false, (id) -> hcEvalOrientedHinge(hc, fm, id))
 }
 
 pub def hingeColorApplyDirty(host: GpuHost, sc: GpuScatter, buf: BufferId, hc: HingeColorTable,
-                             fm: FractureMesh, dirty: Vec Int): Void = {
-    if (vecLen(dirty) > 0) {
-        let gen = @(hc.dirtyGen)+1;
-        hc.dirtyGen <- gen;
-        let tris = vecNew();
-        let edges = vecNew();
-        let full = cell false;
-        let mark = (id: Int) -> if (id < 0) full <- true else markOnce(hc.dirtyEdgeMark,gen,edges,id);
-        for t in dirty { markOnce(hc.dirtyTriMark,gen,tris,t) };
-        for t in tris {
-            let k = cell (3*t);
-            while (@k < 3*t+3) {
-                let id = arrayGet(hc.triEdges,@k);
-                if (id >= 0) {
-                    mark(id);
-                    if (arrayGet(hc.edgeTri0,id) == t) arraySet(hc.edgeTri0,id,-1)
-                    else if (arrayGet(hc.edgeTri1,id) == t) arraySet(hc.edgeTri1,id,-1);
-                    arraySet(hc.pool.edgeCnt,id,arrayGet(hc.pool.edgeCnt,id)-1);
-                    arraySet(hc.triEdges,@k,-1)
-                };
-                k <- @k + 1
-            }
+  fm: FractureMesh, dirty: Vec Int): Void = {
+  if (vecLen(dirty) > 0) {
+    let gen = @(hc.dirtyGen) + 1;
+    hc.dirtyGen <- gen;
+    let tris = vecNew();
+    let edges = vecNew();
+    let full = cell false;
+    let mark = (id: Int) -> if (id < 0) full <- true else markOnce(hc.dirtyEdgeMark, gen, edges, id);
+    for t in dirty { markOnce(hc.dirtyTriMark, gen, tris, t) };
+    for t in tris {
+      let k = cell (3 * t);
+      while (@k < 3 * t + 3) {
+        let id = arrayGet(hc.triEdges, @k);
+        if (id >= 0) {
+          mark(id);
+          if (arrayGet(hc.edgeTri0, id) == t) arraySet(hc.edgeTri0, id, -1)
+          else if (arrayGet(hc.edgeTri1, id) == t) arraySet(hc.edgeTri1, id, -1);
+          arraySet(hc.pool.edgeCnt, id, arrayGet(hc.pool.edgeCnt, id) - 1);
+          arraySet(hc.triEdges, @k, -1)
         };
-        for t in tris { if (t < @(fm.activeTriCount)) attach(hc,fm,t,mark) };
-        // Defer reuse until every face has reattached, preserving edge order.
-        for id in edges { if (arrayGet(hc.pool.edgeCnt,id) == 0) freeEdge(hc.pool,id) };
-        let rebuild = () -> hingeColorBuildFull(host,buf,hc,fm);
-        if (@full) rebuild() else updateBuckets(host,sc,buf,hc.table,edges,
-            (id) -> hcEvalOrientedHinge(hc,fm,id),rebuild)
-    }
+        k <- @k + 1
+      }
+    };
+    for t in tris { if (t < @(fm.activeTriCount)) attach(hc, fm, t, mark) };
+    // Defer reuse until every face has reattached, preserving edge order.
+    for id in edges { if (arrayGet(hc.pool.edgeCnt, id) == 0) freeEdge(hc.pool, id) };
+    let rebuild = () -> hingeColorBuildFull(host, buf, hc, fm);
+    if (@full) rebuild() else updateBuckets(host, sc, buf, hc.table, edges,
+      (id) -> hcEvalOrientedHinge(hc, fm, id), rebuild)
+  }
 }

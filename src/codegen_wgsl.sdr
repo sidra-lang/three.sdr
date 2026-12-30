@@ -3,114 +3,114 @@
 
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushInt, bytesToString}
 use three.shader_ir.{
-    ShaderProgram, SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
-    SStructMeta, SbUniform, SbStorageF32, SbStorageU32, SbDepth2D, SbTexture2D, SbSampler2D
+  ShaderProgram, SFieldTy, SftF32, SftVec2, SftVec3, SftVec4, SftMat4,
+  SStructMeta, SbUniform, SbStorageF32, SbStorageU32, SbDepth2D, SbTexture2D, SbSampler2D
 }
 use three.codegen_text.{emitUniforms, emitVertexBody, TextShaderTarget, textValTy, emitTextStmts, emitColorStruct, emitColorReturn}
 
 def wgslTarget(): TextShaderTarget = TextShaderTarget {
-    tyF32: "f32",
-    tyI32: "i32",
-    tyU32: "u32",
-    tyVec2: "vec2<f32>",
-    tyVec3: "vec3<f32>",
-    tyVec4: "vec4<f32>",
-    tyMat4: "mat4x4<f32>",
-    intLitSuffix: "i",
-    vertIdExpr: "i32(inp.vid)",
-    dpdxName: "dpdx",
-    dpdyName: "dpdy",
-    discardStmt: "discard;\n",
-    unpackUniformVec3: false,
-    isMsl: false,
+  tyF32: "f32",
+  tyI32: "i32",
+  tyU32: "u32",
+  tyVec2: "vec2<f32>",
+  tyVec3: "vec3<f32>",
+  tyVec4: "vec4<f32>",
+  tyMat4: "mat4x4<f32>",
+  intLitSuffix: "i",
+  vertIdExpr: "i32(inp.vid)",
+  dpdxName: "dpdx",
+  dpdyName: "dpdy",
+  discardStmt: "discard;\n",
+  unpackUniformVec3: false,
+  isMsl: false,
 }
 
 def wgslFieldTy(ty: SFieldTy): String = match ty {
-    SftF32  -> "f32",
-    SftVec2 -> "vec2<f32>",
-    SftVec3 -> "vec3<f32>",
-    SftVec4 -> "vec4<f32>",
-    SftMat4 -> "mat4x4<f32>",
+  SftF32 -> "f32",
+  SftVec2 -> "vec2<f32>",
+  SftVec3 -> "vec3<f32>",
+  SftVec4 -> "vec4<f32>",
+  SftMat4 -> "mat4x4<f32>",
 }
 
 def emitWgslStruct(sb: Bytes, meta: SStructMeta): Void = {
-    bytesPushStr(sb, "struct ");
-    bytesPushStr(sb, meta.name);
-    bytesPushStr(sb, " {\n");
-    for f in meta.fields {
-        bytesPushStr(sb, "  ");
-        bytesPushStr(sb, f.name);
-        bytesPushStr(sb, ": ");
-        bytesPushStr(sb, wgslFieldTy(f.ty));
-        bytesPushStr(sb, ",\n")
-    };
-    bytesPushStr(sb, "};\n")
+  bytesPushStr(sb, "struct ");
+  bytesPushStr(sb, meta.name);
+  bytesPushStr(sb, " {\n");
+  for f in meta.fields {
+    bytesPushStr(sb, "  ");
+    bytesPushStr(sb, f.name);
+    bytesPushStr(sb, ": ");
+    bytesPushStr(sb, wgslFieldTy(f.ty));
+    bytesPushStr(sb, ",\n")
+  };
+  bytesPushStr(sb, "};\n")
 }
 
 /// Lower a pure-Sidra `ShaderProgram` to complete WebGPU WGSL source (`vs_main` + `fs_main`).
 pub def emitWgslShader(prog: ShaderProgram): String = {
-    let sb: Bytes = bytesNew();
-    let t = wgslTarget();
+  let sb: Bytes = bytesNew();
+  let t = wgslTarget();
 
-    // 1. Uniform structs
-    emitUniforms(sb,prog,emitWgslStruct);
+  // 1. Uniform structs
+  emitUniforms(sb, prog, emitWgslStruct);
 
-    // 2. @group(0) @binding(N) declarations
-    for bd in prog.bindings {
-        bytesPushStr(sb, "@group(0) @binding(");
-        bytesPushInt(sb, bd.binding);
-        let (space,ty) = match bd.kind {
-            SbUniform(meta) -> (") var<uniform> ",meta.name),
-            SbStorageF32 -> (") var<storage, read> ","array<f32>"),
-            SbStorageU32 -> (") var<storage, read> ","array<u32>"),
-            SbDepth2D -> (") var ","texture_depth_2d"),
-            SbTexture2D -> (") var ","texture_2d<f32>"),
-            SbSampler2D -> (") var ","sampler"),
-        };
-        bytesPushStr(sb,space);
-        bytesPushStr(sb,bd.name);
-        bytesPushStr(sb,": ");
-        bytesPushStr(sb,ty);
-        bytesPushStr(sb,";\n")
+  // 2. @group(0) @binding(N) declarations
+  for bd in prog.bindings {
+    bytesPushStr(sb, "@group(0) @binding(");
+    bytesPushInt(sb, bd.binding);
+    let (space, ty) = match bd.kind {
+      SbUniform(meta) -> (") var<uniform> ", meta.name),
+      SbStorageF32 -> (") var<storage, read> ", "array<f32>"),
+      SbStorageU32 -> (") var<storage, read> ", "array<u32>"),
+      SbDepth2D -> (") var ", "texture_depth_2d"),
+      SbTexture2D -> (") var ", "texture_2d<f32>"),
+      SbSampler2D -> (") var ", "sampler"),
     };
+    bytesPushStr(sb, space);
+    bytesPushStr(sb, bd.name);
+    bytesPushStr(sb, ": ");
+    bytesPushStr(sb, ty);
+    bytesPushStr(sb, ";\n")
+  };
 
-    // 3. VsIn struct
-    bytesPushStr(sb, "struct VsIn {\n");
-    if (prog.vsUsesInstance) bytesPushStr(sb, "  @builtin(instance_index) iid: u32,\n");
-    if (prog.vsUsesVid || !prog.vsUsesAttrs) {
-        bytesPushStr(sb, "  @builtin(vertex_index) vid: u32,\n")
-    };
-    if (prog.vsUsesAttrs) {
-        bytesPushStr(sb, "  @location(0) pos: vec3<f32>,\n");
-        bytesPushStr(sb, "  @location(1) nrm: vec3<f32>,\n");
-        bytesPushStr(sb, "  @location(2) uv: vec2<f32>,\n");
-        bytesPushStr(sb, "  @location(3) tan: vec4<f32>,\n")
-    };
-    bytesPushStr(sb, "};\n");
+  // 3. VsIn struct
+  bytesPushStr(sb, "struct VsIn {\n");
+  if (prog.vsUsesInstance) bytesPushStr(sb, "  @builtin(instance_index) iid: u32,\n");
+  if (prog.vsUsesVid || !prog.vsUsesAttrs) {
+    bytesPushStr(sb, "  @builtin(vertex_index) vid: u32,\n")
+  };
+  if (prog.vsUsesAttrs) {
+    bytesPushStr(sb, "  @location(0) pos: vec3<f32>,\n");
+    bytesPushStr(sb, "  @location(1) nrm: vec3<f32>,\n");
+    bytesPushStr(sb, "  @location(2) uv: vec2<f32>,\n");
+    bytesPushStr(sb, "  @location(3) tan: vec4<f32>,\n")
+  };
+  bytesPushStr(sb, "};\n");
 
-    // 4. VsOut struct
-    bytesPushStr(sb, "struct VsOut {\n  @builtin(position) clipPos: vec4<f32>,\n");
-    for vd in prog.varyings {
-        bytesPushStr(sb, "  @location(");
-        bytesPushInt(sb, vd.location);
-        bytesPushStr(sb, ") v");
-        bytesPushInt(sb, vd.location);
-        bytesPushStr(sb, ": ");
-        bytesPushStr(sb, textValTy(t, vd.ty));
-        bytesPushStr(sb, ",\n")
-    };
-    bytesPushStr(sb, "};\n\n");
+  // 4. VsOut struct
+  bytesPushStr(sb, "struct VsOut {\n  @builtin(position) clipPos: vec4<f32>,\n");
+  for vd in prog.varyings {
+    bytesPushStr(sb, "  @location(");
+    bytesPushInt(sb, vd.location);
+    bytesPushStr(sb, ") v");
+    bytesPushInt(sb, vd.location);
+    bytesPushStr(sb, ": ");
+    bytesPushStr(sb, textValTy(t, vd.ty));
+    bytesPushStr(sb, ",\n")
+  };
+  bytesPushStr(sb, "};\n\n");
 
-    // 5. Vertex entry point
-    bytesPushStr(sb, "@vertex fn vs_main(inp: VsIn) -> VsOut {\n  var out: VsOut;\n");
-    emitVertexBody(sb,t,prog);
+  // 5. Vertex entry point
+  bytesPushStr(sb, "@vertex fn vs_main(inp: VsIn) -> VsOut {\n  var out: VsOut;\n");
+  emitVertexBody(sb, t, prog);
 
-    // 6. Fragment entry point
-    let mrt = emitColorStruct(sb, t, prog.fsOutIds);
-    bytesPushStr(sb, "@fragment fn fs_main(inp: VsOut");
-    if (prog.fsUsesFrontFacing) bytesPushStr(sb, ", @builtin(front_facing) isFront: bool");
-    bytesPushStr(sb, if (mrt) ") -> FragOut {\n" else ") -> @location(0) vec4<f32> {\n");
-    emitTextStmts(sb, t, prog.bindings, prog.fsStmts, 1);
-    emitColorReturn(sb, t, prog.fsOutIds, mrt);
-    bytesToString(sb)
+  // 6. Fragment entry point
+  let mrt = emitColorStruct(sb, t, prog.fsOutIds);
+  bytesPushStr(sb, "@fragment fn fs_main(inp: VsOut");
+  if (prog.fsUsesFrontFacing) bytesPushStr(sb, ", @builtin(front_facing) isFront: bool");
+  bytesPushStr(sb, if (mrt) ") -> FragOut {\n" else ") -> @location(0) vec4<f32> {\n");
+  emitTextStmts(sb, t, prog.bindings, prog.fsStmts, 1);
+  emitColorReturn(sb, t, prog.fsOutIds, mrt);
+  bytesToString(sb)
 }

@@ -6,330 +6,330 @@ use three.math.{Vec3, vec2, vec3, vec4, dot3, cross3, normalize3, maxF, clampF}
 use three.geometry.{MeshData, SubMeshRange, meshSetVert}
 use three.texture.{TexImage, texGenerate, TexBaker, gpuCreateBakePipeline, gpuBakeRgba8}
 use three.gpu.{
-    GpuHost, GpuMesh, TextureId, RenderPipelineDesc, renderPipelineIr, Rgba8Only, CullNone,
-    PassDesc, clearedTexture, gpuCreateTextureRgba8Mips, gpuTextureMipView, gpuWriteTextureRgba8Level,
-    gpuCreateRenderPipeline, gpuBindGroup, gpuUploadMesh, gpuOffscreen, gpuDrawRange,
-    gpuReleaseGroup, gpuDestroyTexture
+  GpuHost, GpuMesh, TextureId, RenderPipelineDesc, renderPipelineIr, Rgba8Only, CullNone,
+  PassDesc, clearedTexture, gpuCreateTextureRgba8Mips, gpuTextureMipView, gpuWriteTextureRgba8Level,
+  gpuCreateRenderPipeline, gpuBindGroup, gpuUploadMesh, gpuOffscreen, gpuDrawRange,
+  gpuReleaseGroup, gpuDestroyTexture
 }
 use three.shader_ir.{
-    SF, S2, S3, compileShader, sStdVertIn, sVary1, sVary2, sWriteVary1, sWriteVary2,
-    sReadVary1, sReadVary2, sF, sI, s3, s3v, sVec3, sVec4, sVec4From3F, x2, y2, x3, y3, z3,
-    sAbs, sSqrt, sExp, sSin, sCos, sMax, sClampF, sLtF, sGtF, sSelect, sSelectF, sSelect3,
-    sDot3, sCross3, sNorm3, sI2F, sVarF, sVar3, sGetF, sGet3, sSetF, sSet3, sFor, sIf
+  SF, S2, S3, compileShader, sStdVertIn, sVary1, sVary2, sWriteVary1, sWriteVary2,
+  sReadVary1, sReadVary2, sF, sI, s3, s3v, sVec3, sVec4, sVec4From3F, x2, y2, x3, y3, z3,
+  sAbs, sSqrt, sExp, sSin, sCos, sMax, sClampF, sLtF, sGtF, sSelect, sSelectF, sSelect3,
+  sDot3, sCross3, sNorm3, sI2F, sVarF, sVar3, sGetF, sGet3, sSetF, sSet3, sFor, sIf
 }
 
 def wallRadiance(i: Int): Vec3 =
-    if (i == 0) vec3(0.205, 0.211, 0.232)
-    else if (i == 1) vec3(0.044, 0.047, 0.056)
-    else if (i == 2) vec3(0.045, 0.052, 0.069)
-    else if (i == 3) vec3(-0.031, -0.028, -0.021)
-    else if (i == 4) vec3(-0.020, -0.016, -0.010)
-    else if (i == 5) vec3(0.026, 0.028, 0.031)
-    else if (i == 6) vec3(-0.018, -0.018, -0.015)
-    else if (i == 7) vec3(-0.041, -0.043, -0.046)
-    else vec3(0.049, 0.050, 0.048)
+  if (i == 0) vec3(0.205, 0.211, 0.232)
+  else if (i == 1) vec3(0.044, 0.047, 0.056)
+  else if (i == 2) vec3(0.045, 0.052, 0.069)
+  else if (i == 3) vec3(-0.031, -0.028, -0.021)
+  else if (i == 4) vec3(-0.020, -0.016, -0.010)
+  else if (i == 5) vec3(0.026, 0.028, 0.031)
+  else if (i == 6) vec3(-0.018, -0.018, -0.015)
+  else if (i == 7) vec3(-0.041, -0.043, -0.046)
+  else vec3(0.049, 0.050, 0.048)
 
 // Apply the same wall level to the diffuse SH and the prefiltered octahedron.
-pub def shCoefficient(i: Int): Vec3 = wallRadiance(i)*0.80
+pub def shCoefficient(i: Int): Vec3 = wallRadiance(i) * 0.80
 pub def keyRadiance(): Float = 15.0
 
 def radiance(n: Vec3): Vec3 =
-    shCoefficient(0) + shCoefficient(1) * n.x + shCoefficient(2) * n.y + shCoefficient(3) * n.z
-    + shCoefficient(4) * (n.x*n.y) + shCoefficient(5) * (n.y*n.z)
-    + shCoefficient(6) * (3.0*n.z*n.z-1.0) + shCoefficient(7) * (n.x*n.z)
-    + shCoefficient(8) * (n.x*n.x-n.y*n.y)
+  shCoefficient(0) + shCoefficient(1) * n.x + shCoefficient(2) * n.y + shCoefficient(3) * n.z
+  + shCoefficient(4) * (n.x * n.y) + shCoefficient(5) * (n.y * n.z)
+  + shCoefficient(6) * (3.0 * n.z * n.z - 1.0) + shCoefficient(7) * (n.x * n.z)
+  + shCoefficient(8) * (n.x * n.x - n.y * n.y)
 
 def signOf(x: Float): Float = if (x < 0.0) -1.0 else 1.0
 
 def decodeOct(u: Float, v: Float): Vec3 = {
-    let x = 2.0*u-1.0;
-    let y = 2.0*v-1.0;
-    let z = 1.0-abs(x)-abs(y);
-    normalize3(if (z < 0.0) vec3(signOf(x)*(1.0-abs(y)), signOf(y)*(1.0-abs(x)), z)
-        else vec3(x,y,z))
+  let x = 2.0 * u - 1.0;
+  let y = 2.0 * v - 1.0;
+  let z = 1.0 - abs(x) - abs(y);
+  normalize3(if (z < 0.0) vec3(signOf(x) * (1.0 - abs(y)), signOf(y) * (1.0 - abs(x)), z)
+    else vec3(x, y, z))
 }
 
 // GGX half vectors in a local frame. The same perceptual alpha convention
 // is used for DFG, the filtered octahedron and the analytic direct term.
 def halfSample(i: Int, count: Int, rough: Float): Vec3 = {
-    let u = (intToFloat(i)+0.5)/intToFloat(count);
-    let phi = 2.399963229728653 * intToFloat(i);
-    let a = rough * rough;
-    let c = sqrt((1.0-u)/(1.0+(a*a-1.0)*u));
-    let r = sqrt(maxF(0.0,1.0-c*c));
-    vec3(r*cos(phi), r*sin(phi), c)
+  let u = (intToFloat(i) + 0.5) / intToFloat(count);
+  let phi = 2.399963229728653 * intToFloat(i);
+  let a = rough * rough;
+  let c = sqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u));
+  let r = sqrt(maxF(0.0, 1.0 - c * c));
+  vec3(r * cos(phi), r * sin(phi), c)
 }
 
 pub def studioOct(host: GpuHost): TextureId = {
-    let t = gpuCreateTextureRgba8Mips(host,64,64,7);
-    let dim = cell 64;
-    let mip = cell 0;
-    while (@mip < 7) {
-        let rough = intToFloat(@mip)/6.0;
-        let image = texGenerate(@dim,@dim,(u,v) -> {
-            let n = decodeOct(u,v);
-            let x = normalize3(cross3(if (abs(n.y) < 0.99) vec3(0.0,1.0,0.0) else vec3(1.0,0.0,0.0), n));
-            let y = cross3(n,x);
-            let sum = cell vec3(0.0,0.0,0.0);
-            let weight = cell 0.0;
-            let i = cell 0;
-            while (@i < 32) {
-                let h = halfSample(@i,32,rough);
-                let l = (x*h.x+y*h.y+n*h.z)*(2.0*h.z)-n;
-                let w = maxF(0.0,dot3(n,l));
-                sum <- @sum + radiance(l)*w;
-                weight <- @weight + w;
-                i <- @i+1
-            };
-            let c = @sum * (1.0 / @weight);
-            vec4(c.x,c.y,c.z,1.0)
-        });
-        gpuWriteTextureRgba8Level(host,t,@mip,@dim,@dim,image.pixels);
-        dim <- @dim / 2;
-        mip <- @mip+1
-    };
-    t
+  let t = gpuCreateTextureRgba8Mips(host, 64, 64, 7);
+  let dim = cell 64;
+  let mip = cell 0;
+  while (@mip < 7) {
+    let rough = intToFloat(@mip) / 6.0;
+    let image = texGenerate(@dim, @dim, (u, v) -> {
+      let n = decodeOct(u, v);
+      let x = normalize3(cross3(if (abs(n.y) < 0.99) vec3(0.0, 1.0, 0.0) else vec3(1.0, 0.0, 0.0), n));
+      let y = cross3(n, x);
+      let sum = cell vec3(0.0, 0.0, 0.0);
+      let weight = cell 0.0;
+      let i = cell 0;
+      while (@i < 32) {
+        let h = halfSample(@i, 32, rough);
+        let l = (x * h.x + y * h.y + n * h.z) * (2.0 * h.z) - n;
+        let w = maxF(0.0, dot3(n, l));
+        sum <- @sum + radiance(l) * w;
+        weight <- @weight + w;
+        i <- @i + 1
+      };
+      let c = @sum * (1.0 / @weight);
+      vec4(c.x, c.y, c.z, 1.0)
+    });
+    gpuWriteTextureRgba8Level(host, t, @mip, @dim, @dim, image.pixels);
+    dim <- @dim / 2;
+    mip <- @mip + 1
+  };
+  t
 }
 
-pub def integrateDfg(nv: Float, rough: Float, count: Int): (Float,Float) = {
-    let vx = sqrt(maxF(0.0,1.0-nv*nv));
-    let a2 = rough*rough*rough*rough;
-    let g = (c: Float) -> sqrt(a2+(1.0-a2)*c*c);
-    let scale = cell 0.0;
-    let bias = cell 0.0;
-    let i = cell 0;
-    while (@i < count) {
-        let h = halfSample(@i,count,rough);
-        let vh = vx*h.x+nv*h.z;
-        let nl = 2.0*vh*h.z-nv;
-        if (nl > 0.0) {
-            let w = 2.0*nl*vh/(h.z*(nl*g(nv)+nv*g(nl)));
-            let fc = pow(maxF(0.0,1.0-vh),5.0);
-            scale <- @scale+w*(1.0-fc);
-            bias <- @bias+w*fc
-        };
-        i <- @i+1
+pub def integrateDfg(nv: Float, rough: Float, count: Int): (Float, Float) = {
+  let vx = sqrt(maxF(0.0, 1.0 - nv * nv));
+  let a2 = rough * rough * rough * rough;
+  let g = (c: Float) -> sqrt(a2 + (1.0 - a2) * c * c);
+  let scale = cell 0.0;
+  let bias = cell 0.0;
+  let i = cell 0;
+  while (@i < count) {
+    let h = halfSample(@i, count, rough);
+    let vh = vx * h.x + nv * h.z;
+    let nl = 2.0 * vh * h.z - nv;
+    if (nl > 0.0) {
+      let w = 2.0 * nl * vh / (h.z * (nl * g(nv) + nv * g(nl)));
+      let fc = pow(maxF(0.0, 1.0 - vh), 5.0);
+      scale <- @scale + w * (1.0 - fc);
+      bias <- @bias + w * fc
     };
-    (@scale/intToFloat(count), @bias/intToFloat(count))
+    i <- @i + 1
+  };
+  (@scale / intToFloat(count), @bias / intToFloat(count))
 }
 
-pub def studioDfg(): TexImage = texGenerate(64,64,(u,v) -> {
-    let (a,b) = integrateDfg(u,v,128);
-    vec4(a,b,clampF(a+b,0.0,1.0),1.0)
+pub def studioDfg(): TexImage = texGenerate(64, 64, (u, v) -> {
+  let (a, b) = integrateDfg(u, v, 128);
+  vec4(a, b, clampF(a + b, 0.0, 1.0), 1.0)
 })
 
 // Arc-length convolution on a cylinder. Horizontal = cosine, vertical =
 // curvature in [0,200] m^-1. Normalized profiles preserve uniform irradiance.
-pub def skinDiffusion(): TexImage = texGenerate(128,64,(u,v) -> {
-    let c = 2.0*u-1.0;
-    let s = sqrt(1.0-c*c);
-    let profile = (sigma: Float) -> {
-        let sum = cell 0.0;
-        let weight = cell 0.0;
-        let i = cell (-16);
-        while (@i <= 16) {
-            let r = intToFloat(@i)*0.25;
-            let a = r*sigma*200.0*v;
-            let w = exp(-0.5*r*r);
-            sum <- @sum + w*maxF(0.0,c*cos(a)+s*sin(a));
-            weight <- @weight+w;
-            i <- @i+1
-        };
-        @sum / @weight
+pub def skinDiffusion(): TexImage = texGenerate(128, 64, (u, v) -> {
+  let c = 2.0 * u - 1.0;
+  let s = sqrt(1.0 - c * c);
+  let profile = (sigma: Float) -> {
+    let sum = cell 0.0;
+    let weight = cell 0.0;
+    let i = cell (-16);
+    while (@i <= 16) {
+      let r = intToFloat(@i) * 0.25;
+      let a = r * sigma * 200.0 * v;
+      let w = exp(-0.5 * r * r);
+      sum <- @sum + w * maxF(0.0, c * cos(a) + s * sin(a));
+      weight <- @weight + w;
+      i <- @i + 1
     };
-    vec4(profile(0.0026),profile(0.00115),profile(0.00065),1.0)
+    @sum / @weight
+  };
+  vec4(profile(0.0026), profile(0.00115), profile(0.00065), 1.0)
 })
 
 // Gauss-Legendre nodes and weights, two extra nodes on the longer axis.
-pub def gaussShort(): List (Float,Float) =
-    [(-0.86113631,0.34785485),(-0.33998104,0.65214515),
-      (0.33998104,0.65214515),(0.86113631,0.34785485)]
+pub def gaussShort(): List (Float, Float) =
+  [(-0.86113631, 0.34785485), (-0.33998104, 0.65214515),
+    (0.33998104, 0.65214515), (0.86113631, 0.34785485)]
 
-pub def gaussLong(): List (Float,Float) =
-    [(-0.93246951,0.17132449),(-0.66120939,0.36076157),(-0.23861919,0.46791393),
-      (0.23861919,0.46791393),(0.66120939,0.36076157),(0.93246951,0.17132449)]
+pub def gaussLong(): List (Float, Float) =
+  [(-0.93246951, 0.17132449), (-0.66120939, 0.36076157), (-0.23861919, 0.46791393),
+    (0.23861919, 0.46791393), (0.66120939, 0.36076157), (0.93246951, 0.17132449)]
 
 // ============================================================================
 // GPU-Native Studio LUT Baking (Octahedron Env, GGX DFG, Skin Diffusion)
 // ============================================================================
 
 def sRadiance(n: S3): S3 = {
-    let nx = x3(n);
-    let ny = y3(n);
-    let nz = z3(n);
-    s3v(shCoefficient(0))
-        + s3v(shCoefficient(1)) * nx
-        + s3v(shCoefficient(2)) * ny
-        + s3v(shCoefficient(3)) * nz
-        + s3v(shCoefficient(4)) * (nx * ny)
-        + s3v(shCoefficient(5)) * (ny * nz)
-        + s3v(shCoefficient(6)) * (3.0 * nz * nz - 1.0)
-        + s3v(shCoefficient(7)) * (nx * nz)
-        + s3v(shCoefficient(8)) * (nx * nx - ny * ny)
+  let nx = x3(n);
+  let ny = y3(n);
+  let nz = z3(n);
+  s3v(shCoefficient(0))
+    + s3v(shCoefficient(1)) * nx
+    + s3v(shCoefficient(2)) * ny
+    + s3v(shCoefficient(3)) * nz
+    + s3v(shCoefficient(4)) * (nx * ny)
+    + s3v(shCoefficient(5)) * (ny * nz)
+    + s3v(shCoefficient(6)) * (3.0 * nz * nz - 1.0)
+    + s3v(shCoefficient(7)) * (nx * nz)
+    + s3v(shCoefficient(8)) * (nx * nx - ny * ny)
 }
 
 def sDecodeOct(u: SF, v: SF): S3 = {
-    let x = 2.0 * u - 1.0;
-    let y = 2.0 * v - 1.0;
-    let z = 1.0 - sAbs(x) - sAbs(y);
-    let sx = sSelectF(sLtF(x, 0.0), -1.0, 1.0);
-    let sy = sSelectF(sLtF(y, 0.0), -1.0, 1.0);
-    let folded = sVec3(sx * (1.0 - sAbs(y)), sy * (1.0 - sAbs(x)), z);
-    sNorm3(sSelect3(sLtF(z, 0.0), folded, sVec3(x, y, z)))
+  let x = 2.0 * u - 1.0;
+  let y = 2.0 * v - 1.0;
+  let z = 1.0 - sAbs(x) - sAbs(y);
+  let sx = sSelectF(sLtF(x, 0.0), -1.0, 1.0);
+  let sy = sSelectF(sLtF(y, 0.0), -1.0, 1.0);
+  let folded = sVec3(sx * (1.0 - sAbs(y)), sy * (1.0 - sAbs(x)), z);
+  sNorm3(sSelect3(sLtF(z, 0.0), folded, sVec3(x, y, z)))
 }
 
 def sHalfSample(i: SF, countF: Float, rough: SF): S3 = {
-    let u = (i + 0.5) / countF;
-    let phi = 2.399963229728653 * i;
-    let a = rough * rough;
-    let c = sSqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u));
-    let r = sSqrt(sMax(sF(0.0), 1.0 - c * c));
-    sVec3(r * sCos(phi), r * sSin(phi), c)
+  let u = (i + 0.5) / countF;
+  let phi = 2.399963229728653 * i;
+  let a = rough * rough;
+  let c = sSqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u));
+  let r = sSqrt(sMax(sF(0.0), 1.0 - c * c));
+  sVec3(r * sCos(phi), r * sSin(phi), c)
 }
 
 def buildOctMipQuads(): MeshData = {
-    let mips = 7;
-    let verts: MutArray Float32 = arrayNewZeroed(mips * 4 * 12);
-    let indices: MutArray Int32 = arrayNewZeroed(mips * 6);
-    let mesh = MeshData { verts: verts, indices: indices, vertexCount: mips * 4, indexCount: mips * 6 };
-    let mip = cell 0;
-    while (@mip < mips) {
-        let rough = intToFloat(@mip) / 6.0;
-        let vb = @mip * 4;
-        let n = vec3(0.0, 0.0, 1.0);
-        meshSetVert(mesh, vb + 0, vec3(0.0, 0.0, rough), n, vec2(0.0, 0.0), 1.0, 0.0, 0.0, 1.0);
-        meshSetVert(mesh, vb + 1, vec3(0.0, 0.0, rough), n, vec2(1.0, 0.0), 1.0, 0.0, 0.0, 1.0);
-        meshSetVert(mesh, vb + 2, vec3(0.0, 0.0, rough), n, vec2(0.0, 1.0), 1.0, 0.0, 0.0, 1.0);
-        meshSetVert(mesh, vb + 3, vec3(0.0, 0.0, rough), n, vec2(1.0, 1.0), 1.0, 0.0, 0.0, 1.0);
-        let ib = @mip * 6;
-        arraySet(indices, ib + 0, intToI32(vb + 0));
-        arraySet(indices, ib + 1, intToI32(vb + 2));
-        arraySet(indices, ib + 2, intToI32(vb + 1));
-        arraySet(indices, ib + 3, intToI32(vb + 1));
-        arraySet(indices, ib + 4, intToI32(vb + 2));
-        arraySet(indices, ib + 5, intToI32(vb + 3));
-        mip <- @mip + 1
-    };
-    mesh
+  let mips = 7;
+  let verts: MutArray Float32 = arrayNewZeroed(mips * 4 * 12);
+  let indices: MutArray Int32 = arrayNewZeroed(mips * 6);
+  let mesh = MeshData { verts: verts, indices: indices, vertexCount: mips * 4, indexCount: mips * 6 };
+  let mip = cell 0;
+  while (@mip < mips) {
+    let rough = intToFloat(@mip) / 6.0;
+    let vb = @mip * 4;
+    let n = vec3(0.0, 0.0, 1.0);
+    meshSetVert(mesh, vb + 0, vec3(0.0, 0.0, rough), n, vec2(0.0, 0.0), 1.0, 0.0, 0.0, 1.0);
+    meshSetVert(mesh, vb + 1, vec3(0.0, 0.0, rough), n, vec2(1.0, 0.0), 1.0, 0.0, 0.0, 1.0);
+    meshSetVert(mesh, vb + 2, vec3(0.0, 0.0, rough), n, vec2(0.0, 1.0), 1.0, 0.0, 0.0, 1.0);
+    meshSetVert(mesh, vb + 3, vec3(0.0, 0.0, rough), n, vec2(1.0, 1.0), 1.0, 0.0, 0.0, 1.0);
+    let ib = @mip * 6;
+    arraySet(indices, ib + 0, intToI32(vb + 0));
+    arraySet(indices, ib + 1, intToI32(vb + 2));
+    arraySet(indices, ib + 2, intToI32(vb + 1));
+    arraySet(indices, ib + 3, intToI32(vb + 1));
+    arraySet(indices, ib + 4, intToI32(vb + 2));
+    arraySet(indices, ib + 5, intToI32(vb + 3));
+    mip <- @mip + 1
+  };
+  mesh
 }
 
 /// Bake all 7 mip levels of the 64x64 prefiltered octahedral studio environment directly on GPU.
 /// Returns the temporary quad mesh so the caller can retire its buffers on the next frame.
 pub def bakeStudioOct(host: GpuHost, tex: TextureId): GpuMesh = {
-    let prog = compileShader("bake_studio_oct", () -> {
-        let uvVar = sVary2("uv");
-        let roughVar = sVary1("rough");
-        let vs = () -> {
-            let inp = sStdVertIn();
-            sWriteVary2(uvVar, inp.uv);
-            sWriteVary1(roughVar, z3(inp.pos));
-            sVec4From3F(sVec3(x2(inp.uv) * 2.0 - 1.0, 1.0 - y2(inp.uv) * 2.0, sF(0.0)), 1.0)
-        };
-        let fs = () -> {
-            let uv = sReadVary2(uvVar);
-            let rough = sReadVary1(roughVar);
-            let n = sDecodeOct(x2(uv), y2(uv));
-            let up = sSelect3(sLtF(sAbs(y3(n)), 0.99), s3(0.0, 1.0, 0.0), s3(1.0, 0.0, 0.0));
-            let x = sNorm3(sCross3(up, n));
-            let y = sCross3(n, x);
-            let sum = sVar3(s3(0.0, 0.0, 0.0));
-            let weight = sVarF(sF(0.0));
-            sFor(sI(0), sI(32), i -> {
-                let h = sHalfSample(sI2F(i), 32.0, rough);
-                let l = (x * x3(h) + y * y3(h) + n * z3(h)) * (2.0 * z3(h)) - n;
-                let w = sMax(sF(0.0), sDot3(n, l));
-                sSet3(sum, sGet3(sum) + sRadiance(l) * w);
-                sSetF(weight, sGetF(weight) + w)
-            });
-            let c = sGet3(sum) / sMax(sGetF(weight), sF(1.0e-6));
-            sVec4From3F(c, 1.0)
-        };
-        (vs, fs)
-    });
-    let pipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
-        ..renderPipelineIr("bake_studio_oct", prog),
-        target: Rgba8Only, depthTest: false, depthWrite: false, cull: CullNone,
-    });
-    let bg = gpuBindGroup(host, pipe, 0, []);
-    let quads = gpuUploadMesh(host, buildOctMipQuads(), false);
-    let mip = cell 0;
-    while (@mip < 7) {
-        let view = gpuTextureMipView(host, tex, @mip);
-        let range = SubMeshRange {
-            vertOffset: @mip * 4, vertCount: 4,
-            indexOffset: @mip * 6, indexCount: 6,
-        };
-        gpuOffscreen(host, PassDesc {
-            color: clearedTexture(view), depth: None,
-            clearColor: vec4(0.0, 0.0, 0.0, 0.0), clearDepth: 1.0,
-        }, () -> gpuDrawRange(host, pipe, bg, quads, range));
-        gpuDestroyTexture(host, view);
-        mip <- @mip + 1
+  let prog = compileShader("bake_studio_oct", () -> {
+    let uvVar = sVary2("uv");
+    let roughVar = sVary1("rough");
+    let vs = () -> {
+      let inp = sStdVertIn();
+      sWriteVary2(uvVar, inp.uv);
+      sWriteVary1(roughVar, z3(inp.pos));
+      sVec4From3F(sVec3(x2(inp.uv) * 2.0 - 1.0, 1.0 - y2(inp.uv) * 2.0, sF(0.0)), 1.0)
     };
-    gpuReleaseGroup(host, bg);
-    quads
+    let fs = () -> {
+      let uv = sReadVary2(uvVar);
+      let rough = sReadVary1(roughVar);
+      let n = sDecodeOct(x2(uv), y2(uv));
+      let up = sSelect3(sLtF(sAbs(y3(n)), 0.99), s3(0.0, 1.0, 0.0), s3(1.0, 0.0, 0.0));
+      let x = sNorm3(sCross3(up, n));
+      let y = sCross3(n, x);
+      let sum = sVar3(s3(0.0, 0.0, 0.0));
+      let weight = sVarF(sF(0.0));
+      sFor(sI(0), sI(32), i -> {
+        let h = sHalfSample(sI2F(i), 32.0, rough);
+        let l = (x * x3(h) + y * y3(h) + n * z3(h)) * (2.0 * z3(h)) - n;
+        let w = sMax(sF(0.0), sDot3(n, l));
+        sSet3(sum, sGet3(sum) + sRadiance(l) * w);
+        sSetF(weight, sGetF(weight) + w)
+      });
+      let c = sGet3(sum) / sMax(sGetF(weight), sF(1.0e-6));
+      sVec4From3F(c, 1.0)
+    };
+    (vs, fs)
+  });
+  let pipe = gpuCreateRenderPipeline(host, RenderPipelineDesc {
+    ..renderPipelineIr("bake_studio_oct", prog),
+    target: Rgba8Only, depthTest: false, depthWrite: false, cull: CullNone,
+  });
+  let bg = gpuBindGroup(host, pipe, 0, []);
+  let quads = gpuUploadMesh(host, buildOctMipQuads(), false);
+  let mip = cell 0;
+  while (@mip < 7) {
+    let view = gpuTextureMipView(host, tex, @mip);
+    let range = SubMeshRange {
+      vertOffset: @mip * 4, vertCount: 4,
+      indexOffset: @mip * 6, indexCount: 6,
+    };
+    gpuOffscreen(host, PassDesc {
+      color: clearedTexture(view), depth: None,
+      clearColor: vec4(0.0, 0.0, 0.0, 0.0), clearDepth: 1.0,
+    }, () -> gpuDrawRange(host, pipe, bg, quads, range));
+    gpuDestroyTexture(host, view);
+    mip <- @mip + 1
+  };
+  gpuReleaseGroup(host, bg);
+  quads
 }
 
 /// Bake 64x64 GGX split-sum DFG LUT directly on GPU inside an active `gpuFrame`.
 pub def bakeStudioDfg(host: GpuHost, baker: TexBaker, tex: TextureId): Void = {
-    let pipe = gpuCreateBakePipeline(host, "bake_studio_dfg", (uv: S2) -> {
-        let nv = x2(uv);
-        let rough = y2(uv);
-        let vx = sSqrt(sMax(sF(0.0), 1.0 - nv * nv));
-        let a = rough * rough;
-        let a2 = a * a;
-        let g = (c: SF) -> sSqrt(a2 + (1.0 - a2) * c * c);
-        let scale = sVarF(sF(0.0));
-        let bias = sVarF(sF(0.0));
-        sFor(sI(0), sI(128), i -> {
-            let h = sHalfSample(sI2F(i), 128.0, rough);
-            let hz = z3(h);
-            let vh = vx * x3(h) + nv * hz;
-            let nl = 2.0 * vh * hz - nv;
-            sIf(sGtF(nl, 0.0), () -> {
-                let w = 2.0 * nl * vh / sMax(sF(1.0e-7), hz * (nl * g(nv) + nv * g(nl)));
-                let t = sMax(sF(0.0), 1.0 - vh);
-                let t2 = t * t;
-                let fc = t2 * t2 * t;
-                sSetF(scale, sGetF(scale) + w * (1.0 - fc));
-                sSetF(bias, sGetF(bias) + w * fc)
-            })
-        });
-        let aOut = sGetF(scale) / 128.0;
-        let bOut = sGetF(bias) / 128.0;
-        sVec4(aOut, bOut, sClampF(aOut + bOut, 0.0, 1.0), sF(1.0))
+  let pipe = gpuCreateBakePipeline(host, "bake_studio_dfg", (uv: S2) -> {
+    let nv = x2(uv);
+    let rough = y2(uv);
+    let vx = sSqrt(sMax(sF(0.0), 1.0 - nv * nv));
+    let a = rough * rough;
+    let a2 = a * a;
+    let g = (c: SF) -> sSqrt(a2 + (1.0 - a2) * c * c);
+    let scale = sVarF(sF(0.0));
+    let bias = sVarF(sF(0.0));
+    sFor(sI(0), sI(128), i -> {
+      let h = sHalfSample(sI2F(i), 128.0, rough);
+      let hz = z3(h);
+      let vh = vx * x3(h) + nv * hz;
+      let nl = 2.0 * vh * hz - nv;
+      sIf(sGtF(nl, 0.0), () -> {
+        let w = 2.0 * nl * vh / sMax(sF(1.0e-7), hz * (nl * g(nv) + nv * g(nl)));
+        let t = sMax(sF(0.0), 1.0 - vh);
+        let t2 = t * t;
+        let fc = t2 * t2 * t;
+        sSetF(scale, sGetF(scale) + w * (1.0 - fc));
+        sSetF(bias, sGetF(bias) + w * fc)
+      })
     });
-    let bg = gpuBindGroup(host, pipe, 0, []);
-    gpuBakeRgba8(host, baker, tex, 64, 64, pipe, bg, false);
-    gpuReleaseGroup(host, bg)
+    let aOut = sGetF(scale) / 128.0;
+    let bOut = sGetF(bias) / 128.0;
+    sVec4(aOut, bOut, sClampF(aOut + bOut, 0.0, 1.0), sF(1.0))
+  });
+  let bg = gpuBindGroup(host, pipe, 0, []);
+  gpuBakeRgba8(host, baker, tex, 64, 64, pipe, bg, false);
+  gpuReleaseGroup(host, bg)
 }
 
 /// Bake 128x64 cylindrical skin diffusion LUT directly on GPU inside an active `gpuFrame`.
 pub def bakeSkinDiffusion(host: GpuHost, baker: TexBaker, tex: TextureId): Void = {
-    let pipe = gpuCreateBakePipeline(host, "bake_skin_diffusion", (uv: S2) -> {
-        let c = 2.0 * x2(uv) - 1.0;
-        let s = sSqrt(sMax(sF(0.0), 1.0 - c * c));
-        let v = y2(uv);
-        let sumR = sVarF(sF(0.0));
-        let sumG = sVarF(sF(0.0));
-        let sumB = sVarF(sF(0.0));
-        let weight = sVarF(sF(0.0));
-        sFor(sI(0), sI(33), idx -> {
-            let r = sI2F(idx - 16) * 0.25;
-            let w = sExp(-0.5 * r * r);
-            let rv = r * 200.0 * v;
-            let aR = rv * 0.0026;
-            let aG = rv * 0.00115;
-            let aB = rv * 0.00065;
-            sSetF(sumR, sGetF(sumR) + w * sMax(sF(0.0), c * sCos(aR) + s * sSin(aR)));
-            sSetF(sumG, sGetF(sumG) + w * sMax(sF(0.0), c * sCos(aG) + s * sSin(aG)));
-            sSetF(sumB, sGetF(sumB) + w * sMax(sF(0.0), c * sCos(aB) + s * sSin(aB)));
-            sSetF(weight, sGetF(weight) + w)
-        });
-        let invW = 1.0 / sMax(sGetF(weight), sF(1.0e-6));
-        sVec4(sGetF(sumR) * invW, sGetF(sumG) * invW, sGetF(sumB) * invW, sF(1.0))
+  let pipe = gpuCreateBakePipeline(host, "bake_skin_diffusion", (uv: S2) -> {
+    let c = 2.0 * x2(uv) - 1.0;
+    let s = sSqrt(sMax(sF(0.0), 1.0 - c * c));
+    let v = y2(uv);
+    let sumR = sVarF(sF(0.0));
+    let sumG = sVarF(sF(0.0));
+    let sumB = sVarF(sF(0.0));
+    let weight = sVarF(sF(0.0));
+    sFor(sI(0), sI(33), idx -> {
+      let r = sI2F(idx - 16) * 0.25;
+      let w = sExp(-0.5 * r * r);
+      let rv = r * 200.0 * v;
+      let aR = rv * 0.0026;
+      let aG = rv * 0.00115;
+      let aB = rv * 0.00065;
+      sSetF(sumR, sGetF(sumR) + w * sMax(sF(0.0), c * sCos(aR) + s * sSin(aR)));
+      sSetF(sumG, sGetF(sumG) + w * sMax(sF(0.0), c * sCos(aG) + s * sSin(aG)));
+      sSetF(sumB, sGetF(sumB) + w * sMax(sF(0.0), c * sCos(aB) + s * sSin(aB)));
+      sSetF(weight, sGetF(weight) + w)
     });
-    let bg = gpuBindGroup(host, pipe, 0, []);
-    gpuBakeRgba8(host, baker, tex, 128, 64, pipe, bg, false);
-    gpuReleaseGroup(host, bg)
+    let invW = 1.0 / sMax(sGetF(weight), sF(1.0e-6));
+    sVec4(sGetF(sumR) * invW, sGetF(sumG) * invW, sGetF(sumB) * invW, sF(1.0))
+  });
+  let bg = gpuBindGroup(host, pipe, 0, []);
+  gpuBakeRgba8(host, baker, tex, 128, 64, pipe, bg, false);
+  gpuReleaseGroup(host, bg)
 }
