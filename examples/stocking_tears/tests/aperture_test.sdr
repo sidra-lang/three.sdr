@@ -38,26 +38,29 @@ def main(): Void = {
             * pitch(v * sn, angle * abs(sin(a)), false);
           t + (1.0 - t) * 0.072 * exp(-0.55 / (z * sqrt(jac)))
         };
-        let i = cell 0;
-        while (@i < 48) {
-          let z = (intToFloat(@i % 8) + 0.5) / 8.0;
-          let phi = pi() * (intToFloat(@i / 8) + 0.2) / 6.0;
-          let t = sheet(z, phi, false);
-          let diff = abs(t - sheet(z, phi, true));
-          error <- @error + diff; worst <- maxF(@worst, diff);
-          count <- @count + 1.0;
-          // Cosine-weighted hemisphere. Integrate an upper
-          // envelope for both lobes, including forward scattering.
-          let j = cell 0; let flux = cell 0.0;
-          while (@j < 128) {
-            let nv = sqrt((intToFloat(@j % 8) + 0.5) / 8.0);
-            let a = pi() * (intToFloat(@j / 8) + 0.5) / 8.0;
-            let covered = minF(1.0 - t, 1.0 - sheet(nv, a, false));
-            flux <- @flux + covered * (reflectionLimit() + forwardLimit()) / 128.0;
-            j <- @j + 1
-          };
-          energy <- maxF(@energy, t + @flux);
-          i <- @i + 1
+        for (i = 0) {
+          if (i < 48) {
+            let z = (intToFloat(i % 8) + 0.5) / 8.0;
+            let phi = pi() * (intToFloat(i / 8) + 0.2) / 6.0;
+            let t = sheet(z, phi, false);
+            let diff = abs(t - sheet(z, phi, true));
+            error <- @error + diff; worst <- maxF(@worst, diff);
+            count <- @count + 1.0;
+            // Cosine-weighted hemisphere. Integrate an upper
+            // envelope for both lobes, including forward scattering.
+            let flux = cell 0.0;
+            for (j = 0) {
+              if (j < 128) {
+                let nv = sqrt((intToFloat(j % 8) + 0.5) / 8.0);
+                let a = pi() * (intToFloat(j / 8) + 0.5) / 8.0;
+                let covered = minF(1.0 - t, 1.0 - sheet(nv, a, false));
+                flux <- @flux + covered * (reflectionLimit() + forwardLimit()) / 128.0;
+                continue(j + 1)
+              }
+            };
+            energy <- maxF(@energy, t + @flux);
+            continue(i + 1)
+          }
         }
       }
     }
@@ -74,13 +77,16 @@ def main(): Void = {
   // Box mips retain mean openness and unresolved slope energy.
   for image in [texNylonKnit(128), texSpunKnit(128), texSkinMicroGrain(128)] {
     let src = cell image;
-    while ((@src).width > 1) {
-      let next = texDownsample2x(@src);
-      for ch in [0, 1, 2, 3] {
-        let mean = (unpack(@src, 0, 0, ch) + unpack(@src, 1, 0, ch) + unpack(@src, 0, 1, ch) + unpack(@src, 1, 1, ch)) * 0.25;
-        assert(abs(mean - unpack(next, 0, 0, ch)) <= 0.002)
-      };
-      src <- next
+    for () {
+      if ((@src).width > 1) {
+        let next = texDownsample2x(@src);
+        for ch in [0, 1, 2, 3] {
+          let mean = (unpack(@src, 0, 0, ch) + unpack(@src, 1, 0, ch) + unpack(@src, 0, 1, ch) + unpack(@src, 1, 1, ch)) * 0.25;
+          assert(abs(mean - unpack(next, 0, 0, ch)) <= 0.002)
+        };
+        src <- next;
+        continue()
+      }
     };
     assert(unpack(@src, 0, 0, 3) > 0.01)
   }

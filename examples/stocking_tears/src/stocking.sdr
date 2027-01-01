@@ -161,14 +161,17 @@ def resetPattern(sim: StockingSim, fm: FractureMesh): Void = {
     let faces: Vec Int32 = vecNew();
     for binding in [true, false] {
       let i = cell 0;
-      while (@i < fm.baseTriCount * 3) {
-        let at = (j: Int) -> arrayGet(fm.baseIndices, @i + j);
-        let course = (j: Int) -> f32ToFloat(arrayGet(fm.baseVerts, i32ToInt(at(j)) * 12 + 7));
-        let v = (course(0) + course(1) + course(2)) / 3.0;
-        if (v >= f.x && (v < f.y) == binding) {
-          vecPush(faces, at(0)); vecPush(faces, at(1)); vecPush(faces, at(2))
-        };
-        i <- @i + 3
+      for () {
+        if (@i < fm.baseTriCount * 3) {
+          let at = (j: Int) -> arrayGet(fm.baseIndices, @i + j);
+          let course = (j: Int) -> f32ToFloat(arrayGet(fm.baseVerts, i32ToInt(at(j)) * 12 + 7));
+          let v = (course(0) + course(1) + course(2)) / 3.0;
+          if (v >= f.x && (v < f.y) == binding) {
+            vecPush(faces, at(0)); vecPush(faces, at(1)); vecPush(faces, at(2))
+          };
+          i <- @i + 3;
+          continue()
+        }
       };
       if (binding) sim.fixed.weltIndices <- vecLen(faces) * 4
     };
@@ -310,32 +313,40 @@ def stockingEnsureCapacity(host: GpuHost, sim: StockingSim, needVerts: Int, need
     let fmNew = fractureMeshGrow(cpu0.fm, newCapV, newCapT);
 
     let newPoses: MutArray Float32 = arrayNewZeroed(sim.fixed.poseCount * newCapV * 6);
-    let p = cell 0;
-    while (@p < sim.fixed.poseCount) {
-      let srcOff = @p * oldCapV * 6;
-      let dstOff = @p * newCapV * 6;
-      let j = cell 0;
-      while (@j < actV * 6) {
-        arraySet(newPoses, dstOff + @j, arrayGet(cpu0.nylonPoses, srcOff + @j));
-        j <- @j + 1
-      };
-      p <- @p + 1
+    for (p = 0) {
+      if (p < sim.fixed.poseCount) {
+        let srcOff = p * oldCapV * 6;
+        let dstOff = p * newCapV * 6;
+        for (j = 0) {
+          if (j < actV * 6) {
+            arraySet(newPoses, dstOff + j, arrayGet(cpu0.nylonPoses, srcOff + j));
+            continue(j + 1)
+          }
+        };
+        continue(p + 1)
+      }
     };
 
     let newRim: MutArray Float32 = arrayNewZeroed(newCapV);
     let newPA: MutArray Float32 = arrayNewZeroed(newCapV * 2);
     let newSeam: MutArray Int32 = arrayNewZeroed(newCapV);
     let i = cell 0;
-    while (@i < actV) {
-      arraySet(newRim, @i, arrayGet(cpu0.rimCpu, @i));
-      arraySet(newPA, @i * 2 + 0, arrayGet(cpu0.pinchAreaCpu, @i * 2 + 0));
-      arraySet(newPA, @i * 2 + 1, arrayGet(cpu0.pinchAreaCpu, @i * 2 + 1));
-      arraySet(newSeam, @i, intToI32(arrayGet(fmNew.seamSources, @i)));
-      i <- @i + 1
+    for () {
+      if (@i < actV) {
+        arraySet(newRim, @i, arrayGet(cpu0.rimCpu, @i));
+        arraySet(newPA, @i * 2 + 0, arrayGet(cpu0.pinchAreaCpu, @i * 2 + 0));
+        arraySet(newPA, @i * 2 + 1, arrayGet(cpu0.pinchAreaCpu, @i * 2 + 1));
+        arraySet(newSeam, @i, intToI32(arrayGet(fmNew.seamSources, @i)));
+        i <- @i + 1;
+        continue()
+      }
     };
-    while (@i < newCapV) {
-      arraySet(newSeam, @i, intToI32(@i));
-      i <- @i + 1
+    for () {
+      if (@i < newCapV) {
+        arraySet(newSeam, @i, intToI32(@i));
+        i <- @i + 1;
+        continue()
+      }
     };
 
     let poses = gpuCreateBufferF32(host, newPoses, bufStorage() | bufCopyDst());
@@ -422,14 +433,20 @@ def vertInTearableZone(sim: StockingSim, fm: FractureMesh, v: Int, leg: Int): Bo
 def stitchBidirPath(posPath: Vec Int, negPath: Vec Int, center: Int): Vec Int = {
   let full: Vec Int = vecNew();
   let k = cell (vecLen(posPath) - 1);
-  while (@k >= 0) {
-    vecPush(full, vecGetOr(posPath, @k, center));
-    k <- @k - 1
+  for () {
+    if (@k >= 0) {
+      vecPush(full, vecGetOr(posPath, @k, center));
+      k <- @k - 1;
+      continue()
+    }
   };
   k <- 1;
-  while (@k < vecLen(negPath)) {
-    vecPush(full, vecGetOr(negPath, @k, center));
-    k <- @k + 1
+  for () {
+    if (@k < vecLen(negPath)) {
+      vecPush(full, vecGetOr(negPath, @k, center));
+      k <- @k + 1;
+      continue()
+    }
   };
   full
 }
@@ -440,9 +457,12 @@ def syncRimAndAreaMassFull(sim: StockingSim): Void = {
   let activeV = @(cpu.fm.activeVertCount);
   let tips = fractureComputeRim(cpu.fm, cpu.rimCpu);
   let i = cell 0;
-  while (@i < activeV) {
-    arraySet(cpu.tipSlot, @i, -1);
-    i <- @i + 1
+  for () {
+    if (@i < activeV) {
+      arraySet(cpu.tipSlot, @i, -1);
+      i <- @i + 1;
+      continue()
+    }
   };
   let tCount = cell 0;
   for tv in tips {
@@ -457,9 +477,12 @@ def syncRimAndAreaMassFull(sim: StockingSim): Void = {
   let areaInv = cpu.scratch;
   fractureComputeAreaInvMass(cpu.fm, 4.5e-5, 14.0, areaInv);
   i <- 0;
-  while (@i < activeV) {
-    arraySet(cpu.pinchAreaCpu, @i * 2 + 1, if (arrayGet(cpu.fm.vTriHead, @i) < 0) 0.0f32 else arrayGet(areaInv, @i));
-    i <- @i + 1
+  for () {
+    if (@i < activeV) {
+      arraySet(cpu.pinchAreaCpu, @i * 2 + 1, if (arrayGet(cpu.fm.vTriHead, @i) < 0) 0.0f32 else arrayGet(areaInv, @i));
+      i <- @i + 1;
+      continue()
+    }
   }
 }
 
@@ -481,47 +504,51 @@ def syncInterpVerts(host: GpuHost, sim: StockingSim, items: Vec (Int, Int, Int, 
     let stridePose = capV * 6;
     let minV = cell capV;
     let maxV = cell 0;
-    let i = cell 0;
-    while (@i < nM) {
-      let (m, a, b, t) = match vecGet(items, @i) { Some(x) -> x, None -> (0, 0, 0, 0.5) };
-      let w0 = 1.0 - t;
-      let w1 = t;
-      let oa = i32ToInt(arrayGet(fm.originVert, a));
-      let ob = i32ToInt(arrayGet(fm.originVert, b));
-      vecPush(@(sim.interpHistory), (m, oa, ob, t));
-      if (m < @minV) { minV <- m };
-      if (m + 1 > @maxV) { maxV <- m + 1 };
-      let p = cell 0;
-      while (@p < sim.fixed.poseCount) {
-        let offP = @p * stridePose;
-        let ba = offP + oa * 6;
-        let bb = offP + ob * 6;
-        let bm = offP + m * 6;
-        let k = cell 0;
-        while (@k < 3) {
-          let va = f32ToFloat(arrayGet(poses, ba + @k));
-          let vb = f32ToFloat(arrayGet(poses, bb + @k));
-          arraySet(poses, bm + @k, floatToF32(w0 * va + w1 * vb));
-          k <- @k + 1
+    for (i = 0) {
+      if (i < nM) {
+        let (m, a, b, t) = match vecGet(items, i) { Some(x) -> x, None -> (0, 0, 0, 0.5) };
+        let w0 = 1.0 - t;
+        let w1 = t;
+        let oa = i32ToInt(arrayGet(fm.originVert, a));
+        let ob = i32ToInt(arrayGet(fm.originVert, b));
+        vecPush(@(sim.interpHistory), (m, oa, ob, t));
+        if (m < @minV) { minV <- m };
+        if (m + 1 > @maxV) { maxV <- m + 1 };
+        for (p = 0) {
+          if (p < sim.fixed.poseCount) {
+            let offP = p * stridePose;
+            let ba = offP + oa * 6;
+            let bb = offP + ob * 6;
+            let bm = offP + m * 6;
+            for (k = 0) {
+              if (k < 3) {
+                let va = f32ToFloat(arrayGet(poses, ba + k));
+                let vb = f32ToFloat(arrayGet(poses, bb + k));
+                arraySet(poses, bm + k, floatToF32(w0 * va + w1 * vb));
+                continue(k + 1)
+              }
+            };
+            let n = normalize3(vec3(
+              w0 * f32ToFloat(arrayGet(poses, ba + 3)) + w1 * f32ToFloat(arrayGet(poses, bb + 3)),
+              w0 * f32ToFloat(arrayGet(poses, ba + 4)) + w1 * f32ToFloat(arrayGet(poses, bb + 4)),
+              w0 * f32ToFloat(arrayGet(poses, ba + 5)) + w1 * f32ToFloat(arrayGet(poses, bb + 5))
+            ));
+            arraySet(poses, bm + 3, floatToF32(n.x));
+            arraySet(poses, bm + 4, floatToF32(n.y));
+            arraySet(poses, bm + 5, floatToF32(n.z));
+            continue(p + 1)
+          }
         };
-        let n = normalize3(vec3(
-          w0 * f32ToFloat(arrayGet(poses, ba + 3)) + w1 * f32ToFloat(arrayGet(poses, bb + 3)),
-          w0 * f32ToFloat(arrayGet(poses, ba + 4)) + w1 * f32ToFloat(arrayGet(poses, bb + 4)),
-          w0 * f32ToFloat(arrayGet(poses, ba + 5)) + w1 * f32ToFloat(arrayGet(poses, bb + 5))
-        ));
-        arraySet(poses, bm + 3, floatToF32(n.x));
-        arraySet(poses, bm + 4, floatToF32(n.y));
-        arraySet(poses, bm + 5, floatToF32(n.z));
-        p <- @p + 1
-      };
-      i <- @i + 1
+        continue(i + 1)
+      }
     };
     let span = @maxV - @minV;
     if (span > 0) {
-      let p = cell 0;
-      while (@p < sim.fixed.poseCount) {
-        uploadF32Range(host, gpu.poseStockBuf, poses, @p * stridePose + @minV * 6, span * 6);
-        p <- @p + 1
+      for (p = 0) {
+        if (p < sim.fixed.poseCount) {
+          uploadF32Range(host, gpu.poseStockBuf, poses, p * stridePose + @minV * 6, span * 6);
+          continue(p + 1)
+        }
       };
       if (cloneLive) {
         uploadF32Range(host, gpu.liveBuf, fm.mesh.verts, @minV * 12, span * 12);
@@ -590,10 +617,11 @@ def syncTopologyToGpu(
     triColorBuildFull(host, gpu.triVertsBuf, cpu.triColor, fm);
     hingeColorBuildFull(host, gpu.hingeVertsBuf, cpu.hingeColor, fm);
 
-    let i = cell 0;
-    while (@i < activeV) {
-      arraySet(cpu.seamI32Cpu, @i, intToI32(arrayGet(fm.seamSources, @i)));
-      i <- @i + 1
+    for (i = 0) {
+      if (i < activeV) {
+        arraySet(cpu.seamI32Cpu, i, intToI32(arrayGet(fm.seamSources, i)));
+        continue(i + 1)
+      }
     };
 
     uploadF32Range(host, gpu.restBuf, fm.mesh.verts, 0, activeV * 12);
@@ -696,17 +724,18 @@ def findNearestByUv(sim: StockingSim, fm: FractureMesh, leg: Int, targetU: Float
   let nV = @(fm.activeVertCount);
   let bestV = cell -1;
   let bestD2 = cell 1.0e30;
-  let i = cell 0;
-  while (@i < nV) {
-    if (vertInTearableZone(sim, fm, @i, leg)) {
-      let uv = meshVertUv(fm.mesh, @i);
-      let du0 = uv.x - targetU;
-      let du = if (du0 > 0.5) du0 - 1.0 else if (du0 < -0.5) du0 + 1.0 else du0;
-      let dv = uv.y - targetV;
-      let d2 = du * du + dv * dv;
-      if (d2 < @bestD2) { bestD2 <- d2; bestV <- @i }
-    };
-    i <- @i + 1
+  for (i = 0) {
+    if (i < nV) {
+      if (vertInTearableZone(sim, fm, i, leg)) {
+        let uv = meshVertUv(fm.mesh, i);
+        let du0 = uv.x - targetU;
+        let du = if (du0 > 0.5) du0 - 1.0 else if (du0 < -0.5) du0 + 1.0 else du0;
+        let dv = uv.y - targetV;
+        let d2 = du * du + dv * dv;
+        if (d2 < @bestD2) { bestD2 <- d2; bestV <- i }
+      };
+      continue(i + 1)
+    }
   };
   @bestV
 }
@@ -894,10 +923,11 @@ pub def stockingUploadPose(
   let stridePose = gpu.capVerts * 6;
   let dstOff = pose * stridePose;
   let baseWords = cpu.fm.baseVertCount * 6;
-  let i = cell 0;
-  while (@i < baseWords) {
-    arraySet(cpu.nylonPoses, dstOff + @i, arrayGet(nylonBasePoseSlice, @i));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < baseWords) {
+      arraySet(cpu.nylonPoses, dstOff + i, arrayGet(nylonBasePoseSlice, i));
+      continue(i + 1)
+    }
   };
   // Replay any prior refinement/cut interpolations onto this newly materialized pose.
   for item in @(sim.interpHistory) {
@@ -907,12 +937,13 @@ pub def stockingUploadPose(
       let ba = dstOff + oa * 6;
       let bb = dstOff + ob * 6;
       let bm = dstOff + m * 6;
-      let k = cell 0;
-      while (@k < 3) {
-        let va = f32ToFloat(arrayGet(cpu.nylonPoses, ba + @k));
-        let vb = f32ToFloat(arrayGet(cpu.nylonPoses, bb + @k));
-        arraySet(cpu.nylonPoses, bm + @k, floatToF32(w0 * va + t * vb));
-        k <- @k + 1
+      for (k = 0) {
+        if (k < 3) {
+          let va = f32ToFloat(arrayGet(cpu.nylonPoses, ba + k));
+          let vb = f32ToFloat(arrayGet(cpu.nylonPoses, bb + k));
+          arraySet(cpu.nylonPoses, bm + k, floatToF32(w0 * va + t * vb));
+          continue(k + 1)
+        }
       };
       let n = normalize3(vec3(
         w0 * f32ToFloat(arrayGet(cpu.nylonPoses, ba + 3)) + t * f32ToFloat(arrayGet(cpu.nylonPoses, bb + 3)),
@@ -943,17 +974,19 @@ pub def stockingUploadPose(
 
 def copyPose(cpu: StockingCpu, capacity: Int, poseIdx: Int, activeV: Int): Void = {
   let stridePose = capacity * 6;
-  let i = cell 0;
-  while (@i < activeV) {
-    let orig = i32ToInt(arrayGet(cpu.fm.originVert, @i));
-    let pBase = poseIdx * stridePose + orig * 6;
-    let vBase = @i * 12;
-    let k = cell 0;
-    while (@k < 6) {
-      arraySet(cpu.fm.mesh.verts, vBase + @k, arrayGet(cpu.nylonPoses, pBase + @k));
-      k <- @k + 1
-    };
-    i <- @i + 1
+  for (i = 0) {
+    if (i < activeV) {
+      let orig = i32ToInt(arrayGet(cpu.fm.originVert, i));
+      let pBase = poseIdx * stridePose + orig * 6;
+      let vBase = i * 12;
+      for (k = 0) {
+        if (k < 6) {
+          arraySet(cpu.fm.mesh.verts, vBase + k, arrayGet(cpu.nylonPoses, pBase + k));
+          continue(k + 1)
+        }
+      };
+      continue(i + 1)
+    }
   };
   fractureRebuildPoseCaches(cpu.fm)
 }
@@ -1057,35 +1090,38 @@ def integrateCloth(host: GpuHost, sim: StockingSim, p: StockingPullParams, coupl
   let nHingeColors = @(hc.table.usedColors);
 
   let seed = stockingPinchSeed(sim);
-  let sub = cell 0;
-  while (@sub < nSub) {
-    dispatchKernelCount(host, gpu.kernels.predictKernel, (subParams, seed), activeV);
-    let c = cell 0;
-    while (@c < nColors) {
-      let cnt = arrayGet(tc.table.bucketCnt, @c);
-      if (cnt > 0) {
-        let off = arrayGet(tc.table.bucketOff, @c);
-        dispatchKernelCount(host, gpu.kernels.femTriKernel, KnitStep { style: p.style, offset: off, count: cnt, invH2: invH2 }, cnt)
+  for (sub = 0) {
+    if (sub < nSub) {
+      dispatchKernelCount(host, gpu.kernels.predictKernel, (subParams, seed), activeV);
+      for (c = 0) {
+        if (c < nColors) {
+          let cnt = arrayGet(tc.table.bucketCnt, c);
+          if (cnt > 0) {
+            let off = arrayGet(tc.table.bucketOff, c);
+            dispatchKernelCount(host, gpu.kernels.femTriKernel, KnitStep { style: p.style, offset: off, count: cnt, invH2: invH2 }, cnt)
+          };
+          continue(c + 1)
+        }
       };
-      c <- @c + 1
-    };
-    sim.fixed.parity <- 1 - @(sim.fixed.parity);
-    if (@(sim.fixed.parity) == 0) {
-      let invH2Bend = invH2 * 0.25;
-      let hb = cell 0;
-      while (@hb < nHingeColors) {
-        let cnt = arrayGet(hc.table.bucketCnt, @hb);
-        if (cnt > 0) {
-          let off = arrayGet(hc.table.bucketOff, @hb);
-          dispatchKernelCount(host, gpu.kernels.bendHingeKernel, KnitStep { style: p.style, offset: off, count: cnt, invH2: invH2Bend }, cnt)
-        };
-        hb <- @hb + 1
-      }
-    };
-    couple();
-    dispatchKernelCount(host, gpu.kernels.collideKernel, subParams, activeV);
-    dispatchKernelCount(host, gpu.kernels.velSeamKernel, velArgs, activeV);
-    sub <- @sub + 1
+      sim.fixed.parity <- 1 - @(sim.fixed.parity);
+      if (@(sim.fixed.parity) == 0) {
+        let invH2Bend = invH2 * 0.25;
+        for (hb = 0) {
+          if (hb < nHingeColors) {
+            let cnt = arrayGet(hc.table.bucketCnt, hb);
+            if (cnt > 0) {
+              let off = arrayGet(hc.table.bucketOff, hb);
+              dispatchKernelCount(host, gpu.kernels.bendHingeKernel, KnitStep { style: p.style, offset: off, count: cnt, invH2: invH2Bend }, cnt)
+            };
+            continue(hb + 1)
+          }
+        }
+      };
+      couple();
+      dispatchKernelCount(host, gpu.kernels.collideKernel, subParams, activeV);
+      dispatchKernelCount(host, gpu.kernels.velSeamKernel, velArgs, activeV);
+      continue(sub + 1)
+    }
   }
 }
 
@@ -1172,52 +1208,54 @@ pub def stockingApplyReadyStressFracture(
     let bestTip = cell -1;
     let bestE1 = cell vec3(1.0, 0.0, 0.0);
 
-    let ci = cell 0;
-    while (@ci < nChunks) {
-      let base = peakHeader() + @ci * peakStride();
-      let s1 = f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 0));
-      let tIdx = floatToInt(f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 1)) + 0.5);
-      if (s1 * maxSensitivity >= 1.0 && tIdx >= 0 && tIdx < actT) {
-        let ib = tIdx * 3;
-        let i0 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
-        let i1 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 1));
-        let i2 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 2));
-        if (vertInTearableZone(sim, fm0, i0, grabLeg)
-          && vertInTearableZone(sim, fm0, i1, grabLeg)
-          && vertInTearableZone(sim, fm0, i2, grabLeg)) {
-          let cRest = (1.0 / 3.0) * (
-            meshVertPos(fm0.mesh, i0) + meshVertPos(fm0.mesh, i1) + meshVertPos(fm0.mesh, i2)
-          );
-          let nearTip = cell -1;
-          let nearD2 = cell (0.045 * 0.045);
-          let ti = cell 0;
-          while (@ti < nTips) {
-            let tv = arrayGet(tipBuf, @ti);
-            if (tv >= 0 && vertInTearableZone(sim, fm0, tv, grabLeg)) {
-              if (tv == i0 || tv == i1 || tv == i2) {
-                nearTip <- tv;
-                nearD2 <- -1.0
-              } else if (@nearD2 > 0.0) {
-                let d2 = len3Sq(meshVertPos(fm0.mesh, tv) - cRest);
-                if (d2 < @nearD2) { nearD2 <- d2; nearTip <- tv }
+    for (ci = 0) {
+      if (ci < nChunks) {
+        let base = peakHeader() + ci * peakStride();
+        let s1 = f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 0));
+        let tIdx = floatToInt(f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 1)) + 0.5);
+        if (s1 * maxSensitivity >= 1.0 && tIdx >= 0 && tIdx < actT) {
+          let ib = tIdx * 3;
+          let i0 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 0));
+          let i1 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 1));
+          let i2 = i32ToInt(arrayGet(fm0.mesh.indices, ib + 2));
+          if (vertInTearableZone(sim, fm0, i0, grabLeg)
+            && vertInTearableZone(sim, fm0, i1, grabLeg)
+            && vertInTearableZone(sim, fm0, i2, grabLeg)) {
+            let cRest = (1.0 / 3.0) * (
+              meshVertPos(fm0.mesh, i0) + meshVertPos(fm0.mesh, i1) + meshVertPos(fm0.mesh, i2)
+            );
+            let nearTip = cell -1;
+            let nearD2 = cell (0.045 * 0.045);
+            for (ti = 0) {
+              if (ti < nTips) {
+                let tv = arrayGet(tipBuf, ti);
+                if (tv >= 0 && vertInTearableZone(sim, fm0, tv, grabLeg)) {
+                  if (tv == i0 || tv == i1 || tv == i2) {
+                    nearTip <- tv;
+                    nearD2 <- -1.0
+                  } else if (@nearD2 > 0.0) {
+                    let d2 = len3Sq(meshVertPos(fm0.mesh, tv) - cRest);
+                    if (d2 < @nearD2) { nearD2 <- d2; nearTip <- tv }
+                  }
+                };
+                continue(ti + 1)
               }
             };
-            ti <- @ti + 1
-          };
-          let ratio = s1 * (if (@nearTip >= 0) tip else intact);
-          if (ratio > @bestRatio) {
-            bestRatio <- ratio;
-            bestTri <- tIdx;
-            bestTip <- @nearTip;
-            bestE1 <- vec3(
-              f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 2)),
-              f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 3)),
-              f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 4))
-            )
+            let ratio = s1 * (if (@nearTip >= 0) tip else intact);
+            if (ratio > @bestRatio) {
+              bestRatio <- ratio;
+              bestTri <- tIdx;
+              bestTip <- @nearTip;
+              bestE1 <- vec3(
+                f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 2)),
+                f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 3)),
+                f32ToFloat(arrayGet(sim.stressPeaksCpu, base + 4))
+              )
+            }
           }
-        }
-      };
-      ci <- @ci + 1
+        };
+        continue(ci + 1)
+      }
     };
 
     if (@bestRatio < 1.0 || @bestTri < 0) false else {

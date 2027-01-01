@@ -330,14 +330,15 @@ def poseMetaVal(st: DemoState, poseIdx: Int, field: Int): Float =
 def syncProxyToPose(st: DemoState, poseIdx: Int): Void = {
   let nv = st.rayProxyMesh.vertexCount;
   let baseOff = poseIdx * nv * 3;
-  let vi = cell 0;
-  while (@vi < nv) {
-    let s = baseOff + @vi * 3;
-    let d = @vi * 12;
-    arraySet(st.rayProxyMesh.verts, d + 0, arrayGet(st.poseProxyPos, s + 0));
-    arraySet(st.rayProxyMesh.verts, d + 1, arrayGet(st.poseProxyPos, s + 1));
-    arraySet(st.rayProxyMesh.verts, d + 2, arrayGet(st.poseProxyPos, s + 2));
-    vi <- @vi + 1
+  for (vi = 0) {
+    if (vi < nv) {
+      let s = baseOff + vi * 3;
+      let d = vi * 12;
+      arraySet(st.rayProxyMesh.verts, d + 0, arrayGet(st.poseProxyPos, s + 0));
+      arraySet(st.rayProxyMesh.verts, d + 1, arrayGet(st.poseProxyPos, s + 1));
+      arraySet(st.rayProxyMesh.verts, d + 2, arrayGet(st.poseProxyPos, s + 2));
+      continue(vi + 1)
+    }
   };
   meshRecomputeNormalsAndTangents(st.rayProxyMesh);
   st.rayProxyBvh <- None;
@@ -921,9 +922,12 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
     let layer = stockingLayer(st.stockingSim);
     let slots = if (count > 0) count else 1;
     let slot = cell 0;
-    while (@slot < slots) {
-      setBones(layer, @slot, if (@slot + 1 == slots) pose else poseAt(@slot + 1));
-      slot <- @slot + 1
+    for () {
+      if (@slot < slots) {
+        setBones(layer, @slot, if (@slot + 1 == slots) pose else poseAt(@slot + 1));
+        slot <- @slot + 1;
+        continue()
+      }
     };
     uploadBones(host, layer, slots);
     stockingSetRunClock(st.stockingSim, tNow);
@@ -994,26 +998,27 @@ def stepDemo(host: GpuHost, dt: Float): Void = match @gState {
           knit: if (awake && (!morphing || motion.progress.z == 0.0)) 1.0 else 0.0,
         }
       };
-      let sub = cell 0;
-      while (@sub < count) {
-        let t = tickAt(@sub);
-        let elapsed = intToFloat(@sub + 1) * stepSeconds();
-        if (!skirtSleeping) {
-          skirtClothSubsteps(host, st.skirtCloth, SkirtStepParams {
-            ..skirtParams, dt: stepSeconds(), poseAlpha: t.step.progress.z,
-            wind: ClothWind { ..skirtParams.wind, time: startTime + elapsed, dir: windAt(startTime + elapsed) },
-          }, @sub + 1 == count)
-        };
-        if (morphing && t.step.progress.z > 0.0) {
-          stockingStepPoseMorph(host, st.stockingSim, StockingPoseArgs {
-            poseFrom: pFrom, poseTo: pTo, step: t.step, stockCapVerts: 0,
-          })
-        };
-        let smooth = if (stockActive) smoothAt(@sub) else stockDelta;
-        stockingStepCloth(host, st.stockingSim, StockingPullParams {
-          ..pullParams, dt: stepSeconds(), poseAlpha: t.step.progress.z, delta: smooth,
-        }, t);
-        sub <- @sub + 1
+      for (sub = 0) {
+        if (sub < count) {
+          let t = tickAt(sub);
+          let elapsed = intToFloat(sub + 1) * stepSeconds();
+          if (!skirtSleeping) {
+            skirtClothSubsteps(host, st.skirtCloth, SkirtStepParams {
+              ..skirtParams, dt: stepSeconds(), poseAlpha: t.step.progress.z,
+              wind: ClothWind { ..skirtParams.wind, time: startTime + elapsed, dir: windAt(startTime + elapsed) },
+            }, sub + 1 == count)
+          };
+          if (morphing && t.step.progress.z > 0.0) {
+            stockingStepPoseMorph(host, st.stockingSim, StockingPoseArgs {
+              poseFrom: pFrom, poseTo: pTo, step: t.step, stockCapVerts: 0,
+            })
+          };
+          let smooth = if (stockActive) smoothAt(sub) else stockDelta;
+          stockingStepCloth(host, st.stockingSim, StockingPullParams {
+            ..pullParams, dt: stepSeconds(), poseAlpha: t.step.progress.z, delta: smooth,
+          }, t);
+          continue(sub + 1)
+        }
       };
       if (count > 0 && !skirtSleeping && !skirtActive) motion.sampleMotion(host, pleats, st.skirtCloth.vertexCount, clampedDt);
       if (count > 0 && awake && !stockActive && !morphing) {

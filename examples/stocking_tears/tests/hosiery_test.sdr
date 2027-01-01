@@ -36,29 +36,34 @@ def components(fm: FractureMesh): Int = {
   let n = @(fm.activeTriCount);
   let seen = arrayNew(n, false);
   let count = cell 0;
-  let t = cell 0;
-  while (@t < n) {
-    if (arrayGet(fm.triGridCell, @t) >= 0 && !arrayGet(seen, @t)) {
-      let q: Vec Int = vecNew();
-      let i = cell 0;
-      count <- @count + 1;
-      vecPush(q, @t);
-      arraySet(seen, @t, true);
-      while (@i < vecLen(q)) {
-        let f = vecGetOr(q, @i, 0);
-        for k in [0, 1, 2] {
-          let v = i32ToInt(arrayGet(fm.mesh.indices, 3 * f + k));
-          let c = cell arrayGet(fm.vTriHead, v);
-          while (@c >= 0) {
-            let j = @c / 3;
-            if (!arrayGet(seen, j)) { arraySet(seen, j, true); vecPush(q, j) };
-            c <- arrayGet(fm.cNext, @c)
+  for (t = 0) {
+    if (t < n) {
+      if (arrayGet(fm.triGridCell, t) >= 0 && !arrayGet(seen, t)) {
+        let q: Vec Int = vecNew();
+        let i = cell 0;
+        count <- @count + 1;
+        vecPush(q, t);
+        arraySet(seen, t, true);
+        for () {
+          if (@i < vecLen(q)) {
+            let f = vecGetOr(q, @i, 0);
+            for k in [0, 1, 2] {
+              let v = i32ToInt(arrayGet(fm.mesh.indices, 3 * f + k));
+              for (c = arrayGet(fm.vTriHead, v)) {
+                if (c >= 0) {
+                  let j = c / 3;
+                  if (!arrayGet(seen, j)) { arraySet(seen, j, true); vecPush(q, j) };
+                  continue(arrayGet(fm.cNext, c))
+                }
+              }
+            };
+            i <- @i + 1;
+            continue()
           }
-        };
-        i <- @i + 1
-      }
-    };
-    t <- @t + 1
+        }
+      };
+      continue(t + 1)
+    }
   };
   @count
 }
@@ -90,10 +95,11 @@ def main(): Void = {
   let run = yarn.newRun(0, 1, 1.0);
   let advance = (x: Float) -> yarn.advance(run, x, 0.095);
   assert(!advance(0.002));
-  let load = cell 0;
-  while (@load < 120) {
-    let _ = advance(intToFloat(@load) * 0.00015);
-    load <- @load + 1
+  for (load = 0) {
+    if (load < 120) {
+      let _ = advance(intToFloat(load) * 0.00015);
+      continue(load + 1)
+    }
   };
   let first = @(run.courses);
   assert(first > 5 && !advance(0.0) && !advance(0.0) && @(run.courses) == first);
@@ -148,11 +154,14 @@ def main(): Void = {
   // light atlas. Check both carrier meshes below the bifurcation.
   for mesh in [model.skin, model.nylonBase] {
     let j = cell 0;
-    while (@j < mesh.indexCount) {
-      let id = (k: Int) -> i32ToInt(arrayGet(mesh.indices, @j + k));
-      let side = (k: Int) -> arrayGet(mesh.verts, id(k) * 12 + 11);
-      if (meshVertUv(mesh, id(0)).y > 0.35) assert(side(0) == side(1) && side(1) == side(2));
-      j <- @j + 3
+    for () {
+      if (@j < mesh.indexCount) {
+        let id = (k: Int) -> i32ToInt(arrayGet(mesh.indices, @j + k));
+        let side = (k: Int) -> arrayGet(mesh.verts, id(k) * 12 + 11);
+        if (meshVertUv(mesh, id(0)).y > 0.35) assert(side(0) == side(1) && side(1) == side(2));
+        j <- @j + 3;
+        continue()
+      }
     }
   };
   let skin = model.skin;
@@ -160,14 +169,15 @@ def main(): Void = {
   for course in [thighV(), calfV()] {
     let left = cell 0;
     let right = cell 0;
-    let v = cell 0;
-    while (@v < skin.vertexCount) {
-      if (abs(meshVertUv(skin, @v).y - course) < 0.000001) {
-        let p = meshVertPos(skin, @v);
-        assert(abs(p.y - (if (course == thighV()) 0.463 else 0.260)) < 0.012);
-        if (p.x < 0.0) { left <- @left + 1 } else { right <- @right + 1 }
-      };
-      v <- @v + 1
+    for (v = 0) {
+      if (v < skin.vertexCount) {
+        if (abs(meshVertUv(skin, v).y - course) < 0.000001) {
+          let p = meshVertPos(skin, v);
+          assert(abs(p.y - (if (course == thighV()) 0.463 else 0.260)) < 0.012);
+          if (p.x < 0.0) { left <- @left + 1 } else { right <- @right + 1 }
+        };
+        continue(v + 1)
+      }
     };
     assert(@left > 16 && @right > 16)
   };
@@ -175,11 +185,13 @@ def main(): Void = {
   let stub = () -> gpuCreateBuffer(host, 16, bufStorage());
   // The remainder must work for non-divisors and sub-tick frame times.
   for fps in [30, 59, 60, 90, 120, 144, 500] {
-    let frameNo = cell 0;
     let carry = cell 0.0; let steps = cell 0;
-    while (@frameNo < fps) {
-      let (n, r) = ticks(1.0 / intToFloat(fps), @carry);
-      carry <- r; steps <- @steps + n; frameNo <- @frameNo + 1
+    for (frameNo = 0) {
+      if (frameNo < fps) {
+        let (n, r) = ticks(1.0 / intToFloat(fps), @carry);
+        carry <- r; steps <- @steps + n;
+        continue(frameNo + 1)
+      }
     };
     assert(@steps == 360 && abs(@carry) < 0.000001)
   };
@@ -187,18 +199,21 @@ def main(): Void = {
   let data0 = atlas(model.colliderSkin, model.colliderPoses, model.nylonBase);
   let owner: MutArray Int = arrayNew(model.nylonBase.vertexCount, -1);
   let idx = cell 0;
-  while (@idx < nodes()) {
-    let v = floatToInt(f32ToFloat(arrayGet(data0, 25 * nodes() + @idx)));
-    if (v >= 0) {
-      assert(arrayGet(owner, v) < 0);
-      arraySet(owner, v, @idx)
-    };
-    for pose in [0, 1, 2, 3] {
-      let k = (pose * nodes() + @idx) * 6;
-      let n = (j: Int) -> f32ToFloat(arrayGet(data0, k + j + 3));
-      assert(n(0) * n(0) + n(1) * n(1) + n(2) * n(2) > 0.6)
-    };
-    idx <- @idx + 1
+  for () {
+    if (@idx < nodes()) {
+      let v = floatToInt(f32ToFloat(arrayGet(data0, 25 * nodes() + @idx)));
+      if (v >= 0) {
+        assert(arrayGet(owner, v) < 0);
+        arraySet(owner, v, @idx)
+      };
+      for pose in [0, 1, 2, 3] {
+        let k = (pose * nodes() + @idx) * 6;
+        let n = (j: Int) -> f32ToFloat(arrayGet(data0, k + j + 3));
+        assert(n(0) * n(0) + n(1) * n(1) + n(2) * n(2) > 0.6)
+      };
+      idx <- @idx + 1;
+      continue()
+    }
   };
   let layer = createLayer(host, data0, stub(), stub(), 1);
   let pair = bindLayer(layer, stub(), stub(), stub(), 1, stub(), stub(), stub(), 1);
@@ -287,18 +302,20 @@ def main(): Void = {
     stockingSeedTears(host, sim, false, 0);
     let fm = (@(sim.cpu)).fm;
     let f = fabricParams(style);
-    let v = cell 0; let found = cell (-1); let edge = cell 0;
-    while (@v < @(fm.activeVertCount)) {
-      if (arrayGet(fm.vTriHead, @v) >= 0) {
-        let uv = meshVertUv(fm.mesh, @v);
-        assert(uv.y >= f.x - 0.000001);
-        let target = if (f.x > 0.0) f.x else 0.50;
-        if (abs(uv.y - target) < (if (f.x > 0.0) 0.000001 else 0.01)) {
-          edge <- @edge + 1;
-          if (meshVertPos(fm.mesh, @v).x > 0.0 && abs(uv.x - 0.5) < 0.03) found <- @v
-        }
-      };
-      v <- @v + 1
+    let found = cell (-1); let edge = cell 0;
+    for (v = 0) {
+      if (v < @(fm.activeVertCount)) {
+        if (arrayGet(fm.vTriHead, v) >= 0) {
+          let uv = meshVertUv(fm.mesh, v);
+          assert(uv.y >= f.x - 0.000001);
+          let target = if (f.x > 0.0) f.x else 0.50;
+          if (abs(uv.y - target) < (if (f.x > 0.0) 0.000001 else 0.01)) {
+            edge <- @edge + 1;
+            if (meshVertPos(fm.mesh, v).x > 0.0 && abs(uv.x - 0.5) < 0.03) found <- v
+          }
+        };
+        continue(v + 1)
+      }
     };
     assert(@edge > 24 && @found >= 0);
     gpuFrame(host, () -> {
@@ -319,38 +336,40 @@ def main(): Void = {
     let opaque = stockingOpaqueCount(sim);
     let point = (u: Float, v: Float) -> {
       let hit = cell 0; let best = cell 1.0;
-      let i = cell 0;
-      while (@i < base.baseVertCount) {
-        let uv = meshVertUv(base.mesh, @i);
-        let d = abs(uv.x - u) + abs(uv.y - v);
-        if (meshVertPos(base.mesh, @i).x < 0.0 && d < @best) {
-          hit <- @i; best <- d
-        };
-        i <- @i + 1
+      for (i = 0) {
+        if (i < base.baseVertCount) {
+          let uv = meshVertUv(base.mesh, i);
+          let d = abs(uv.x - u) + abs(uv.y - v);
+          if (meshVertPos(base.mesh, i).x < 0.0 && d < @best) {
+            hit <- i; best <- d
+          };
+          continue(i + 1)
+        }
       };
       meshVertPos(base.mesh, @hit)
     };
     let peak = cell 0; let hits = cell 0;
-    let i = cell 0;
-    while (@i < 18) {
-      let y = 0.470 + intToFloat(@i / 2) * 0.034;
-      let dy = if (@i % 2 == 0) 0.011 else -0.011;
-      let a0 = point(0.447, y + dy);
-      let b0 = point(0.553, y - dy);
-      gpuFrame(host, () -> {
-        let tip = stockingCutSegment(host, sim, -1, a0, b0, 0);
-        if (tip >= 0) hits <- @hits + 1
-      });
-      stockingFlushRetiredBuffers(host, sim);
-      let fm = (@(sim.cpu)).fm;
-      let dirty = vecLen(@(fm.dirtyTris));
-      if (dirty > @peak) peak <- dirty;
-      assert(stockingOpaqueCount(sim) == opaque);
-      if (@i == 0) {
-        assert(@hits == 1 && components(fm) == intact);
-        assert(vecLen(@(sim.runs)) >= 2)
-      };
-      i <- @i + 1
+    for (i = 0) {
+      if (i < 18) {
+        let y = 0.470 + intToFloat(i / 2) * 0.034;
+        let dy = if (i % 2 == 0) 0.011 else -0.011;
+        let a0 = point(0.447, y + dy);
+        let b0 = point(0.553, y - dy);
+        gpuFrame(host, () -> {
+          let tip = stockingCutSegment(host, sim, -1, a0, b0, 0);
+          if (tip >= 0) hits <- @hits + 1
+        });
+        stockingFlushRetiredBuffers(host, sim);
+        let fm = (@(sim.cpu)).fm;
+        let dirty = vecLen(@(fm.dirtyTris));
+        if (dirty > @peak) peak <- dirty;
+        assert(stockingOpaqueCount(sim) == opaque);
+        if (i == 0) {
+          assert(@hits == 1 && components(fm) == intact);
+          assert(vecLen(@(sim.runs)) >= 2)
+        };
+        continue(i + 1)
+      }
     };
     let fm = (@(sim.cpu)).fm;
     printLn("18 blade strokes, hits " + intToStr(@hits) + ", peak dirty faces " + intToStr(@peak) + "/" + intToStr(@(fm.activeTriCount)) + ", components " + intToStr(intact) + " -> " + intToStr(components(fm)));

@@ -28,13 +28,14 @@ pub def buckets(width: Int, colors: Int, vertices: Int, items: Int, slots: Int):
 
 def setColor(t: ColorBucketTable, id: Int, col: Int, on: Bool): Void = {
   let bit = 1 << (col % 24);
-  let i = cell 0;
-  while (@i < t.width) {
-    let v = arrayGet(t.vertices, id * t.width + @i);
-    let k = v * t.words + col / 24;
-    let m = arrayGet(t.masks, k);
-    arraySet(t.masks, k, if (on) m | bit else m - (m & bit));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < t.width) {
+      let v = arrayGet(t.vertices, id * t.width + i);
+      let k = v * t.words + col / 24;
+      let m = arrayGet(t.masks, k);
+      arraySet(t.masks, k, if (on) m | bit else m - (m & bit));
+      continue(i + 1)
+    }
   };
   arraySet(t.color, id, if (on) col else -1)
 }
@@ -51,14 +52,18 @@ def assign(t: ColorBucketTable, id: Int, verts: (Int, Int, Int, Int)): Int = {
     let col = cell 0;
     let limit = arrayLen(t.bucketCnt);
     let used = (v: Int, word: Int) -> arrayGet(t.masks, v * t.words + word);
-    let busy = cell true;
-    while (@busy && @col < limit) {
-      let w = @col / 24;
-      let mask = used(a, w) | used(b, w) | used(c, w) | (if (t.width == 4) used(d, w) else 0);
-      while (@col < limit && @col / 24 == w && (mask & (1 << (@col % 24))) != 0) {
-        col <- @col + 1
-      };
-      busy <- @col / 24 != w
+    for (busy = true) {
+      if (busy && @col < limit) {
+        let w = @col / 24;
+        let mask = used(a, w) | used(b, w) | used(c, w) | (if (t.width == 4) used(d, w) else 0);
+        for () {
+          if (@col < limit && @col / 24 == w && (mask & (1 << (@col % 24))) != 0) {
+            col <- @col + 1;
+            continue()
+          }
+        };
+        continue(@col / 24 != w)
+      }
     };
     assert(@col < limit);
     setColor(t, id, @col, true);
@@ -71,10 +76,11 @@ def place(t: ColorBucketTable, id: Int, col: Int, pos: Int): Int = {
   let row = arrayGet(t.bucketOff, col) + pos;
   arraySet(t.owner, row, id);
   arraySet(t.slot, id, pos);
-  let k = cell 0;
-  while (@k < t.width) {
-    arraySet(t.packed, row * t.width + @k, intToI32(arrayGet(t.vertices, id * t.width + @k)));
-    k <- @k + 1
+  for (k = 0) {
+    if (k < t.width) {
+      arraySet(t.packed, row * t.width + k, intToI32(arrayGet(t.vertices, id * t.width + k)));
+      continue(k + 1)
+    }
   };
   row
 }
@@ -83,60 +89,85 @@ pub def buildBuckets(host: GpuHost, buf: BufferId, t: ColorBucketTable, n: Int,
   reserve: (Int) -> Int, includeInactive: Bool,
   evaluate: (Int) -> (Int, Int, Int, Int)): Void = {
   let i = cell 0;
-  while (@i < arrayLen(t.masks)) { arraySet(t.masks, @i, 0); i <- @i + 1 };
+  for () {
+    if (@i < arrayLen(t.masks)) {
+      arraySet(t.masks, @i, 0); i <- @i + 1;
+      continue()
+    }
+  };
   i <- 0;
-  while (@i < arrayLen(t.color)) { arraySet(t.color, @i, -1); i <- @i + 1 };
+  for () {
+    if (@i < arrayLen(t.color)) {
+      arraySet(t.color, @i, -1); i <- @i + 1;
+      continue()
+    }
+  };
   t.usedColors <- 0;
   let colors = arrayLen(t.bucketCnt);
   let counts: MutArray Int = arrayNewZeroed(colors);
   let total = cell 0;
   i <- 0;
-  while (@i < n) {
-    let col = assign(t, @i, evaluate(@i));
-    if (col >= 0) {
-      arraySet(counts, col, arrayGet(counts, col) + 1);
-      total <- @total + 1
-    };
-    i <- @i + 1
+  for () {
+    if (@i < n) {
+      let col = assign(t, @i, evaluate(@i));
+      if (col >= 0) {
+        arraySet(counts, col, arrayGet(counts, col) + 1);
+        total <- @total + 1
+      };
+      i <- @i + 1;
+      continue()
+    }
   };
   let slack = cell arrayLen(t.owner);
   i <- 0;
-  while (@i < colors) {
-    let count = arrayGet(counts, @i);
-    let minRows = reserve(@i);
-    let cap = if (count > minRows) count else minRows;
-    arraySet(t.bucketCap, @i, cap);
-    slack <- @slack - cap;
-    i <- @i + 1
+  for () {
+    if (@i < colors) {
+      let count = arrayGet(counts, @i);
+      let minRows = reserve(@i);
+      let cap = if (count > minRows) count else minRows;
+      arraySet(t.bucketCap, @i, cap);
+      slack <- @slack - cap;
+      i <- @i + 1;
+      continue()
+    }
   };
   let denom = if (includeInactive) n else @total;
   let off = cell 0;
   i <- 0;
-  while (@i < colors) {
-    let extra = if (@slack > 0 && denom > 0) @slack * arrayGet(counts, @i) / denom else 0;
-    let need = arrayGet(t.bucketCap, @i) + extra;
-    let left = arrayLen(t.owner) - @off;
-    let cap = if (need > left) left else need;
-    arraySet(t.bucketOff, @i, @off);
-    arraySet(t.bucketCap, @i, cap);
-    arraySet(t.bucketCnt, @i, 0);
-    off <- @off + cap;
-    i <- @i + 1
+  for () {
+    if (@i < colors) {
+      let extra = if (@slack > 0 && denom > 0) @slack * arrayGet(counts, @i) / denom else 0;
+      let need = arrayGet(t.bucketCap, @i) + extra;
+      let left = arrayLen(t.owner) - @off;
+      let cap = if (need > left) left else need;
+      arraySet(t.bucketOff, @i, @off);
+      arraySet(t.bucketCap, @i, cap);
+      arraySet(t.bucketCnt, @i, 0);
+      off <- @off + cap;
+      i <- @i + 1;
+      continue()
+    }
   };
   i <- 0;
-  while (@i < n) {
-    let col = arrayGet(t.color, @i);
-    if (col >= 0) {
-      let pos = arrayGet(t.bucketCnt, col);
-      let _ = place(t, @i, col, pos);
-      arraySet(t.bucketCnt, col, pos + 1)
-    };
-    i <- @i + 1
+  for () {
+    if (@i < n) {
+      let col = arrayGet(t.color, @i);
+      if (col >= 0) {
+        let pos = arrayGet(t.bucketCnt, col);
+        let _ = place(t, @i, col, pos);
+        arraySet(t.bucketCnt, col, pos + 1)
+      };
+      i <- @i + 1;
+      continue()
+    }
   };
   i <- 0;
-  while (@i < @(t.usedColors)) {
-    uploadI32Range(host, buf, t.packed, arrayGet(t.bucketOff, @i) * t.width, arrayGet(t.bucketCnt, @i) * t.width);
-    i <- @i + 1
+  for () {
+    if (@i < @(t.usedColors)) {
+      uploadI32Range(host, buf, t.packed, arrayGet(t.bucketOff, @i) * t.width, arrayGet(t.bucketCnt, @i) * t.width);
+      i <- @i + 1;
+      continue()
+    }
   }
 }
 

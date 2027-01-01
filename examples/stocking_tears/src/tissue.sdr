@@ -388,10 +388,11 @@ pub def createLayer(host: GpuHost, data0: MutArray Float32, skin: BufferId,
   // Contact reads the immutable needle map alongside the predictor.
   // The first ten words per site remain the dynamic readback prefix.
   let packet: MutArray Float32 = arrayNewZeroed(11 * nodes());
-  let i = cell 0;
-  while (@i < nodes()) {
-    arraySet(packet, 10 * nodes() + @i, arrayGet(data0, 25 * nodes() + @i));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < nodes()) {
+      arraySet(packet, 10 * nodes() + i, arrayGet(data0, 25 * nodes() + i));
+      continue(i + 1)
+    }
   };
   let predicted = gpuCreateBufferF32(host, packet, bufStorage() | bufCopySrc());
   let solved = init(8 * nodes());
@@ -451,24 +452,32 @@ pub def bindCourse(host: GpuHost, layer: Layer, mesh: MeshData, count: Int, top:
   let best = arrayNew(2 * columns(), 1.0);
   let mapping: MutArray Float32 = arrayNewZeroed(10 * columns());
   let i = cell 0;
-  while (top > 0.0 && @i < count) {
-    let uv = meshVertUv(mesh, @i);
-    if (std.math.abs(uv.y - top) < 0.000001) {
-      let u = uv.x * intToFloat(columns());
-      let col = floatToInt(std.math.floor(u + 0.5));
-      let side = if (f32ToFloat(arrayGet(mesh.verts, @i * 12 + 11)) > 0.0) columns() else 0;
-      let j = side + (col + columns()) % columns();
-      let d = std.math.abs(u - intToFloat(col));
-      if (d < arrayGet(best, j)) {
-        arraySet(best, j, d);
-        arraySet(mapping, j * 5 + 4, floatToF32(intToFloat(@i)))
-      }
-    };
-    i <- @i + 1
+  for () {
+    if (top > 0.0 && @i < count) {
+      let uv = meshVertUv(mesh, @i);
+      if (std.math.abs(uv.y - top) < 0.000001) {
+        let u = uv.x * intToFloat(columns());
+        let col = floatToInt(std.math.floor(u + 0.5));
+        let side = if (f32ToFloat(arrayGet(mesh.verts, @i * 12 + 11)) > 0.0) columns() else 0;
+        let j = side + (col + columns()) % columns();
+        let d = std.math.abs(u - intToFloat(col));
+        if (d < arrayGet(best, j)) {
+          arraySet(best, j, d);
+          arraySet(mapping, j * 5 + 4, floatToF32(intToFloat(@i)))
+        }
+      };
+      i <- @i + 1;
+      continue()
+    }
   };
   gpuWriteBufferF32(host, layer.ring, 0, mapping, arrayLen(mapping));
   i <- 0;
-  while (@i < arrayLen(mapping)) { arraySet(layer.courses, @i, 0.0f32); i <- @i + 1 }
+  for () {
+    if (@i < arrayLen(mapping)) {
+      arraySet(layer.courses, @i, 0.0f32); i <- @i + 1;
+      continue()
+    }
+  }
 }
 
 pub def setBones(layer: Layer, slot: Int, stance: Stance): Void = writeBones(layer.packets, slot, stance)

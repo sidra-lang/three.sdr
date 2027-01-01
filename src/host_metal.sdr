@@ -282,10 +282,11 @@ def writeBufferBytes(buffer: Option Ptr, offset: Int32, count: Int32, word: (Int
       let base = i32ToInt(offset);
       let n = i32ToInt(count);
       withForeign(foreignBorrowed(msg0(buf, c_sel("contents"))), sp -> {
-        let i = cell 0;
-        while (@i < n) {
-          writeI32Le(sp, base + @i * 4, word(@i));
-          i <- @i + 1
+        for (i = 0) {
+          if (i < n) {
+            writeI32Le(sp, base + i * 4, word(i));
+            continue(i + 1)
+          }
         }
       })
     },
@@ -399,10 +400,11 @@ def buildMetalHost(st: MetalState): GpuHost = {
             let arr = @(slot.vals);
             let raw = msg0(buf, c_sel("contents"));
             withForeign(foreignBorrowed(raw), (sp) -> {
-              let i = cell 0;
-              while (@i < n) {
-                arraySet(arr, @i, intToI32(readI32Le(sp, base + @i * 4)));
-                i <- @i + 1
+              for (i = 0) {
+                if (i < n) {
+                  arraySet(arr, i, intToI32(readI32Le(sp, base + i * 4)));
+                  continue(i + 1)
+                }
               }
             });
             slot.count <- n;
@@ -475,10 +477,11 @@ def buildMetalHost(st: MetalState): GpuHost = {
         let n = wi * hi;
         let tmp = foreignAlloc(n * 4);
         withForeign(tmp, (sp) -> {
-          let i = cell 0;
-          while (@i < n) {
-            writeI32Le(sp, @i * 4, i32ToInt(arrayGet(pixels, @i)));
-            i <- @i + 1
+          for (i = 0) {
+            if (i < n) {
+              writeI32Le(sp, i * 4, i32ToInt(arrayGet(pixels, i)));
+              continue(i + 1)
+            }
           };
           let reg = MtlRegion {
             origin: MtlOrigin { x: 0, y: 0, z: 0 },
@@ -543,10 +546,11 @@ def buildMetalHost(st: MetalState): GpuHost = {
                 }
               };
               if (layout == 6i32) {
-                let i = cell 0;
-                while (@i < arrayLen(targets)) {
-                  configure(@i / 2, if (arrayGet(targets, @i) == 0i32) 70 else 115, arrayGet(targets, @i + 1));
-                  i <- @i + 2
+                for (i = 0) {
+                  if (i < arrayLen(targets)) {
+                    configure(i / 2, if (arrayGet(targets, i) == 0i32) 70 else 115, arrayGet(targets, i + 1));
+                    continue(i + 2)
+                  }
                 }
               } else if (layout != 2i32) configure(0, if (layout == 7i32) 70 else if (layout == 0i32 || layout == 5i32) 80 else 115, blendMode);
 
@@ -588,15 +592,16 @@ def buildMetalHost(st: MetalState): GpuHost = {
     createBindGroup: (_pid, _gi, entriesArr, entryCount) -> {
       let ents: Vec MetalBindEntry = vecNew();
       let n = i32ToInt(entryCount);
-      let i = cell 0;
-      while (@i < n) {
-        let b = @i * 3;
-        vecPush(ents, MetalBindEntry {
-          slot: i32ToInt(arrayGet(entriesArr, b + 0)),
-          kind: i32ToInt(arrayGet(entriesArr, b + 1)),
-          resId: i32ToInt(arrayGet(entriesArr, b + 2)),
-        });
-        i <- @i + 1
+      for (i = 0) {
+        if (i < n) {
+          let b = i * 3;
+          vecPush(ents, MetalBindEntry {
+            slot: i32ToInt(arrayGet(entriesArr, b + 0)),
+            kind: i32ToInt(arrayGet(entriesArr, b + 1)),
+            resId: i32ToInt(arrayGet(entriesArr, b + 2)),
+          });
+          continue(i + 1)
+        }
       };
       vecPush(st.bindGroups, MetalBindGroup { entries: ents });
       intToI32(vecLen(st.bindGroups))
@@ -655,22 +660,26 @@ def buildMetalHost(st: MetalState): GpuHost = {
         msg1_v_p(enc, selSetComputePipelineState, pso);
         let nb = arrayLen(bufIds);
         let i = cell 0;
-        while (@i < nb) {
-          let bid = arrayGet(bufIds, @i);
-          match getBuf(bid) {
-            Some(bPtr) -> msg3_v_pi64i64(enc, selSetBuffer, bPtr, 0, @i),
-            None -> (),
-          };
-          i <- @i + 1
+        for () {
+          if (@i < nb) {
+            let bid = arrayGet(bufIds, @i);
+            match getBuf(bid) {
+              Some(bPtr) -> msg3_v_pi64i64(enc, selSetBuffer, bPtr, 0, @i),
+              None -> (),
+            };
+            i <- @i + 1;
+            continue()
+          }
         };
         let ns = arrayLen(scalarBits);
         let scBytes = if (ns < 1) 4 else ns * 4;
         let fillScalars = (sp: local Ptr) -> {
           if (ns == 0) writeI32Le(sp, 0, 0);
-          let j = cell 0;
-          while (@j < ns) {
-            writeI32Le(sp, @j * 4, i32ToInt(arrayGet(scalarBits, @j)));
-            j <- @j + 1
+          for (j = 0) {
+            if (j < ns) {
+              writeI32Le(sp, j * 4, i32ToInt(arrayGet(scalarBits, j)));
+              continue(j + 1)
+            }
           };
           msg3_v_spi64i64(enc, selSetBytes, sp, scBytes, nb)
         };
@@ -716,14 +725,17 @@ def buildMetalHost(st: MetalState): GpuHost = {
         };
         let colors = msg0(pass, selColorAttachments);
         let i = cell 0;
-        while (@i < arrayLen(ids)) {
-          let item = msg1_i64(colors, selObjectAtIndexedSubscript, @i);
-          attach(item, arrayGet(ids, @i));
-          let value = (j) -> f32ToFloat(arrayGet(clears, @i * 4 + j));
-          msg1_v_clr(item, selSetClearColor, MtlClearColor {
-            r: value(0), g: value(1), b: value(2), a: value(3),
-          });
-          i <- @i + 1
+        for () {
+          if (@i < arrayLen(ids)) {
+            let item = msg1_i64(colors, selObjectAtIndexedSubscript, @i);
+            attach(item, arrayGet(ids, @i));
+            let value = (j) -> f32ToFloat(arrayGet(clears, @i * 4 + j));
+            msg1_v_clr(item, selSetClearColor, MtlClearColor {
+              r: value(0), g: value(1), b: value(2), a: value(3),
+            });
+            i <- @i + 1;
+            continue()
+          }
         };
         let d = msg0(pass, selDepthAttachment);
         attach(d, depth);
@@ -1061,10 +1073,11 @@ pub def metalSavePpm(st: MetalState, path: String): Bool = match @(st.resolveCol
         let hdr = "P6\n" + intToStr(w) + " " + intToStr(h) + "\n255\n";
         let hdrLen = strLen(hdr);
         withStack(64, (hsp) -> {
-          let i = cell 0;
-          while (@i < hdrLen) {
-            setByte(hsp, @i, strByteAt(hdr, @i));
-            i <- @i + 1
+          for (i = 0) {
+            if (i < hdrLen) {
+              setByte(hsp, i, strByteAt(hdr, i));
+              continue(i + 1)
+            }
           };
           let _ = c_fwrite(hsp, 1, hdrLen, fp);
           ()
@@ -1073,15 +1086,16 @@ pub def metalSavePpm(st: MetalState, path: String): Bool = match @(st.resolveCol
         withForeign(bgraFp, (src) ->
           withForeign(rgbFp, (dst) -> {
             let n = w * h;
-            let i = cell 0;
-            while (@i < n) {
-              let b = byteAt(src, @i * 4 + 0);
-              let g = byteAt(src, @i * 4 + 1);
-              let r = byteAt(src, @i * 4 + 2);
-              setByte(dst, @i * 3 + 0, r);
-              setByte(dst, @i * 3 + 1, g);
-              setByte(dst, @i * 3 + 2, b);
-              i <- @i + 1
+            for (i = 0) {
+              if (i < n) {
+                let b = byteAt(src, i * 4 + 0);
+                let g = byteAt(src, i * 4 + 1);
+                let r = byteAt(src, i * 4 + 2);
+                setByte(dst, i * 3 + 0, r);
+                setByte(dst, i * 3 + 1, g);
+                setByte(dst, i * 3 + 2, b);
+                continue(i + 1)
+              }
             };
             let _ = c_fwrite(dst, 1, n * 3, fp);
             ()

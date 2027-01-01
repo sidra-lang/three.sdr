@@ -52,18 +52,20 @@ pub def texGenerate(width: Int, height: Int, eval: (Float, Float) -> Vec4): TexI
   let pixels: MutArray Int32 = arrayNewZeroed(w * h);
   let invW = 1.0 / intToFloat(w);
   let invH = 1.0 / intToFloat(h);
-  let y = cell 0;
-  while (@y < h) {
-    let v = (intToFloat(@y) + 0.5) * invH;
-    let row = @y * w;
-    let x = cell 0;
-    while (@x < w) {
-      let u = (intToFloat(@x) + 0.5) * invW;
-      let c = eval(u, v);
-      arraySet(pixels, row + @x, packRgba8(c.x, c.y, c.z, c.w));
-      x <- @x + 1
-    };
-    y <- @y + 1
+  for (y = 0) {
+    if (y < h) {
+      let v = (intToFloat(y) + 0.5) * invH;
+      let row = y * w;
+      for (x = 0) {
+        if (x < w) {
+          let u = (intToFloat(x) + 0.5) * invW;
+          let c = eval(u, v);
+          arraySet(pixels, row + x, packRgba8(c.x, c.y, c.z, c.w));
+          continue(x + 1)
+        }
+      };
+      continue(y + 1)
+    }
   };
   TexImage { width: w, height: h, pixels: pixels }
 }
@@ -72,9 +74,12 @@ pub def texGenerate(width: Int, height: Int, eval: (Float, Float) -> Vec4): TexI
 pub def texMipCount(w: Int, h: Int): Int = {
   let dim = cell (if (w > h) w else h);
   let levels = cell 1;
-  while (@dim > 1) {
-    dim <- @dim / 2;
-    levels <- @levels + 1
+  for () {
+    if (@dim > 1) {
+      dim <- @dim / 2;
+      levels <- @levels + 1;
+      continue()
+    }
   };
   @levels
 }
@@ -87,29 +92,33 @@ pub def texDownsample2x(img: TexImage): TexImage = {
   let nh = if (h0 / 2 < 1) 1 else h0 / 2;
   let out: MutArray Int32 = arrayNewZeroed(nw * nh);
   let y = cell 0;
-  while (@y < nh) {
-    let sy0 = (@y * 2) % h0;
-    let sy1 = (sy0 + 1) % h0;
-    let x = cell 0;
-    while (@x < nw) {
-      let sx0 = (@x * 2) % w0;
-      let sx1 = (sx0 + 1) % w0;
-      let p00 = i32ToInt(arrayGet(img.pixels, sy0 * w0 + sx0));
-      let p10 = i32ToInt(arrayGet(img.pixels, sy0 * w0 + sx1));
-      let p01 = i32ToInt(arrayGet(img.pixels, sy1 * w0 + sx0));
-      let p11 = i32ToInt(arrayGet(img.pixels, sy1 * w0 + sx1));
-      let ch = (shift: Int) -> {
-        let b00 = (p00 >>> shift) & 255;
-        let b10 = (p10 >>> shift) & 255;
-        let b01 = (p01 >>> shift) & 255;
-        let b11 = (p11 >>> shift) & 255;
-        (b00 + b10 + b01 + b11 + 2) >>> 2
+  for () {
+    if (@y < nh) {
+      let sy0 = (@y * 2) % h0;
+      let sy1 = (sy0 + 1) % h0;
+      for (x = 0) {
+        if (x < nw) {
+          let sx0 = (x * 2) % w0;
+          let sx1 = (sx0 + 1) % w0;
+          let p00 = i32ToInt(arrayGet(img.pixels, sy0 * w0 + sx0));
+          let p10 = i32ToInt(arrayGet(img.pixels, sy0 * w0 + sx1));
+          let p01 = i32ToInt(arrayGet(img.pixels, sy1 * w0 + sx0));
+          let p11 = i32ToInt(arrayGet(img.pixels, sy1 * w0 + sx1));
+          let ch = (shift: Int) -> {
+            let b00 = (p00 >>> shift) & 255;
+            let b10 = (p10 >>> shift) & 255;
+            let b01 = (p01 >>> shift) & 255;
+            let b11 = (p11 >>> shift) & 255;
+            (b00 + b10 + b01 + b11 + 2) >>> 2
+          };
+          let word = ch(0) | (ch(8) << 8) | (ch(16) << 16) | (ch(24) << 24);
+          arraySet(out, @y * nw + x, intToI32(word));
+          continue(x + 1)
+        }
       };
-      let word = ch(0) | (ch(8) << 8) | (ch(16) << 16) | (ch(24) << 24);
-      arraySet(out, @y * nw + @x, intToI32(word));
-      x <- @x + 1
-    };
-    y <- @y + 1
+      y <- @y + 1;
+      continue()
+    }
   };
   TexImage { width: nw, height: nh, pixels: out }
 }
@@ -119,12 +128,13 @@ pub def gpuUploadTexImage(host: GpuHost, img: TexImage, mipmapped: Bool): Textur
   let levels = if (mipmapped) texMipCount(img.width, img.height) else 1;
   let tid = gpuCreateTextureRgba8Mips(host, img.width, img.height, levels);
   let cur = cell img;
-  let lv = cell 0;
-  while (@lv < levels) {
-    let c = @cur;
-    gpuWriteTextureRgba8Level(host, tid, @lv, c.width, c.height, c.pixels);
-    if (@lv + 1 < levels) { cur <- texDownsample2x(c) };
-    lv <- @lv + 1
+  for (lv = 0) {
+    if (lv < levels) {
+      let c = @cur;
+      gpuWriteTextureRgba8Level(host, tid, lv, c.width, c.height, c.pixels);
+      if (lv + 1 < levels) { cur <- texDownsample2x(c) };
+      continue(lv + 1)
+    }
   };
   tid
 }
@@ -241,18 +251,19 @@ pub def gpuGenerateMips(host: GpuHost, baker: TexBaker, tex: TextureId, width: I
   let levels = texMipCount(width, height);
   if (levels > 1) {
     let prev = cell gpuTextureMipView(host, tex, 0);
-    let lv = cell 1;
-    while (@lv < levels) {
-      let cur = gpuTextureMipView(host, tex, @lv);
-      let bg = gpuBindGroup(host, baker.mipPipe, 0, [
-        BindTexture(0, @prev),
-        BindSampler(1, baker.clampSampler),
-      ]);
-      gpuBakePass(host, baker, cur, baker.mipPipe, bg);
-      gpuReleaseGroup(host, bg);
-      gpuDestroyTexture(host, @prev);
-      prev <- cur;
-      lv <- @lv + 1
+    for (lv = 1) {
+      if (lv < levels) {
+        let cur = gpuTextureMipView(host, tex, lv);
+        let bg = gpuBindGroup(host, baker.mipPipe, 0, [
+          BindTexture(0, @prev),
+          BindSampler(1, baker.clampSampler),
+        ]);
+        gpuBakePass(host, baker, cur, baker.mipPipe, bg);
+        gpuReleaseGroup(host, bg);
+        gpuDestroyTexture(host, @prev);
+        prev <- cur;
+        continue(lv + 1)
+      }
     };
     gpuDestroyTexture(host, @prev)
   }

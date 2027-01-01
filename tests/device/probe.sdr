@@ -23,22 +23,22 @@ def stage(h: GpuHost, b: BufferId, n: Int): () -> MutArray Int32 = {
 
 def scanTest(h: GpuHost, n: Int): () -> Void = {
   let valuesRead = arrayNewZeroed(n);
-  let i = cell 0;
-  while (@i < n) {
-    arraySet(valuesRead, @i, intToI32((@i * 37 + 5) % 23 - 7));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < n) {
+      arraySet(valuesRead, i, intToI32((i * 37 + 5) % 23 - 7));
+      continue(i + 1)
+    }
   };
   let plan = gpuPrefixScan(h, gpuCreateBufferI32(h, valuesRead, bufStorage()), n);
   dispatchPrefixScan(h, plan);
   let read = stage(h, plan.output, n);
   () -> {
     let actual = read();
-    let sum = cell 0i32;
-    let j = cell 0;
-    while (@j < n) {
-      require(arrayGet(actual, @j) == @sum, "scan mismatch at " + intToStr(@j));
-      sum <- @sum + arrayGet(valuesRead, @j);
-      j <- @j + 1
+    for (sum = 0i32, j = 0) {
+      if (j < n) {
+        require(arrayGet(actual, j) == sum, "scan mismatch at " + intToStr(j));
+        continue(sum + arrayGet(valuesRead, j), j + 1)
+      }
     };
     printLn("scan exact " + intToStr(n))
   }
@@ -50,14 +50,17 @@ def gridTest(h: GpuHost): () -> Void = {
   let rnd = () -> { seed <- (@seed * 48271) % 2147483647; intToFloat(@seed % 1024) / 1024.0 };
   let boxes = arrayNewZeroed(n * 6);
   let i = cell 0;
-  while (@i < n) {
-    for j in [0, 1, 2] {
-      let lo = rnd() * 9.0 - 4.5;
-      let hi = lo + (if (@i == 0) 10.0 else 0.2 + rnd() * 1.1);
-      arraySet(boxes, @i * 6 + j, floatToF32(lo));
-      arraySet(boxes, @i * 6 + j + 3, floatToF32(hi))
-    };
-    i <- @i + 1
+  for () {
+    if (@i < n) {
+      for j in [0, 1, 2] {
+        let lo = rnd() * 9.0 - 4.5;
+        let hi = lo + (if (@i == 0) 10.0 else 0.2 + rnd() * 1.1);
+        arraySet(boxes, @i * 6 + j, floatToF32(lo));
+        arraySet(boxes, @i * 6 + j + 3, floatToF32(hi))
+      };
+      i <- @i + 1;
+      continue()
+    }
   };
   let grid = gpuSpatialGrid(h, gpuCreateBufferF32(h, boxes, bufStorage()), n, 1.0, 8, 8192);
   dispatchSpatialGrid(h, grid);
@@ -73,48 +76,59 @@ def gridTest(h: GpuHost): () -> Void = {
     let total = i32ToInt(arrayGet(required(), 0));
     require(total <= grid.capacity, "grid overflow");
     let seen = arrayNew(n * n, false);
-    let key = cell 0;
     let end = cell 0;
-    while (@key < 512) {
-      let start = i32ToInt(arrayGet(starts, @key));
-      require(start == @end, "noncontiguous segment");
-      end <- start + i32ToInt(arrayGet(lengths, @key));
-      require(@end >= start && @end <= total, "invalid segment length");
-      let a = cell start;
-      while (@a < @end) {
-        let x = i32ToInt(arrayGet(entries, @a));
-        require(x >= 0 && x < n, "invalid entry");
-        let b = cell start;
-        while (@b < @a) {
-          let y = i32ToInt(arrayGet(entries, @b));
-          require(x != y, "duplicate within bucket");
-          arraySet(seen, x * n + y, true);
-          arraySet(seen, y * n + x, true);
-          b <- @b + 1
+    for (key = 0) {
+      if (key < 512) {
+        let start = i32ToInt(arrayGet(starts, key));
+        require(start == @end, "noncontiguous segment");
+        end <- start + i32ToInt(arrayGet(lengths, key));
+        require(@end >= start && @end <= total, "invalid segment length");
+        let a = cell start;
+        for () {
+          if (@a < @end) {
+            let x = i32ToInt(arrayGet(entries, @a));
+            require(x >= 0 && x < n, "invalid entry");
+            for (b = start) {
+              if (b < @a) {
+                let y = i32ToInt(arrayGet(entries, b));
+                require(x != y, "duplicate within bucket");
+                arraySet(seen, x * n + y, true);
+                arraySet(seen, y * n + x, true);
+                continue(b + 1)
+              }
+            };
+            a <- @a + 1;
+            continue()
+          }
         };
-        a <- @a + 1
-      };
-      key <- @key + 1
+        continue(key + 1)
+      }
     };
     require(@end == total, "bad required capacity");
     let pairs = cell 0;
     let x = cell 0;
-    while (@x < n) {
-      let y = cell 0;
-      while (@y < @x) {
-        let hit = cell true;
-        for j in [0, 1, 2] {
-          let u = @x * 6 + j;
-          let v = @y * 6 + j;
-          if (arrayGet(boxes, u + 3) < arrayGet(boxes, v) || arrayGet(boxes, v + 3) < arrayGet(boxes, u)) hit <- false
+    for () {
+      if (@x < n) {
+        let y = cell 0;
+        for () {
+          if (@y < @x) {
+            let hit = cell true;
+            for j in [0, 1, 2] {
+              let u = @x * 6 + j;
+              let v = @y * 6 + j;
+              if (arrayGet(boxes, u + 3) < arrayGet(boxes, v) || arrayGet(boxes, v + 3) < arrayGet(boxes, u)) hit <- false
+            };
+            if (@hit) {
+              require(arrayGet(seen, @x * n + @y), "missing pair");
+              pairs <- @pairs + 1
+            };
+            y <- @y + 1;
+            continue()
+          }
         };
-        if (@hit) {
-          require(arrayGet(seen, @x * n + @y), "missing pair");
-          pairs <- @pairs + 1
-        };
-        y <- @y + 1
-      };
-      x <- @x + 1
+        x <- @x + 1;
+        continue()
+      }
     };
     require(@pairs > 0, "empty reference");
     printLn("grid entries " + intToStr(total) + " overlapping pairs " + intToStr(@pairs) + " missed 0")
@@ -211,10 +225,11 @@ def renderTest(h: GpuHost): () -> Void = {
   gpuPresent(h, () -> gpuDraw(h, display, group, mesh));
   () -> {
     let valuesRead = read();
-    let i = cell 0;
-    while (@i < 128) {
-      require(arrayGet(valuesRead, @i) == (if (@i < 64) -1i32 else 0i32), "indirect dispatch or raw i32 mismatch");
-      i <- @i + 1
+    for (i = 0) {
+      if (i < 128) {
+        require(arrayGet(valuesRead, i) == (if (i < 64) -1i32 else 0i32), "indirect dispatch or raw i32 mismatch");
+        continue(i + 1)
+      }
     };
     printLn("indirect dispatch + CAS exact 64/128")
   }

@@ -115,14 +115,18 @@ def validateBindings(ir: KernelIR, ids: MutArray Int32): Void = {
   let written = irWrittenBufSlots(ir);
   let writable = (i) -> slotFlag(atomic, i) || slotFlag(written, i);
   let i = cell 0;
-  while (@i < arrayLen(ids)) {
-    let j = cell 0;
-    while (@j < @i) {
-      if (arrayGet(ids, @i) == arrayGet(ids, @j) && (writable(@i) || writable(@j)))
-        panic("writable buffer alias: capture once and slice the view");
-      j <- @j + 1
-    };
-    i <- @i + 1
+  for () {
+    if (@i < arrayLen(ids)) {
+      for (j = 0) {
+        if (j < @i) {
+          if (arrayGet(ids, @i) == arrayGet(ids, j) && (writable(@i) || writable(j)))
+            panic("writable buffer alias: capture once and slice the view");
+          continue(j + 1)
+        }
+      };
+      i <- @i + 1;
+      continue()
+    }
   }
 }
 
@@ -138,24 +142,30 @@ def compileLaunch(name: String, count: Int, mode: LaunchMode,
   let nb = vecLen(b.capturedHandles);
   let bufIds: MutArray Int32 = arrayNewZeroed(nb);
   let i = cell 0;
-  while (@i < nb) {
-    match vecGet(b.capturedHandles, @i) {
-      Some(hid) -> arraySet(bufIds, @i, intToI32(hid)),
-      None -> (),
-    };
-    i <- @i + 1
+  for () {
+    if (@i < nb) {
+      match vecGet(b.capturedHandles, @i) {
+        Some(hid) -> arraySet(bufIds, @i, intToI32(hid)),
+        None -> (),
+      };
+      i <- @i + 1;
+      continue()
+    }
   };
 
   validateBindings(ir, bufIds);
   let ns = vecLen(b.scalarBits);
   let scalars: MutArray Int32 = arrayNewZeroed(if (ns > 0) ns else 1);
   let s = cell 0;
-  while (@s < ns) {
-    match vecGet(b.scalarBits, @s) {
-      Some(bits) -> arraySet(scalars, @s, intToI32(bits)),
-      None -> (),
-    };
-    s <- @s + 1
+  for () {
+    if (@s < ns) {
+      match vecGet(b.scalarBits, @s) {
+        Some(bits) -> arraySet(scalars, @s, intToI32(bits)),
+        None -> (),
+      };
+      s <- @s + 1;
+      continue()
+    }
   };
 
   Kernel {
@@ -259,13 +269,14 @@ pub def rebindKernelBuf(
   let newId = bufferRawId(newBuf);
   let changed = cell false;
   let n = arrayLen(bufIds);
-  let i = cell 0;
-  while (@i < n) {
-    if (arrayGet(bufIds, @i) == oldId) {
-      arraySet(bufIds, @i, newId);
-      changed <- true
-    };
-    i <- @i + 1
+  for (i = 0) {
+    if (i < n) {
+      if (arrayGet(bufIds, i) == oldId) {
+        arraySet(bufIds, i, newId);
+        changed <- true
+      };
+      continue(i + 1)
+    }
   };
   if (@changed) validateBindings(ir, bufIds)
 }

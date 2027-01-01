@@ -62,31 +62,31 @@ def halfSample(i: Int, count: Int, rough: Float): Vec3 = {
 
 pub def studioOct(host: GpuHost): TextureId = {
   let t = gpuCreateTextureRgba8Mips(host, 64, 64, 7);
-  let dim = cell 64;
-  let mip = cell 0;
-  while (@mip < 7) {
-    let rough = intToFloat(@mip) / 6.0;
-    let image = texGenerate(@dim, @dim, (u, v) -> {
-      let n = decodeOct(u, v);
-      let x = normalize3(cross3(if (abs(n.y) < 0.99) vec3(0.0, 1.0, 0.0) else vec3(1.0, 0.0, 0.0), n));
-      let y = cross3(n, x);
-      let sum = cell vec3(0.0, 0.0, 0.0);
-      let weight = cell 0.0;
-      let i = cell 0;
-      while (@i < 32) {
-        let h = halfSample(@i, 32, rough);
-        let l = (x * h.x + y * h.y + n * h.z) * (2.0 * h.z) - n;
-        let w = maxF(0.0, dot3(n, l));
-        sum <- @sum + radiance(l) * w;
-        weight <- @weight + w;
-        i <- @i + 1
-      };
-      let c = @sum * (1.0 / @weight);
-      vec4(c.x, c.y, c.z, 1.0)
-    });
-    gpuWriteTextureRgba8Level(host, t, @mip, @dim, @dim, image.pixels);
-    dim <- @dim / 2;
-    mip <- @mip + 1
+  for (dim = 64, mip = 0) {
+    if (mip < 7) {
+      let rough = intToFloat(mip) / 6.0;
+      let image = texGenerate(dim, dim, (u, v) -> {
+        let n = decodeOct(u, v);
+        let x = normalize3(cross3(if (abs(n.y) < 0.99) vec3(0.0, 1.0, 0.0) else vec3(1.0, 0.0, 0.0), n));
+        let y = cross3(n, x);
+        let sum = cell vec3(0.0, 0.0, 0.0);
+        let weight = cell 0.0;
+        for (i = 0) {
+          if (i < 32) {
+            let h = halfSample(i, 32, rough);
+            let l = (x * h.x + y * h.y + n * h.z) * (2.0 * h.z) - n;
+            let w = maxF(0.0, dot3(n, l));
+            sum <- @sum + radiance(l) * w;
+            weight <- @weight + w;
+            continue(i + 1)
+          }
+        };
+        let c = @sum * (1.0 / @weight);
+        vec4(c.x, c.y, c.z, 1.0)
+      });
+      gpuWriteTextureRgba8Level(host, t, mip, dim, dim, image.pixels);
+      continue(dim / 2, mip + 1)
+    }
   };
   t
 }
@@ -97,18 +97,19 @@ pub def integrateDfg(nv: Float, rough: Float, count: Int): (Float, Float) = {
   let g = (c: Float) -> sqrt(a2 + (1.0 - a2) * c * c);
   let scale = cell 0.0;
   let bias = cell 0.0;
-  let i = cell 0;
-  while (@i < count) {
-    let h = halfSample(@i, count, rough);
-    let vh = vx * h.x + nv * h.z;
-    let nl = 2.0 * vh * h.z - nv;
-    if (nl > 0.0) {
-      let w = 2.0 * nl * vh / (h.z * (nl * g(nv) + nv * g(nl)));
-      let fc = pow(maxF(0.0, 1.0 - vh), 5.0);
-      scale <- @scale + w * (1.0 - fc);
-      bias <- @bias + w * fc
-    };
-    i <- @i + 1
+  for (i = 0) {
+    if (i < count) {
+      let h = halfSample(i, count, rough);
+      let vh = vx * h.x + nv * h.z;
+      let nl = 2.0 * vh * h.z - nv;
+      if (nl > 0.0) {
+        let w = 2.0 * nl * vh / (h.z * (nl * g(nv) + nv * g(nl)));
+        let fc = pow(maxF(0.0, 1.0 - vh), 5.0);
+        scale <- @scale + w * (1.0 - fc);
+        bias <- @bias + w * fc
+      };
+      continue(i + 1)
+    }
   };
   (@scale / intToFloat(count), @bias / intToFloat(count))
 }
@@ -126,14 +127,15 @@ pub def skinDiffusion(): TexImage = texGenerate(128, 64, (u, v) -> {
   let profile = (sigma: Float) -> {
     let sum = cell 0.0;
     let weight = cell 0.0;
-    let i = cell (-16);
-    while (@i <= 16) {
-      let r = intToFloat(@i) * 0.25;
-      let a = r * sigma * 200.0 * v;
-      let w = exp(-0.5 * r * r);
-      sum <- @sum + w * maxF(0.0, c * cos(a) + s * sin(a));
-      weight <- @weight + w;
-      i <- @i + 1
+    for (i = (-16)) {
+      if (i <= 16) {
+        let r = intToFloat(i) * 0.25;
+        let a = r * sigma * 200.0 * v;
+        let w = exp(-0.5 * r * r);
+        sum <- @sum + w * maxF(0.0, c * cos(a) + s * sin(a));
+        weight <- @weight + w;
+        continue(i + 1)
+      }
     };
     @sum / @weight
   };
@@ -192,23 +194,24 @@ def buildOctMipQuads(): MeshData = {
   let verts: MutArray Float32 = arrayNewZeroed(mips * 4 * 12);
   let indices: MutArray Int32 = arrayNewZeroed(mips * 6);
   let mesh = MeshData { verts: verts, indices: indices, vertexCount: mips * 4, indexCount: mips * 6 };
-  let mip = cell 0;
-  while (@mip < mips) {
-    let rough = intToFloat(@mip) / 6.0;
-    let vb = @mip * 4;
-    let n = vec3(0.0, 0.0, 1.0);
-    meshSetVert(mesh, vb + 0, vec3(0.0, 0.0, rough), n, vec2(0.0, 0.0), 1.0, 0.0, 0.0, 1.0);
-    meshSetVert(mesh, vb + 1, vec3(0.0, 0.0, rough), n, vec2(1.0, 0.0), 1.0, 0.0, 0.0, 1.0);
-    meshSetVert(mesh, vb + 2, vec3(0.0, 0.0, rough), n, vec2(0.0, 1.0), 1.0, 0.0, 0.0, 1.0);
-    meshSetVert(mesh, vb + 3, vec3(0.0, 0.0, rough), n, vec2(1.0, 1.0), 1.0, 0.0, 0.0, 1.0);
-    let ib = @mip * 6;
-    arraySet(indices, ib + 0, intToI32(vb + 0));
-    arraySet(indices, ib + 1, intToI32(vb + 2));
-    arraySet(indices, ib + 2, intToI32(vb + 1));
-    arraySet(indices, ib + 3, intToI32(vb + 1));
-    arraySet(indices, ib + 4, intToI32(vb + 2));
-    arraySet(indices, ib + 5, intToI32(vb + 3));
-    mip <- @mip + 1
+  for (mip = 0) {
+    if (mip < mips) {
+      let rough = intToFloat(mip) / 6.0;
+      let vb = mip * 4;
+      let n = vec3(0.0, 0.0, 1.0);
+      meshSetVert(mesh, vb + 0, vec3(0.0, 0.0, rough), n, vec2(0.0, 0.0), 1.0, 0.0, 0.0, 1.0);
+      meshSetVert(mesh, vb + 1, vec3(0.0, 0.0, rough), n, vec2(1.0, 0.0), 1.0, 0.0, 0.0, 1.0);
+      meshSetVert(mesh, vb + 2, vec3(0.0, 0.0, rough), n, vec2(0.0, 1.0), 1.0, 0.0, 0.0, 1.0);
+      meshSetVert(mesh, vb + 3, vec3(0.0, 0.0, rough), n, vec2(1.0, 1.0), 1.0, 0.0, 0.0, 1.0);
+      let ib = mip * 6;
+      arraySet(indices, ib + 0, intToI32(vb + 0));
+      arraySet(indices, ib + 1, intToI32(vb + 2));
+      arraySet(indices, ib + 2, intToI32(vb + 1));
+      arraySet(indices, ib + 3, intToI32(vb + 1));
+      arraySet(indices, ib + 4, intToI32(vb + 2));
+      arraySet(indices, ib + 5, intToI32(vb + 3));
+      continue(mip + 1)
+    }
   };
   mesh
 }
@@ -252,19 +255,20 @@ pub def bakeStudioOct(host: GpuHost, tex: TextureId): GpuMesh = {
   });
   let bg = gpuBindGroup(host, pipe, 0, []);
   let quads = gpuUploadMesh(host, buildOctMipQuads(), false);
-  let mip = cell 0;
-  while (@mip < 7) {
-    let view = gpuTextureMipView(host, tex, @mip);
-    let range = SubMeshRange {
-      vertOffset: @mip * 4, vertCount: 4,
-      indexOffset: @mip * 6, indexCount: 6,
-    };
-    gpuOffscreen(host, PassDesc {
-      color: clearedTexture(view), depth: None,
-      clearColor: vec4(0.0, 0.0, 0.0, 0.0), clearDepth: 1.0,
-    }, () -> gpuDrawRange(host, pipe, bg, quads, range));
-    gpuDestroyTexture(host, view);
-    mip <- @mip + 1
+  for (mip = 0) {
+    if (mip < 7) {
+      let view = gpuTextureMipView(host, tex, mip);
+      let range = SubMeshRange {
+        vertOffset: mip * 4, vertCount: 4,
+        indexOffset: mip * 6, indexCount: 6,
+      };
+      gpuOffscreen(host, PassDesc {
+        color: clearedTexture(view), depth: None,
+        clearColor: vec4(0.0, 0.0, 0.0, 0.0), clearDepth: 1.0,
+      }, () -> gpuDrawRange(host, pipe, bg, quads, range));
+      gpuDestroyTexture(host, view);
+      continue(mip + 1)
+    }
   };
   gpuReleaseGroup(host, bg);
   quads

@@ -90,17 +90,23 @@ def main(): Void = match metalOffscreenHost(32, 32) {
       let f = fabricParams(style);
       let advance = (ticks: Int, active: Bool, delta: Vec3) -> {
         let t = cell 0;
-        while (@t < ticks) {
-          gpuFrame(host, () -> {
-            let end = @t + 12;
-            while (@t < ticks && @t < end) {
-              stockingStepCloth(host, sim, StockingPullParams {
-                style: style, active: active, delta: delta,
-                dt: stepSeconds(), poseFrom: 0, poseTo: 0, poseAlpha: 1.0,
-              }, Tick { slot: 0, a: 0, b: 0, step: footwork(0, 0, 1.0), top: f.x, cotton: f.w, knit: 1.0 });
-              t <- @t + 1
-            }
-          })
+        for () {
+          if (@t < ticks) {
+            gpuFrame(host, () -> {
+              let end = @t + 12;
+              for () {
+                if (@t < ticks && @t < end) {
+                  stockingStepCloth(host, sim, StockingPullParams {
+                    style: style, active: active, delta: delta,
+                    dt: stepSeconds(), poseFrom: 0, poseTo: 0, poseAlpha: 1.0,
+                  }, Tick { slot: 0, a: 0, b: 0, step: footwork(0, 0, 1.0), top: f.x, cotton: f.w, knit: 1.0 });
+                  t <- @t + 1;
+                  continue()
+                }
+              }
+            });
+            continue()
+          }
         }
       };
       let origin = vec3(0.0, 0.0, 0.0);
@@ -116,26 +122,30 @@ def main(): Void = match metalOffscreenHost(32, 32) {
         gpuFrame(host, () -> updateKnitSurface(host, gpu.surface, @(fm.activeVertCount)));
         let optical = read(gpu.liftBuf, fm.baseVertCount * 4);
         let peak = cell 0.0; let count = cell 0;
-        let j = cell 0;
-        while (@j < fm.baseVertCount) {
-          let uv = meshVertUv(fm.mesh, @j);
-          if (uv.y > 0.73 && uv.y < 0.76 && abs(uv.x - 0.50) < 0.03) {
-            peak <- maxF(@peak, abs(f32ToFloat(arrayGet(optical, @j * 4 + 1))));
-            count <- @count + 1
-          };
-          j <- @j + 1
+        for (j = 0) {
+          if (j < fm.baseVertCount) {
+            let uv = meshVertUv(fm.mesh, j);
+            if (uv.y > 0.73 && uv.y < 0.76 && abs(uv.x - 0.50) < 0.03) {
+              peak <- maxF(@peak, abs(f32ToFloat(arrayGet(optical, j * 4 + 1))));
+              count <- @count + 1
+            };
+            continue(j + 1)
+          }
         };
         printLn(styleName(style) + " front ankle peak area strain " + floatToStr(@peak));
         assert(@count >= 8 && @peak < 0.12)
       };
       let foot = cell 0;
-      while (@foot < fm.baseVertCount) {
-        if (meshVertUv(fm.mesh, @foot).y >= 0.82 && arrayGet(fm.vTriHead, @foot) >= 0) {
-          let pos = (k: Int) -> f32ToFloat(arrayGet(settled, @foot * 12 + k));
-          let drift = vec3(pos(0), pos(1), pos(2)) - meshVertPos(fm.mesh, @foot);
-          assert(len3(drift) < 0.003)
-        };
-        foot <- @foot + 1
+      for () {
+        if (@foot < fm.baseVertCount) {
+          if (meshVertUv(fm.mesh, @foot).y >= 0.82 && arrayGet(fm.vTriHead, @foot) >= 0) {
+            let pos = (k: Int) -> f32ToFloat(arrayGet(settled, @foot * 12 + k));
+            let drift = vec3(pos(0), pos(1), pos(2)) - meshVertPos(fm.mesh, @foot);
+            assert(len3(drift) < 0.003)
+          };
+          foot <- @foot + 1;
+          continue()
+        }
       };
       // Check the actual subdivided buffer against an independent
       // raycast of the neutral skin. Include the interiors of child
@@ -165,19 +175,22 @@ def main(): Void = match metalOffscreenHost(32, 32) {
           }
         };
         let j = cell 0;
-        while (@j < stockingIndexCount(sim)) {
-          let at = (k: Int) -> i32ToInt(arrayGet(surface.facesCpu, @j + k));
-          let a = at(0);
-          let u = f32ToFloat(arrayGet(draw, a * 12 + 6));
-          let v = f32ToFloat(arrayGet(draw, a * 12 + 7));
-          let p = xyz(a);
-          let across = if (rear) three.math.minF(u, 1.0 - u) else abs(u - 0.5);
-          if (abs(v - course) < 0.034 && across < 0.075 && p.x > 0.012 && side * p.z > 0.0) {
-            let q = xyz(at(1)); let r = xyz(at(2));
-            checkPoint(p); checkPoint(q); checkPoint(r);
-            checkPoint((p + q + r) * (1.0 / 3.0))
-          };
-          j <- @j + 3
+        for () {
+          if (@j < stockingIndexCount(sim)) {
+            let at = (k: Int) -> i32ToInt(arrayGet(surface.facesCpu, @j + k));
+            let a = at(0);
+            let u = f32ToFloat(arrayGet(draw, a * 12 + 6));
+            let v = f32ToFloat(arrayGet(draw, a * 12 + 7));
+            let p = xyz(a);
+            let across = if (rear) three.math.minF(u, 1.0 - u) else abs(u - 0.5);
+            if (abs(v - course) < 0.034 && across < 0.075 && p.x > 0.012 && side * p.z > 0.0) {
+              let q = xyz(at(1)); let r = xyz(at(2));
+              checkPoint(p); checkPoint(q); checkPoint(r);
+              checkPoint((p + q + r) * (1.0 / 3.0))
+            };
+            j <- @j + 3;
+            continue()
+          }
         };
         printLn(styleName(style) + " render probes " + std.str.intToStr(@tested) + " max penetration mm" + mm(@worst));
         assert(@tested > 20 && @worst < 0.00001)
@@ -188,13 +201,16 @@ def main(): Void = match metalOffscreenHost(32, 32) {
       // displacement in every pattern, independent of screen picking.
       let closest = cell 0; let d = cell 10.0;
       let i = cell 0;
-      while (@i < fm.baseVertCount) {
-        let uv = meshVertUv(fm.mesh, @i);
-        let dist = abs(uv.x - 0.5) + abs(uv.y - 0.677);
-        if (dist < @d && meshVertPos(fm.mesh, @i).x > 0.0 && arrayGet(fm.vTriHead, @i) >= 0) {
-          closest <- @i; d <- dist
-        };
-        i <- @i + 1
+      for () {
+        if (@i < fm.baseVertCount) {
+          let uv = meshVertUv(fm.mesh, @i);
+          let dist = abs(uv.x - 0.5) + abs(uv.y - 0.677);
+          if (dist < @d && meshVertPos(fm.mesh, @i).x > 0.0 && arrayGet(fm.vTriHead, @i) >= 0) {
+            closest <- @i; d <- dist
+          };
+          i <- @i + 1;
+          continue()
+        }
       };
       let body = meshVertPos(fm.mesh, @closest);
       let displacement = () -> {
@@ -218,14 +234,15 @@ def main(): Void = match metalOffscreenHost(32, 32) {
       // whereas a pinch must identify a live incident face.
       let site = (u: Float, v: Float, liveOnly: Bool) -> {
         let best = cell 10.0; let id = cell 0;
-        let j = cell 0;
-        while (@j < fm.baseVertCount) {
-          let uv = meshVertUv(fm.mesh, @j);
-          let d = abs(uv.x - u) + abs(uv.y - v);
-          if (meshVertPos(fm.mesh, @j).x > 0.0 && d < @best && (!liveOnly || arrayGet(fm.vTriHead, @j) >= 0)) {
-            best <- d; id <- @j
-          };
-          j <- @j + 1
+        for (j = 0) {
+          if (j < fm.baseVertCount) {
+            let uv = meshVertUv(fm.mesh, j);
+            let d = abs(uv.x - u) + abs(uv.y - v);
+            if (meshVertPos(fm.mesh, j).x > 0.0 && d < @best && (!liveOnly || arrayGet(fm.vTriHead, j) >= 0)) {
+              best <- d; id <- j
+            };
+            continue(j + 1)
+          }
         };
         meshVertPos(fm.mesh, @id)
       };
@@ -251,35 +268,44 @@ def main(): Void = match metalOffscreenHost(32, 32) {
           let j = cell 0;
           // Compare every live duplicate with its original
           // material vertex, independent of the render path.
-          while (@j < @(split.activeVertCount)) {
-            let src = i32ToInt(arrayGet(split.originVert, @j));
-            if (src != @j && arrayGet(split.vTriHead, @j) >= 0 && arrayGet(split.vTriHead, src) >= 0)
-              open <- maxF(@open, len3(pos(src) - pos(@j)));
-            j <- @j + 1
+          for () {
+            if (@j < @(split.activeVertCount)) {
+              let src = i32ToInt(arrayGet(split.originVert, @j));
+              if (src != @j && arrayGet(split.vTriHead, @j) >= 0 && arrayGet(split.vTriHead, src) >= 0)
+                open <- maxF(@open, len3(pos(src) - pos(@j)));
+              j <- @j + 1;
+              continue()
+            }
           };
           let reference = cell 0.0; let area = cell 0.0;
           j <- 0;
-          while (@j < @(split.activeTriCount)) {
-            let id = (k: Int) -> i32ToInt(arrayGet(split.mesh.indices, 3 * @j + k));
-            let a = id(0); let b = id(1); let c = id(2);
-            let rim = (k: Int) -> arrayGet(split.isTornRim, k) > 0;
-            if (rim(a) || rim(b) || rim(c)) {
-              let measure = (p: (Int) -> Vec3) -> len3(three.math.cross3(p(b) - p(a), p(c) - p(a)));
-              area <- @area + measure(pos);
-              reference <- @reference + measure(v -> meshVertPos(split.mesh, v));
-              for k in [a, b, c] {
-                if (rim(k)) gap <- maxF(@gap, f32ToFloat(arrayGet(readings, 12 * k + 11)))
-              }
-            };
-            j <- @j + 1
+          for () {
+            if (@j < @(split.activeTriCount)) {
+              let id = (k: Int) -> i32ToInt(arrayGet(split.mesh.indices, 3 * @j + k));
+              let a = id(0); let b = id(1); let c = id(2);
+              let rim = (k: Int) -> arrayGet(split.isTornRim, k) > 0;
+              if (rim(a) || rim(b) || rim(c)) {
+                let measure = (p: (Int) -> Vec3) -> len3(three.math.cross3(p(b) - p(a), p(c) - p(a)));
+                area <- @area + measure(pos);
+                reference <- @reference + measure(v -> meshVertPos(split.mesh, v));
+                for k in [a, b, c] {
+                  if (rim(k)) gap <- maxF(@gap, f32ToFloat(arrayGet(readings, 12 * k + 11)))
+                }
+              };
+              j <- @j + 1;
+              continue()
+            }
           };
           let speed = read((@(sim.gpu)).velBuf, @(split.activeVertCount) * 3);
           let peak = cell 0.0;
           j <- 0;
-          while (@j < @(split.activeVertCount)) {
-            let component = (k: Int) -> f32ToFloat(arrayGet(speed, 3 * @j + k));
-            peak <- maxF(@peak, len3(vec3(component(0), component(1), component(2))));
-            j <- @j + 1
+          for () {
+            if (@j < @(split.activeVertCount)) {
+              let component = (k: Int) -> f32ToFloat(arrayGet(speed, 3 * @j + k));
+              peak <- maxF(@peak, len3(vec3(component(0), component(1), component(2))));
+              j <- @j + 1;
+              continue()
+            }
           };
           if (motion.asleep(probe)) assert(@peak == 0.0);
           printLn(label + " lip area ratio " + floatToStr(@area / @reference)
@@ -291,13 +317,16 @@ def main(): Void = match metalOffscreenHost(32, 32) {
         let frameNo = cell 0;
         let early = cell 0.0;
         for target in [12, 30, 60, 120, 240] {
-          while (@frameNo < target) {
-            if (!motion.asleep(probe)) {
-              advance(6, false, origin);
-              gpuFrame(host, () -> motion.sampleMotion(host, probe, @(split.activeVertCount), 1.0 / 60.0));
-              if (motion.asleep(probe)) printLn("natural sleep s " + floatToStr(intToFloat(@frameNo + 1) / 60.0))
-            };
-            frameNo <- @frameNo + 1
+          for () {
+            if (@frameNo < target) {
+              if (!motion.asleep(probe)) {
+                advance(6, false, origin);
+                gpuFrame(host, () -> motion.sampleMotion(host, probe, @(split.activeVertCount), 1.0 / 60.0));
+                if (motion.asleep(probe)) printLn("natural sleep s " + floatToStr(intToFloat(@frameNo + 1) / 60.0))
+              };
+              frameNo <- @frameNo + 1;
+              continue()
+            }
           };
           let width = inspect(floatToStr(intToFloat(target) / 60.0) + " s");
           if (target == 12) early <- width;
@@ -309,14 +338,15 @@ def main(): Void = match metalOffscreenHost(32, 32) {
         let id = floatToInt(f32ToFloat(arrayGet(field(), lane + 4)));
         let point = meshVertPos(fm.mesh, id);
         let under = cell 0; let best = cell 10.0;
-        let vi = cell 0;
-        while (@vi < fm.baseVertCount) {
-          let uv = meshVertUv(fm.mesh, @vi);
-          let d = abs(uv.x - 0.5) + abs(uv.y - f.y - 0.004);
-          if (d < @best && meshVertPos(fm.mesh, @vi).x > 0.0 && arrayGet(fm.vTriHead, @vi) >= 0) {
-            best <- d; under <- @vi
-          };
-          vi <- @vi + 1
+        for (vi = 0) {
+          if (vi < fm.baseVertCount) {
+            let uv = meshVertUv(fm.mesh, vi);
+            let d = abs(uv.x - 0.5) + abs(uv.y - f.y - 0.004);
+            if (d < @best && meshVertPos(fm.mesh, vi).x > 0.0 && arrayGet(fm.vTriHead, vi) >= 0) {
+              best <- d; under <- vi
+            };
+            continue(vi + 1)
+          }
         };
         let gaps = () -> {
           let live = read((@(sim.gpu)).liveBuf, fm.baseVertCount * 12);
@@ -329,14 +359,17 @@ def main(): Void = match metalOffscreenHost(32, 32) {
           let offset = vec3(v(0), v(1), v(2)) - point;
           let ankle = cell 0.0;
           let j = cell 0;
-          while (@j < fm.baseVertCount) {
-            let course = meshVertUv(fm.mesh, @j).y;
-            if (course >= 0.752 && course < 0.82 && meshVertPos(fm.mesh, @j).x > 0.0 &&
-              arrayGet(fm.vTriHead, @j) >= 0) {
-              let gap = f32ToFloat(arrayGet(live, @j * 12 + 11));
-              ankle <- maxF(@ankle, gap)
-            };
-            j <- @j + 1
+          for () {
+            if (@j < fm.baseVertCount) {
+              let course = meshVertUv(fm.mesh, @j).y;
+              if (course >= 0.752 && course < 0.82 && meshVertPos(fm.mesh, @j).x > 0.0 &&
+                arrayGet(fm.vTriHead, @j) >= 0) {
+                let gap = f32ToFloat(arrayGet(live, @j * 12 + 11));
+                ankle <- maxF(@ankle, gap)
+              };
+              j <- @j + 1;
+              continue()
+            }
           };
           let cuff = field();
           let pressure = f32ToFloat(arrayGet(cuff, lane + 2));
@@ -344,13 +377,14 @@ def main(): Void = match metalOffscreenHost(32, 32) {
           let state = read(layer.state, nodes() * 16);
           let pred = read(layer.predicted, nodes() * 10);
           let dent = cell 0.0;
-          let i = cell 0;
-          while (@i < 100) {
-            let j = samples() + @i * columns() + columns() / 2;
-            let normal = (k: Int) -> f32ToFloat(arrayGet(pred, j * 10 + 3 + k)) * f32ToFloat(arrayGet(state, j * 16 + k));
-            if (abs(firstV() + pitch() * intToFloat(@i) - center) < 0.025)
-              dent <- maxF(@dent, -normal(0) - normal(1) - normal(2));
-            i <- @i + 1
+          for (i = 0) {
+            if (i < 100) {
+              let j = samples() + i * columns() + columns() / 2;
+              let normal = (k: Int) -> f32ToFloat(arrayGet(pred, j * 10 + 3 + k)) * f32ToFloat(arrayGet(state, j * 16 + k));
+              if (abs(firstV() + pitch() * intToFloat(i) - center) < 0.025)
+                dent <- maxF(@dent, -normal(0) - normal(1) - normal(2));
+              continue(i + 1)
+            }
           };
           printLn(styleName(style) + " " + name + " xyz, air, dent (mm)" + mm(offset.x) + mm(offset.y) + mm(offset.z) + mm(v(11)) + mm(@dent) + " Pa " + floatToStr(pressure) + " ankle max mm" + mm(@ankle));
           (offset, v(11), @dent, pressure, @ankle)
@@ -401,15 +435,16 @@ def main(): Void = match metalOffscreenHost(32, 32) {
         let profile = hosiery.gripProfile(style);
         let sample = (dy: Float) -> {
           let best = cell 10.0; let id = cell 0;
-          let j = cell 0;
-          while (@j < fm.baseVertCount) {
-            let p = meshVertPos(fm.mesh, @j);
-            let d = abs(meshVertUv(fm.mesh, @j).x - 0.048) * 0.30 + abs(p.y - pick.y - dy);
-            if (p.x > 0.0 && (p.y - pick.y) * dy > profile.support * abs(dy)
-              && d < @best && arrayGet(fm.vTriHead, @j) >= 0) {
-              best <- d; id <- @j
-            };
-            j <- @j + 1
+          for (j = 0) {
+            if (j < fm.baseVertCount) {
+              let p = meshVertPos(fm.mesh, j);
+              let d = abs(meshVertUv(fm.mesh, j).x - 0.048) * 0.30 + abs(p.y - pick.y - dy);
+              if (p.x > 0.0 && (p.y - pick.y) * dy > profile.support * abs(dy)
+                && d < @best && arrayGet(fm.vTriHead, j) >= 0) {
+                best <- d; id <- j
+              };
+              continue(j + 1)
+            }
           };
           assert(@best < 0.012);
           @id
@@ -419,10 +454,11 @@ def main(): Void = match metalOffscreenHost(32, 32) {
         gpuFrame(host, () -> stockingSetPinch(host, sim, pick, 1));
         let seed = stocking.stockingPinchSeed(sim);
         for i in [lower, upper] { assert(arrayGet((@(sim.cpu)).pinchAreaCpu, 2 * i) == 0.0f32) };
-        let frame = cell 1;
-        while (@frame <= 20) {
-          advance(6, true, vec3(-0.012, 0.0, -0.060) * (intToFloat(@frame) / 20.0));
-          frame <- @frame + 1
+        for (frame = 1) {
+          if (frame <= 20) {
+            advance(6, true, vec3(-0.012, 0.0, -0.060) * (intToFloat(frame) / 20.0));
+            continue(frame + 1)
+          }
         };
         let live = read((@(sim.gpu)).liveBuf, fm.baseVertCount * 12);
         let gap = (i: Int) -> f32ToFloat(arrayGet(live, i * 12 + 11));
@@ -444,23 +480,27 @@ def main(): Void = match metalOffscreenHost(32, 32) {
             let fm0 = (@(sim.cpu)).fm;
             let bv = cell 0; let bd = cell 10.0;
             let vi = cell 0;
-            while (@vi < fm0.baseVertCount) {
-              let p0 = meshVertPos(fm0.mesh, @vi);
-              if (arrayGet(fm0.vTriHead, @vi) >= 0 && p0.x < 0.0) {
-                let uv = meshVertUv(fm0.mesh, @vi);
-                let uw = uv.x - std.math.floor(uv.x);
-                let du0 = abs(uw - targetU);
-                let d = minF(du0, 1.0 - du0) + abs(uv.y - targetV);
-                if (d < @bd) { bd <- d; bv <- @vi }
-              };
-              vi <- @vi + 1
+            for () {
+              if (@vi < fm0.baseVertCount) {
+                let p0 = meshVertPos(fm0.mesh, @vi);
+                if (arrayGet(fm0.vTriHead, @vi) >= 0 && p0.x < 0.0) {
+                  let uv = meshVertUv(fm0.mesh, @vi);
+                  let uw = uv.x - std.math.floor(uv.x);
+                  let du0 = abs(uw - targetU);
+                  let d = minF(du0, 1.0 - du0) + abs(uv.y - targetV);
+                  if (d < @bd) { bd <- d; bv <- @vi }
+                };
+                vi <- @vi + 1;
+                continue()
+              }
             };
             let pPick = meshVertPos(fm0.mesh, @bv);
             gpuFrame(host, () -> stockingSetPinch(host, sim, pPick, 0));
-            let stepNo = cell 1;
-            while (@stepNo <= 20) {
-              advance(6, true, delta * (intToFloat(@stepNo) / 20.0));
-              stepNo <- @stepNo + 1
+            for (stepNo = 1) {
+              if (stepNo <= 20) {
+                advance(6, true, delta * (intToFloat(stepNo) / 20.0));
+                continue(stepNo + 1)
+              }
             };
             gpuFrame(host, () -> stocking.stockingFinish(host, sim, Tick {
               slot: 0, a: 0, b: 0, step: footwork(0, 0, 1.0), top: f.x, cotton: f.w, knit: 1.0,
@@ -474,49 +514,57 @@ def main(): Void = match metalOffscreenHost(32, 32) {
             let dOff = (v: Int) -> dPos(v) + dNrm(v) * f.z;
             let seamOff = cell 0.0; let seamDeg = cell 0.0;
             vi <- 0;
-            while (@vi < fm0.baseVertCount) {
-              let tw = arrayGet(fm0.seamTwin, @vi);
-              if (tw > @vi && arrayGet(fm0.vTriHead, @vi) >= 0 && meshVertPos(fm0.mesh, @vi).x < 0.0) {
-                seamOff <- maxF(@seamOff, len3(dOff(@vi) - dOff(tw)));
-                let cd = minF(1.0, maxF(-1.0, dot3(normalize3(dNrm(@vi)), normalize3(dNrm(tw)))));
-                seamDeg <- maxF(@seamDeg, acos(cd) * 57.2957795)
-              };
-              vi <- @vi + 1
+            for () {
+              if (@vi < fm0.baseVertCount) {
+                let tw = arrayGet(fm0.seamTwin, @vi);
+                if (tw > @vi && arrayGet(fm0.vTriHead, @vi) >= 0 && meshVertPos(fm0.mesh, @vi).x < 0.0) {
+                  seamOff <- maxF(@seamOff, len3(dOff(@vi) - dOff(tw)));
+                  let cd = minF(1.0, maxF(-1.0, dot3(normalize3(dNrm(@vi)), normalize3(dNrm(tw)))));
+                  seamDeg <- maxF(@seamDeg, acos(cd) * 57.2957795)
+                };
+                vi <- @vi + 1;
+                continue()
+              }
             };
             let localTris: std.vec.Vec (Int, Int, Int) = std.vec.vecNew();
             let flips = cell 0;
-            let j = cell 0;
-            while (@j < stockingIndexCount(sim)) {
-              let a = i32ToInt(arrayGet(surf.facesCpu, @j));
-              let b = i32ToInt(arrayGet(surf.facesCpu, @j + 1));
-              let c = i32ToInt(arrayGet(surf.facesCpu, @j + 2));
-              let pa = dPos(a);
-              let va = f32ToFloat(arrayGet(draw, a * 12 + 7));
-              if (pa.x < 0.0 && va > 0.68 && va < 0.90) {
-                let fn = normalize3(cross3(dPos(b) - pa, dPos(c) - pa));
-                let avgN = normalize3(dNrm(a) + dNrm(b) + dNrm(c));
-                if (dot3(fn, avgN) < 0.0) flips <- @flips + 1;
-                if (len3(pa - pPick) < 0.095) std.vec.vecPush(localTris, (a, b, c))
-              };
-              j <- @j + 3
+            for (j = 0) {
+              if (j < stockingIndexCount(sim)) {
+                let a = i32ToInt(arrayGet(surf.facesCpu, j));
+                let b = i32ToInt(arrayGet(surf.facesCpu, j + 1));
+                let c = i32ToInt(arrayGet(surf.facesCpu, j + 2));
+                let pa = dPos(a);
+                let va = f32ToFloat(arrayGet(draw, a * 12 + 7));
+                if (pa.x < 0.0 && va > 0.68 && va < 0.90) {
+                  let fn = normalize3(cross3(dPos(b) - pa, dPos(c) - pa));
+                  let avgN = normalize3(dNrm(a) + dNrm(b) + dNrm(c));
+                  if (dot3(fn, avgN) < 0.0) flips <- @flips + 1;
+                  if (len3(pa - pPick) < 0.095) std.vec.vecPush(localTris, (a, b, c))
+                };
+                continue(j + 3)
+              }
             };
             let nT = std.vec.vecLen(localTris);
             let selfBase = cell 0; let selfOff = cell 0;
             let i0 = cell 0;
-            while (@i0 < nT) {
-              let (a0, a1, a2) = match std.vec.vecGet(localTris, @i0) { Some(x) -> x, None -> (0, 0, 0) };
-              let pa0 = dPos(a0); let pa1 = dPos(a1); let pa2 = dPos(a2);
-              let oa0 = dOff(a0); let oa1 = dOff(a1); let oa2 = dOff(a2);
-              let i1 = cell (@i0 + 1);
-              while (@i1 < nT) {
-                let (b0, b1, b2) = match std.vec.vecGet(localTris, @i1) { Some(x) -> x, None -> (0, 0, 0) };
-                if (a0 != b0 && a0 != b1 && a0 != b2 && a1 != b0 && a1 != b1 && a1 != b2 && a2 != b0 && a2 != b1 && a2 != b2) {
-                  if (triTriHit(pa0, pa1, pa2, dPos(b0), dPos(b1), dPos(b2))) selfBase <- @selfBase + 1;
-                  if (triTriHit(oa0, oa1, oa2, dOff(b0), dOff(b1), dOff(b2))) selfOff <- @selfOff + 1
+            for () {
+              if (@i0 < nT) {
+                let (a0, a1, a2) = match std.vec.vecGet(localTris, @i0) { Some(x) -> x, None -> (0, 0, 0) };
+                let pa0 = dPos(a0); let pa1 = dPos(a1); let pa2 = dPos(a2);
+                let oa0 = dOff(a0); let oa1 = dOff(a1); let oa2 = dOff(a2);
+                for (i1 = (@i0 + 1)) {
+                  if (i1 < nT) {
+                    let (b0, b1, b2) = match std.vec.vecGet(localTris, i1) { Some(x) -> x, None -> (0, 0, 0) };
+                    if (a0 != b0 && a0 != b1 && a0 != b2 && a1 != b0 && a1 != b1 && a1 != b2 && a2 != b0 && a2 != b1 && a2 != b2) {
+                      if (triTriHit(pa0, pa1, pa2, dPos(b0), dPos(b1), dPos(b2))) selfBase <- @selfBase + 1;
+                      if (triTriHit(oa0, oa1, oa2, dOff(b0), dOff(b1), dOff(b2))) selfOff <- @selfOff + 1
+                    };
+                    continue(i1 + 1)
+                  }
                 };
-                i1 <- @i1 + 1
-              };
-              i0 <- @i0 + 1
+                i0 <- @i0 + 1;
+                continue()
+              }
             };
             printLn("crew ankle fold " + label + " seamOff_mm" + mm(@seamOff) + " seamDeg " + floatToStr(@seamDeg)
               + " flips " + std.str.intToStr(@flips) + " selfBase/Off " + std.str.intToStr(@selfBase) + "/" + std.str.intToStr(@selfOff));
@@ -547,9 +595,11 @@ def main(): Void = match metalOffscreenHost(32, 32) {
           let before = stockingIndexCount(sim);
           let cpu = @(sim.cpu);
           let tips = arrayNew(@(cpu.tipCount), 0);
-          let ti = cell 0;
-          while (@ti < arrayLen(tips)) {
-            arraySet(tips, @ti, arrayGet(cpu.tipBuf, @ti)); ti <- @ti + 1
+          for (ti = 0) {
+            if (ti < arrayLen(tips)) {
+              arraySet(tips, ti, arrayGet(cpu.tipBuf, ti));
+              continue(ti + 1)
+            }
           };
           let courses = () -> {
             let n = cell 0;
@@ -562,22 +612,24 @@ def main(): Void = match metalOffscreenHost(32, 32) {
           let peak = cell 0.0;
           gpuFrame(host, () -> stockingSetPinch(host, sim, pick, 1));
           let seed = stocking.stockingPinchSeed(sim);
-          let frame = cell 1;
-          while (@frame <= 26 && !@torn) {
-            let d = distance * three.math.minF(1.0, intToFloat(@frame) / 20.0);
-            advance(6, true, d * axis);
-            gpuFrame(host, () -> stocking.stockingSampleStressPeaks(host, sim, 1, true));
-            gpuFrame(host, () -> {
-              torn <- stocking.stockingApplyReadyStressFracture(host, sim, pick, 1, true, 1.0 / 60.0);
-              stocking.loadRuns(host, sim, pick, 1, d)
-            });
-            travel <- f32ToFloat(arrayGet(sim.stressPeaksCpu, 1));
-            let j = cell stocking_kernels.peakHeader();
-            while (@j < stocking_kernels.peakWords()) {
-              peak <- maxF(@peak, f32ToFloat(arrayGet(sim.stressPeaksCpu, @j)));
-              j <- @j + stocking_kernels.peakStride()
-            };
-            frame <- @frame + 1
+          for (frame = 1) {
+            if (frame <= 26 && !@torn) {
+              let d = distance * three.math.minF(1.0, intToFloat(frame) / 20.0);
+              advance(6, true, d * axis);
+              gpuFrame(host, () -> stocking.stockingSampleStressPeaks(host, sim, 1, true));
+              gpuFrame(host, () -> {
+                torn <- stocking.stockingApplyReadyStressFracture(host, sim, pick, 1, true, 1.0 / 60.0);
+                stocking.loadRuns(host, sim, pick, 1, d)
+              });
+              travel <- f32ToFloat(arrayGet(sim.stressPeaksCpu, 1));
+              for (j = stocking_kernels.peakHeader()) {
+                if (j < stocking_kernels.peakWords()) {
+                  peak <- maxF(@peak, f32ToFloat(arrayGet(sim.stressPeaksCpu, j)));
+                  continue(j + stocking_kernels.peakStride())
+                }
+              };
+              continue(frame + 1)
+            }
           };
           printLn(styleName(style) + " " + name + " grip mm" + mm(@travel) + " s1 " + floatToStr(@peak)
             + (if (@torn) " torn" else " intact"));

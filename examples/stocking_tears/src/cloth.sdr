@@ -547,11 +547,12 @@ pub def skirtClothCreate(
 
   let nHem = hemProfileBins();
   let hemInit: MutArray Float32 = arrayNewZeroed(nHem * 2);
-  let bi = cell 0;
-  while (@bi < nHem) {
-    arraySet(hemInit, @bi * 2 + 0, floatToF32(skirtBaseHemY()));
-    arraySet(hemInit, @bi * 2 + 1, 0.150f32);
-    bi <- @bi + 1
+  for (bi = 0) {
+    if (bi < nHem) {
+      arraySet(hemInit, bi * 2 + 0, floatToF32(skirtBaseHemY()));
+      arraySet(hemInit, bi * 2 + 1, 0.150f32);
+      continue(bi + 1)
+    }
   };
   let hemProfileBuf = gpuCreateBufferF32(host, hemInit, bufStorage() | bufCopyDst());
 
@@ -605,25 +606,28 @@ pub def skirtClothSubsteps(host: GpuHost, sim: SkirtClothSim, p: SkirtStepParams
   let colArgs = CollidePoseArgs { poseFrom: p.poseFrom, poseTo: p.poseTo, poseAlpha: p.poseAlpha };
   let velArgs = VelStepArgs { dt: hSafe, isActive: isActive };
 
-  let sub = cell 0;
-  while (@sub < nSub) {
-    dispatchKernel(host, sim.predictKernel, predArgs);
-    let em = cell 0;
-    while (@em < 6) {
-      dispatchKernel(host, sim.edgePairKernel, EdgeStepArgs { mode: @em, invH2: invH2 });
-      em <- @em + 1
-    };
-    let dm = cell 0;
-    while (@dm < 6) {
-      dispatchKernel(host, sim.dihedralKernel, DihedralStepArgs { mode: @dm, invH2: invH2 });
-      dm <- @dm + 1
-    };
-    dispatchKernel(host, sim.warpSweepKernel, ());
-    dispatchKernel(host, sim.layerContactKernel, 0);
-    dispatchKernel(host, sim.layerContactKernel, 1);
-    dispatchKernel(host, sim.collideKernel, colArgs);
-    dispatchKernel(host, sim.velSeamKernel, velArgs);
-    sub <- @sub + 1
+  for (sub = 0) {
+    if (sub < nSub) {
+      dispatchKernel(host, sim.predictKernel, predArgs);
+      for (em = 0) {
+        if (em < 6) {
+          dispatchKernel(host, sim.edgePairKernel, EdgeStepArgs { mode: em, invH2: invH2 });
+          continue(em + 1)
+        }
+      };
+      for (dm = 0) {
+        if (dm < 6) {
+          dispatchKernel(host, sim.dihedralKernel, DihedralStepArgs { mode: dm, invH2: invH2 });
+          continue(dm + 1)
+        }
+      };
+      dispatchKernel(host, sim.warpSweepKernel, ());
+      dispatchKernel(host, sim.layerContactKernel, 0);
+      dispatchKernel(host, sim.layerContactKernel, 1);
+      dispatchKernel(host, sim.collideKernel, colArgs);
+      dispatchKernel(host, sim.velSeamKernel, velArgs);
+      continue(sub + 1)
+    }
   };
   if (last) skirtClothFinalize(host, sim) else dispatchKernel(host, sim.normalsKernel, false)
 }

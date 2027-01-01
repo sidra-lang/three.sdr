@@ -209,10 +209,11 @@ pub def posePolarColliderBakePose(host: GpuHost, col: PosePolarCollider, pose: I
   dispatchKernel(host, col.bakeKernel, pose)
 
 pub def posePolarColliderBakeAll(host: GpuHost, col: PosePolarCollider): Void = {
-  let p = cell 0;
-  while (@p < col.poseCount) {
-    posePolarColliderBakePose(host, col, @p);
-    p <- @p + 1
+  for (p = 0) {
+    if (p < col.poseCount) {
+      posePolarColliderBakePose(host, col, p);
+      continue(p + 1)
+    }
   }
 }
 
@@ -301,194 +302,237 @@ pub def bakeLegPolarColliderPose(
   };
 
   let leg = cell 0;
-  while (@leg < 2) {
-    let axBase = (dstPose * 2 + @leg) * yB * 2;
-    let rdBase = (dstPose * 2 + @leg) * yB * aB;
+  for () {
+    if (@leg < 2) {
+      let axBase = (dstPose * 2 + @leg) * yB * 2;
+      let rdBase = (dstPose * 2 + @leg) * yB * aB;
 
-    // Pass 1: per-slice leg centerline (cx, cz) from skin vertices of `leg`
-    let sumX: MutArray Float = arrayNewZeroed(yB);
-    let sumZ: MutArray Float = arrayNewZeroed(yB);
-    let cnt: MutArray Int = arrayNewZeroed(yB);
-    let vi = cell 0;
-    while (@vi < nSkinV) {
-      if (isLegVert(@vi, @leg)) {
-        let px = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 0));
-        let py = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 1));
-        let pz = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 2));
-        let nx = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 3));
-        let ny = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 4));
-        let nz = f32ToFloat(arrayGet(skinPoses, pOff + @vi * 6 + 5));
-        if (nx * nx + ny * ny + nz * nz > 0.25 && py >= yMin - 0.015 && py <= yMax + 0.015) {
-          let b0 = floatToInt(floor((py - yMin) / dy));
-          let k = cell -1;
-          while (@k <= 1) {
-            let bIdx = b0 + @k;
-            if (bIdx >= 0 && bIdx < yB) {
-              arraySet(sumX, bIdx, arrayGet(sumX, bIdx) + px);
-              arraySet(sumZ, bIdx, arrayGet(sumZ, bIdx) + pz);
-              arraySet(cnt, bIdx, arrayGet(cnt, bIdx) + 1)
-            };
-            k <- @k + 1
-          }
+      // Pass 1: per-slice leg centerline (cx, cz) from skin vertices of `leg`
+      let sumX: MutArray Float = arrayNewZeroed(yB);
+      let sumZ: MutArray Float = arrayNewZeroed(yB);
+      let cnt: MutArray Int = arrayNewZeroed(yB);
+      for (vi = 0) {
+        if (vi < nSkinV) {
+          if (isLegVert(vi, @leg)) {
+            let px = f32ToFloat(arrayGet(skinPoses, pOff + vi * 6 + 0));
+            let py = f32ToFloat(arrayGet(skinPoses, pOff + vi * 6 + 1));
+            let pz = f32ToFloat(arrayGet(skinPoses, pOff + vi * 6 + 2));
+            let nx = f32ToFloat(arrayGet(skinPoses, pOff + vi * 6 + 3));
+            let ny = f32ToFloat(arrayGet(skinPoses, pOff + vi * 6 + 4));
+            let nz = f32ToFloat(arrayGet(skinPoses, pOff + vi * 6 + 5));
+            if (nx * nx + ny * ny + nz * nz > 0.25 && py >= yMin - 0.015 && py <= yMax + 0.015) {
+              let b0 = floatToInt(floor((py - yMin) / dy));
+              for (k = -1) {
+                if (k <= 1) {
+                  let bIdx = b0 + k;
+                  if (bIdx >= 0 && bIdx < yB) {
+                    arraySet(sumX, bIdx, arrayGet(sumX, bIdx) + px);
+                    arraySet(sumZ, bIdx, arrayGet(sumZ, bIdx) + pz);
+                    arraySet(cnt, bIdx, arrayGet(cnt, bIdx) + 1)
+                  };
+                  continue(k + 1)
+                }
+              }
+            }
+          };
+          continue(vi + 1)
         }
       };
-      vi <- @vi + 1
-    };
-    let cxArr: MutArray Float = arrayNewZeroed(yB);
-    let czArr: MutArray Float = arrayNewZeroed(yB);
-    let bi = cell 0;
-    while (@bi < yB) {
-      let c = arrayGet(cnt, @bi);
-      if (c > 0) {
-        arraySet(cxArr, @bi, arrayGet(sumX, @bi) / intToFloat(c));
-        arraySet(czArr, @bi, arrayGet(sumZ, @bi) / intToFloat(c))
-      };
-      bi <- @bi + 1
-    };
-    bi <- 1;
-    while (@bi < yB) {
-      if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi - 1) > 0) {
-        arraySet(cxArr, @bi, arrayGet(cxArr, @bi - 1));
-        arraySet(czArr, @bi, arrayGet(czArr, @bi - 1));
-        arraySet(cnt, @bi, 1)
-      };
-      bi <- @bi + 1
-    };
-    bi <- yB - 2;
-    while (@bi >= 0) {
-      if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi + 1) > 0) {
-        arraySet(cxArr, @bi, arrayGet(cxArr, @bi + 1));
-        arraySet(czArr, @bi, arrayGet(czArr, @bi + 1));
-        arraySet(cnt, @bi, 1)
-      };
-      bi <- @bi - 1
-    };
-    let sm = cell 0;
-    while (@sm < 2) {
-      let tmpX: MutArray Float = arrayNewZeroed(yB);
-      let tmpZ: MutArray Float = arrayNewZeroed(yB);
-      bi <- 0;
-      while (@bi < yB) {
-        let bL = if (@bi > 0) @bi - 1 else 0;
-        let bR = if (@bi + 1 < yB) @bi + 1 else yB - 1;
-        arraySet(tmpX, @bi, 0.25 * arrayGet(cxArr, bL) + 0.5 * arrayGet(cxArr, @bi) + 0.25 * arrayGet(cxArr, bR));
-        arraySet(tmpZ, @bi, 0.25 * arrayGet(czArr, bL) + 0.5 * arrayGet(czArr, @bi) + 0.25 * arrayGet(czArr, bR));
-        bi <- @bi + 1
-      };
-      bi <- 0;
-      while (@bi < yB) {
-        arraySet(cxArr, @bi, arrayGet(tmpX, @bi));
-        arraySet(czArr, @bi, arrayGet(tmpZ, @bi));
-        bi <- @bi + 1
-      };
-      sm <- @sm + 1
-    };
-    bi <- 0;
-    while (@bi < yB) {
-      arraySet(axisOut, axBase + @bi * 2 + 0, floatToF32(arrayGet(cxArr, @bi)));
-      arraySet(axisOut, axBase + @bi * 2 + 1, floatToF32(arrayGet(czArr, @bi)));
-      bi <- @bi + 1
-    };
-
-    // Pass 2: triangle-covered skin radius (nearest-bin splat)
-    let radF: MutArray Float = arrayNewZeroed(yB * aB);
-    let splatPt = (qx: Float, qy: Float, qz: Float) -> {
-      if (qy >= yMin - dy && qy <= yMax + dy) {
-        let y0 = floatToInt(floor((qy - yMin) / dy + 0.5));
-        let yi = if (y0 < 0) 0 else if (y0 >= yB) yB - 1 else y0;
-        let rx = qx - arrayGet(cxArr, yi);
-        let rz = qz - arrayGet(czArr, yi);
-        let r = sqrt(rx * rx + rz * rz + 1.0e-10);
-        let az0 = atan2(rx, rz);
-        let azU = (if (az0 < 0.0) az0 + tau() else az0) / tau();
-        let a0 = floatToInt(floor(azU * intToFloat(aB) + 0.5)) % aB;
-        let ai = if (a0 < 0) a0 + aB else a0;
-        let idx = yi * aB + ai;
-        if (r > arrayGet(radF, idx)) arraySet(radF, idx, r)
-      }
-    };
-    let posOf = (v: Int) -> vec3(
-      f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 0)),
-      f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 1)),
-      f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 2))
-    );
-    let ti = cell 0;
-    while (@ti < nTris) {
-      let a = i32ToInt(arrayGet(skin.indices, @ti * 3 + 0));
-      let bI = i32ToInt(arrayGet(skin.indices, @ti * 3 + 1));
-      let c = i32ToInt(arrayGet(skin.indices, @ti * 3 + 2));
-      if (isLegVert(a, @leg) && isLegVert(bI, @leg) && isLegVert(c, @leg)) {
-        let pA = posOf(a);
-        let pB = posOf(bI);
-        let pC = posOf(c);
-        splatPt(pA.x, pA.y, pA.z);
-        splatPt(pB.x, pB.y, pB.z);
-        splatPt(pC.x, pC.y, pC.z);
-        splatPt(0.5 * (pA.x + pB.x), 0.5 * (pA.y + pB.y), 0.5 * (pA.z + pB.z));
-        splatPt(0.5 * (pB.x + pC.x), 0.5 * (pB.y + pC.y), 0.5 * (pB.z + pC.z));
-        splatPt(0.5 * (pC.x + pA.x), 0.5 * (pC.y + pA.y), 0.5 * (pC.z + pA.z));
-        splatPt((pA.x + pB.x + pC.x) / 3.0, (pA.y + pB.y + pC.y) / 3.0, (pA.z + pB.z + pC.z) / 3.0)
-      };
-      ti <- @ti + 1
-    };
-
-    // Pass 3: fill empty bins & apply 3 conservative C2 Gaussian smoothing passes
-    let smR: MutArray Float = arrayNewZeroed(yB * aB);
-    let fillPass = cell 0;
-    while (@fillPass < 2) {
-      let y = cell 0;
-      while (@y < yB) {
-        let a = cell 0;
-        while (@a < aB) {
-          let cVal = arrayGet(radF, @y * aB + @a);
-          if (cVal < 0.005) {
-            let yU = if (@y > 0) @y - 1 else 0;
-            let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
-            let aL = if (@a > 0) @a - 1 else aB - 1;
-            let aR = if (@a + 1 < aB) @a + 1 else 0;
-            let sSum = cell 0.0;
-            let sCnt = cell 0;
-            let addN = (v: Float) -> if (v >= 0.005) { sSum <- @sSum + v; sCnt <- @sCnt + 1 };
-            addN(arrayGet(radF, @y * aB + aL));
-            addN(arrayGet(radF, @y * aB + aR));
-            addN(arrayGet(radF, yU * aB + @a));
-            addN(arrayGet(radF, yD * aB + @a));
-            arraySet(smR, @y * aB + @a, if (@sCnt > 0) @sSum / intToFloat(@sCnt) else 0.0)
-          } else {
-            arraySet(smR, @y * aB + @a, cVal)
+      let cxArr: MutArray Float = arrayNewZeroed(yB);
+      let czArr: MutArray Float = arrayNewZeroed(yB);
+      let bi = cell 0;
+      for () {
+        if (@bi < yB) {
+          let c = arrayGet(cnt, @bi);
+          if (c > 0) {
+            arraySet(cxArr, @bi, arrayGet(sumX, @bi) / intToFloat(c));
+            arraySet(czArr, @bi, arrayGet(sumZ, @bi) / intToFloat(c))
           };
-          a <- @a + 1
-        };
-        y <- @y + 1
+          bi <- @bi + 1;
+          continue()
+        }
       };
-      let k = cell 0;
-      while (@k < yB * aB) { arraySet(radF, @k, arrayGet(smR, @k)); k <- @k + 1 };
-      fillPass <- @fillPass + 1
-    };
-    let gPass = cell 0;
-    while (@gPass < 3) {
-      let y = cell 0;
-      while (@y < yB) {
-        let yU = if (@y > 0) @y - 1 else 0;
-        let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
-        let a = cell 0;
-        while (@a < aB) {
-          let aL = if (@a > 0) @a - 1 else aB - 1;
-          let aR = if (@a + 1 < aB) @a + 1 else 0;
-          let avg = 0.50 * arrayGet(smR, @y * aB + @a)
-            + 0.125 * (arrayGet(smR, @y * aB + aL) + arrayGet(smR, @y * aB + aR)
-              + arrayGet(smR, yU * aB + @a) + arrayGet(smR, yD * aB + @a));
-          let rawV = arrayGet(radF, @y * aB + @a);
-          arraySet(radOut, rdBase + @y * aB + @a, floatToF32(if (avg > rawV) avg else rawV));
-          a <- @a + 1
-        };
-        y <- @y + 1
+      bi <- 1;
+      for () {
+        if (@bi < yB) {
+          if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi - 1) > 0) {
+            arraySet(cxArr, @bi, arrayGet(cxArr, @bi - 1));
+            arraySet(czArr, @bi, arrayGet(czArr, @bi - 1));
+            arraySet(cnt, @bi, 1)
+          };
+          bi <- @bi + 1;
+          continue()
+        }
       };
-      let k = cell 0;
-      while (@k < yB * aB) { arraySet(smR, @k, f32ToFloat(arrayGet(radOut, rdBase + @k))); k <- @k + 1 };
-      gPass <- @gPass + 1
-    };
-    leg <- @leg + 1
+      bi <- yB - 2;
+      for () {
+        if (@bi >= 0) {
+          if (arrayGet(cnt, @bi) == 0 && arrayGet(cnt, @bi + 1) > 0) {
+            arraySet(cxArr, @bi, arrayGet(cxArr, @bi + 1));
+            arraySet(czArr, @bi, arrayGet(czArr, @bi + 1));
+            arraySet(cnt, @bi, 1)
+          };
+          bi <- @bi - 1;
+          continue()
+        }
+      };
+      for (sm = 0) {
+        if (sm < 2) {
+          let tmpX: MutArray Float = arrayNewZeroed(yB);
+          let tmpZ: MutArray Float = arrayNewZeroed(yB);
+          bi <- 0;
+          for () {
+            if (@bi < yB) {
+              let bL = if (@bi > 0) @bi - 1 else 0;
+              let bR = if (@bi + 1 < yB) @bi + 1 else yB - 1;
+              arraySet(tmpX, @bi, 0.25 * arrayGet(cxArr, bL) + 0.5 * arrayGet(cxArr, @bi) + 0.25 * arrayGet(cxArr, bR));
+              arraySet(tmpZ, @bi, 0.25 * arrayGet(czArr, bL) + 0.5 * arrayGet(czArr, @bi) + 0.25 * arrayGet(czArr, bR));
+              bi <- @bi + 1;
+              continue()
+            }
+          };
+          bi <- 0;
+          for () {
+            if (@bi < yB) {
+              arraySet(cxArr, @bi, arrayGet(tmpX, @bi));
+              arraySet(czArr, @bi, arrayGet(tmpZ, @bi));
+              bi <- @bi + 1;
+              continue()
+            }
+          };
+          continue(sm + 1)
+        }
+      };
+      bi <- 0;
+      for () {
+        if (@bi < yB) {
+          arraySet(axisOut, axBase + @bi * 2 + 0, floatToF32(arrayGet(cxArr, @bi)));
+          arraySet(axisOut, axBase + @bi * 2 + 1, floatToF32(arrayGet(czArr, @bi)));
+          bi <- @bi + 1;
+          continue()
+        }
+      };
+
+      // Pass 2: triangle-covered skin radius (nearest-bin splat)
+      let radF: MutArray Float = arrayNewZeroed(yB * aB);
+      let splatPt = (qx: Float, qy: Float, qz: Float) -> {
+        if (qy >= yMin - dy && qy <= yMax + dy) {
+          let y0 = floatToInt(floor((qy - yMin) / dy + 0.5));
+          let yi = if (y0 < 0) 0 else if (y0 >= yB) yB - 1 else y0;
+          let rx = qx - arrayGet(cxArr, yi);
+          let rz = qz - arrayGet(czArr, yi);
+          let r = sqrt(rx * rx + rz * rz + 1.0e-10);
+          let az0 = atan2(rx, rz);
+          let azU = (if (az0 < 0.0) az0 + tau() else az0) / tau();
+          let a0 = floatToInt(floor(azU * intToFloat(aB) + 0.5)) % aB;
+          let ai = if (a0 < 0) a0 + aB else a0;
+          let idx = yi * aB + ai;
+          if (r > arrayGet(radF, idx)) arraySet(radF, idx, r)
+        }
+      };
+      let posOf = (v: Int) -> vec3(
+        f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 0)),
+        f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 1)),
+        f32ToFloat(arrayGet(skinPoses, pOff + v * 6 + 2))
+      );
+      for (ti = 0) {
+        if (ti < nTris) {
+          let a = i32ToInt(arrayGet(skin.indices, ti * 3 + 0));
+          let bI = i32ToInt(arrayGet(skin.indices, ti * 3 + 1));
+          let c = i32ToInt(arrayGet(skin.indices, ti * 3 + 2));
+          if (isLegVert(a, @leg) && isLegVert(bI, @leg) && isLegVert(c, @leg)) {
+            let pA = posOf(a);
+            let pB = posOf(bI);
+            let pC = posOf(c);
+            splatPt(pA.x, pA.y, pA.z);
+            splatPt(pB.x, pB.y, pB.z);
+            splatPt(pC.x, pC.y, pC.z);
+            splatPt(0.5 * (pA.x + pB.x), 0.5 * (pA.y + pB.y), 0.5 * (pA.z + pB.z));
+            splatPt(0.5 * (pB.x + pC.x), 0.5 * (pB.y + pC.y), 0.5 * (pB.z + pC.z));
+            splatPt(0.5 * (pC.x + pA.x), 0.5 * (pC.y + pA.y), 0.5 * (pC.z + pA.z));
+            splatPt((pA.x + pB.x + pC.x) / 3.0, (pA.y + pB.y + pC.y) / 3.0, (pA.z + pB.z + pC.z) / 3.0)
+          };
+          continue(ti + 1)
+        }
+      };
+
+      // Pass 3: fill empty bins & apply 3 conservative C2 Gaussian smoothing passes
+      let smR: MutArray Float = arrayNewZeroed(yB * aB);
+      for (fillPass = 0) {
+        if (fillPass < 2) {
+          let y = cell 0;
+          for () {
+            if (@y < yB) {
+              for (a = 0) {
+                if (a < aB) {
+                  let cVal = arrayGet(radF, @y * aB + a);
+                  if (cVal < 0.005) {
+                    let yU = if (@y > 0) @y - 1 else 0;
+                    let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
+                    let aL = if (a > 0) a - 1 else aB - 1;
+                    let aR = if (a + 1 < aB) a + 1 else 0;
+                    let sSum = cell 0.0;
+                    let sCnt = cell 0;
+                    let addN = (v: Float) -> if (v >= 0.005) { sSum <- @sSum + v; sCnt <- @sCnt + 1 };
+                    addN(arrayGet(radF, @y * aB + aL));
+                    addN(arrayGet(radF, @y * aB + aR));
+                    addN(arrayGet(radF, yU * aB + a));
+                    addN(arrayGet(radF, yD * aB + a));
+                    arraySet(smR, @y * aB + a, if (@sCnt > 0) @sSum / intToFloat(@sCnt) else 0.0)
+                  } else {
+                    arraySet(smR, @y * aB + a, cVal)
+                  };
+                  continue(a + 1)
+                }
+              };
+              y <- @y + 1;
+              continue()
+            }
+          };
+          for (k = 0) {
+            if (k < yB * aB) {
+              arraySet(radF, k, arrayGet(smR, k));
+              continue(k + 1)
+            }
+          };
+          continue(fillPass + 1)
+        }
+      };
+      for (gPass = 0) {
+        if (gPass < 3) {
+          let y = cell 0;
+          for () {
+            if (@y < yB) {
+              let yU = if (@y > 0) @y - 1 else 0;
+              let yD = if (@y + 1 < yB) @y + 1 else yB - 1;
+              for (a = 0) {
+                if (a < aB) {
+                  let aL = if (a > 0) a - 1 else aB - 1;
+                  let aR = if (a + 1 < aB) a + 1 else 0;
+                  let avg = 0.50 * arrayGet(smR, @y * aB + a)
+                    + 0.125 * (arrayGet(smR, @y * aB + aL) + arrayGet(smR, @y * aB + aR)
+                      + arrayGet(smR, yU * aB + a) + arrayGet(smR, yD * aB + a));
+                  let rawV = arrayGet(radF, @y * aB + a);
+                  arraySet(radOut, rdBase + @y * aB + a, floatToF32(if (avg > rawV) avg else rawV));
+                  continue(a + 1)
+                }
+              };
+              y <- @y + 1;
+              continue()
+            }
+          };
+          for (k = 0) {
+            if (k < yB * aB) {
+              arraySet(smR, k, f32ToFloat(arrayGet(radOut, rdBase + k)));
+              continue(k + 1)
+            }
+          };
+          continue(gPass + 1)
+        }
+      };
+      leg <- @leg + 1;
+      continue()
+    }
   }
 }
 
@@ -514,10 +558,11 @@ pub def bakeLegPolarCollider(
   let aB = legColAzBins();
   let axisOut: MutArray Float32 = arrayNewZeroed(poseCount * 2 * yB * 2);
   let radOut: MutArray Float32 = arrayNewZeroed(poseCount * 2 * yB * aB);
-  let pose = cell 0;
-  while (@pose < poseCount) {
-    bakeLegPolarColliderPose(skin, skinPoses, @pose, @pose, axisOut, radOut);
-    pose <- @pose + 1
+  for (pose = 0) {
+    if (pose < poseCount) {
+      bakeLegPolarColliderPose(skin, skinPoses, pose, pose, axisOut, radOut);
+      continue(pose + 1)
+    }
   };
   (axisOut, radOut)
 }

@@ -92,10 +92,11 @@ def writeTri(indices: MutArray Int32, at: Int, a: Int, b: Int, c: Int): Void = {
 /// Compute exact axis-aligned bounding box of all vertices in `m`.
 pub def meshBounds(m: MeshData): Aabb = {
   let b = cell aabbEmpty();
-  let i = cell 0;
-  while (@i < m.vertexCount) {
-    b <- aabbExpand(@b, meshVertPos(m, @i));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < m.vertexCount) {
+      b <- aabbExpand(@b, meshVertPos(m, i));
+      continue(i + 1)
+    }
   };
   @b
 }
@@ -111,63 +112,65 @@ pub def meshRecomputeNormalsAndTangents(m: MeshData): Void = {
   let ty: MutArray Float = arrayNewZeroed(nv);
   let tz: MutArray Float = arrayNewZeroed(nv);
 
-  let i = cell 0;
-  while (@i + 2 < ni) {
-    let i0 = i32ToInt(arrayGet(m.indices, @i));
-    let i1 = i32ToInt(arrayGet(m.indices, @i + 1));
-    let i2 = i32ToInt(arrayGet(m.indices, @i + 2));
-    let p0 = meshVertPos(m, i0);
-    let p1 = meshVertPos(m, i1);
-    let p2 = meshVertPos(m, i2);
-    let e1 = p1 - p0;
-    let e2 = p2 - p0;
-    let fn = cross3(e1, e2);
+  for (i = 0) {
+    if (i + 2 < ni) {
+      let i0 = i32ToInt(arrayGet(m.indices, i));
+      let i1 = i32ToInt(arrayGet(m.indices, i + 1));
+      let i2 = i32ToInt(arrayGet(m.indices, i + 2));
+      let p0 = meshVertPos(m, i0);
+      let p1 = meshVertPos(m, i1);
+      let p2 = meshVertPos(m, i2);
+      let e1 = p1 - p0;
+      let e2 = p2 - p0;
+      let fn = cross3(e1, e2);
 
-    let uv0 = meshVertUv(m, i0);
-    let uv1 = meshVertUv(m, i1);
-    let uv2 = meshVertUv(m, i2);
-    let du1 = uv1.x - uv0.x;
-    let dv1 = uv1.y - uv0.y;
-    let du2 = uv2.x - uv0.x;
-    let dv2 = uv2.y - uv0.y;
-    let det = du1 * dv2 - du2 * dv1;
-    let tang = if (det * det > 1.0e-16) {
-      let inv = 1.0 / det;
-      vec3(
-        (dv2 * e1.x - dv1 * e2.x) * inv,
-        (dv2 * e1.y - dv1 * e2.y) * inv,
-        (dv2 * e1.z - dv1 * e2.z) * inv
-      )
-    } else vec3(1.0, 0.0, 0.0);
+      let uv0 = meshVertUv(m, i0);
+      let uv1 = meshVertUv(m, i1);
+      let uv2 = meshVertUv(m, i2);
+      let du1 = uv1.x - uv0.x;
+      let dv1 = uv1.y - uv0.y;
+      let du2 = uv2.x - uv0.x;
+      let dv2 = uv2.y - uv0.y;
+      let det = du1 * dv2 - du2 * dv1;
+      let tang = if (det * det > 1.0e-16) {
+        let inv = 1.0 / det;
+        vec3(
+          (dv2 * e1.x - dv1 * e2.x) * inv,
+          (dv2 * e1.y - dv1 * e2.y) * inv,
+          (dv2 * e1.z - dv1 * e2.z) * inv
+        )
+      } else vec3(1.0, 0.0, 0.0);
 
-    let addTri = (vi: Int) -> {
-      arraySet(nx, vi, arrayGet(nx, vi) + fn.x);
-      arraySet(ny, vi, arrayGet(ny, vi) + fn.y);
-      arraySet(nz, vi, arrayGet(nz, vi) + fn.z);
-      arraySet(tx, vi, arrayGet(tx, vi) + tang.x);
-      arraySet(ty, vi, arrayGet(ty, vi) + tang.y);
-      arraySet(tz, vi, arrayGet(tz, vi) + tang.z)
-    };
-    addTri(i0); addTri(i1); addTri(i2);
-    i <- @i + 3
+      let addTri = (vi: Int) -> {
+        arraySet(nx, vi, arrayGet(nx, vi) + fn.x);
+        arraySet(ny, vi, arrayGet(ny, vi) + fn.y);
+        arraySet(nz, vi, arrayGet(nz, vi) + fn.z);
+        arraySet(tx, vi, arrayGet(tx, vi) + tang.x);
+        arraySet(ty, vi, arrayGet(ty, vi) + tang.y);
+        arraySet(tz, vi, arrayGet(tz, vi) + tang.z)
+      };
+      addTri(i0); addTri(i1); addTri(i2);
+      continue(i + 3)
+    }
   };
 
-  let vi = cell 0;
-  while (@vi < nv) {
-    let k = @vi;
-    let n = normalize3(vec3(arrayGet(nx, k), arrayGet(ny, k), arrayGet(nz, k)));
-    let rawT = vec3(arrayGet(tx, k), arrayGet(ty, k), arrayGet(tz, k));
-    let ortho = rawT - dot3(n, rawT) * n;
-    let t = if (len3(ortho) > 1.0e-8) normalize3(ortho) else vec3(1.0, 0.0, 0.0);
-    let base = k * 12;
-    arraySet(m.verts, base + 3, floatToF32(n.x));
-    arraySet(m.verts, base + 4, floatToF32(n.y));
-    arraySet(m.verts, base + 5, floatToF32(n.z));
-    arraySet(m.verts, base + 8, floatToF32(t.x));
-    arraySet(m.verts, base + 9, floatToF32(t.y));
-    arraySet(m.verts, base + 10, floatToF32(t.z));
-    arraySet(m.verts, base + 11, floatToF32(1.0));
-    vi <- k + 1
+  for (vi = 0) {
+    if (vi < nv) {
+      let k = vi;
+      let n = normalize3(vec3(arrayGet(nx, k), arrayGet(ny, k), arrayGet(nz, k)));
+      let rawT = vec3(arrayGet(tx, k), arrayGet(ty, k), arrayGet(tz, k));
+      let ortho = rawT - dot3(n, rawT) * n;
+      let t = if (len3(ortho) > 1.0e-8) normalize3(ortho) else vec3(1.0, 0.0, 0.0);
+      let base = k * 12;
+      arraySet(m.verts, base + 3, floatToF32(n.x));
+      arraySet(m.verts, base + 4, floatToF32(n.y));
+      arraySet(m.verts, base + 5, floatToF32(n.z));
+      arraySet(m.verts, base + 8, floatToF32(t.x));
+      arraySet(m.verts, base + 9, floatToF32(t.y));
+      arraySet(m.verts, base + 10, floatToF32(t.z));
+      arraySet(m.verts, base + 11, floatToF32(1.0));
+      continue(k + 1)
+    }
   }
 }
 
@@ -190,46 +193,51 @@ pub def meshGrid(
   let mesh = MeshData { verts: verts, indices: indices, vertexCount: nv, indexCount: ni };
 
   let j = cell 0;
-  while (@j <= rows) {
-    let v = intToFloat(@j) / intToFloat(rows);
-    let uvV = uvVStart + (uvVEnd - uvVStart) * v;
-    let i = cell 0;
-    while (@i <= cols) {
-      let a = @j * stride + @i;
-      let u = intToFloat(@i) / intToFloat(cols);
-      let colEval = if (wrapU && @i == cols) 0 else @i;
-      meshSetVert(mesh, a, evalFn(colEval, @j), vec3(0.0, 1.0, 0.0), vec2(u, uvV), 1.0, 0.0, 0.0, 1.0);
-      if (@j < rows && @i < cols) {
-        let k = (@j * cols + @i) * 6;
-        if (ccwUp) {
-          writeTri(indices, k, a, a + 1, a + stride + 1);
-          writeTri(indices, k + 3, a, a + stride + 1, a + stride)
-        } else {
-          writeTri(indices, k, a, a + stride, a + 1);
-          writeTri(indices, k + 3, a + 1, a + stride, a + stride + 1)
+  for () {
+    if (@j <= rows) {
+      let v = intToFloat(@j) / intToFloat(rows);
+      let uvV = uvVStart + (uvVEnd - uvVStart) * v;
+      for (i = 0) {
+        if (i <= cols) {
+          let a = @j * stride + i;
+          let u = intToFloat(i) / intToFloat(cols);
+          let colEval = if (wrapU && i == cols) 0 else i;
+          meshSetVert(mesh, a, evalFn(colEval, @j), vec3(0.0, 1.0, 0.0), vec2(u, uvV), 1.0, 0.0, 0.0, 1.0);
+          if (@j < rows && i < cols) {
+            let k = (@j * cols + i) * 6;
+            if (ccwUp) {
+              writeTri(indices, k, a, a + 1, a + stride + 1);
+              writeTri(indices, k + 3, a, a + stride + 1, a + stride)
+            } else {
+              writeTri(indices, k, a, a + stride, a + 1);
+              writeTri(indices, k + 3, a + 1, a + stride, a + stride + 1)
+            }
+          };
+          continue(i + 1)
         }
       };
-      i <- @i + 1
-    };
-    j <- @j + 1
+      j <- @j + 1;
+      continue()
+    }
   };
 
   meshRecomputeNormalsAndTangents(mesh);
   if (wrapU) {
-    let rs = cell 0;
-    while (@rs <= rows) {
-      let i0 = @rs * stride;
-      let i1 = i0 + cols;
-      let nAvg = normalize3(meshVertNormal(mesh, i0) + meshVertNormal(mesh, i1));
-      let b0 = i0 * 12;
-      let b1 = i1 * 12;
-      arraySet(verts, b0 + 3, floatToF32(nAvg.x));
-      arraySet(verts, b0 + 4, floatToF32(nAvg.y));
-      arraySet(verts, b0 + 5, floatToF32(nAvg.z));
-      arraySet(verts, b1 + 3, floatToF32(nAvg.x));
-      arraySet(verts, b1 + 4, floatToF32(nAvg.y));
-      arraySet(verts, b1 + 5, floatToF32(nAvg.z));
-      rs <- @rs + 1
+    for (rs = 0) {
+      if (rs <= rows) {
+        let i0 = rs * stride;
+        let i1 = i0 + cols;
+        let nAvg = normalize3(meshVertNormal(mesh, i0) + meshVertNormal(mesh, i1));
+        let b0 = i0 * 12;
+        let b1 = i1 * 12;
+        arraySet(verts, b0 + 3, floatToF32(nAvg.x));
+        arraySet(verts, b0 + 4, floatToF32(nAvg.y));
+        arraySet(verts, b0 + 5, floatToF32(nAvg.z));
+        arraySet(verts, b1 + 3, floatToF32(nAvg.x));
+        arraySet(verts, b1 + 4, floatToF32(nAvg.y));
+        arraySet(verts, b1 + 5, floatToF32(nAvg.z));
+        continue(rs + 1)
+      }
     }
   };
   mesh
@@ -272,15 +280,17 @@ pub def meshMergeAtlas(parts: List MeshData): MergedMesh = {
     let baseI = @iOff;
     let vf = m.vertexCount * 12;
     let vo = baseV * 12;
-    let a = cell 0;
-    while (@a < vf) {
-      arraySet(verts, vo + @a, arrayGet(m.verts, @a));
-      a <- @a + 1
+    for (a = 0) {
+      if (a < vf) {
+        arraySet(verts, vo + a, arrayGet(m.verts, a));
+        continue(a + 1)
+      }
     };
-    let b = cell 0;
-    while (@b < m.indexCount) {
-      arraySet(indices, baseI + @b, intToI32(i32ToInt(arrayGet(m.indices, @b)) + baseV));
-      b <- @b + 1
+    for (b = 0) {
+      if (b < m.indexCount) {
+        arraySet(indices, baseI + b, intToI32(i32ToInt(arrayGet(m.indices, b)) + baseV));
+        continue(b + 1)
+      }
     };
     vecPush(ranges, SubMeshRange {
       vertOffset: baseV,
@@ -339,19 +349,20 @@ pub def loopPlanBuild(points: Int, coarseIndices: MutArray Int): LoopPlan = {
   let faces: MutArray Int32 = arrayNewZeroed(indices * 4);
   let lookup: Map Int Int = mapWithCapacity(indices);
   let used = cell 0;
-  let i = cell 0;
-  while (@i + 2 < indices) {
-    let a = arrayGet(coarseIndices, @i);
-    let b = arrayGet(coarseIndices, @i + 1);
-    let c = arrayGet(coarseIndices, @i + 2);
-    let ab = loopEdgePoint(points, lookup, edges, used, a, b, c);
-    let bc = loopEdgePoint(points, lookup, edges, used, b, c, a);
-    let ca = loopEdgePoint(points, lookup, edges, used, c, a, b);
-    writeTri(faces, @i * 4, a, ab, ca);
-    writeTri(faces, @i * 4 + 3, b, bc, ab);
-    writeTri(faces, @i * 4 + 6, c, ca, bc);
-    writeTri(faces, @i * 4 + 9, ab, bc, ca);
-    i <- @i + 3
+  for (i = 0) {
+    if (i + 2 < indices) {
+      let a = arrayGet(coarseIndices, i);
+      let b = arrayGet(coarseIndices, i + 1);
+      let c = arrayGet(coarseIndices, i + 2);
+      let ab = loopEdgePoint(points, lookup, edges, used, a, b, c);
+      let bc = loopEdgePoint(points, lookup, edges, used, b, c, a);
+      let ca = loopEdgePoint(points, lookup, edges, used, c, a, b);
+      writeTri(faces, i * 4, a, ab, ca);
+      writeTri(faces, i * 4 + 3, b, bc, ab);
+      writeTri(faces, i * 4 + 6, c, ca, bc);
+      writeTri(faces, i * 4 + 9, ab, bc, ca);
+      continue(i + 3)
+    }
   };
   LoopPlan { points: points, edgeCount: @used, edges: edges, faces: faces }
 }
@@ -366,58 +377,66 @@ pub def loopSubdivideChannels(plan: LoopPlan, values: MutArray Float, channels: 
   let addF = (arr: MutArray Float, idx: Int, v: Float) -> arraySet(arr, idx, arrayGet(arr, idx) + v);
 
   let i = cell 0;
-  while (@i < plan.edgeCount) {
-    let e = @i * 4;
-    let a = arrayGet(plan.edges, e);
-    let b = arrayGet(plan.edges, e + 1);
-    let p = arrayGet(plan.edges, e + 2);
-    let q = arrayGet(plan.edges, e + 3);
-    let openEdge = q < 0;
-    arraySet(degree, a, arrayGet(degree, a) + 1);
-    arraySet(degree, b, arrayGet(degree, b) + 1);
-    if (openEdge) {
-      arraySet(border, a, arrayGet(border, a) + 1);
-      arraySet(border, b, arrayGet(border, b) + 1)
-    };
-    let k = cell 0;
-    while (@k < channels) {
-      let ai = a * channels + @k;
-      let bi = b * channels + @k;
-      let u = arrayGet(values, ai);
-      let v = arrayGet(values, bi);
-      addF(across, ai, v);
-      addF(across, bi, u);
-      let mid = if (openEdge) {
-        addF(boundary, ai, v);
-        addF(boundary, bi, u);
-        (u + v) * 0.5
-      } else {
-        let outer = arrayGet(values, p * channels + @k) + arrayGet(values, q * channels + @k);
-        (u + v) * 0.375 + outer * 0.125
+  for () {
+    if (@i < plan.edgeCount) {
+      let e = @i * 4;
+      let a = arrayGet(plan.edges, e);
+      let b = arrayGet(plan.edges, e + 1);
+      let p = arrayGet(plan.edges, e + 2);
+      let q = arrayGet(plan.edges, e + 3);
+      let openEdge = q < 0;
+      arraySet(degree, a, arrayGet(degree, a) + 1);
+      arraySet(degree, b, arrayGet(degree, b) + 1);
+      if (openEdge) {
+        arraySet(border, a, arrayGet(border, a) + 1);
+        arraySet(border, b, arrayGet(border, b) + 1)
       };
-      arraySet(sampled, (plan.points + @i) * channels + @k, mid);
-      k <- @k + 1
-    };
-    i <- @i + 1
+      for (k = 0) {
+        if (k < channels) {
+          let ai = a * channels + k;
+          let bi = b * channels + k;
+          let u = arrayGet(values, ai);
+          let v = arrayGet(values, bi);
+          addF(across, ai, v);
+          addF(across, bi, u);
+          let mid = if (openEdge) {
+            addF(boundary, ai, v);
+            addF(boundary, bi, u);
+            (u + v) * 0.5
+          } else {
+            let outer = arrayGet(values, p * channels + k) + arrayGet(values, q * channels + k);
+            (u + v) * 0.375 + outer * 0.125
+          };
+          arraySet(sampled, (plan.points + @i) * channels + k, mid);
+          continue(k + 1)
+        }
+      };
+      i <- @i + 1;
+      continue()
+    }
   };
 
   let v = cell 0;
-  while (@v < plan.points) {
-    let n = arrayGet(degree, @v);
-    let b = arrayGet(border, @v);
-    let beta = if (n == 3) 0.1875 else if (n == 0) 0.0 else 0.375 / intToFloat(n);
-    let k = cell 0;
-    while (@k < channels) {
-      let idx = @v * channels + @k;
-      let a = arrayGet(values, idx);
-      let fitted = if (b > 0)
-        a * 0.75 + arrayGet(boundary, idx) * (0.25 / intToFloat(b))
-      else
-        a * (1.0 - intToFloat(n) * beta) + arrayGet(across, idx) * beta;
-      arraySet(sampled, idx, fitted);
-      k <- @k + 1
-    };
-    v <- @v + 1
+  for () {
+    if (@v < plan.points) {
+      let n = arrayGet(degree, @v);
+      let b = arrayGet(border, @v);
+      let beta = if (n == 3) 0.1875 else if (n == 0) 0.0 else 0.375 / intToFloat(n);
+      for (k = 0) {
+        if (k < channels) {
+          let idx = @v * channels + k;
+          let a = arrayGet(values, idx);
+          let fitted = if (b > 0)
+            a * 0.75 + arrayGet(boundary, idx) * (0.25 / intToFloat(b))
+          else
+            a * (1.0 - intToFloat(n) * beta) + arrayGet(across, idx) * beta;
+          arraySet(sampled, idx, fitted);
+          continue(k + 1)
+        }
+      };
+      v <- @v + 1;
+      continue()
+    }
   };
   sampled
 }
@@ -430,51 +449,65 @@ pub def meshSpatialNearest(src: MeshData, dst: MeshData, invCellSize: Float): Mu
   let table: Map Int Int = mapWithCapacity(dst.vertexCount);
   let next: MutArray Int = arrayNew(dst.vertexCount, -1);
   let i = cell 0;
-  while (@i < dst.vertexCount) {
-    let (x, y, z) = binOf(meshVertPos(dst, @i));
-    let key = keyOf(x, y, z);
-    match mapGet(table, key) {
-      Some(p) -> arraySet(next, @i, p),
-      None -> (),
-    };
-    mapInsert(table, key, @i);
-    i <- @i + 1
+  for () {
+    if (@i < dst.vertexCount) {
+      let (x, y, z) = binOf(meshVertPos(dst, @i));
+      let key = keyOf(x, y, z);
+      match mapGet(table, key) {
+        Some(p) -> arraySet(next, @i, p),
+        None -> (),
+      };
+      mapInsert(table, key, @i);
+      i <- @i + 1;
+      continue()
+    }
   };
   let mapping: MutArray Int32 = arrayNewZeroed(src.vertexCount);
   i <- 0;
-  while (@i < src.vertexCount) {
-    let pos = meshVertPos(src, @i);
-    let (x, y, z) = binOf(pos);
-    let best = cell 0;
-    let bestD2 = cell 1.0e30;
-    let bx = cell -1;
-    while (@bx <= 1) {
-      let by = cell -1;
-      while (@by <= 1) {
-        let bz = cell -1;
-        while (@bz <= 1) {
-          match mapGet(table, keyOf(x + @bx, y + @by, z + @bz)) {
-            None -> (),
-            Some(start) -> {
-              let j = cell start;
-              while (@j >= 0) {
-                let gap = len3Sq(pos - meshVertPos(dst, @j));
-                if (gap < @bestD2) {
-                  best <- @j;
-                  bestD2 <- gap
-                };
-                j <- arrayGet(next, @j)
-              }
-            },
+  for () {
+    if (@i < src.vertexCount) {
+      let pos = meshVertPos(src, @i);
+      let (x, y, z) = binOf(pos);
+      let best = cell 0;
+      let bestD2 = cell 1.0e30;
+      let bx = cell -1;
+      for () {
+        if (@bx <= 1) {
+          let by = cell -1;
+          for () {
+            if (@by <= 1) {
+              for (bz = -1) {
+                if (bz <= 1) {
+                  match mapGet(table, keyOf(x + @bx, y + @by, z + bz)) {
+                    None -> (),
+                    Some(start) -> {
+                      for (j = start) {
+                        if (j >= 0) {
+                          let gap = len3Sq(pos - meshVertPos(dst, j));
+                          if (gap < @bestD2) {
+                            best <- j;
+                            bestD2 <- gap
+                          };
+                          continue(arrayGet(next, j))
+                        }
+                      }
+                    },
+                  };
+                  continue(bz + 1)
+                }
+              };
+              by <- @by + 1;
+              continue()
+            }
           };
-          bz <- @bz + 1
-        };
-        by <- @by + 1
+          bx <- @bx + 1;
+          continue()
+        }
       };
-      bx <- @bx + 1
-    };
-    arraySet(mapping, @i, intToI32(@best));
-    i <- @i + 1
+      arraySet(mapping, @i, intToI32(@best));
+      i <- @i + 1;
+      continue()
+    }
   };
   mapping
 }
@@ -508,36 +541,42 @@ pub def meshColorTriangles(mesh: MeshData, seamSources: Option (MutArray Int)): 
   match seamSources {
     Some(src) -> {
       let srcLen = arrayLen(src);
-      while (@ti + 2 < mesh.indexCount) {
-        let a0 = i32ToInt(arrayGet(mesh.indices, @ti + 0));
-        let b0 = i32ToInt(arrayGet(mesh.indices, @ti + 1));
-        let c0 = i32ToInt(arrayGet(mesh.indices, @ti + 2));
-        let a = if (a0 >= 0 && a0 < srcLen) arrayGet(src, a0) else a0;
-        let b = if (b0 >= 0 && b0 < srcLen) arrayGet(src, b0) else b0;
-        let c = if (c0 >= 0 && c0 < srcLen) arrayGet(src, c0) else c0;
-        if (a != b && b != c && c != a) {
-          let k = @triCountCell;
-          arraySet(rawA, k, a);
-          arraySet(rawB, k, b);
-          arraySet(rawC, k, c);
-          triCountCell <- k + 1
-        };
-        ti <- @ti + 3
+      for () {
+        if (@ti + 2 < mesh.indexCount) {
+          let a0 = i32ToInt(arrayGet(mesh.indices, @ti + 0));
+          let b0 = i32ToInt(arrayGet(mesh.indices, @ti + 1));
+          let c0 = i32ToInt(arrayGet(mesh.indices, @ti + 2));
+          let a = if (a0 >= 0 && a0 < srcLen) arrayGet(src, a0) else a0;
+          let b = if (b0 >= 0 && b0 < srcLen) arrayGet(src, b0) else b0;
+          let c = if (c0 >= 0 && c0 < srcLen) arrayGet(src, c0) else c0;
+          if (a != b && b != c && c != a) {
+            let k = @triCountCell;
+            arraySet(rawA, k, a);
+            arraySet(rawB, k, b);
+            arraySet(rawC, k, c);
+            triCountCell <- k + 1
+          };
+          ti <- @ti + 3;
+          continue()
+        }
       }
     },
     None -> {
-      while (@ti + 2 < mesh.indexCount) {
-        let a = i32ToInt(arrayGet(mesh.indices, @ti + 0));
-        let b = i32ToInt(arrayGet(mesh.indices, @ti + 1));
-        let c = i32ToInt(arrayGet(mesh.indices, @ti + 2));
-        if (a != b && b != c && c != a) {
-          let k = @triCountCell;
-          arraySet(rawA, k, a);
-          arraySet(rawB, k, b);
-          arraySet(rawC, k, c);
-          triCountCell <- k + 1
-        };
-        ti <- @ti + 3
+      for () {
+        if (@ti + 2 < mesh.indexCount) {
+          let a = i32ToInt(arrayGet(mesh.indices, @ti + 0));
+          let b = i32ToInt(arrayGet(mesh.indices, @ti + 1));
+          let c = i32ToInt(arrayGet(mesh.indices, @ti + 2));
+          if (a != b && b != c && c != a) {
+            let k = @triCountCell;
+            arraySet(rawA, k, a);
+            arraySet(rawB, k, b);
+            arraySet(rawC, k, c);
+            triCountCell <- k + 1
+          };
+          ti <- @ti + 3;
+          continue()
+        }
       }
     },
   };
@@ -549,58 +588,69 @@ pub def meshColorTriangles(mesh: MeshData, seamSources: Option (MutArray Int)): 
   let col = cell 0;
 
   let i = cell 0;
-  while (@i < triCount) {
-    let a = arrayGet(rawA, @i);
-    let b = arrayGet(rawB, @i);
-    let c = arrayGet(rawC, @i);
-    let mask = arrayGet(usedMask, a) | arrayGet(usedMask, b) | arrayGet(usedMask, c);
-    col <- 0;
-    while (@col < 60 && ((mask & (1 << @col)) != 0)) {
-      col <- @col + 1
-    };
-    let chosen = @col;
-    let bit = 1 << chosen;
-    arraySet(triColors, @i, chosen);
-    arraySet(usedMask, a, arrayGet(usedMask, a) | bit);
-    arraySet(usedMask, b, arrayGet(usedMask, b) | bit);
-    arraySet(usedMask, c, arrayGet(usedMask, c) | bit);
-    if (chosen + 1 > @numColors) { numColors <- chosen + 1 };
-    i <- @i + 1
+  for () {
+    if (@i < triCount) {
+      let a = arrayGet(rawA, @i);
+      let b = arrayGet(rawB, @i);
+      let c = arrayGet(rawC, @i);
+      let mask = arrayGet(usedMask, a) | arrayGet(usedMask, b) | arrayGet(usedMask, c);
+      col <- 0;
+      for () {
+        if (@col < 60 && ((mask & (1 << @col)) != 0)) {
+          col <- @col + 1;
+          continue()
+        }
+      };
+      let chosen = @col;
+      let bit = 1 << chosen;
+      arraySet(triColors, @i, chosen);
+      arraySet(usedMask, a, arrayGet(usedMask, a) | bit);
+      arraySet(usedMask, b, arrayGet(usedMask, b) | bit);
+      arraySet(usedMask, c, arrayGet(usedMask, c) | bit);
+      if (chosen + 1 > @numColors) { numColors <- chosen + 1 };
+      i <- @i + 1;
+      continue()
+    }
   };
 
   let cCount = @numColors;
   let colorCounts: MutArray Int = arrayNewZeroed(if (cCount > 0) cCount else 1);
   i <- 0;
-  while (@i < triCount) {
-    let c = arrayGet(triColors, @i);
-    arraySet(colorCounts, c, arrayGet(colorCounts, c) + 1);
-    i <- @i + 1
+  for () {
+    if (@i < triCount) {
+      let c = arrayGet(triColors, @i);
+      arraySet(colorCounts, c, arrayGet(colorCounts, c) + 1);
+      i <- @i + 1;
+      continue()
+    }
   };
 
   let colorOffsets: MutArray Int = arrayNewZeroed(if (cCount > 0) cCount else 1);
   let cursor: MutArray Int = arrayNewZeroed(if (cCount > 0) cCount else 1);
   let maxBucket = cell 0;
-  let acc = cell 0;
-  let ci = cell 0;
-  while (@ci < cCount) {
-    let cnt = arrayGet(colorCounts, @ci);
-    arraySet(colorOffsets, @ci, @acc);
-    arraySet(cursor, @ci, @acc);
-    if (cnt > @maxBucket) { maxBucket <- cnt };
-    acc <- @acc + cnt;
-    ci <- @ci + 1
+  for (acc = 0, ci = 0) {
+    if (ci < cCount) {
+      let cnt = arrayGet(colorCounts, ci);
+      arraySet(colorOffsets, ci, acc);
+      arraySet(cursor, ci, acc);
+      if (cnt > @maxBucket) { maxBucket <- cnt };
+      continue(acc + cnt, ci + 1)
+    }
   };
 
   let triVerts: MutArray Int32 = arrayNewZeroed(if (triCount > 0) triCount * 3 else 3);
   i <- 0;
-  while (@i < triCount) {
-    let c = arrayGet(triColors, @i);
-    let pos = arrayGet(cursor, c);
-    arraySet(cursor, c, pos + 1);
-    arraySet(triVerts, pos * 3 + 0, intToI32(arrayGet(rawA, @i)));
-    arraySet(triVerts, pos * 3 + 1, intToI32(arrayGet(rawB, @i)));
-    arraySet(triVerts, pos * 3 + 2, intToI32(arrayGet(rawC, @i)));
-    i <- @i + 1
+  for () {
+    if (@i < triCount) {
+      let c = arrayGet(triColors, @i);
+      let pos = arrayGet(cursor, c);
+      arraySet(cursor, c, pos + 1);
+      arraySet(triVerts, pos * 3 + 0, intToI32(arrayGet(rawA, @i)));
+      arraySet(triVerts, pos * 3 + 1, intToI32(arrayGet(rawB, @i)));
+      arraySet(triVerts, pos * 3 + 2, intToI32(arrayGet(rawC, @i)));
+      i <- @i + 1;
+      continue()
+    }
   };
 
   MeshTriColoring {
@@ -684,30 +734,32 @@ pub def meshParseObj(source: String): MeshData = {
       let nVerts = vecLen(toks) - 1;
       if (nVerts >= 3) {
         let baseOut = vecLen(outPos);
-        let fi = cell 1;
-        while (@fi <= nVerts) {
-          let spec = vecGetOr(toks, @fi, "1");
-          let parts = listToVec(strSplitChar(spec, '/'));
-          let pi0 = parseIOrZero(vecGetOr(parts, 0, "1"));
-          let ti0 = parseIOrZero(vecGetOr(parts, 1, "0"));
-          let ni0 = parseIOrZero(vecGetOr(parts, 2, "0"));
-          let pIdx = if (pi0 < 0) vecLen(posList) + pi0 else pi0 - 1;
-          let tIdx = if (ti0 < 0) vecLen(uvList) + ti0 else ti0 - 1;
-          let nIdx = if (ni0 < 0) vecLen(normList) + ni0 else ni0 - 1;
-          let p = match vecGet(posList, pIdx) { Some(v) -> v, None -> vec3Zero() };
-          let uv = match vecGet(uvList, tIdx) { Some(v) -> v, None -> vec2(0.0, 0.0) };
-          let n = match vecGet(normList, nIdx) { Some(v) -> v, None -> vec3(0.0, 1.0, 0.0) };
-          vecPush(outPos, p);
-          vecPush(outUv, uv);
-          vecPush(outNorm, n);
-          fi <- @fi + 1
+        for (fi = 1) {
+          if (fi <= nVerts) {
+            let spec = vecGetOr(toks, fi, "1");
+            let parts = listToVec(strSplitChar(spec, '/'));
+            let pi0 = parseIOrZero(vecGetOr(parts, 0, "1"));
+            let ti0 = parseIOrZero(vecGetOr(parts, 1, "0"));
+            let ni0 = parseIOrZero(vecGetOr(parts, 2, "0"));
+            let pIdx = if (pi0 < 0) vecLen(posList) + pi0 else pi0 - 1;
+            let tIdx = if (ti0 < 0) vecLen(uvList) + ti0 else ti0 - 1;
+            let nIdx = if (ni0 < 0) vecLen(normList) + ni0 else ni0 - 1;
+            let p = match vecGet(posList, pIdx) { Some(v) -> v, None -> vec3Zero() };
+            let uv = match vecGet(uvList, tIdx) { Some(v) -> v, None -> vec2(0.0, 0.0) };
+            let n = match vecGet(normList, nIdx) { Some(v) -> v, None -> vec3(0.0, 1.0, 0.0) };
+            vecPush(outPos, p);
+            vecPush(outUv, uv);
+            vecPush(outNorm, n);
+            continue(fi + 1)
+          }
         };
-        let k = cell 1;
-        while (@k + 1 < nVerts) {
-          vecPush(outIdx, baseOut);
-          vecPush(outIdx, baseOut + @k);
-          vecPush(outIdx, baseOut + @k + 1);
-          k <- @k + 1
+        for (k = 1) {
+          if (k + 1 < nVerts) {
+            vecPush(outIdx, baseOut);
+            vecPush(outIdx, baseOut + k);
+            vecPush(outIdx, baseOut + k + 1);
+            continue(k + 1)
+          }
         }
       }
     }
@@ -718,18 +770,20 @@ pub def meshParseObj(source: String): MeshData = {
   let verts: MutArray Float32 = arrayNewZeroed(if (nv > 0) nv * 12 else 12);
   let indices: MutArray Int32 = arrayNewZeroed(if (ni > 0) ni else 3);
   let mesh = MeshData { verts: verts, indices: indices, vertexCount: nv, indexCount: ni };
-  let vi = cell 0;
-  while (@vi < nv) {
-    let p = vecGetOr(outPos, @vi, vec3Zero());
-    let n = vecGetOr(outNorm, @vi, vec3(0.0, 1.0, 0.0));
-    let uv = vecGetOr(outUv, @vi, vec2(0.0, 0.0));
-    meshSetVert(mesh, @vi, p, n, uv, 1.0, 0.0, 0.0, 1.0);
-    vi <- @vi + 1
+  for (vi = 0) {
+    if (vi < nv) {
+      let p = vecGetOr(outPos, vi, vec3Zero());
+      let n = vecGetOr(outNorm, vi, vec3(0.0, 1.0, 0.0));
+      let uv = vecGetOr(outUv, vi, vec2(0.0, 0.0));
+      meshSetVert(mesh, vi, p, n, uv, 1.0, 0.0, 0.0, 1.0);
+      continue(vi + 1)
+    }
   };
-  let ii = cell 0;
-  while (@ii < ni) {
-    arraySet(indices, @ii, intToI32(vecGetOr(outIdx, @ii, 0)));
-    ii <- @ii + 1
+  for (ii = 0) {
+    if (ii < ni) {
+      arraySet(indices, ii, intToI32(vecGetOr(outIdx, ii, 0)));
+      continue(ii + 1)
+    }
   };
   if (!@hasNorms && nv > 0 && ni > 0) meshRecomputeNormalsAndTangents(mesh);
   mesh

@@ -88,11 +88,19 @@ def hcEvalOrientedHinge(hc: HingeColorTable, fm: FractureMesh, eid: Int): (Int, 
 pub def hingeColorBuildFull(host: GpuHost, buf: BufferId, hc: HingeColorTable, fm: FractureMesh): Void = {
   resetEdges(hc.pool);
   let i = cell 0;
-  while (@i < arrayLen(hc.triEdges)) { arraySet(hc.triEdges, @i, -1); i <- @i + 1 };
+  for () {
+    if (@i < arrayLen(hc.triEdges)) {
+      arraySet(hc.triEdges, @i, -1); i <- @i + 1;
+      continue()
+    }
+  };
   i <- 0;
-  while (@i < @(fm.activeTriCount)) {
-    attach(hc, fm, @i, (id) -> assert(id >= 0));
-    i <- @i + 1
+  for () {
+    if (@i < @(fm.activeTriCount)) {
+      attach(hc, fm, @i, (id) -> assert(id >= 0));
+      i <- @i + 1;
+      continue()
+    }
   };
   buildBuckets(host, buf, hc.table, @(hc.pool.edgeCount), (c) -> if (c < 48) 256 else 96,
     false, (id) -> hcEvalOrientedHinge(hc, fm, id))
@@ -109,17 +117,18 @@ pub def hingeColorApplyDirty(host: GpuHost, sc: GpuScatter, buf: BufferId, hc: H
     let mark = (id: Int) -> if (id < 0) full <- true else markOnce(hc.dirtyEdgeMark, gen, edges, id);
     for t in dirty { markOnce(hc.dirtyTriMark, gen, tris, t) };
     for t in tris {
-      let k = cell (3 * t);
-      while (@k < 3 * t + 3) {
-        let id = arrayGet(hc.triEdges, @k);
-        if (id >= 0) {
-          mark(id);
-          if (arrayGet(hc.edgeTri0, id) == t) arraySet(hc.edgeTri0, id, -1)
-          else if (arrayGet(hc.edgeTri1, id) == t) arraySet(hc.edgeTri1, id, -1);
-          arraySet(hc.pool.edgeCnt, id, arrayGet(hc.pool.edgeCnt, id) - 1);
-          arraySet(hc.triEdges, @k, -1)
-        };
-        k <- @k + 1
+      for (k = (3 * t)) {
+        if (k < 3 * t + 3) {
+          let id = arrayGet(hc.triEdges, k);
+          if (id >= 0) {
+            mark(id);
+            if (arrayGet(hc.edgeTri0, id) == t) arraySet(hc.edgeTri0, id, -1)
+            else if (arrayGet(hc.edgeTri1, id) == t) arraySet(hc.edgeTri1, id, -1);
+            arraySet(hc.pool.edgeCnt, id, arrayGet(hc.pool.edgeCnt, id) - 1);
+            arraySet(hc.triEdges, k, -1)
+          };
+          continue(k + 1)
+        }
       }
     };
     for t in tris { if (t < @(fm.activeTriCount)) attach(hc, fm, t, mark) };

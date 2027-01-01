@@ -253,10 +253,11 @@ def fRemoveTri(fm: FractureMesh, t: Int): Void = {
           if (arrayGet(fm.seamSources, tw) != tw) {
             arraySet(fm.seamSources, tw, tw);
             fMarkDirtySeamVert(fm, tw);
-            let ct = cell arrayGet(fm.vTriHead, tw);
-            while (@ct >= 0) {
-              fMarkDirtyTri(fm, @ct / 3);
-              ct <- arrayGet(fm.cNext, @ct)
+            for (ct = arrayGet(fm.vTriHead, tw)) {
+              if (ct >= 0) {
+                fMarkDirtyTri(fm, ct / 3);
+                continue(arrayGet(fm.cNext, ct))
+              }
             }
           };
           if (arrayGet(fm.vTriHead, tw) >= 0) {
@@ -333,11 +334,12 @@ def fMoveVertRest(fm: FractureMesh, v: Int, nextPos: Vec3): Void = {
   arraySet(fm.mesh.verts, b + 1, floatToF32(nextPos.y));
   arraySet(fm.mesh.verts, b + 2, floatToF32(nextPos.z));
   fMarkDirtyRestVert(fm, v);
-  let c = cell arrayGet(fm.vTriHead, v);
-  while (@c >= 0) {
-    let nx = arrayGet(fm.cNext, @c);
-    fRefreshTriGeom(fm, @c / 3);
-    c <- nx
+  for (c = arrayGet(fm.vTriHead, v)) {
+    if (c >= 0) {
+      let nx = arrayGet(fm.cNext, c);
+      fRefreshTriGeom(fm, c / 3);
+      continue(nx)
+    }
   }
 }
 
@@ -356,32 +358,39 @@ def fQueryGridTris(
   let iy1 = fGridCoord(maxY + pad, fm.gridMinY, fm.gridInvCell, fm.gridNy);
   let iz0 = fGridCoord(minZ - pad, fm.gridMinZ, fm.gridInvCell, fm.gridNz);
   let iz1 = fGridCoord(maxZ + pad, fm.gridMinZ, fm.gridInvCell, fm.gridNz);
-  let iz = cell iz0;
-  while (@iz <= iz1) {
-    let zOff = @iz * fm.gridNy;
-    let iy = cell iy0;
-    while (@iy <= iy1) {
-      let yOff = (zOff + @iy) * fm.gridNx;
-      let ix = cell ix0;
-      while (@ix <= ix1) {
-        let t = cell arrayGet(fm.gridHead, yOff + @ix);
-        while (@t >= 0) {
-          vecPush(out, @t);
-          t <- arrayGet(fm.triGridNext, @t)
-        };
-        ix <- @ix + 1
+  for (iz = iz0) {
+    if (iz <= iz1) {
+      let zOff = iz * fm.gridNy;
+      for (iy = iy0) {
+        if (iy <= iy1) {
+          let yOff = (zOff + iy) * fm.gridNx;
+          let ix = cell ix0;
+          for () {
+            if (@ix <= ix1) {
+              for (t = arrayGet(fm.gridHead, yOff + @ix)) {
+                if (t >= 0) {
+                  vecPush(out, t);
+                  continue(arrayGet(fm.triGridNext, t))
+                }
+              };
+              ix <- @ix + 1;
+              continue()
+            }
+          };
+          continue(iy + 1)
+        }
       };
-      iy <- @iy + 1
-    };
-    iz <- @iz + 1
+      continue(iz + 1)
+    }
   }
 }
 
 def fCopyVert(verts: MutArray Float32, src: Int, dst: Int): Void = {
-  let k = cell 0;
-  while (@k < 12) {
-    arraySet(verts, dst * 12 + @k, arrayGet(verts, src * 12 + @k));
-    k <- @k + 1
+  for (k = 0) {
+    if (k < 12) {
+      arraySet(verts, dst * 12 + k, arrayGet(verts, src * 12 + k));
+      continue(k + 1)
+    }
   }
 }
 
@@ -391,12 +400,13 @@ def fInterpEdgeVert(verts: MutArray Float32, a: Int, b: Int, dst: Int, t: Float)
   let ba = a * 12;
   let bb = b * 12;
   let bd = dst * 12;
-  let k = cell 0;
-  while (@k < 3) {
-    let va = f32ToFloat(arrayGet(verts, ba + @k));
-    let vb = f32ToFloat(arrayGet(verts, bb + @k));
-    arraySet(verts, bd + @k, floatToF32(w0 * va + w1 * vb));
-    k <- @k + 1
+  for (k = 0) {
+    if (k < 3) {
+      let va = f32ToFloat(arrayGet(verts, ba + k));
+      let vb = f32ToFloat(arrayGet(verts, bb + k));
+      arraySet(verts, bd + k, floatToF32(w0 * va + w1 * vb));
+      continue(k + 1)
+    }
   };
   let n = normalize3(vec3(
     w0 * f32ToFloat(arrayGet(verts, ba + 3)) + w1 * f32ToFloat(arrayGet(verts, bb + 3)),
@@ -429,14 +439,15 @@ def fInterpEdgeVert(verts: MutArray Float32, a: Int, b: Int, dst: Int, t: Float)
 }
 
 def fInitSeamTwins(seamSources: MutArray Int, seamTwin: MutArray Int, nV: Int): Void = {
-  let i = cell 0;
-  while (@i < nV) {
-    let s = arrayGet(seamSources, @i);
-    if (s != @i && s >= 0 && s < nV) {
-      arraySet(seamTwin, @i, s);
-      arraySet(seamTwin, s, @i)
-    };
-    i <- @i + 1
+  for (i = 0) {
+    if (i < nV) {
+      let s = arrayGet(seamSources, i);
+      if (s != i && s >= 0 && s < nV) {
+        arraySet(seamTwin, i, s);
+        arraySet(seamTwin, s, i)
+      };
+      continue(i + 1)
+    }
   }
 }
 
@@ -454,22 +465,26 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
   let minY = cell 1.0e30; let maxY = cell -1.0e30;
   let minZ = cell 1.0e30; let maxZ = cell -1.0e30;
   let i = cell 0;
-  while (@i < baseV) {
-    let b = @i * 12;
-    let k = cell 0;
-    while (@k < 12) {
-      let val = arrayGet(baseMesh.verts, b + @k);
-      arraySet(verts, b + @k, val);
-      arraySet(baseVerts, b + @k, val);
-      k <- @k + 1
-    };
-    let x = f32ToFloat(arrayGet(verts, b + 0));
-    let y = f32ToFloat(arrayGet(verts, b + 1));
-    let z = f32ToFloat(arrayGet(verts, b + 2));
-    if (x < @minX) minX <- x; if (x > @maxX) maxX <- x;
-    if (y < @minY) minY <- y; if (y > @maxY) maxY <- y;
-    if (z < @minZ) minZ <- z; if (z > @maxZ) maxZ <- z;
-    i <- @i + 1
+  for () {
+    if (@i < baseV) {
+      let b = @i * 12;
+      for (k = 0) {
+        if (k < 12) {
+          let val = arrayGet(baseMesh.verts, b + k);
+          arraySet(verts, b + k, val);
+          arraySet(baseVerts, b + k, val);
+          continue(k + 1)
+        }
+      };
+      let x = f32ToFloat(arrayGet(verts, b + 0));
+      let y = f32ToFloat(arrayGet(verts, b + 1));
+      let z = f32ToFloat(arrayGet(verts, b + 2));
+      if (x < @minX) minX <- x; if (x > @maxX) maxX <- x;
+      if (y < @minY) minY <- y; if (y > @maxY) maxY <- y;
+      if (z < @minZ) minZ <- z; if (z > @maxZ) maxZ <- z;
+      i <- @i + 1;
+      continue()
+    }
   };
   if (baseV == 0) {
     minX <- -0.5; maxX <- 0.5;
@@ -481,27 +496,30 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
   let baseIndices: MutArray Int32 = arrayNewZeroed(baseTris * 3);
   let maxE2 = cell 0.0;
   i <- 0;
-  while (@i < baseTris) {
-    let b = @i * 3;
-    let ia = arrayGet(baseMesh.indices, b + 0);
-    let ib = arrayGet(baseMesh.indices, b + 1);
-    let ic = arrayGet(baseMesh.indices, b + 2);
-    arraySet(baseIndices, b + 0, ia);
-    arraySet(baseIndices, b + 1, ib);
-    arraySet(baseIndices, b + 2, ic);
-    let a = i32ToInt(ia); let bI = i32ToInt(ib); let c = i32ToInt(ic);
-    if (a < baseV && bI < baseV && c < baseV) {
-      let pa = vec3(f32ToFloat(arrayGet(verts, a * 12 + 0)), f32ToFloat(arrayGet(verts, a * 12 + 1)), f32ToFloat(arrayGet(verts, a * 12 + 2)));
-      let pb = vec3(f32ToFloat(arrayGet(verts, bI * 12 + 0)), f32ToFloat(arrayGet(verts, bI * 12 + 1)), f32ToFloat(arrayGet(verts, bI * 12 + 2)));
-      let pc = vec3(f32ToFloat(arrayGet(verts, c * 12 + 0)), f32ToFloat(arrayGet(verts, c * 12 + 1)), f32ToFloat(arrayGet(verts, c * 12 + 2)));
-      let e0 = len3Sq(pb - pa);
-      let e1 = len3Sq(pc - pb);
-      let e2 = len3Sq(pa - pc);
-      if (e0 > @maxE2) maxE2 <- e0;
-      if (e1 > @maxE2) maxE2 <- e1;
-      if (e2 > @maxE2) maxE2 <- e2
-    };
-    i <- @i + 1
+  for () {
+    if (@i < baseTris) {
+      let b = @i * 3;
+      let ia = arrayGet(baseMesh.indices, b + 0);
+      let ib = arrayGet(baseMesh.indices, b + 1);
+      let ic = arrayGet(baseMesh.indices, b + 2);
+      arraySet(baseIndices, b + 0, ia);
+      arraySet(baseIndices, b + 1, ib);
+      arraySet(baseIndices, b + 2, ic);
+      let a = i32ToInt(ia); let bI = i32ToInt(ib); let c = i32ToInt(ic);
+      if (a < baseV && bI < baseV && c < baseV) {
+        let pa = vec3(f32ToFloat(arrayGet(verts, a * 12 + 0)), f32ToFloat(arrayGet(verts, a * 12 + 1)), f32ToFloat(arrayGet(verts, a * 12 + 2)));
+        let pb = vec3(f32ToFloat(arrayGet(verts, bI * 12 + 0)), f32ToFloat(arrayGet(verts, bI * 12 + 1)), f32ToFloat(arrayGet(verts, bI * 12 + 2)));
+        let pc = vec3(f32ToFloat(arrayGet(verts, c * 12 + 0)), f32ToFloat(arrayGet(verts, c * 12 + 1)), f32ToFloat(arrayGet(verts, c * 12 + 2)));
+        let e0 = len3Sq(pb - pa);
+        let e1 = len3Sq(pc - pb);
+        let e2 = len3Sq(pa - pc);
+        if (e0 > @maxE2) maxE2 <- e0;
+        if (e1 > @maxE2) maxE2 <- e1;
+        if (e2 > @maxE2) maxE2 <- e2
+      };
+      i <- @i + 1;
+      continue()
+    }
   };
 
   let originVert: MutArray Int32 = arrayNewZeroed(cap);
@@ -510,12 +528,15 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
   let baseSeam: MutArray Int = arrayNewZeroed(baseV);
   let isTornRim: MutArray Int = arrayNewZeroed(cap);
   i <- 0;
-  while (@i < cap) {
-    arraySet(originVert, @i, intToI32(if (@i < baseV) @i else 0));
-    let s = if (@i < arrayLen(baseSeamSources)) arrayGet(baseSeamSources, @i) else @i;
-    arraySet(seamSources, @i, if (@i < baseV) s else @i);
-    if (@i < baseV) { arraySet(baseSeam, @i, s) };
-    i <- @i + 1
+  for () {
+    if (@i < cap) {
+      arraySet(originVert, @i, intToI32(if (@i < baseV) @i else 0));
+      let s = if (@i < arrayLen(baseSeamSources)) arrayGet(baseSeamSources, @i) else @i;
+      arraySet(seamSources, @i, if (@i < baseV) s else @i);
+      if (@i < baseV) { arraySet(baseSeam, @i, s) };
+      i <- @i + 1;
+      continue()
+    }
   };
   fInitSeamTwins(seamSources, seamTwin, baseV);
 
@@ -585,13 +606,16 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
   };
 
   i <- 0;
-  while (@i < baseTris) {
-    let b = @i * 3;
-    let a = i32ToInt(arrayGet(baseIndices, b + 0));
-    let bI = i32ToInt(arrayGet(baseIndices, b + 1));
-    let c = i32ToInt(arrayGet(baseIndices, b + 2));
-    fSetTri(fm, @i, a, bI, c, false);
-    i <- @i + 1
+  for () {
+    if (@i < baseTris) {
+      let b = @i * 3;
+      let a = i32ToInt(arrayGet(baseIndices, b + 0));
+      let bI = i32ToInt(arrayGet(baseIndices, b + 1));
+      let c = i32ToInt(arrayGet(baseIndices, b + 2));
+      fSetTri(fm, @i, a, bI, c, false);
+      i <- @i + 1;
+      continue()
+    }
   };
   fm
 }
@@ -600,10 +624,11 @@ pub def fractureMeshCreate(baseMesh: MeshData, baseSeamSources: MutArray Int, ca
 /// split topology, refined vertices, rim flags, spatial grid & vertex-triangle adjacency.
 def grow(src: MutArray a, count: Int, cap: Int, fill: a): MutArray a = {
   let dst = arrayNew(cap, fill);
-  let i = cell 0;
-  while (@i < count) {
-    arraySet(dst, @i, arrayGet(src, @i));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < count) {
+      arraySet(dst, i, arrayGet(src, i));
+      continue(i + 1)
+    }
   };
   dst
 }
@@ -615,8 +640,12 @@ pub def fractureMeshGrow(fm: FractureMesh, newCapVerts: Int, newCapTris: Int): F
   let actT = @(fm.activeTriCount);
 
   let seam = grow(fm.seamSources, actV, capV, 0);
-  let i = cell actV;
-  while (@i < capV) { arraySet(seam, @i, @i); i <- @i + 1 };
+  for (i = actV) {
+    if (i < capV) {
+      arraySet(seam, i, i);
+      continue(i + 1)
+    }
+  };
   FractureMesh {
     ..fm,
     mesh: MeshData {
@@ -658,31 +687,42 @@ pub def fractureMeshGrow(fm: FractureMesh, newCapVerts: Int, newCapTris: Int): F
 pub def fractureRebuildPoseCaches(fm: FractureMesh): Void = {
   let nCells = arrayLen(fm.gridHead);
   let i = cell 0;
-  while (@i < nCells) { arraySet(fm.gridHead, @i, -1); i <- @i + 1 };
+  for () {
+    if (@i < nCells) {
+      arraySet(fm.gridHead, @i, -1); i <- @i + 1;
+      continue()
+    }
+  };
   let nV = @(fm.activeVertCount);
   i <- 0;
-  while (@i < nV) { arraySet(fm.areaSum, @i, 0.0); i <- @i + 1 };
+  for () {
+    if (@i < nV) {
+      arraySet(fm.areaSum, @i, 0.0); i <- @i + 1;
+      continue()
+    }
+  };
   let nT = @(fm.activeTriCount);
-  let t = cell 0;
-  while (@t < nT) {
-    arraySet(fm.triGridCell, @t, -1);
-    arraySet(fm.triGridNext, @t, -1);
-    arraySet(fm.triGridPrev, @t, -1);
-    let (a, bI, c) = triVerts(fm, @t);
-    if (a != bI && bI != c && c != a) {
-      let a3 = fTriAreaThird(fm.mesh.verts, a, bI, c);
-      arraySet(fm.triArea3, @t, a3);
-      if (a3 > 0.0) {
-        arraySet(fm.areaSum, a, arrayGet(fm.areaSum, a) + a3);
-        arraySet(fm.areaSum, bI, arrayGet(fm.areaSum, bI) + a3);
-        arraySet(fm.areaSum, c, arrayGet(fm.areaSum, c) + a3)
+  for (t = 0) {
+    if (t < nT) {
+      arraySet(fm.triGridCell, t, -1);
+      arraySet(fm.triGridNext, t, -1);
+      arraySet(fm.triGridPrev, t, -1);
+      let (a, bI, c) = triVerts(fm, t);
+      if (a != bI && bI != c && c != a) {
+        let a3 = fTriAreaThird(fm.mesh.verts, a, bI, c);
+        arraySet(fm.triArea3, t, a3);
+        if (a3 > 0.0) {
+          arraySet(fm.areaSum, a, arrayGet(fm.areaSum, a) + a3);
+          arraySet(fm.areaSum, bI, arrayGet(fm.areaSum, bI) + a3);
+          arraySet(fm.areaSum, c, arrayGet(fm.areaSum, c) + a3)
+        };
+        let cellIdx = fTriGridCellFor(fm, a, bI, c);
+        fAttachGrid(fm, t, cellIdx)
+      } else {
+        arraySet(fm.triArea3, t, 0.0)
       };
-      let cellIdx = fTriGridCellFor(fm, a, bI, c);
-      fAttachGrid(fm, @t, cellIdx)
-    } else {
-      arraySet(fm.triArea3, @t, 0.0)
-    };
-    t <- @t + 1
+      continue(t + 1)
+    }
   }
 }
 
@@ -693,46 +733,64 @@ pub def fractureResetFaces(fm: FractureMesh, faces: MutArray Int32): Void = {
   assert(arrayLen(faces) <= fm.capTris * 3);
   let oldT = @(fm.activeTriCount);
   let t = cell 0;
-  while (@t < oldT) {
-    fDetachTri(fm, @t, false);
-    t <- @t + 1
+  for () {
+    if (@t < oldT) {
+      fDetachTri(fm, @t, false);
+      t <- @t + 1;
+      continue()
+    }
   };
   let i = cell 0;
-  while (@i < fm.baseVertCount * 12) {
-    arraySet(fm.mesh.verts, @i, arrayGet(fm.baseVerts, @i));
-    i <- @i + 1
+  for () {
+    if (@i < fm.baseVertCount * 12) {
+      arraySet(fm.mesh.verts, @i, arrayGet(fm.baseVerts, @i));
+      i <- @i + 1;
+      continue()
+    }
   };
-  while (@i < fm.capVerts * 12) {
-    arraySet(fm.mesh.verts, @i, floatToF32(0.0));
-    i <- @i + 1
+  for () {
+    if (@i < fm.capVerts * 12) {
+      arraySet(fm.mesh.verts, @i, floatToF32(0.0));
+      i <- @i + 1;
+      continue()
+    }
   };
   let oldEnd = oldT * 3;
   i <- 0;
-  while (@i < oldEnd) {
-    arraySet(fm.mesh.indices, @i, 0i32);
-    i <- @i + 1
+  for () {
+    if (@i < oldEnd) {
+      arraySet(fm.mesh.indices, @i, 0i32);
+      i <- @i + 1;
+      continue()
+    }
   };
   i <- 0;
-  while (@i < fm.capVerts) {
-    arraySet(fm.originVert, @i, intToI32(if (@i < fm.baseVertCount) @i else 0));
-    arraySet(fm.seamSources, @i, if (@i < fm.baseVertCount) arrayGet(fm.baseSeamSources, @i) else @i);
-    arraySet(fm.seamTwin, @i, -1);
-    arraySet(fm.isTornRim, @i, 0);
-    arraySet(fm.vTriHead, @i, -1);
-    arraySet(fm.areaSum, @i, 0.0);
-    i <- @i + 1
+  for () {
+    if (@i < fm.capVerts) {
+      arraySet(fm.originVert, @i, intToI32(if (@i < fm.baseVertCount) @i else 0));
+      arraySet(fm.seamSources, @i, if (@i < fm.baseVertCount) arrayGet(fm.baseSeamSources, @i) else @i);
+      arraySet(fm.seamTwin, @i, -1);
+      arraySet(fm.isTornRim, @i, 0);
+      arraySet(fm.vTriHead, @i, -1);
+      arraySet(fm.areaSum, @i, 0.0);
+      i <- @i + 1;
+      continue()
+    }
   };
   fInitSeamTwins(fm.seamSources, fm.seamTwin, fm.baseVertCount);
   fm.activeVertCount <- fm.baseVertCount;
   fm.activeTriCount <- arrayLen(faces) / 3;
   t <- 0;
-  while (@t < arrayLen(faces) / 3) {
-    let b = @t * 3;
-    let a = i32ToInt(arrayGet(faces, b + 0));
-    let bI = i32ToInt(arrayGet(faces, b + 1));
-    let c = i32ToInt(arrayGet(faces, b + 2));
-    fSetTri(fm, @t, a, bI, c, false);
-    t <- @t + 1
+  for () {
+    if (@t < arrayLen(faces) / 3) {
+      let b = @t * 3;
+      let a = i32ToInt(arrayGet(faces, b + 0));
+      let bI = i32ToInt(arrayGet(faces, b + 1));
+      let c = i32ToInt(arrayGet(faces, b + 2));
+      fSetTri(fm, @t, a, bI, c, false);
+      t <- @t + 1;
+      continue()
+    }
   };
   fractureBeginEdit(fm)
 }
@@ -781,20 +839,21 @@ def splitPlan(fm: FractureMesh, vertices: Vec Int, marked: (Int, Int) -> Bool, m
   let estimate = cell 0;
   let hit = (u: Int, w: Int) -> if (marked(u, w)) 1 else 0;
   for v in vertices {
-    let corner = cell arrayGet(fm.vTriHead, v);
-    while (@corner >= 0) {
-      let t = @corner / 3;
-      if (arrayGet(fm.triStamp, t) != gen) {
-        arraySet(fm.triStamp, t, gen);
-        let (a, b, c) = triVerts(fm, t);
-        let n = hit(a, b) + hit(b, c) + hit(c, a);
-        if (n == 1 || n == multi) {
-          vecPush(faces, t);
-          extra <- @extra + n;
-          estimate <- @estimate + (if (n == 1) 1 else 2)
-        }
-      };
-      corner <- arrayGet(fm.cNext, @corner)
+    for (corner = arrayGet(fm.vTriHead, v)) {
+      if (corner >= 0) {
+        let t = corner / 3;
+        if (arrayGet(fm.triStamp, t) != gen) {
+          arraySet(fm.triStamp, t, gen);
+          let (a, b, c) = triVerts(fm, t);
+          let n = hit(a, b) + hit(b, c) + hit(c, a);
+          if (n == 1 || n == multi) {
+            vecPush(faces, t);
+            extra <- @extra + n;
+            estimate <- @estimate + (if (n == 1) 1 else 2)
+          }
+        };
+        continue(arrayGet(fm.cNext, corner))
+      }
     }
   };
   (gen, faces, @extra, @estimate)
@@ -891,18 +950,22 @@ pub def fractureRefineLocal(
     let rivTris: Vec Int = vecNew();
     let tvIdx = cell 0;
     let tvCount0 = vecLen(touchedVerts);
-    while (@tvIdx < tvCount0) {
-      let v = vecGetOr(touchedVerts, @tvIdx, 0);
-      let c = cell arrayGet(fm.vTriHead, v);
-      while (@c >= 0) {
-        let ti = @c / 3;
-        if (arrayGet(fm.triStamp, ti) != rivGen) {
-          arraySet(fm.triStamp, ti, rivGen);
-          vecPush(rivTris, ti)
+    for () {
+      if (@tvIdx < tvCount0) {
+        let v = vecGetOr(touchedVerts, @tvIdx, 0);
+        for (c = arrayGet(fm.vTriHead, v)) {
+          if (c >= 0) {
+            let ti = c / 3;
+            if (arrayGet(fm.triStamp, ti) != rivGen) {
+              arraySet(fm.triStamp, ti, rivGen);
+              vecPush(rivTris, ti)
+            };
+            continue(arrayGet(fm.cNext, c))
+          }
         };
-        c <- arrayGet(fm.cNext, @c)
-      };
-      tvIdx <- @tvIdx + 1
+        tvIdx <- @tvIdx + 1;
+        continue()
+      }
     };
 
     for ti in rivTris {
@@ -932,14 +995,15 @@ pub def fractureRefineLocal(
     let bfsQueue: Vec Int = vecNew();
     let inQGen = fNextTriStamp(fm);
     let pushVertTris = (v: Int) -> {
-      let c = cell arrayGet(fm.vTriHead, v);
-      while (@c >= 0) {
-        let ti = @c / 3;
-        if (arrayGet(fm.triStamp, ti) != inQGen) {
-          arraySet(fm.triStamp, ti, inQGen);
-          vecPush(bfsQueue, ti)
-        };
-        c <- arrayGet(fm.cNext, @c)
+      for (c = arrayGet(fm.vTriHead, v)) {
+        if (c >= 0) {
+          let ti = c / 3;
+          if (arrayGet(fm.triStamp, ti) != inQGen) {
+            arraySet(fm.triStamp, ti, inQGen);
+            vecPush(bfsQueue, ti)
+          };
+          continue(arrayGet(fm.cNext, c))
+        }
       }
     };
     let pushEdgeNbrs = (u: Int, w: Int) -> {
@@ -952,26 +1016,32 @@ pub def fractureRefineLocal(
     };
 
     tvIdx <- 0;
-    while (@tvIdx < vecLen(touchedVerts)) {
-      pushVertTris(vecGetOr(touchedVerts, @tvIdx, 0));
-      tvIdx <- @tvIdx + 1
+    for () {
+      if (@tvIdx < vecLen(touchedVerts)) {
+        pushVertTris(vecGetOr(touchedVerts, @tvIdx, 0));
+        tvIdx <- @tvIdx + 1;
+        continue()
+      }
     };
 
     let qh = cell 0;
-    while (@qh < vecLen(bfsQueue)) {
-      let ti = vecGetOr(bfsQueue, @qh, 0);
-      qh <- @qh + 1;
-      // Allow re-queuing if a neighbor later marks another edge of `ti`
-      arraySet(fm.triStamp, ti, 0);
-      let (a, bI, c) = triVerts(fm, ti);
-      let m0 = isMarked(a, bI);
-      let m1 = isMarked(bI, c);
-      let m2 = isMarked(c, a);
-      let cnt = (if (m0) 1 else 0) + (if (m1) 1 else 0) + (if (m2) 1 else 0);
-      if (cnt == 2) {
-        if (!m0) { markEdge(a, bI); pushEdgeNbrs(a, bI) };
-        if (!m1) { markEdge(bI, c); pushEdgeNbrs(bI, c) };
-        if (!m2) { markEdge(c, a); pushEdgeNbrs(c, a) }
+    for () {
+      if (@qh < vecLen(bfsQueue)) {
+        let ti = vecGetOr(bfsQueue, @qh, 0);
+        qh <- @qh + 1;
+        // Allow re-queuing if a neighbor later marks another edge of `ti`
+        arraySet(fm.triStamp, ti, 0);
+        let (a, bI, c) = triVerts(fm, ti);
+        let m0 = isMarked(a, bI);
+        let m1 = isMarked(bI, c);
+        let m2 = isMarked(c, a);
+        let cnt = (if (m0) 1 else 0) + (if (m1) 1 else 0) + (if (m2) 1 else 0);
+        if (cnt == 2) {
+          if (!m0) { markEdge(a, bI); pushEdgeNbrs(a, bI) };
+          if (!m1) { markEdge(bI, c); pushEdgeNbrs(bI, c) };
+          if (!m2) { markEdge(c, a); pushEdgeNbrs(c, a) }
+        };
+        continue()
       }
     };
 
@@ -1033,49 +1103,59 @@ pub def fractureSmoothPathRest(fm: FractureMesh, path: Vec Int, iters: Int): Voi
   if (n >= 3) {
     let origPos: MutArray Float = arrayNewZeroed(n * 3);
     let k = cell 0;
-    while (@k < n) {
-      let v = vecGetOr(path, @k, 0);
-      let p = meshVertPos(fm.mesh, v);
-      arraySet(origPos, @k * 3 + 0, p.x);
-      arraySet(origPos, @k * 3 + 1, p.y);
-      arraySet(origPos, @k * 3 + 2, p.z);
-      k <- @k + 1
+    for () {
+      if (@k < n) {
+        let v = vecGetOr(path, @k, 0);
+        let p = meshVertPos(fm.mesh, v);
+        arraySet(origPos, @k * 3 + 0, p.x);
+        arraySet(origPos, @k * 3 + 1, p.y);
+        arraySet(origPos, @k * 3 + 2, p.z);
+        k <- @k + 1;
+        continue()
+      }
     };
-    let it = cell 0;
-    while (@it < iters) {
-      let nextPos: MutArray Float = arrayNewZeroed(n * 3);
-      k <- 1;
-      while (@k + 1 < n) {
-        let vPrev = vecGetOr(path, @k - 1, 0);
-        let vCur = vecGetOr(path, @k, 0);
-        let vNext = vecGetOr(path, @k + 1, 0);
-        let pPrev = meshVertPos(fm.mesh, vPrev);
-        let pCur = meshVertPos(fm.mesh, vCur);
-        let pNext = meshVertPos(fm.mesh, vNext);
-        let nrm = normalize3(meshVertNormal(fm.mesh, vCur));
-        let lap = 0.5 * (pPrev + pNext) - pCur;
-        let lapTan = lap - dot3(lap, nrm) * nrm;
-        let cand = pCur + 0.42 * lapTan;
-        let pOrig = vec3(arrayGet(origPos, @k * 3 + 0), arrayGet(origPos, @k * 3 + 1), arrayGet(origPos, @k * 3 + 2));
-        let totalShift = cand - pOrig;
-        let shLen = len3(totalShift);
-        let clamped = if (shLen > 0.0011) pOrig + (0.0011 / shLen) * totalShift else cand;
-        arraySet(nextPos, @k * 3 + 0, clamped.x);
-        arraySet(nextPos, @k * 3 + 1, clamped.y);
-        arraySet(nextPos, @k * 3 + 2, clamped.z);
-        k <- @k + 1
-      };
-      k <- 1;
-      while (@k + 1 < n) {
-        let vCur = vecGetOr(path, @k, 0);
-        fMoveVertRest(fm, vCur, vec3(
-          arrayGet(nextPos, @k * 3 + 0),
-          arrayGet(nextPos, @k * 3 + 1),
-          arrayGet(nextPos, @k * 3 + 2)
-        ));
-        k <- @k + 1
-      };
-      it <- @it + 1
+    for (it = 0) {
+      if (it < iters) {
+        let nextPos: MutArray Float = arrayNewZeroed(n * 3);
+        k <- 1;
+        for () {
+          if (@k + 1 < n) {
+            let vPrev = vecGetOr(path, @k - 1, 0);
+            let vCur = vecGetOr(path, @k, 0);
+            let vNext = vecGetOr(path, @k + 1, 0);
+            let pPrev = meshVertPos(fm.mesh, vPrev);
+            let pCur = meshVertPos(fm.mesh, vCur);
+            let pNext = meshVertPos(fm.mesh, vNext);
+            let nrm = normalize3(meshVertNormal(fm.mesh, vCur));
+            let lap = 0.5 * (pPrev + pNext) - pCur;
+            let lapTan = lap - dot3(lap, nrm) * nrm;
+            let cand = pCur + 0.42 * lapTan;
+            let pOrig = vec3(arrayGet(origPos, @k * 3 + 0), arrayGet(origPos, @k * 3 + 1), arrayGet(origPos, @k * 3 + 2));
+            let totalShift = cand - pOrig;
+            let shLen = len3(totalShift);
+            let clamped = if (shLen > 0.0011) pOrig + (0.0011 / shLen) * totalShift else cand;
+            arraySet(nextPos, @k * 3 + 0, clamped.x);
+            arraySet(nextPos, @k * 3 + 1, clamped.y);
+            arraySet(nextPos, @k * 3 + 2, clamped.z);
+            k <- @k + 1;
+            continue()
+          }
+        };
+        k <- 1;
+        for () {
+          if (@k + 1 < n) {
+            let vCur = vecGetOr(path, @k, 0);
+            fMoveVertRest(fm, vCur, vec3(
+              arrayGet(nextPos, @k * 3 + 0),
+              arrayGet(nextPos, @k * 3 + 1),
+              arrayGet(nextPos, @k * 3 + 2)
+            ));
+            k <- @k + 1;
+            continue()
+          }
+        };
+        continue(it + 1)
+      }
     }
   }
 }
@@ -1100,113 +1180,124 @@ def fSplitVerticesAcrossCutEdges(
   let nVerts = vecLen(verts);
   if (nVerts > 0) {
     let seenGen = fNextVertStamp(fm);
-    let vi = cell 0;
-    while (@vi < nVerts) {
-      let v = vecGetOr(verts, @vi, -1);
-      if (v >= 0 && v < @(fm.activeVertCount) && arrayGet(fm.vertStamp, v) != seenGen) {
-        arraySet(fm.vertStamp, v, seenGen);
-        // Snapshot incident triangle fan before any mutation
-        let incTris: Vec Int = vecNew();
-        let c0 = cell arrayGet(fm.vTriHead, v);
-        while (@c0 >= 0) {
-          vecPush(incTris, @c0 / 3);
-          c0 <- arrayGet(fm.cNext, @c0)
-        };
-        let m = vecLen(incTris);
-        if (m >= 2) {
-          let comp: MutArray Int = arrayNew(m, -1);
-          let queue: MutArray Int = arrayNewZeroed(m);
-          let numComp = cell 0;
-          let seed = cell 0;
-          while (@seed < m) {
-            if (arrayGet(comp, @seed) < 0) {
-              let cid = @numComp;
-              numComp <- cid + 1;
-              arraySet(comp, @seed, cid);
-              arraySet(queue, 0, @seed);
-              let qh = cell 0;
-              let qt = cell 1;
-              while (@qh < @qt) {
-                let cur = arrayGet(queue, @qh);
-                qh <- @qh + 1;
-                let tCur = vecGetOr(incTris, cur, 0);
-                let (o1, o2) = fTriOtherVerts(fm.mesh.indices, tCur, v);
-                let e1Cut = match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o1)) { Some(_) -> true, None -> false };
-                let e2Cut = match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o2)) { Some(_) -> true, None -> false };
-                let j = cell 0;
-                while (@j < m) {
-                  if (arrayGet(comp, @j) < 0) {
-                    let tNbr = vecGetOr(incTris, @j, 0);
-                    let (n1, n2) = fTriOtherVerts(fm.mesh.indices, tNbr, v);
-                    let share1 = !e1Cut && (n1 == o1 || n2 == o1);
-                    let share2 = !e2Cut && (n1 == o2 || n2 == o2);
-                    if (share1 || share2) {
-                      arraySet(comp, @j, cid);
-                      arraySet(queue, @qt, @j);
-                      qt <- @qt + 1
+    for (vi = 0) {
+      if (vi < nVerts) {
+        let v = vecGetOr(verts, vi, -1);
+        if (v >= 0 && v < @(fm.activeVertCount) && arrayGet(fm.vertStamp, v) != seenGen) {
+          arraySet(fm.vertStamp, v, seenGen);
+          // Snapshot incident triangle fan before any mutation
+          let incTris: Vec Int = vecNew();
+          for (c0 = arrayGet(fm.vTriHead, v)) {
+            if (c0 >= 0) {
+              vecPush(incTris, c0 / 3);
+              continue(arrayGet(fm.cNext, c0))
+            }
+          };
+          let m = vecLen(incTris);
+          if (m >= 2) {
+            let comp: MutArray Int = arrayNew(m, -1);
+            let queue: MutArray Int = arrayNewZeroed(m);
+            let numComp = cell 0;
+            for (seed = 0) {
+              if (seed < m) {
+                if (arrayGet(comp, seed) < 0) {
+                  let cid = @numComp;
+                  numComp <- cid + 1;
+                  arraySet(comp, seed, cid);
+                  arraySet(queue, 0, seed);
+                  let qh = cell 0;
+                  let qt = cell 1;
+                  for () {
+                    if (@qh < @qt) {
+                      let cur = arrayGet(queue, @qh);
+                      qh <- @qh + 1;
+                      let tCur = vecGetOr(incTris, cur, 0);
+                      let (o1, o2) = fTriOtherVerts(fm.mesh.indices, tCur, v);
+                      let e1Cut = match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o1)) { Some(_) -> true, None -> false };
+                      let e2Cut = match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o2)) { Some(_) -> true, None -> false };
+                      for (j = 0) {
+                        if (j < m) {
+                          if (arrayGet(comp, j) < 0) {
+                            let tNbr = vecGetOr(incTris, j, 0);
+                            let (n1, n2) = fTriOtherVerts(fm.mesh.indices, tNbr, v);
+                            let share1 = !e1Cut && (n1 == o1 || n2 == o1);
+                            let share2 = !e2Cut && (n1 == o2 || n2 == o2);
+                            if (share1 || share2) {
+                              arraySet(comp, j, cid);
+                              arraySet(queue, @qt, j);
+                              qt <- @qt + 1
+                            }
+                          };
+                          continue(j + 1)
+                        }
+                      };
+                      continue()
                     }
-                  };
-                  j <- @j + 1
-                }
+                  }
+                };
+                continue(seed + 1)
               }
             };
-            seed <- @seed + 1
-          };
 
-          if (@numComp >= 2) {
-            arraySet(fm.isTornRim, v, 1);
-            let oldSeam = arrayGet(fm.seamSources, v);
-            if (oldSeam != v) {
-              let tw = arrayGet(fm.seamTwin, v);
-              if (tw >= 0) { arraySet(fm.seamTwin, tw, -1) };
-              arraySet(fm.seamTwin, v, -1);
-              arraySet(fm.seamSources, v, v);
-              fMarkDirtySeamVert(fm, v);
-              // Mark all incident tris dirty so incremental coloring updates canonical vertex bitmasks
-              for triIdx in incTris { fMarkDirtyTri(fm, triIdx) }
-            } else {
-              fMarkDirtyVert(fm, v)
-            };
+            if (@numComp >= 2) {
+              arraySet(fm.isTornRim, v, 1);
+              let oldSeam = arrayGet(fm.seamSources, v);
+              if (oldSeam != v) {
+                let tw = arrayGet(fm.seamTwin, v);
+                if (tw >= 0) { arraySet(fm.seamTwin, tw, -1) };
+                arraySet(fm.seamTwin, v, -1);
+                arraySet(fm.seamSources, v, v);
+                fMarkDirtySeamVert(fm, v);
+                // Mark all incident tris dirty so incremental coloring updates canonical vertex bitmasks
+                for triIdx in incTris { fMarkDirtyTri(fm, triIdx) }
+              } else {
+                fMarkDirtyVert(fm, v)
+              };
 
-            let cutNbrs: Vec Int = vecNew();
-            for triIdx in incTris {
-              let (o1, o2) = fTriOtherVerts(fm.mesh.indices, triIdx, v);
-              match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o1)) { Some(_) -> vecPush(cutNbrs, o1), None -> () };
-              match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o2)) { Some(_) -> vecPush(cutNbrs, o2), None -> () }
-            };
-            let cid = cell 1;
-            while (@cid < @numComp && @(fm.activeVertCount) < fm.capVerts) {
-              let vNew = @(fm.activeVertCount);
-              fm.activeVertCount <- vNew + 1;
-              fCopyVert(fm.mesh.verts, v, vNew);
-              arraySet(fm.originVert, vNew, arrayGet(fm.originVert, v));
-              arraySet(fm.seamSources, vNew, vNew);
-              arraySet(fm.seamTwin, vNew, -1);
-              arraySet(fm.isTornRim, vNew, 1);
-              fMarkDirtyRestVert(fm, vNew);
-              fMarkDirtySeamVert(fm, vNew);
-              for w in cutNbrs {
-                mapInsert(cutEdges, fEdgeKey(fm.capVerts, vNew, w), 1)
+              let cutNbrs: Vec Int = vecNew();
+              for triIdx in incTris {
+                let (o1, o2) = fTriOtherVerts(fm.mesh.indices, triIdx, v);
+                match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o1)) { Some(_) -> vecPush(cutNbrs, o1), None -> () };
+                match mapGet(cutEdges, fEdgeKey(fm.capVerts, v, o2)) { Some(_) -> vecPush(cutNbrs, o2), None -> () }
               };
-              let j = cell 0;
-              while (@j < m) {
-                if (arrayGet(comp, @j) == @cid) {
-                  let triIdx = vecGetOr(incTris, @j, 0);
-                  let (a0, b0, c0i) = triVerts(fm, triIdx);
-                  let na = if (a0 == v) vNew else a0;
-                  let nb = if (b0 == v) vNew else b0;
-                  let nc = if (c0i == v) vNew else c0i;
-                  fSetTri(fm, triIdx, na, nb, nc, true)
-                };
-                j <- @j + 1
-              };
-              vecPush(splits, (v, vNew));
-              cid <- @cid + 1
+              let cid = cell 1;
+              for () {
+                if (@cid < @numComp && @(fm.activeVertCount) < fm.capVerts) {
+                  let vNew = @(fm.activeVertCount);
+                  fm.activeVertCount <- vNew + 1;
+                  fCopyVert(fm.mesh.verts, v, vNew);
+                  arraySet(fm.originVert, vNew, arrayGet(fm.originVert, v));
+                  arraySet(fm.seamSources, vNew, vNew);
+                  arraySet(fm.seamTwin, vNew, -1);
+                  arraySet(fm.isTornRim, vNew, 1);
+                  fMarkDirtyRestVert(fm, vNew);
+                  fMarkDirtySeamVert(fm, vNew);
+                  for w in cutNbrs {
+                    mapInsert(cutEdges, fEdgeKey(fm.capVerts, vNew, w), 1)
+                  };
+                  for (j = 0) {
+                    if (j < m) {
+                      if (arrayGet(comp, j) == @cid) {
+                        let triIdx = vecGetOr(incTris, j, 0);
+                        let (a0, b0, c0i) = triVerts(fm, triIdx);
+                        let na = if (a0 == v) vNew else a0;
+                        let nb = if (b0 == v) vNew else b0;
+                        let nc = if (c0i == v) vNew else c0i;
+                        fSetTri(fm, triIdx, na, nb, nc, true)
+                      };
+                      continue(j + 1)
+                    }
+                  };
+                  vecPush(splits, (v, vNew));
+                  cid <- @cid + 1;
+                  continue()
+                }
+              }
             }
           }
-        }
-      };
-      vi <- @vi + 1
+        };
+        continue(vi + 1)
+      }
     }
   }
 }
@@ -1219,12 +1310,13 @@ pub def fractureSplitCutPath(fm: FractureMesh, path: Vec Int, filterFn: (Int) ->
   let pLen = vecLen(path);
   if (pLen < 2) splits else {
     let cutEdges: Map Int Int = mapWithCapacity(pLen * 4);
-    let ei = cell 0;
-    while (@ei + 1 < pLen) {
-      let u = vecGetOr(path, @ei, 0);
-      let w = vecGetOr(path, @ei + 1, 0);
-      if (u != w) mapInsert(cutEdges, fEdgeKey(fm.capVerts, u, w), 1);
-      ei <- @ei + 1
+    for (ei = 0) {
+      if (ei + 1 < pLen) {
+        let u = vecGetOr(path, ei, 0);
+        let w = vecGetOr(path, ei + 1, 0);
+        if (u != w) mapInsert(cutEdges, fEdgeKey(fm.capVerts, u, w), 1);
+        continue(ei + 1)
+      }
     };
     fSplitVerticesAcrossCutEdges(fm, path, cutEdges, splits);
     // Stress growth, seeded slits and blade cuts all leave the same
@@ -1245,17 +1337,18 @@ pub def fractureNearestLocal(fm: FractureMesh, p: Vec3, filterFn: (Int) -> Bool)
     let bestD2 = cell (r * r);
     for ti in cands {
       let b = ti * 3;
-      let k = cell 0;
-      while (@k < 3) {
-        let v = i32ToInt(arrayGet(fm.mesh.indices, b + @k));
-        if (arrayGet(fm.vertStamp, v) != seenGen) {
-          arraySet(fm.vertStamp, v, seenGen);
-          if (filterFn(v)) {
-            let d2 = len3Sq(meshVertPos(fm.mesh, v) - p);
-            if (d2 < @bestD2) { bestD2 <- d2; bestV <- v }
-          }
-        };
-        k <- @k + 1
+      for (k = 0) {
+        if (k < 3) {
+          let v = i32ToInt(arrayGet(fm.mesh.indices, b + k));
+          if (arrayGet(fm.vertStamp, v) != seenGen) {
+            arraySet(fm.vertStamp, v, seenGen);
+            if (filterFn(v)) {
+              let d2 = len3Sq(meshVertPos(fm.mesh, v) - p);
+              if (d2 < @bestD2) { bestD2 <- d2; bestV <- v }
+            }
+          };
+          continue(k + 1)
+        }
       }
     };
     @bestV
@@ -1272,13 +1365,14 @@ pub def fractureNearestVert(fm: FractureMesh, p: Vec3, filterFn: (Int) -> Bool):
     let nV = @(fm.activeVertCount);
     let bestV = cell -1;
     let bestD2 = cell 1.0e30;
-    let i = cell 0;
-    while (@i < nV) {
-      if (filterFn(@i)) {
-        let d2 = len3Sq(meshVertPos(fm.mesh, @i) - p);
-        if (d2 < @bestD2) { bestD2 <- d2; bestV <- @i }
-      };
-      i <- @i + 1
+    for (i = 0) {
+      if (i < nV) {
+        if (filterFn(i)) {
+          let d2 = len3Sq(meshVertPos(fm.mesh, i) - p);
+          if (d2 < @bestD2) { bestD2 <- d2; bestV <- i }
+        };
+        continue(i + 1)
+      }
     };
     @bestV
   }
@@ -1298,41 +1392,45 @@ pub def fractureWalkArcPath(
     let cur = cell startV;
     let step = cell 0;
     let accLen = cell 0.0;
-    while (@step < maxSteps && @accLen < maxArcLen) {
-      let v = @cur;
-      let pCur = meshVertPos(fm.mesh, v);
-      let bestNbr = cell -1;
-      let bestScore = cell 0.35;
-      let bestLen = cell 0.0;
-      let c = cell arrayGet(fm.vTriHead, v);
-      while (@c >= 0) {
-        let (n1, n2) = fTriOtherVerts(fm.mesh.indices, @c / 3, v);
-        let checkNbr = (cand: Int) -> {
-          if (arrayGet(fm.vertStamp, cand) != visGen && filterFn(cand)) {
-            let e = meshVertPos(fm.mesh, cand) - pCur;
-            let el = len3(e);
-            if (el > 1.0e-5) {
-              let align = dot3(e, dNorm) / el;
-              if (align > @bestScore) {
-                bestScore <- align;
-                bestNbr <- cand;
-                bestLen <- el
+    for () {
+      if (@step < maxSteps && @accLen < maxArcLen) {
+        let v = @cur;
+        let pCur = meshVertPos(fm.mesh, v);
+        let bestNbr = cell -1;
+        let bestScore = cell 0.35;
+        let bestLen = cell 0.0;
+        for (c = arrayGet(fm.vTriHead, v)) {
+          if (c >= 0) {
+            let (n1, n2) = fTriOtherVerts(fm.mesh.indices, c / 3, v);
+            let checkNbr = (cand: Int) -> {
+              if (arrayGet(fm.vertStamp, cand) != visGen && filterFn(cand)) {
+                let e = meshVertPos(fm.mesh, cand) - pCur;
+                let el = len3(e);
+                if (el > 1.0e-5) {
+                  let align = dot3(e, dNorm) / el;
+                  if (align > @bestScore) {
+                    bestScore <- align;
+                    bestNbr <- cand;
+                    bestLen <- el
+                  }
+                }
               }
-            }
+            };
+            checkNbr(n1);
+            checkNbr(n2);
+            continue(arrayGet(fm.cNext, c))
           }
         };
-        checkNbr(n1);
-        checkNbr(n2);
-        c <- arrayGet(fm.cNext, @c)
-      };
-      if (@bestNbr < 0) {
-        step <- maxSteps
-      } else {
-        vecPush(path, @bestNbr);
-        arraySet(fm.vertStamp, @bestNbr, visGen);
-        cur <- @bestNbr;
-        accLen <- @accLen + @bestLen;
-        step <- @step + 1
+        if (@bestNbr < 0) {
+          step <- maxSteps
+        } else {
+          vecPush(path, @bestNbr);
+          arraySet(fm.vertStamp, @bestNbr, visGen);
+          cur <- @bestNbr;
+          accLen <- @accLen + @bestLen;
+          step <- @step + 1
+        };
+        continue()
       }
     };
     path
@@ -1349,15 +1447,18 @@ def fBladeVertex(fm: FractureMesh, t: Int, k: Int): Int =
   i32ToInt(arrayGet(fm.mesh.indices, t * 3 + k % 3))
 
 def fAcrossEdge(fm: FractureMesh, t: Int, a: Int, b: Int): Int = {
-  let corner = cell arrayGet(fm.vTriHead, a);
   let other = cell -1;
-  while (@corner >= 0) {
-    let u = @corner / 3;
-    if (u != t) {
-      let (x, y) = fTriOtherVerts(fm.mesh.indices, u, a);
-      if (x == b || y == b) { other <- u; break }
-    };
-    corner <- arrayGet(fm.cNext, @corner)
+  boundary loopDone {
+    for (corner = arrayGet(fm.vTriHead, a)) {
+      if (corner >= 0) {
+        let u = corner / 3;
+        if (u != t) {
+          let (x, y) = fTriOtherVerts(fm.mesh.indices, u, a);
+          if (x == b || y == b) { other <- u; exit loopDone }
+        };
+        continue(arrayGet(fm.cNext, corner))
+      }
+    }
   };
   @other
 }
@@ -1365,30 +1466,35 @@ def fAcrossEdge(fm: FractureMesh, t: Int, a: Int, b: Int): Int = {
 // Guard against a snapped vertex-aligned corner cutting two edges of one triangle.
 def fShortenBlade(fm: FractureMesh, cuts: Map Int Int, faces: Vec Int): Void = {
   let key = (a: Int, b: Int) -> fEdgeKey(fm.capVerts, a, b);
-  let head = cell 0;
-  while (@head < vecLen(faces)) {
-    let t = vecGetOr(faces, @head, 0);
-    head <- @head + 1;
-    let k = cell 0;
-    while (@k < 3) {
-      let a = fBladeVertex(fm, t, @k);
-      let b = fBladeVertex(fm, t, @k + 1);
-      let c = fBladeVertex(fm, t, @k + 2);
-      if (mapContains(cuts, key(a, b)) && mapContains(cuts, key(b, c))) {
-        let (rim, tip) = fEvalVertRimTip(fm, b);
-        if (rim || tip) { k <- @k + 1; continue };
-        let _ = mapRemove(cuts, key(a, b));
-        let _ = mapRemove(cuts, key(b, c));
-        if (!mapRemove(cuts, key(c, a))) {
-          let u = fAcrossEdge(fm, t, c, a);
-          if (u >= 0) {
-            mapInsert(cuts, key(c, a), 1);
-            vecPush(faces, u)
+  for (head = 0) {
+    if (head < vecLen(faces)) {
+      let t = vecGetOr(faces, head, 0);
+      for (k = 0) {
+        if (k < 3) {
+          let a = fBladeVertex(fm, t, k);
+          let b = fBladeVertex(fm, t, k + 1);
+          let c = fBladeVertex(fm, t, k + 2);
+          if (mapContains(cuts, key(a, b)) && mapContains(cuts, key(b, c))) {
+            let (rim, tip) = fEvalVertRimTip(fm, b);
+            if (rim || tip) {
+              continue(k + 1)
+            } else {
+              let _ = mapRemove(cuts, key(a, b));
+              let _ = mapRemove(cuts, key(b, c));
+              if (!mapRemove(cuts, key(c, a))) {
+                let u = fAcrossEdge(fm, t, c, a);
+                if (u >= 0) {
+                  mapInsert(cuts, key(c, a), 1);
+                  vecPush(faces, u)
+                }
+              }
+            }
+          } else {
+            continue(k + 1)
           }
-        };
-        break
+        }
       };
-      k <- @k + 1
+      continue(head + 1)
     }
   }
 }
@@ -1401,12 +1507,13 @@ def fBladeVertices(fm: FractureMesh, cuts: Map Int Int, faces: Vec Int): Vec Int
     vecPush(verts, v)
   };
   for t in faces {
-    let k = cell 0;
-    while (@k < 3) {
-      let a = fBladeVertex(fm, t, @k);
-      let b = fBladeVertex(fm, t, @k + 1);
-      if (mapContains(cuts, fEdgeKey(fm.capVerts, a, b))) { touch(a); touch(b) };
-      k <- @k + 1
+    for (k = 0) {
+      if (k < 3) {
+        let a = fBladeVertex(fm, t, k);
+        let b = fBladeVertex(fm, t, k + 1);
+        if (mapContains(cuts, fEdgeKey(fm.capVerts, a, b))) { touch(a); touch(b) };
+        continue(k + 1)
+      }
     }
   };
   verts
@@ -1417,19 +1524,20 @@ def fAcrossCanonicalEdge(fm: FractureMesh, t: Int, a: Int, b: Int): Int = {
   let cb = arrayGet(fm.seamSources, b);
   let other = cell -1;
   let scan = (root: Int) -> {
-    let corner = cell arrayGet(fm.vTriHead, root);
-    while (@corner >= 0 && @other < 0) {
-      let u = @corner / 3;
-      if (u != t) {
-        let (x, y) = fTriOtherVerts(fm.mesh.indices, u, root);
-        let cx = arrayGet(fm.seamSources, x);
-        let cy = arrayGet(fm.seamSources, y);
-        if ((cx == cb && arrayGet(fm.seamSources, root) == ca)
-          || (cy == cb && arrayGet(fm.seamSources, root) == ca)) {
-          other <- u
-        }
-      };
-      corner <- arrayGet(fm.cNext, @corner)
+    for (corner = arrayGet(fm.vTriHead, root)) {
+      if (corner >= 0 && @other < 0) {
+        let u = corner / 3;
+        if (u != t) {
+          let (x, y) = fTriOtherVerts(fm.mesh.indices, u, root);
+          let cx = arrayGet(fm.seamSources, x);
+          let cy = arrayGet(fm.seamSources, y);
+          if ((cx == cb && arrayGet(fm.seamSources, root) == ca)
+            || (cy == cb && arrayGet(fm.seamSources, root) == ca)) {
+            other <- u
+          }
+        };
+        continue(arrayGet(fm.cNext, corner))
+      }
     }
   };
   scan(a);
@@ -1474,32 +1582,35 @@ def fPruneUnanchoredEars(fm: FractureMesh, seedTris: Vec Int, filterFn: (Int) ->
   };
   for t in seedTris { enqueue(t) };
   let head = cell 0;
-  while (@head < vecLen(q)) {
-    let t = vecGetOr(q, @head, 0);
-    head <- @head + 1;
-    arraySet(fm.triStamp, t, 0);
-    if (arrayGet(fm.triGridCell, t) >= 0) {
-      let (a, bI, c) = triVerts(fm, t);
-      if (a != bI && bI != c && c != a) {
-        let u0 = fAcrossCanonicalEdge(fm, t, a, bI);
-        let u1 = fAcrossCanonicalEdge(fm, t, bI, c);
-        let u2 = fAcrossCanonicalEdge(fm, t, c, a);
-        let deg = (if (u0 >= 0) 1 else 0) + (if (u1 >= 0) 1 else 0) + (if (u2 >= 0) 1 else 0);
-        let free = (v: Int) -> {
-          let (torn, _) = fEvalVertRimTip(fm, v);
-          torn
-        };
-        let peel = deg == 2 && ((free(a) && free(bI) && free(c))
-          || (u0 < 0 && fLipSliver(fm, t, a, bI, c))
-          || (u1 < 0 && fLipSliver(fm, t, bI, c, a))
-          || (u2 < 0 && fLipSliver(fm, t, c, a, bI)));
-        if (deg <= 1 || peel) {
-          fRemoveTri(fm, t);
-          // Removing a bridge may have closed two distinct boundaries.
-          let expose = (u: Int) -> if (u >= 0) { vecPush(seedTris, u); enqueue(u) };
-          expose(u0); expose(u1); expose(u2)
+  for () {
+    if (@head < vecLen(q)) {
+      let t = vecGetOr(q, @head, 0);
+      head <- @head + 1;
+      arraySet(fm.triStamp, t, 0);
+      if (arrayGet(fm.triGridCell, t) >= 0) {
+        let (a, bI, c) = triVerts(fm, t);
+        if (a != bI && bI != c && c != a) {
+          let u0 = fAcrossCanonicalEdge(fm, t, a, bI);
+          let u1 = fAcrossCanonicalEdge(fm, t, bI, c);
+          let u2 = fAcrossCanonicalEdge(fm, t, c, a);
+          let deg = (if (u0 >= 0) 1 else 0) + (if (u1 >= 0) 1 else 0) + (if (u2 >= 0) 1 else 0);
+          let free = (v: Int) -> {
+            let (torn, _) = fEvalVertRimTip(fm, v);
+            torn
+          };
+          let peel = deg == 2 && ((free(a) && free(bI) && free(c))
+            || (u0 < 0 && fLipSliver(fm, t, a, bI, c))
+            || (u1 < 0 && fLipSliver(fm, t, bI, c, a))
+            || (u2 < 0 && fLipSliver(fm, t, c, a, bI)));
+          if (deg <= 1 || peel) {
+            fRemoveTri(fm, t);
+            // Removing a bridge may have closed two distinct boundaries.
+            let expose = (u: Int) -> if (u >= 0) { vecPush(seedTris, u); enqueue(u) };
+            expose(u0); expose(u1); expose(u2)
+          }
         }
-      }
+      };
+      continue()
     }
   }
 }
@@ -1511,18 +1622,24 @@ def fNextLipCorner(fm: FractureMesh, corner: Int): Int = {
   let k = cell ((corner + 1) % 3);
   let pivot = arrayGet(fm.seamSources, fBladeVertex(fm, @t, @k));
   let result = cell -1;
-  while (true) {
-    let a = fBladeVertex(fm, @t, @k);
-    let b = fBladeVertex(fm, @t, @k + 1);
-    let u = fAcrossCanonicalEdge(fm, @t, a, b);
-    if (u < 0) { result <- @t * 3 + @k; break };
-    if (u == corner / 3) break;
-    t <- u;
-    k <- 0;
-    while (@k < 3 && arrayGet(fm.seamSources, fBladeVertex(fm, u, @k)) != pivot) {
-      k <- @k + 1
-    };
-    if (@k == 3 || arrayGet(fm.seamSources, fBladeVertex(fm, u, @k + 2)) != arrayGet(fm.seamSources, b)) break
+  boundary loopDone {
+    for () {
+      let a = fBladeVertex(fm, @t, @k);
+      let b = fBladeVertex(fm, @t, @k + 1);
+      let u = fAcrossCanonicalEdge(fm, @t, a, b);
+      if (u < 0) { result <- @t * 3 + @k; exit loopDone };
+      if (u == corner / 3) exit loopDone;
+      t <- u;
+      k <- 0;
+      for () {
+        if (@k < 3 && arrayGet(fm.seamSources, fBladeVertex(fm, u, @k)) != pivot) {
+          k <- @k + 1;
+          continue()
+        }
+      };
+      if (@k == 3 || arrayGet(fm.seamSources, fBladeVertex(fm, u, @k + 2)) != arrayGet(fm.seamSources, b)) exit loopDone;
+      continue()
+    }
   };
   @result
 }
@@ -1550,17 +1667,22 @@ def fScrapBounds(fm: FractureMesh, start: Int, seen: Map Int Int, filterFn: (Int
   let corner = cell start;
   let area = cell 0.0;
   let winding = cell 0.0;
-  while (@corner >= 0 && !mapContains(seen, @corner)) {
-    mapInsert(seen, @corner, 1);
-    let a = fBladeVertex(fm, @corner / 3, @corner % 3);
-    let b = fBladeVertex(fm, @corner / 3, @corner % 3 + 1);
-    if (!filterFn(a) || (arrayGet(fm.isTornRim, a) == 0 && arrayGet(fm.isTornRim, b) == 0)) { corner <- -1; break };
-    if (v(a) < @low) low <- v(a);
-    if (v(a) > @high) high <- v(a);
-    let du = stepU(a, b);
-    winding <- @winding + du;
-    area <- @area - (v(a) + v(b) - 2.0 * v0) * du;
-    corner <- fNextLipCorner(fm, @corner)
+  boundary loopDone {
+    for () {
+      if (@corner >= 0 && !mapContains(seen, @corner)) {
+        mapInsert(seen, @corner, 1);
+        let a = fBladeVertex(fm, @corner / 3, @corner % 3);
+        let b = fBladeVertex(fm, @corner / 3, @corner % 3 + 1);
+        if (!filterFn(a) || (arrayGet(fm.isTornRim, a) == 0 && arrayGet(fm.isTornRim, b) == 0)) { corner <- -1; exit loopDone };
+        if (v(a) < @low) low <- v(a);
+        if (v(a) > @high) high <- v(a);
+        let du = stepU(a, b);
+        winding <- @winding + du;
+        area <- @area - (v(a) + v(b) - 2.0 * v0) * du;
+        corner <- fNextLipCorner(fm, @corner);
+        continue()
+      }
+    }
   };
   if (@corner == start && @winding > -0.5 && @winding < 0.5
     && ((orient > 0.0 && @area > 0.5 * orient) || (orient < 0.0 && @area < 0.5 * orient))) {
@@ -1578,20 +1700,26 @@ def fRemoveComponent(fm: FractureMesh, seed: Int, low: Float, high: Float): Void
   vecPush(q, seed);
   let head = cell 0;
   let inside = cell true;
-  while (@inside && @head < vecLen(q)) {
-    let t = vecGetOr(q, @head, 0);
-    head <- @head + 1;
-    let k = cell 0;
-    while (@k < 3) {
-      let a = fBladeVertex(fm, t, @k);
-      let v = fMaterialV(fm, a);
-      if (v < low - 1.0e-7 || v > high + 1.0e-7) { inside <- false; break };
-      let u = fAcrossCanonicalEdge(fm, t, a, fBladeVertex(fm, t, @k + 1));
-      if (u >= 0 && arrayGet(fm.triStamp, u) != stamp) {
-        arraySet(fm.triStamp, u, stamp);
-        vecPush(q, u)
+  for () {
+    if (@inside && @head < vecLen(q)) {
+      let t = vecGetOr(q, @head, 0);
+      head <- @head + 1;
+      boundary loopDone {
+        for (k = 0) {
+          if (k < 3) {
+            let a = fBladeVertex(fm, t, k);
+            let v = fMaterialV(fm, a);
+            if (v < low - 1.0e-7 || v > high + 1.0e-7) { inside <- false; exit loopDone };
+            let u = fAcrossCanonicalEdge(fm, t, a, fBladeVertex(fm, t, k + 1));
+            if (u >= 0 && arrayGet(fm.triStamp, u) != stamp) {
+              arraySet(fm.triStamp, u, stamp);
+              vecPush(q, u)
+            };
+            continue(k + 1)
+          }
+        }
       };
-      k <- @k + 1
+      continue()
     }
   };
   if (@inside) { for t in q { fRemoveTri(fm, t) } }
@@ -1621,61 +1749,71 @@ def fPruneNarrowForks(fm: FractureMesh, seeds: Vec Int, allowed: (Int) -> Bool):
     let length = cell 0.0;
     let point = cell mid;
     let visited = fNextTriStamp(fm);
-    while (@face >= 0 && arrayGet(fm.triStamp, @face) != visited) {
-      let t = @face;
-      arraySet(fm.triStamp, t, visited);
-      let v = (k: Int) -> fBladeVertex(fm, t, k);
-      if (!allowed(v(0)) || !allowed(v(1)) || !allowed(v(2))) break;
-      vecPush(path, t);
-      face <- -1;
-      let k = cell 0;
-      while (@k < 3) {
-        let x = v(@k); let y = v(@k + 1);
-        let fx = dot3(pos(x) - mid, axis);
-        let fy = dot3(pos(y) - mid, axis);
-        if ((fx < 0.0) != (fy < 0.0) && !(t == start && @k == i)) {
-          let across = fAcrossCanonicalEdge(fm, t, x, y);
-          if (across != @prev || @prev < 0) {
-            let next = pos(x) + (pos(y) - pos(x)) * (fx / (fx - fy));
-            length <- @length + len3(next - @point);
-            if (@length > width) break;
-            if (across < 0) {
-              if ((torn(x) || torn(y)) && dot3(axis, normalize3(pos(y) - pos(x))) < -0.70) {
-                for f in path { vecPush(doomed, f) }
+    boundary loopExit {
+      for () {
+        if (@face >= 0 && arrayGet(fm.triStamp, @face) != visited) {
+          let t = @face;
+          arraySet(fm.triStamp, t, visited);
+          let v = (k: Int) -> fBladeVertex(fm, t, k);
+          if (!allowed(v(0)) || !allowed(v(1)) || !allowed(v(2))) exit loopExit;
+          vecPush(path, t);
+          face <- -1;
+          boundary loopDone {
+            for (k = 0) {
+              if (k < 3) {
+                let x = v(k); let y = v(k + 1);
+                let fx = dot3(pos(x) - mid, axis);
+                let fy = dot3(pos(y) - mid, axis);
+                if ((fx < 0.0) != (fy < 0.0) && !(t == start && k == i)) {
+                  let across = fAcrossCanonicalEdge(fm, t, x, y);
+                  if (across != @prev || @prev < 0) {
+                    let next = pos(x) + (pos(y) - pos(x)) * (fx / (fx - fy));
+                    length <- @length + len3(next - @point);
+                    if (@length > width) exit loopDone;
+                    if (across < 0) {
+                      if ((torn(x) || torn(y)) && dot3(axis, normalize3(pos(y) - pos(x))) < -0.70) {
+                        for f in path { vecPush(doomed, f) }
+                      }
+                    } else {
+                      point <- next;
+                      prev <- t;
+                      face <- across
+                    };
+                    exit loopDone
+                  }
+                };
+                continue(k + 1)
               }
-            } else {
-              point <- next;
-              prev <- t;
-              face <- across
-            };
-            break
-          }
-        };
-        k <- @k + 1
+            }
+          };
+          continue()
+        }
       }
     }
   };
   // Stage the removals so a new lip cannot feed this search.
   for t in seeds {
     if (arrayGet(fm.triGridCell, t) >= 0) {
-      let k = cell 0;
-      while (@k < 3) {
-        let a = fBladeVertex(fm, t, @k); let b = fBladeVertex(fm, t, @k + 1);
-        if ((torn(a) || torn(b)) && fAcrossCanonicalEdge(fm, t, a, b) < 0) trace(t, @k);
-        k <- @k + 1
+      for (k = 0) {
+        if (k < 3) {
+          let a = fBladeVertex(fm, t, k); let b = fBladeVertex(fm, t, k + 1);
+          if ((torn(a) || torn(b)) && fAcrossCanonicalEdge(fm, t, a, b) < 0) trace(t, k);
+          continue(k + 1)
+        }
       }
     }
   };
   for t in doomed {
     if (arrayGet(fm.triGridCell, t) >= 0) {
-      let k = cell 0;
-      while (@k < 3) {
-        let n = fAcrossCanonicalEdge(fm, t, fBladeVertex(fm, t, @k), fBladeVertex(fm, t, @k + 1));
-        if (n >= 0 && arrayGet(fm.triStamp, n) != stamp) {
-          arraySet(fm.triStamp, n, stamp);
-          vecPush(seeds, n)
-        };
-        k <- @k + 1
+      for (k = 0) {
+        if (k < 3) {
+          let n = fAcrossCanonicalEdge(fm, t, fBladeVertex(fm, t, k), fBladeVertex(fm, t, k + 1));
+          if (n >= 0 && arrayGet(fm.triStamp, n) != stamp) {
+            arraySet(fm.triStamp, n, stamp);
+            vecPush(seeds, n)
+          };
+          continue(k + 1)
+        }
       };
       fRemoveTri(fm, t)
     }
@@ -1686,14 +1824,15 @@ def fPruneDetachedIslands(fm: FractureMesh, seedVerts: Vec Int, splits: Vec (Int
   let seedTris: Vec Int = vecNew();
   let collectGen = fNextTriStamp(fm);
   let pushVertTris = (v: Int) -> {
-    let c = cell arrayGet(fm.vTriHead, v);
-    while (@c >= 0) {
-      let t = @c / 3;
-      if (arrayGet(fm.triGridCell, t) >= 0 && arrayGet(fm.triStamp, t) != collectGen) {
-        arraySet(fm.triStamp, t, collectGen);
-        vecPush(seedTris, t)
-      };
-      c <- arrayGet(fm.cNext, @c)
+    for (c = arrayGet(fm.vTriHead, v)) {
+      if (c >= 0) {
+        let t = c / 3;
+        if (arrayGet(fm.triGridCell, t) >= 0 && arrayGet(fm.triStamp, t) != collectGen) {
+          arraySet(fm.triStamp, t, collectGen);
+          vecPush(seedTris, t)
+        };
+        continue(arrayGet(fm.cNext, c))
+      }
     }
   };
   for v in seedVerts { pushVertTris(v) };
@@ -1708,19 +1847,20 @@ def fPruneDetachedIslands(fm: FractureMesh, seedVerts: Vec Int, splits: Vec (Int
 
   let seen: Map Int Int = mapWithCapacity(128);
   for t in seedTris {
-    let k = cell 0;
-    while (@k < 3 && arrayGet(fm.triGridCell, t) >= 0) {
-      let a = fBladeVertex(fm, t, @k);
-      let b = fBladeVertex(fm, t, @k + 1);
-      let corner = t * 3 + @k;
-      if (arrayGet(fm.isTornRim, a) > 0 && !mapContains(seen, corner)
-        && fAcrossCanonicalEdge(fm, t, a, b) < 0) {
-        match fScrapBounds(fm, corner, seen, filterFn) {
-          Some((low, high)) -> fRemoveComponent(fm, t, low, high),
-          None -> (),
-        }
-      };
-      k <- @k + 1
+    for (k = 0) {
+      if (k < 3 && arrayGet(fm.triGridCell, t) >= 0) {
+        let a = fBladeVertex(fm, t, k);
+        let b = fBladeVertex(fm, t, k + 1);
+        let corner = t * 3 + k;
+        if (arrayGet(fm.isTornRim, a) > 0 && !mapContains(seen, corner)
+          && fAcrossCanonicalEdge(fm, t, a, b) < 0) {
+          match fScrapBounds(fm, corner, seen, filterFn) {
+            Some((low, high)) -> fRemoveComponent(fm, t, low, high),
+            None -> (),
+          }
+        };
+        continue(k + 1)
+      }
     }
   }
 }
@@ -1923,13 +2063,14 @@ def fCanonicalEdgeCount(fm: FractureMesh, v: Int, u: Int): Int = {
   let cu = arrayGet(fm.seamSources, u);
   let cnt = cell 0;
   let scanVert = (root: Int) -> {
-    let c = cell arrayGet(fm.vTriHead, root);
-    while (@c >= 0) {
-      let (o1, o2) = fTriOtherVerts(fm.mesh.indices, @c / 3, root);
-      if (arrayGet(fm.seamSources, o1) == cu || arrayGet(fm.seamSources, o2) == cu) {
-        cnt <- @cnt + 1
-      };
-      c <- arrayGet(fm.cNext, @c)
+    for (c = arrayGet(fm.vTriHead, root)) {
+      if (c >= 0) {
+        let (o1, o2) = fTriOtherVerts(fm.mesh.indices, c / 3, root);
+        if (arrayGet(fm.seamSources, o1) == cu || arrayGet(fm.seamSources, o2) == cu) {
+          cnt <- @cnt + 1
+        };
+        continue(arrayGet(fm.cNext, c))
+      }
     }
   };
   scanVert(v);
@@ -1943,21 +2084,22 @@ def fEvalVertRimTip(fm: FractureMesh, v: Int): (Bool, Bool) = {
   let rimV = arrayGet(fm.isTornRim, v) > 0;
   let isRim = cell false;
   let isTip = cell false;
-  let c = cell arrayGet(fm.vTriHead, v);
-  while (@c >= 0 && (!@isRim || !@isTip)) {
-    let (o1, o2) = fTriOtherVerts(fm.mesh.indices, @c / 3, v);
-    let chkNbr = (u: Int) -> {
-      let rimU = arrayGet(fm.isTornRim, u) > 0;
-      if (rimV || rimU) {
-        if (fCanonicalEdgeCount(fm, v, u) == 1) {
-          if (rimV) isRim <- true;
-          if (!rimV && rimU) isTip <- true
+  for (c = arrayGet(fm.vTriHead, v)) {
+    if (c >= 0 && (!@isRim || !@isTip)) {
+      let (o1, o2) = fTriOtherVerts(fm.mesh.indices, c / 3, v);
+      let chkNbr = (u: Int) -> {
+        let rimU = arrayGet(fm.isTornRim, u) > 0;
+        if (rimV || rimU) {
+          if (fCanonicalEdgeCount(fm, v, u) == 1) {
+            if (rimV) isRim <- true;
+            if (!rimV && rimU) isTip <- true
+          }
         }
-      }
-    };
-    chkNbr(o1);
-    chkNbr(o2);
-    c <- arrayGet(fm.cNext, @c)
+      };
+      chkNbr(o1);
+      chkNbr(o2);
+      continue(arrayGet(fm.cNext, c))
+    }
   };
   (@isRim, @isTip)
 }
@@ -1984,12 +2126,13 @@ pub def fractureUpdateRimLocal(
   // Collect seedVerts and their 1-ring neighbors (plus seam twins and their 1-ring)
   let addRing = (root: Int) -> {
     addEval(root);
-    let c = cell arrayGet(fm.vTriHead, root);
-    while (@c >= 0) {
-      let (o1, o2) = fTriOtherVerts(fm.mesh.indices, @c / 3, root);
-      addEval(o1);
-      addEval(o2);
-      c <- arrayGet(fm.cNext, @c)
+    for (c = arrayGet(fm.vTriHead, root)) {
+      if (c >= 0) {
+        let (o1, o2) = fTriOtherVerts(fm.mesh.indices, c / 3, root);
+        addEval(o1);
+        addEval(o2);
+        continue(arrayGet(fm.cNext, c))
+      }
     }
   };
   for sv in seedVerts {
@@ -2031,9 +2174,12 @@ pub def fractureUpdateRimLocal(
 pub def fractureComputeRim(fm: FractureMesh, rimOut: MutArray Float32): Vec Int = {
   let nV = @(fm.activeVertCount);
   let i = cell 0;
-  while (@i < nV) {
-    arraySet(rimOut, @i, floatToF32(0.0));
-    i <- @i + 1
+  for () {
+    if (@i < nV) {
+      arraySet(rimOut, @i, floatToF32(0.0));
+      i <- @i + 1;
+      continue()
+    }
   };
 
   let nT = @(fm.activeTriCount);
@@ -2042,29 +2188,30 @@ pub def fractureComputeRim(fm: FractureMesh, rimOut: MutArray Float32): Vec Int 
   let isRimCanon = (v: Int, cv: Int) ->
     arrayGet(fm.isTornRim, v) > 0 || arrayGet(fm.isTornRim, cv) > 0;
 
-  let t = cell 0;
-  while (@t < nT) {
-    let (a, bI, c) = triVerts(fm, @t);
-    if (a != bI && bI != c && c != a) {
-      let ca = arrayGet(fm.seamSources, a);
-      let cb = arrayGet(fm.seamSources, bI);
-      let cc = arrayGet(fm.seamSources, c);
-      let ra = isRimCanon(a, ca);
-      let rb = isRimCanon(bI, cb);
-      let rc = isRimCanon(c, cc);
-      if (ra || rb || rc) {
-        vecPush(rimTris, @t);
-        let inc = (u: Int, w: Int) -> {
-          let key = fEdgeKey(fm.capVerts, u, w);
-          let prev = match mapGet(edgeCount, key) { Some(n) -> n, None -> 0 };
-          mapInsert(edgeCount, key, prev + 1)
-        };
-        if (ra || rb) inc(ca, cb);
-        if (rb || rc) inc(cb, cc);
-        if (rc || ra) inc(cc, ca)
-      }
-    };
-    t <- @t + 1
+  for (t = 0) {
+    if (t < nT) {
+      let (a, bI, c) = triVerts(fm, t);
+      if (a != bI && bI != c && c != a) {
+        let ca = arrayGet(fm.seamSources, a);
+        let cb = arrayGet(fm.seamSources, bI);
+        let cc = arrayGet(fm.seamSources, c);
+        let ra = isRimCanon(a, ca);
+        let rb = isRimCanon(bI, cb);
+        let rc = isRimCanon(c, cc);
+        if (ra || rb || rc) {
+          vecPush(rimTris, t);
+          let inc = (u: Int, w: Int) -> {
+            let key = fEdgeKey(fm.capVerts, u, w);
+            let prev = match mapGet(edgeCount, key) { Some(n) -> n, None -> 0 };
+            mapInsert(edgeCount, key, prev + 1)
+          };
+          if (ra || rb) inc(ca, cb);
+          if (rb || rc) inc(cb, cc);
+          if (rc || ra) inc(cc, ca)
+        }
+      };
+      continue(t + 1)
+    }
   };
 
   let crackTips: Vec Int = vecNew();
@@ -2105,9 +2252,12 @@ pub def fractureComputeRim(fm: FractureMesh, rimOut: MutArray Float32): Vec Int 
   };
 
   i <- 0;
-  while (@i < nV) {
-    if (arrayGet(rimMark, @i) > 0) arraySet(rimOut, @i, floatToF32(1.0));
-    i <- @i + 1
+  for () {
+    if (@i < nV) {
+      if (arrayGet(rimMark, @i) > 0) arraySet(rimOut, @i, floatToF32(1.0));
+      i <- @i + 1;
+      continue()
+    }
   };
   crackTips
 }
@@ -2117,13 +2267,14 @@ pub def fractureComputeRim(fm: FractureMesh, rimOut: MutArray Float32): Vec Int 
 pub def fractureComputeAreaInvMass(fm: FractureMesh, refVertArea: Float, maxRatio: Float, outInvMass: MutArray Float32): Void = {
   let nV = @(fm.activeVertCount);
   let outLim = if (arrayLen(outInvMass) < nV) arrayLen(outInvMass) else nV;
-  let i = cell 0;
-  while (@i < outLim) {
-    let a = arrayGet(fm.areaSum, @i);
-    let raw = if (a > 1.0e-9) refVertArea / a else 1.0;
-    let clamped = if (raw < 0.5) 0.5 else if (raw > maxRatio) maxRatio else raw;
-    arraySet(outInvMass, @i, floatToF32(clamped));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < outLim) {
+      let a = arrayGet(fm.areaSum, i);
+      let raw = if (a > 1.0e-9) refVertArea / a else 1.0;
+      let clamped = if (raw < 0.5) 0.5 else if (raw > maxRatio) maxRatio else raw;
+      arraySet(outInvMass, i, floatToF32(clamped));
+      continue(i + 1)
+    }
   }
 }
 
@@ -2161,45 +2312,49 @@ pub def fractureGeodesicWeights(
     let doneGen = fNextVertStamp(fm);
 
     let keepGoing = cell true;
-    while (@keepGoing) {
-      let bestV = cell -1;
-      let bestD = cell radius;
-      for cand in frontier {
-        if (arrayGet(fm.vertStamp, cand) != doneGen) {
-          let dc = match mapGet(dist, cand) { Some(x) -> x, None -> 1.0e30 };
-          if (dc < @bestD) {
-            bestD <- dc;
-            bestV <- cand
-          }
-        }
-      };
-      if (@bestV < 0) {
-        keepGoing <- false
-      } else {
-        let v = @bestV;
-        let dv = @bestD;
-        arraySet(fm.vertStamp, v, doneGen);
-        let r = dv / sigma;
-        arraySet(outWeights, v, floatToF32(exp(-(r * r))));
-        vecPush(touched, v);
-        let pV = meshVertPos(fm.mesh, v);
-        let c = cell arrayGet(fm.vTriHead, v);
-        while (@c >= 0) {
-          let (n1, n2) = fTriOtherVerts(fm.mesh.indices, @c / 3, v);
-          let relax = (u: Int) -> {
-            let nd = dv + len3(meshVertPos(fm.mesh, u) - pV);
-            if (nd < radius) {
-              let prev = match mapGet(dist, u) { Some(x) -> x, None -> 1.0e30 };
-              if (nd < prev) {
-                mapInsert(dist, u, nd);
-                if (prev > 1.0e20) vecPush(frontier, u)
-              }
+    for () {
+      if (@keepGoing) {
+        let bestV = cell -1;
+        let bestD = cell radius;
+        for cand in frontier {
+          if (arrayGet(fm.vertStamp, cand) != doneGen) {
+            let dc = match mapGet(dist, cand) { Some(x) -> x, None -> 1.0e30 };
+            if (dc < @bestD) {
+              bestD <- dc;
+              bestV <- cand
             }
-          };
-          relax(n1);
-          relax(n2);
-          c <- arrayGet(fm.cNext, @c)
-        }
+          }
+        };
+        if (@bestV < 0) {
+          keepGoing <- false
+        } else {
+          let v = @bestV;
+          let dv = @bestD;
+          arraySet(fm.vertStamp, v, doneGen);
+          let r = dv / sigma;
+          arraySet(outWeights, v, floatToF32(exp(-(r * r))));
+          vecPush(touched, v);
+          let pV = meshVertPos(fm.mesh, v);
+          for (c = arrayGet(fm.vTriHead, v)) {
+            if (c >= 0) {
+              let (n1, n2) = fTriOtherVerts(fm.mesh.indices, c / 3, v);
+              let relax = (u: Int) -> {
+                let nd = dv + len3(meshVertPos(fm.mesh, u) - pV);
+                if (nd < radius) {
+                  let prev = match mapGet(dist, u) { Some(x) -> x, None -> 1.0e30 };
+                  if (nd < prev) {
+                    mapInsert(dist, u, nd);
+                    if (prev > 1.0e20) vecPush(frontier, u)
+                  }
+                }
+              };
+              relax(n1);
+              relax(n2);
+              continue(arrayGet(fm.cNext, c))
+            }
+          }
+        };
+        continue()
       }
     };
     touched
